@@ -5,7 +5,7 @@
 //! The shell puts the module in lenta's modules folder on start.
 
 use crate::config::{self, Config};
-use crate::radial;
+use crate::{bar, radial};
 use crate::hypr::Hypr;
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -90,6 +90,7 @@ pub async fn serve() -> Result<()> {
             "system" => system_page(&mut h, &l).await,
             "finger" => finger_page(&l),
             "paddles" => paddles_page(&l),
+            "bar" => bar_page(&l),
             "keyboard" => keyboard_page(&l),
             p => match crate::lenta_net::page(&l, p) {
                 Some(a) => a,
@@ -116,6 +117,7 @@ fn nav(l: &Lang) -> Value {
         { "page": "keyboard", "label": l.t("Keyboard", "Клавиатура"), "icon": "settings" },
         { "page": "finger", "label": l.t("Sticks", "Стики"), "icon": "play" },
         { "page": "paddles", "label": l.t("Paddles", "Лепестки"), "icon": "play" },
+        { "page": "bar", "label": l.t("Dock bar", "Док-панель"), "icon": "sliders" },
         { "page": "system", "label": l.t("System", "Система"), "icon": "about" },
     ])
 }
@@ -226,6 +228,23 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "stick_right" | "stick_left" => config::set(id, toml_edit::value(v.as_str().unwrap_or("none"))),
         "finger_style" | "finger_color" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())),
         "desk_left" | "desk_right" => config::set(id, toml_edit::value(v.as_str().unwrap_or("none"))),
+        "bar" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))),
+        "bar_edge" => config::set(id, toml_edit::value(v.as_str().unwrap_or("top"))),
+        "bar_size" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0)),
+        id if id.starts_with("bar_item_") || id.starts_with("bar_island_") => {
+            let (key, what) = match id.strip_prefix("bar_item_") {
+                Some(w) => ("bar_items", w),
+                None => ("bar_islands", &id["bar_island_".len()..]),
+            };
+            let cfg = Config::load();
+            let mut now = if key == "bar_items" { cfg.bar_items } else { cfg.bar_islands };
+            now.retain(|i| i != what);
+            if v.as_bool().unwrap_or(false) {
+                now.push(what.to_owned());
+            }
+            let ordered: toml_edit::Array = bar::ITEMS.iter().map(|a| a.0).filter(|a| now.iter().any(|i| i == a)).collect();
+            config::set(key, toml_edit::value(ordered))
+        }
         "paddle1" | "paddle2" => config::set(id, toml_edit::value(v.as_str().unwrap_or("none"))),
         "finger_trigger" => config::set(id, toml_edit::value(v.as_str().unwrap_or("lens"))),
         id if id.starts_with("radial_") => {
@@ -332,6 +351,36 @@ fn keyboard_page(l: &Lang) -> Value {
         }));
     }
     json!({ "title": l.t("Keyboard", "Клавиатура"), "items": items })
+}
+
+fn bar_page(l: &Lang) -> Value {
+    let cfg = Config::load();
+    let mut items = vec![
+        json!({ "type": "toggle", "id": "bar", "label": l.t("Dock bar", "Док-панель"), "value": cfg.bar,
+                "hint": l.t("Big in the game profile, small in the PC one; windows keep clear of it",
+                            "Крупная в игровом профиле, маленькая в ПК; окна её не заслоняют") }),
+        json!({ "type": "choice", "id": "bar_edge", "label": l.t("Edge", "Край"), "value": cfg.bar_edge, "disabled": !cfg.bar,
+                "options": [
+                    { "value": "top", "label": l.t("Top", "Сверху") },
+                    { "value": "bottom", "label": l.t("Bottom", "Снизу") },
+                ] }),
+        json!({ "type": "slider", "id": "bar_size", "label": l.t("Size", "Размер"), "disabled": !cfg.bar,
+                "value": (cfg.bar_size * 100.0).round(), "min": 50, "max": 200, "step": 10, "unit": "%" }),
+        json!({ "type": "header", "text": l.t("On the bar", "На панели") }),
+    ];
+    for (id, en, ru) in bar::ITEMS {
+        items.push(json!({ "type": "toggle", "id": format!("bar_item_{id}"), "label": l.t(en, ru),
+                           "value": cfg.bar_items.iter().any(|i| i == id), "disabled": !cfg.bar }));
+    }
+    items.push(json!({ "type": "header", "text": l.t("Over full-screen apps and games", "Поверх полноэкранных приложений и игр") }));
+    items.push(json!({ "type": "text", "text": l.t(
+        "There the bar gives way to islands: the items chosen here, each on its own, not clickable.",
+        "Там вместо панели — островки: выбранные здесь элементы, каждый отдельно, некликабельные.") }));
+    for (id, en, ru) in bar::ITEMS {
+        items.push(json!({ "type": "toggle", "id": format!("bar_island_{id}"), "label": l.t(en, ru),
+                           "value": cfg.bar_islands.iter().any(|i| i == id), "disabled": !cfg.bar }));
+    }
+    json!({ "title": l.t("Dock bar", "Док-панель"), "items": items })
 }
 
 fn paddles_page(l: &Lang) -> Value {

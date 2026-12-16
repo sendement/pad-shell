@@ -33,6 +33,11 @@ fn find_socket() -> Result<PathBuf> {
     best.map(|(_, p)| p).context("no running Hyprland found")
 }
 
+/// Hyprland's event socket (".socket2.sock"), for listening.
+pub fn event_socket() -> Result<PathBuf> {
+    Ok(find_socket()?.with_file_name(".socket2.sock"))
+}
+
 /// One request, blocking (for threads without tokio).
 pub fn request_blocking(req: &str) -> Result<String> {
     use std::io::{Read, Write};

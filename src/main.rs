@@ -1,4 +1,5 @@
 mod actions;
+mod bar;
 mod capture;
 mod chord;
 mod config;
@@ -224,7 +225,24 @@ async fn main() -> anyhow::Result<()> {
     let mut int = signal(SignalKind::interrupt())?;
     let mut hup = signal(SignalKind::hangup())?;
 
+    // The dock bar, told what the pad does whenever that changes.
+    let bar = bar::spawn().map_err(|e| log::warn!("dock bar: {e:#}")).ok();
+    let mut bar_mode = bar::PadMode::Games;
+
     loop {
+        let mode = if desk_on {
+            bar::PadMode::Desk
+        } else if fingers_on {
+            bar::PadMode::Sticks
+        } else {
+            bar::PadMode::Games
+        };
+        if mode != bar_mode {
+            bar_mode = mode;
+            if let Some(b) = &bar {
+                let _ = b.send(bar::Cmd::Mode(mode));
+            }
+        }
         let deadline = chords.deadline();
         let outs = tokio::select! {
             ev = rx.recv() => {

@@ -49,6 +49,14 @@ pub struct Config {
     /// What the back paddles do (Ally: KEY_F14 = paddle1, KEY_F15 =
     /// paddle2): "desk" (PC layout on/off), "previous" (the app before),
     /// "menu" (switcher), "home", "keyboard", "screenshot" or "none".
+    /// The dock bar: on, edge ("top" or "bottom"), size (1 = as made),
+    /// its items (bar::ITEMS ids), and those shown as islands over
+    /// full-screen windows.
+    pub bar: bool,
+    pub bar_edge: String,
+    pub bar_size: f32,
+    pub bar_items: Vec<String>,
+    pub bar_islands: Vec<String>,
     pub paddle1: String,
     pub paddle2: String,
     /// The sticks in PC layout: "mouse", "scroll", "finger" or "none".
@@ -118,6 +126,11 @@ impl Default for Config {
             radial_items: None,
             lens_size: 240.0,
             lens_zoom: 2.0,
+            bar: true,
+            bar_edge: "top".into(),
+            bar_size: 1.0,
+            bar_items: ["mode", "clock", "devices", "tdp", "battery"].map(String::from).to_vec(),
+            bar_islands: ["clock", "battery"].map(String::from).to_vec(),
             paddle1: "desk".into(),
             paddle2: "previous".into(),
             desk_right: "mouse".into(),

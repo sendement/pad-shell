@@ -4,6 +4,7 @@ mod chord;
 mod config;
 mod game;
 mod hypr;
+mod lenta;
 mod pad;
 mod plumber;
 mod profile;
@@ -25,6 +26,10 @@ async fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("demo") {
         return demo().await;
     }
+    if std::env::args().nth(1).as_deref() == Some("lenta-module") {
+        return lenta::serve().await;
+    }
+    lenta::install();
 
     let cfg = config::Config::load();
     let (tx, mut rx) = mpsc::channel::<(Btn, bool)>(256);

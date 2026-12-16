@@ -56,9 +56,29 @@ fn expand(p: &str) -> PathBuf {
     }
 }
 
+fn path() -> PathBuf {
+    config_dir().join("pad-shell/config.toml")
+}
+
+/// Change one setting in config.toml, keeping the rest (and comments).
+pub fn set(key: &str, value: toml_edit::Item) -> anyhow::Result<()> {
+    let path = path();
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut doc: toml_edit::DocumentMut = text.parse()?;
+    doc[key] = value;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // Whole or not at all: the shell may read it this very moment.
+    let tmp = path.with_extension("toml.new");
+    std::fs::write(&tmp, doc.to_string())?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
 impl Config {
     pub fn load() -> Config {
-        let path = config_dir().join("pad-shell/config.toml");
+        let path = path();
         let Ok(text) = std::fs::read_to_string(&path) else { return Config::default() };
         match toml::from_str::<Config>(&text) {
             Ok(mut c) => {

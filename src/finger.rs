@@ -1,6 +1,12 @@
-//! Virtual fingers: a stick moves a circle over the screen, the bumper on
-//! its side touches there. Touches go out through a virtual touch screen,
-//! so programs see real touches (taps, drags, their own gestures).
+//! What the sticks do while stick modes are on (Xbox + R3), each its own:
+//!
+//! - finger: a circle over the screen, the bumper on its side touches
+//!   there, through a virtual touch screen, so programs see real touches
+//!   (taps, drags, their own gestures);
+//! - mouse: the pointer, the bumper clicks (held: drags), the stick's
+//!   press is the right button;
+//! - scroll: a mouse wheel both ways;
+//! - none: left to games.
 //!
 //! Movement follows the stick's tilt (a joystick, not a trackpad): the
 //! further out, the faster, slow and precise near the middle.
@@ -11,7 +17,7 @@ use anyhow::Result;
 use evdev::uinput::VirtualDevice;
 use evdev::{
     AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, EventType, InputEvent, InputId, KeyCode, PropType,
-    UinputAbsSetup,
+    RelativeAxisCode, UinputAbsSetup,
 };
 use smithay_client_toolkit::reexports::calloop::channel;
 use std::time::SystemTime;
@@ -31,10 +37,41 @@ pub struct Setup {
     pub ui: f32,
 }
 
-/// Finger `i`: 0 = right stick and right bumper, 1 = left stick and left bumper.
+/// What a stick does.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    None,
+    Finger,
+    Mouse,
+    Scroll,
+}
+
+impl Mode {
+    pub fn parse(s: &str) -> Mode {
+        match s {
+            "finger" => Mode::Finger,
+            "mouse" => Mode::Mouse,
+            "scroll" => Mode::Scroll,
+            _ => Mode::None,
+        }
+    }
+
+    /// In words, for notes.
+    pub fn words(self) -> &'static str {
+        match self {
+            Mode::None => "игре",
+            Mode::Finger => "палец",
+            Mode::Mouse => "мышь",
+            Mode::Scroll => "прокрутка",
+        }
+    }
+}
+
+/// Stick `i`: 0 = right stick and right bumper, 1 = left stick and left bumper.
 #[derive(Default, Clone, Copy)]
 struct F {
-    on: bool,
+    mode: Mode,
     x: f32,
     y: f32,
     /// The stick, -1..1, down positive.
@@ -42,6 +79,12 @@ struct F {
     sy: f32,
     down: bool,
     id: i32,
+    /// Mouse: buttons held (bumper: left, stick press: right).
+    left: bool,
+    right: bool,
+    /// Parts of a pixel or a wheel step not sent yet.
+    rest: (f32, f32),
+    wheel: (f32, f32),
 }
 
 pub struct Fingers {
@@ -49,7 +92,10 @@ pub struct Fingers {
     f: [F; FINGERS],
     speed: f32,
     curve: f32,
+    mouse_speed: f32,
+    scroll_speed: f32,
     touch: VirtualDevice,
+    mouse: VirtualDevice,
     cursor: channel::Sender<cursor::Cmd>,
     next_id: i32,
     /// The circles' size now.
@@ -84,6 +130,34 @@ fn make_touch() -> Result<VirtualDevice> {
     Ok(b.build()?)
 }
 
+fn make_mouse() -> Result<VirtualDevice> {
+    let mut keys = AttributeSet::<KeyCode>::new();
+    for k in [KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT, KeyCode::BTN_MIDDLE] {
+        keys.insert(k);
+    }
+    let mut rel = AttributeSet::<RelativeAxisCode>::new();
+    for r in [
+        RelativeAxisCode::REL_X,
+        RelativeAxisCode::REL_Y,
+        RelativeAxisCode::REL_WHEEL,
+        RelativeAxisCode::REL_HWHEEL,
+        RelativeAxisCode::REL_WHEEL_HI_RES,
+        RelativeAxisCode::REL_HWHEEL_HI_RES,
+    ] {
+        rel.insert(r);
+    }
+    Ok(VirtualDevice::builder()?
+        .name("pad-shell mouse")
+        .input_id(InputId::new(BusType::BUS_VIRTUAL, 0x1209, 0x5047, 1))
+        .with_keys(&keys)?
+        .with_relative_axes(&rel)?
+        .build()?)
+}
+
+fn rel(code: RelativeAxisCode, v: i32) -> InputEvent {
+    InputEvent::new(EventType::RELATIVE.0, code.0, v)
+}
+
 fn abs(code: AbsoluteAxisCode, v: i32) -> InputEvent {
     InputEvent::new(EventType::ABSOLUTE.0, code.0, v)
 }
@@ -99,7 +173,10 @@ impl Fingers {
             f: [F::default(); FINGERS],
             speed: 1200.0,
             curve: 2.0,
+            mouse_speed: 1500.0,
+            scroll_speed: 15.0,
             touch: make_touch()?,
+            mouse: make_mouse()?,
             cursor,
             next_id: 1,
             size: 0,
@@ -145,19 +222,18 @@ impl Fingers {
         let cfg = Config::load();
         self.speed = cfg.finger_speed.clamp(100.0, 10000.0);
         self.curve = cfg.finger_curve.clamp(0.5, 4.0);
-        let (right, left) = match cfg.finger_stick.as_str() {
-            "left" => (false, true),
-            "both" => (true, true),
-            _ => (true, false),
-        };
+        self.mouse_speed = cfg.mouse_speed.clamp(100.0, 10000.0);
+        self.scroll_speed = cfg.scroll_speed.clamp(1.0, 200.0);
+        let (right, left) = cfg.stick_modes();
+        let (right, left) = (Mode::parse(&right), Mode::parse(&left));
         let size = (40.0 * s.ui * cfg.finger_size.clamp(0.3, 4.0)).round() as u32;
         if first || self.size != size {
             let _ = self.cursor.send(cursor::Cmd::Show { output: s.output.clone(), size });
             self.size = size;
         }
         self.lift_all();
-        self.f[0].on = right;
-        self.f[1].on = left;
+        self.f[0].mode = right;
+        self.f[1].mode = left;
         for i in 0..FINGERS {
             self.show(i);
         }
@@ -199,7 +275,7 @@ impl Fingers {
             AbsoluteAxisCode::ABS_Y => (1, false),
             _ => return false,
         };
-        if !self.active() || !self.f[i].on {
+        if !self.active() || self.f[i].mode == Mode::None {
             return false;
         }
         let f = (v as f32 / 32767.0).clamp(-1.0, 1.0);
@@ -207,25 +283,45 @@ impl Fingers {
         true
     }
 
-    /// Does a finger touch with this button? Touches or lifts if so.
+    /// Is this button a stick mode's (a finger's touch, a mouse button)?
+    /// Does it if so.
     pub fn button(&mut self, code: KeyCode, down: bool) -> bool {
-        let i = match code {
-            KeyCode::BTN_TR => 0,
-            KeyCode::BTN_TL => 1,
+        let (i, bumper) = match code {
+            KeyCode::BTN_TR => (0, true),
+            KeyCode::BTN_TL => (1, true),
+            KeyCode::BTN_THUMBR => (0, false),
+            KeyCode::BTN_THUMBL => (1, false),
             _ => return false,
         };
-        if !self.active() || !self.f[i].on {
+        if !self.active() {
             return false;
         }
-        if down != self.f[i].down {
-            if down { self.touch_down(i) } else { self.lift(i) }
+        match (self.f[i].mode, bumper) {
+            (Mode::Finger, true) => {
+                if down != self.f[i].down {
+                    if down { self.touch_down(i) } else { self.lift(i) }
+                }
+            }
+            (Mode::Mouse, true) => {
+                self.f[i].left = down;
+                self.click(KeyCode::BTN_LEFT, down);
+            }
+            (Mode::Mouse, false) => {
+                self.f[i].right = down;
+                self.click(KeyCode::BTN_RIGHT, down);
+            }
+            _ => return false,
         }
         true
     }
 
+    fn click(&mut self, b: KeyCode, down: bool) {
+        let _ = self.mouse.emit(&[key(b, down as i32)]);
+    }
+
     /// Fingers that move: the stick is off the middle.
     pub fn moving(&self) -> bool {
-        self.active() && self.f.iter().any(|f| f.on && f.sx.hypot(f.sy) > DEADZONE)
+        self.active() && self.f.iter().any(|f| f.mode != Mode::None && f.sx.hypot(f.sy) > DEADZONE)
     }
 
     /// Move by the sticks over `dt` seconds.
@@ -233,7 +329,7 @@ impl Fingers {
         let Some((w, h)) = self.setup.as_ref().map(|s| s.screen) else { return };
         for i in 0..FINGERS {
             let f = self.f[i];
-            if !f.on {
+            if f.mode == Mode::None {
                 continue;
             }
             let mag = f.sx.hypot(f.sy);
@@ -241,6 +337,54 @@ impl Fingers {
                 continue;
             }
             let t = ((mag - DEADZONE) / (1.0 - DEADZONE)).clamp(0.0, 1.0);
+            let (ux, uy) = (f.sx / mag, f.sy / mag);
+            match f.mode {
+                Mode::Mouse => {
+                    let v = self.mouse_speed * t.powf(self.curve);
+                    let fx = f.rest.0 + ux * v * dt;
+                    let fy = f.rest.1 + uy * v * dt;
+                    let (px, py) = (fx.trunc(), fy.trunc());
+                    self.f[i].rest = (fx - px, fy - py);
+                    if px != 0.0 || py != 0.0 {
+                        let _ = self.mouse.emit(&[
+                            rel(RelativeAxisCode::REL_X, px as i32),
+                            rel(RelativeAxisCode::REL_Y, py as i32),
+                        ]);
+                    }
+                    continue;
+                }
+                Mode::Scroll => {
+                    // Wheel steps of 120 high-resolution units; up is up.
+                    let v = self.scroll_speed * t.powf(self.curve) * 120.0;
+                    let hx = f.wheel.0 + ux * v * dt;
+                    let hy = f.wheel.1 - uy * v * dt;
+                    let (sx, sy) = (hx.trunc(), hy.trunc());
+                    self.f[i].wheel = (hx - sx, hy - sy);
+                    let mut ev = Vec::new();
+                    if sy != 0.0 {
+                        ev.push(rel(RelativeAxisCode::REL_WHEEL_HI_RES, sy as i32));
+                    }
+                    if sx != 0.0 {
+                        ev.push(rel(RelativeAxisCode::REL_HWHEEL_HI_RES, sx as i32));
+                    }
+                    // Whole steps for programs that read only those.
+                    let (old, new) = (self.f[i].rest, (f.rest.0 + sx, f.rest.1 + sy));
+                    let steps = |a: f32, b: f32| (b / 120.0).trunc() as i32 - (a / 120.0).trunc() as i32;
+                    let (wx, wy) = (steps(old.0, new.0), steps(old.1, new.1));
+                    self.f[i].rest = (new.0 % 120.0, new.1 % 120.0);
+                    if wy != 0 {
+                        ev.push(rel(RelativeAxisCode::REL_WHEEL, wy));
+                    }
+                    if wx != 0 {
+                        ev.push(rel(RelativeAxisCode::REL_HWHEEL, wx));
+                    }
+                    if !ev.is_empty() {
+                        let _ = self.mouse.emit(&ev);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             let v = self.speed * t.powf(self.curve);
             let (dx, dy) = (f.sx / mag * v * dt, f.sy / mag * v * dt);
             let (nx, ny) = ((f.x + dx).clamp(0.0, w - 1.0), (f.y + dy).clamp(0.0, h - 1.0));
@@ -262,11 +406,18 @@ impl Fingers {
         }
     }
 
-    /// Lift every finger (the shell took the pad, or they go off).
+    /// Lift every finger and let go of the mouse buttons (the shell took
+    /// the pad, or the modes go off).
     pub fn lift_all(&mut self) {
         for i in 0..FINGERS {
             if self.f[i].down {
                 self.lift(i);
+            }
+            if std::mem::take(&mut self.f[i].left) {
+                self.click(KeyCode::BTN_LEFT, false);
+            }
+            if std::mem::take(&mut self.f[i].right) {
+                self.click(KeyCode::BTN_RIGHT, false);
             }
         }
     }
@@ -321,7 +472,7 @@ impl Fingers {
 
     fn show(&self, i: usize) {
         let f = &self.f[i];
-        let at = (self.active() && f.on).then_some((f.x, f.y));
+        let at = (self.active() && f.mode == Mode::Finger).then_some((f.x, f.y));
         let _ = self.cursor.send(cursor::Cmd::Move { i, at, down: f.down });
     }
 }

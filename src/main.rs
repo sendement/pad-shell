@@ -39,6 +39,26 @@ async fn main() -> anyhow::Result<()> {
         tokio::time::sleep(Duration::from_millis(500)).await;
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("stick-demo") {
+        // Push the right stick right and down for a moment, then press its
+        // bumper (for tests; the stick does what config.toml says).
+        let mut hypr = hypr::Hypr::new();
+        let s = actions::finger_setup(&mut hypr).await?;
+        let mut f = finger::Fingers::new(cursor::spawn()?)?;
+        f.set(Some(s));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        f.axis(evdev::AbsoluteAxisCode::ABS_RX, 25000);
+        f.axis(evdev::AbsoluteAxisCode::ABS_RY, 25000);
+        for _ in 0..40 {
+            f.tick(0.008);
+            tokio::time::sleep(Duration::from_millis(8)).await;
+        }
+        f.axis(evdev::AbsoluteAxisCode::ABS_RX, 0);
+        f.axis(evdev::AbsoluteAxisCode::ABS_RY, 0);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        f.set(None);
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("tap-osk-close") {
         // Tap the keyboard's ✕ with a virtual finger (for tests).
         let mut hypr = hypr::Hypr::new();
@@ -281,13 +301,15 @@ async fn main() -> anyhow::Result<()> {
                     if fingers_on {
                         pad.fingers(None);
                         fingers_on = false;
-                        hypr.note("Палец выключен").await;
+                        hypr.note("Стики снова у игр").await;
                     } else {
                         match actions::finger_setup(&mut hypr).await {
                             Ok(s) => {
                                 pad.fingers(Some(s));
                                 fingers_on = true;
-                                hypr.note("Палец: стик водит, верхний курок касается").await;
+                                let (r, l) = config::Config::load().stick_modes();
+                                let (r, l) = (finger::Mode::parse(&r), finger::Mode::parse(&l));
+                                hypr.note(&format!("Стики: левый — {}, правый — {}", l.words(), r.words())).await;
                             }
                             Err(e) => log::warn!("fingers: {e:#}"),
                         }

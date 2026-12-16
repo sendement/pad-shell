@@ -112,7 +112,7 @@ fn nav(l: &Lang) -> Value {
         { "page": "wifi", "label": "Wi-Fi", "icon": "wifi", "value": wifi },
         { "page": "bluetooth", "label": "Bluetooth", "icon": "bluetooth", "value": bt },
         { "page": "keyboard", "label": l.t("Keyboard", "Клавиатура"), "icon": "settings" },
-        { "page": "finger", "label": l.t("Finger", "Палец"), "icon": "play" },
+        { "page": "finger", "label": l.t("Sticks", "Стики"), "icon": "play" },
         { "page": "system", "label": l.t("System", "Система"), "icon": "about" },
     ])
 }
@@ -220,7 +220,9 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
             }
             config::set("osk_layouts", toml_edit::value(arr))
         }
-        "finger_stick" => config::set("finger_stick", toml_edit::value(v.as_str().unwrap_or("right"))),
+        "stick_right" | "stick_left" => config::set(id, toml_edit::value(v.as_str().unwrap_or("none"))),
+        "mouse_speed" => config::set("mouse_speed", toml_edit::value(v.as_f64().unwrap_or(1500.0).round())),
+        "scroll_speed" => config::set("scroll_speed", toml_edit::value(v.as_f64().unwrap_or(15.0).round())),
         "finger_speed" => config::set("finger_speed", toml_edit::value(v.as_f64().unwrap_or(1200.0).round())),
         "finger_curve" => config::set("finger_curve", toml_edit::value((v.as_f64().unwrap_or(20.0)).round() / 10.0)),
         "finger_size" => config::set("finger_size", toml_edit::value(v.as_f64().unwrap_or(100.0).round() / 100.0)),
@@ -309,20 +311,22 @@ fn keyboard_page(l: &Lang) -> Value {
 
 fn finger_page(l: &Lang) -> Value {
     let cfg = Config::load();
+    let (right, left) = cfg.stick_modes();
+    let modes = |side_bumper: &str| {
+        json!([
+            { "value": "none", "label": l.t("Nothing: left to games", "Ничего: остаётся играм") },
+            { "value": "finger", "label": format!("{} ({side_bumper} {})", l.t("Finger", "Палец"), l.t("touches", "касается")) },
+            { "value": "mouse", "label": format!("{} ({side_bumper} {})", l.t("Mouse", "Мышь"), l.t("clicks", "кликает")) },
+            { "value": "scroll", "label": l.t("Scroll", "Прокрутка") },
+        ])
+    };
     let items = vec![
         json!({ "type": "text", "text": l.t(
-            "Xbox + R3 turns the finger on and off. A stick moves the circle, the bumper on the same side touches: tap, hold, drag; with both sticks, two fingers.",
-            "Xbox + R3 включает и выключает палец. Стик водит кружок, верхний курок с той же стороны касается: тап, удержание, перетаскивание; с двумя стиками — два пальца.") }),
-        json!({
-            "type": "choice", "id": "finger_stick",
-            "label": l.t("Stick", "Стик"),
-            "value": cfg.finger_stick,
-            "options": [
-                { "value": "right", "label": l.t("Right (RB touches)", "Правый (касается RB)") },
-                { "value": "left", "label": l.t("Left (LB touches)", "Левый (касается LB)") },
-                { "value": "both", "label": l.t("Both: two fingers", "Оба: два пальца") },
-            ]
-        }),
+            "Xbox + R3 turns stick modes on and off. Finger: a circle, the bumper on its side touches (tap, hold, drag; two fingers with both sticks). Mouse: the pointer, the bumper clicks, pressing the stick is the right button. Scroll: a wheel both ways. Nothing: the stick stays the game's.",
+            "Xbox + R3 включает и выключает режимы стиков. Палец — кружок, верхний курок с той же стороны касается (тап, удержание, перетаскивание; с двумя стиками — два пальца). Мышь — курсор, верхний курок кликает, нажатие стика — правая кнопка. Прокрутка — колёсико в обе стороны. Ничего — стик остаётся у игры.") }),
+        json!({ "type": "choice", "id": "stick_left", "label": l.t("Left stick", "Левый стик"), "value": left, "options": modes("LB") }),
+        json!({ "type": "choice", "id": "stick_right", "label": l.t("Right stick", "Правый стик"), "value": right, "options": modes("RB") }),
+        json!({ "type": "header", "text": l.t("Finger", "Палец") }),
         json!({
             "type": "slider", "id": "finger_speed",
             "label": l.t("Speed", "Скорость"),
@@ -331,18 +335,31 @@ fn finger_page(l: &Lang) -> Value {
             "hint": l.t("Stick pushed all the way", "Стик отклонён до упора")
         }),
         json!({
-            "type": "slider", "id": "finger_curve",
-            "label": l.t("Precision near the middle", "Точность у центра"),
-            "value": (cfg.finger_curve * 10.0).round(), "min": 10, "max": 35, "step": 1,
-            "hint": l.t("10: even; higher: slower near the middle", "10 — ровно; больше — медленнее у центра")
-        }),
-        json!({
             "type": "slider", "id": "finger_size",
             "label": l.t("Circle size", "Размер кружка"),
             "value": (cfg.finger_size * 100.0).round(), "min": 50, "max": 250, "step": 10, "unit": "%"
         }),
+        json!({ "type": "header", "text": l.t("Mouse and scroll", "Мышь и прокрутка") }),
+        json!({
+            "type": "slider", "id": "mouse_speed",
+            "label": l.t("Pointer speed", "Скорость курсора"),
+            "value": cfg.mouse_speed.round(), "min": 300, "max": 5000, "step": 100,
+            "unit": l.t(" px/s", " пикс/с")
+        }),
+        json!({
+            "type": "slider", "id": "scroll_speed",
+            "label": l.t("Scroll speed", "Скорость прокрутки"),
+            "value": cfg.scroll_speed.round(), "min": 2, "max": 60, "step": 1,
+            "unit": l.t(" steps/s", " щелчков/с")
+        }),
+        json!({
+            "type": "slider", "id": "finger_curve",
+            "label": l.t("Precision near the middle", "Точность у центра"),
+            "value": (cfg.finger_curve * 10.0).round(), "min": 10, "max": 35, "step": 1,
+            "hint": l.t("For all modes. 10: even; higher: slower near the middle", "Для всех режимов. 10 — ровно; больше — медленнее у центра")
+        }),
     ];
-    json!({ "title": l.t("Finger", "Палец"), "items": items })
+    json!({ "title": l.t("Sticks", "Стики"), "items": items })
 }
 
 fn read(p: impl AsRef<Path>) -> Option<String> {

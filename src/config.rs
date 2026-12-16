@@ -21,9 +21,16 @@ pub struct Config {
     pub ui_scale: toml::Value,
     /// On top of "auto": bigger (1.2) or smaller (0.9).
     pub ui_zoom: f32,
-    /// Virtual finger (Xbox + R3): which stick drives it, "right", "left"
-    /// or "both"; the bumper on its side touches.
+    /// Stick modes (Xbox + R3): "none", "finger", "mouse" or "scroll" for
+    /// each stick. Unset: as the older finger_stick says.
+    pub stick_right: Option<String>,
+    pub stick_left: Option<String>,
+    /// Older: which stick was the finger, "right", "left" or "both".
     pub finger_stick: String,
+    /// Mouse pointer, logical px a second with the stick pushed all the way.
+    pub mouse_speed: f32,
+    /// Wheel steps a second, stick pushed all the way.
+    pub scroll_speed: f32,
     /// Logical pixels a second, stick pushed all the way.
     pub finger_speed: f32,
     /// How slow it is near the middle: 1 = even, 2 = fine near the middle.
@@ -70,7 +77,11 @@ impl Default for Config {
             input: "evdev".into(),
             ui_scale: toml::Value::String("auto".into()),
             ui_zoom: 1.0,
+            stick_right: None,
+            stick_left: None,
             finger_stick: "right".into(),
+            mouse_speed: 1500.0,
+            scroll_speed: 15.0,
             finger_speed: 1200.0,
             finger_curve: 2.0,
             finger_size: 1.0,
@@ -132,6 +143,17 @@ pub fn set(key: &str, value: toml_edit::Item) -> anyhow::Result<()> {
 }
 
 impl Config {
+    /// (right, left) stick modes.
+    pub fn stick_modes(&self) -> (String, String) {
+        let old = |side: &str| {
+            if self.finger_stick == side || self.finger_stick == "both" { "finger" } else { "none" }.to_owned()
+        };
+        (
+            self.stick_right.clone().unwrap_or_else(|| old("right")),
+            self.stick_left.clone().unwrap_or_else(|| old("left")),
+        )
+    }
+
     pub fn load() -> Config {
         let path = path();
         let Ok(text) = std::fs::read_to_string(&path) else { return Config::default() };

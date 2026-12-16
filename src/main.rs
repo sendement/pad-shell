@@ -8,6 +8,8 @@ mod finger;
 mod game;
 mod hypr;
 mod lenta;
+mod lenta_net;
+mod osk;
 mod pad;
 mod plumber;
 mod profile;
@@ -28,6 +30,17 @@ async fn main() -> anyhow::Result<()> {
     }
     if std::env::args().nth(1).as_deref() == Some("demo") {
         return demo().await;
+    }
+    if std::env::args().nth(1).as_deref() == Some("type-test") {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let k = osk::spawn(tx)?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        k.send(osk::Cmd::Type(std::env::args().nth(2).unwrap_or_default()))?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("osk-demo") {
+        return osk_demo().await;
     }
     if std::env::args().nth(1).as_deref() == Some("swipe-demo") {
         return swipe_demo(std::env::args().nth(2).unwrap_or_default()).await;
@@ -80,6 +93,11 @@ async fn main() -> anyhow::Result<()> {
     // A guarded swipe done once, waiting for its second time.
     let mut armed: Option<(edges::Gesture, Instant)> = None;
 
+    let (osk_tx, mut osk_replies) = mpsc::unbounded_channel();
+    let osk = osk::spawn(osk_tx)?;
+    // The on-screen keyboard is up: buttons go to it, the pad stays ours.
+    let mut osk_open = false;
+
     let mut hypr = hypr::Hypr::new();
     profile::install(&mut hypr).await;
     let mut chords = Chords::default();
@@ -99,6 +117,10 @@ async fn main() -> anyhow::Result<()> {
                 log::debug!("{b:?} {}", if pressed { "down" } else { "up" });
                 if ui_open && b != Btn::Guide && !chords.guide_held() {
                     let _ = ui.send(Cmd::Input(b, pressed));
+                    continue;
+                }
+                if osk_open && b != Btn::Guide && !chords.guide_held() {
+                    let _ = osk.send(osk::Cmd::Input(b, pressed));
                     continue;
                 }
                 if b == Btn::Guide && pressed {
@@ -131,8 +153,12 @@ async fn main() -> anyhow::Result<()> {
                             let _ = hypr.eval("hl.config({ animations = { enabled = true } })").await;
                         }
                         ui_open = false;
-                        input.ui(false);
-                        input.pass().await;
+                        if osk_open {
+                            input.hold();
+                        } else {
+                            input.ui(false);
+                            input.pass().await;
+                        }
                     }
                     Reply::CloseApp { address } => {
                         let lua = format!("hl.dsp.window.close({{ window = \"address:{address}\" }})");
@@ -142,9 +168,22 @@ async fn main() -> anyhow::Result<()> {
                     }
                     Reply::Cancelled => {
                         ui_open = false;
-                        input.ui(false);
-                        input.pass().await;
+                        if osk_open {
+                            input.hold();
+                        } else {
+                            input.ui(false);
+                            input.pass().await;
+                        }
                     }
+                }
+                continue;
+            }
+            r = osk_replies.recv() => {
+                let Some(osk::Reply::Closed) = r else { break };
+                osk_open = false;
+                if !ui_open {
+                    input.ui(false);
+                    input.pass().await;
                 }
                 continue;
             }
@@ -180,7 +219,7 @@ async fn main() -> anyhow::Result<()> {
         for o in outs {
             match o {
                 // The switcher keeps the pad till it closes.
-                Out::Release if ui_open => {}
+                Out::Release if ui_open || osk_open => {}
                 Out::Release => input.pass().await,
                 Out::Do(Action::Menu) if ui_open => {
                     let _ = ui.send(Cmd::Cancel);
@@ -196,6 +235,18 @@ async fn main() -> anyhow::Result<()> {
                         log::warn!("switcher: {e:#}");
                         input.pass().await;
                     }
+                },
+                Out::Do(Action::Osk) if osk_open => {
+                    let _ = osk.send(osk::Cmd::Close);
+                }
+                Out::Do(Action::Osk) => match actions::finger_setup(&mut hypr).await {
+                    Ok(s) => {
+                        osk_open = true;
+                        input.hold();
+                        input.ui(true);
+                        let _ = osk.send(osk::Cmd::Open(osk::Place { output: s.output, screen: s.screen }));
+                    }
+                    Err(e) => log::warn!("keyboard: {e:#}"),
                 },
                 Out::Do(Action::PointerMode) => {
                     let Input::Own(pad) = &input else {
@@ -444,4 +495,43 @@ async fn push(f: &mut finger::Fingers, ry: i32, ms: u64) {
 fn demo_ms(ms: u64) -> u64 {
     let speed = config::Config::load().finger_speed.clamp(100.0, 10000.0);
     (ms as f32 * 1200.0 / speed) as u64
+}
+
+/// `pad-shell osk-demo`: show the keyboard, walk it with pad buttons and
+/// save the screen (types nothing: no A).
+async fn osk_demo() -> anyhow::Result<()> {
+    let mut hypr = hypr::Hypr::new();
+    let s = actions::finger_setup(&mut hypr).await?;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let k = osk::spawn(tx)?;
+    k.send(osk::Cmd::Open(osk::Place { output: s.output.clone(), screen: s.screen }))?;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    for b in [Btn::Right, Btn::Right, Btn::Up, Btn::L2, Btn::Select] {
+        k.send(osk::Cmd::Input(b, true))?;
+        k.send(osk::Cmd::Input(b, false))?;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let dir = std::path::PathBuf::from(std::env::var("HOME")?).join(".cache/pad-shell");
+    capture::save_png(&capture::Capture::connect()?.output(&s.output)?, &dir.join("osk.png"))?;
+    // Drag it by its bar up and left with a virtual finger, let go.
+    let mut f = finger::Fingers::new(cursor::spawn()?)?;
+    f.set(Some(s.clone()));
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let (bx, by) = osk::bar_point(s.screen);
+    f.place(0, bx, by);
+    f.button(evdev::KeyCode::BTN_TR, true);
+    for k in 1..=30 {
+        tokio::time::sleep(Duration::from_millis(12)).await;
+        let t = k as f32 / 30.0;
+        f.place(0, bx - 380.0 * t, by - 520.0 * t);
+        f.button(evdev::KeyCode::BTN_TR, true);
+    }
+    f.button(evdev::KeyCode::BTN_TR, false);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    capture::save_png(&capture::Capture::connect()?.output(&s.output)?, &dir.join("osk2.png"))?;
+    f.set(None);
+    k.send(osk::Cmd::Close)?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    Ok(())
 }

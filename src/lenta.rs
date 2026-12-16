@@ -56,10 +56,10 @@ pub fn install() {
     }
 }
 
-struct Lang(bool);
+pub struct Lang(pub bool);
 
 impl Lang {
-    fn t<'a>(&self, en: &'a str, ru: &'a str) -> &'a str {
+    pub fn t<'a>(&self, en: &'a str, ru: &'a str) -> &'a str {
         if self.0 { ru } else { en }
     }
 }
@@ -77,21 +77,41 @@ pub async fn serve() -> Result<()> {
     let l = Lang(lang == "ru");
     let page = req["page"].as_str().unwrap_or("main");
     let mut h = Hypr::new();
-    let answer = match req["op"].as_str().unwrap_or("page") {
-        "set" => set(&mut h, &l, req["id"].as_str().unwrap_or_default(), &req["value"]).await,
+    let id = req["id"].as_str().unwrap_or_default();
+    let op = req["op"].as_str().unwrap_or("page");
+    let mut answer = match op {
+        "set" => match crate::lenta_net::set(&l, page, id, &req["value"]) {
+            Some(a) => a,
+            None => set(&mut h, &l, id, &req["value"]).await,
+        },
+        "press" => crate::lenta_net::press(&l, page, id).unwrap_or_else(|| json!({})),
         _ => match page {
             "system" => system_page(&mut h, &l).await,
             "finger" => finger_page(&l),
-            _ => main_page(&mut h, &l).await,
+            "keyboard" => keyboard_page(&l),
+            p => match crate::lenta_net::page(&l, p) {
+                Some(a) => a,
+                None => main_page(&mut h, &l).await,
+            },
         },
     };
+    // Every page brings the panel along: its values change.
+    if (op == "page" || answer.get("items").is_some())
+        && let Some(o) = answer.as_object_mut()
+    {
+        o.insert("nav".into(), nav(&l));
+    }
     println!("{}", serde_json::to_string(&answer)?);
     Ok(())
 }
 
 fn nav(l: &Lang) -> Value {
+    let (wifi, bt) = crate::lenta_net::nav_values(l);
     json!([
         { "page": "main", "label": l.t("Interface", "Интерфейс"), "icon": "sliders" },
+        { "page": "wifi", "label": "Wi-Fi", "icon": "wifi", "value": wifi },
+        { "page": "bluetooth", "label": "Bluetooth", "icon": "bluetooth", "value": bt },
+        { "page": "keyboard", "label": l.t("Keyboard", "Клавиатура"), "icon": "settings" },
         { "page": "finger", "label": l.t("Finger", "Палец"), "icon": "play" },
         { "page": "system", "label": l.t("System", "Система"), "icon": "about" },
     ])
@@ -164,7 +184,7 @@ async fn main_page(h: &mut Hypr, l: &Lang) -> Value {
         ],
         "hint": l.t("Also Xbox + View", "Также Xbox + View")
     }));
-    json!({ "title": l.t("Shell", "Шелл"), "items": items, "nav": nav(l) })
+    json!({ "title": l.t("Shell", "Шелл"), "items": items })
 }
 
 async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
@@ -175,6 +195,30 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         }
         "gesture_edge" => config::set("gesture_edge", toml_edit::value(v.as_f64().unwrap_or(6.0).round())),
         "gestures" => config::set("gestures", toml_edit::value(v.as_bool().unwrap_or(true))),
+        "osk_width" => config::set("osk_width", toml_edit::value(v.as_f64().unwrap_or(70.0).round() / 100.0)),
+        "osk_theme" => config::set("osk_theme", toml_edit::value(v.as_str().unwrap_or("dark"))),
+        "osk_snap" => config::set("osk_snap", toml_edit::value(v.as_str().unwrap_or("grid"))),
+        "osk_grid" => config::set("osk_grid", toml_edit::value(v.as_i64().or(v.as_f64().map(|f| f as i64)).unwrap_or(3))),
+        "osk_grid_rows" => config::set("osk_grid_rows", toml_edit::value(v.as_i64().or(v.as_f64().map(|f| f as i64)).unwrap_or(3))),
+        "osk_hints" => config::set("osk_hints", toml_edit::value(v.as_bool().unwrap_or(true))),
+        id if id.starts_with("osk_lang_") => {
+            let code = &id["osk_lang_".len()..];
+            let mut langs = Config::load().osk_layouts;
+            langs.retain(|c| c != code);
+            if v.as_bool() == Some(true) {
+                langs.push(code.to_owned());
+            }
+            // Keep their order as on the page, and at least one.
+            langs.sort_by_key(|c| crate::osk::keys::CODES.iter().position(|x| x == c).unwrap_or(99));
+            if langs.is_empty() {
+                return json!({ "error": l.t("At least one layout stays", "Хотя бы одна раскладка остаётся") });
+            }
+            let mut arr = toml_edit::Array::new();
+            for c in langs {
+                arr.push(c);
+            }
+            config::set("osk_layouts", toml_edit::value(arr))
+        }
         "finger_stick" => config::set("finger_stick", toml_edit::value(v.as_str().unwrap_or("right"))),
         "finger_speed" => config::set("finger_speed", toml_edit::value(v.as_f64().unwrap_or(1200.0).round())),
         "finger_curve" => config::set("finger_curve", toml_edit::value((v.as_f64().unwrap_or(20.0)).round() / 10.0)),
@@ -190,6 +234,69 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         Ok(()) => json!({}),
         Err(e) => json!({ "error": format!("{}: {e:#}", l.t("Not saved", "Не сохранено")) }),
     }
+}
+
+fn keyboard_page(l: &Lang) -> Value {
+    let cfg = Config::load();
+    let mut items = vec![
+        json!({ "type": "text", "text": l.t(
+            "Xbox + Y shows and hides the keyboard. It types into the window in front. Move it by its top bar, size it by the corner, or press L3 and use the stick (LB/RB for size).",
+            "Xbox + Y показывает и прячет клавиатуру. Она печатает в окно на переднем плане. Двигать — за верхнюю полоску, размер — за уголок, или L3 и стик (LB/RB — размер).") }),
+        json!({
+            "type": "slider", "id": "osk_width",
+            "label": l.t("Width", "Ширина"),
+            "value": (cfg.osk_width * 100.0).round(), "min": 30, "max": 100, "step": 5, "unit": "%",
+            "hint": l.t("Of the screen's width", "От ширины экрана")
+        }),
+        json!({
+            "type": "choice", "id": "osk_theme",
+            "label": l.t("Look", "Тема"),
+            "value": cfg.osk_theme,
+            "options": [
+                { "value": "dark", "label": l.t("Dark", "Тёмная") },
+                { "value": "light", "label": l.t("Light", "Светлая") },
+                { "value": "glass", "label": l.t("Glass", "Стекло") },
+                { "value": "black", "label": l.t("Black", "Чёрная") },
+            ]
+        }),
+        json!({ "type": "toggle", "id": "osk_hints", "label": l.t("Pad buttons on the keys", "Кнопки пада на клавишах"), "value": cfg.osk_hints }),
+        json!({
+            "type": "choice", "id": "osk_snap",
+            "label": l.t("Sticks to", "Прилипает"),
+            "value": cfg.osk_snap,
+            "options": [
+                { "value": "grid", "label": l.t("Screen sectors", "К секторам экрана") },
+                { "value": "edges", "label": l.t("Edges and middle", "К краям и центру") },
+                { "value": "off", "label": l.t("Nowhere", "Никуда") },
+            ],
+            "hint": l.t("Where it comes to rest when let go", "Куда встаёт, когда её отпустили")
+        }),
+        json!({
+            "type": "slider", "id": "osk_grid",
+            "label": l.t("Sectors across", "Секторов по горизонтали"),
+            "value": cfg.osk_grid, "min": 1, "max": 6, "step": 1,
+            "disabled": cfg.osk_snap != "grid",
+            "hint": l.t("3: left, middle, right; 1: always in the middle", "3 — слева, по центру, справа; 1 — всегда по центру")
+        }),
+        json!({
+            "type": "slider", "id": "osk_grid_rows",
+            "label": l.t("Sectors up", "Секторов по вертикали"),
+            "value": cfg.osk_grid_rows, "min": 1, "max": 6, "step": 1,
+            "disabled": cfg.osk_snap != "grid",
+            "hint": l.t("3: bottom, middle, top; 1: always at the bottom", "3 — снизу, посередине, сверху; 1 — всегда снизу")
+        }),
+        json!({ "type": "header", "text": l.t("Layouts (View switches)", "Раскладки (переключает View)") }),
+    ];
+    let names_en = ["English", "Russian", "Ukrainian", "German", "French", "Spanish", "Korean", "Japanese (kana)", "Polish", "Kazakh", "Uzbek", "Hindi"];
+    let names_ru = ["Английская", "Русская", "Украинская", "Немецкая", "Французская", "Испанская", "Корейская", "Японская (кана)", "Польская", "Казахская", "Узбекская", "Хинди"];
+    for (i, code) in crate::osk::keys::CODES.iter().enumerate() {
+        items.push(json!({
+            "type": "toggle", "id": format!("osk_lang_{code}"),
+            "label": l.t(names_en[i], names_ru[i]),
+            "value": cfg.osk_layouts.iter().any(|c| c == code),
+        }));
+    }
+    json!({ "title": l.t("Keyboard", "Клавиатура"), "items": items })
 }
 
 fn finger_page(l: &Lang) -> Value {
@@ -227,7 +334,7 @@ fn finger_page(l: &Lang) -> Value {
             "value": (cfg.finger_size * 100.0).round(), "min": 50, "max": 250, "step": 10, "unit": "%"
         }),
     ];
-    json!({ "title": l.t("Finger", "Палец"), "items": items, "nav": nav(l) })
+    json!({ "title": l.t("Finger", "Палец"), "items": items })
 }
 
 fn read(p: impl AsRef<Path>) -> Option<String> {
@@ -401,5 +508,5 @@ async fn system_page(h: &mut Hypr, l: &Lang) -> Value {
             )),
         );
     }
-    json!({ "title": l.t("System", "Система"), "items": items, "nav": nav(l), "refresh": 2000 })
+    json!({ "title": l.t("System", "Система"), "items": items, "refresh": 2000 })
 }

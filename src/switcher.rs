@@ -164,12 +164,12 @@ struct Drag {
     last: Instant,
 }
 
-struct Gl {
-    egl: egl::Instance<egl::Static>,
-    display: egl::Display,
-    config: egl::Config,
-    context: egl::Context,
-    gl: Arc<glow::Context>,
+pub(crate) struct Gl {
+    pub egl: egl::Instance<egl::Static>,
+    pub display: egl::Display,
+    pub config: egl::Config,
+    pub context: egl::Context,
+    pub gl: Arc<glow::Context>,
 }
 
 struct Ui {
@@ -1054,7 +1054,7 @@ delegate_output!(Ui);
 delegate_layer!(Ui);
 delegate_registry!(Ui);
 
-fn init_egl(conn: &Connection) -> Result<Gl, String> {
+pub(crate) fn init_egl(conn: &Connection) -> Result<Gl, String> {
     let e = egl::Instance::new(egl::Static);
     const PLATFORM_WAYLAND: egl::Enum = 0x31D8;
     let display = unsafe { e.get_platform_display(PLATFORM_WAYLAND, conn.backend().display_ptr() as *mut _, &[egl::ATTRIB_NONE]) }

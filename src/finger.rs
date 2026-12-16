@@ -173,6 +173,23 @@ impl Fingers {
         }
     }
 
+    /// Put finger `i` here (logical px; for tests).
+    pub fn place(&mut self, i: usize, x: f32, y: f32) {
+        self.f[i].x = x;
+        self.f[i].y = y;
+        if self.f[i].down {
+            let (px, py) = self.pos(i);
+            let _ = self.touch.emit(&[
+                abs(AbsoluteAxisCode::ABS_MT_SLOT, i as i32),
+                abs(AbsoluteAxisCode::ABS_MT_POSITION_X, px),
+                abs(AbsoluteAxisCode::ABS_MT_POSITION_Y, py),
+                abs(AbsoluteAxisCode::ABS_X, px),
+                abs(AbsoluteAxisCode::ABS_Y, py),
+            ]);
+        }
+        self.show(i);
+    }
+
     /// Does finger `i` read this axis? (x or y of its stick)
     pub fn axis(&mut self, code: AbsoluteAxisCode, v: i32) -> bool {
         let (i, is_x) = match code {

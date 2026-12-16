@@ -311,6 +311,8 @@ async fn run(
     let mut out = Out::default();
     let mut stick = StickDirs::default();
     let mut hat = (0, 0);
+    // Lower triggers pressed, as the shell sees them.
+    let mut trig = [false; 2];
     // Rumble effects games uploaded: their id here, the real effect there.
     let mut effects: HashMap<i16, (evdev::FFEffectData, Option<FFEffect>)> = HashMap::new();
     let mut was_held = false;
@@ -435,6 +437,16 @@ async fn run(
                                         if let Some(b) = of(new) { let _ = tx.send(Event::Button(b, true)).await; }
                                     }
                                 }
+                                // Lower triggers as buttons, with some give.
+                                AbsoluteAxisCode::ABS_Z | AbsoluteAxisCode::ABS_RZ => {
+                                    let i = (a == AbsoluteAxisCode::ABS_RZ) as usize;
+                                    let on = if trig[i] { nv > 64 } else { nv > 160 };
+                                    if on != trig[i] {
+                                        trig[i] = on;
+                                        let b = if i == 0 { Btn::L2 } else { Btn::R2 };
+                                        let _ = tx.send(Event::Button(b, on)).await;
+                                    }
+                                }
                                 _ => {}
                             }
                         } else {
@@ -444,6 +456,8 @@ async fn run(
                                 AbsoluteAxisCode::ABS_Y => stick.y = nv as f32 / 32767.0,
                                 AbsoluteAxisCode::ABS_HAT0X => hat.0 = nv,
                                 AbsoluteAxisCode::ABS_HAT0Y => hat.1 = nv,
+                                AbsoluteAxisCode::ABS_Z => trig[0] = nv > 160,
+                                AbsoluteAxisCode::ABS_RZ => trig[1] = nv > 160,
                                 _ => {}
                             }
                             stick.dir = None;

@@ -35,6 +35,24 @@ pub struct Config {
     /// How tall the edges that take swipes are (logical px). They take every
     /// touch and click there, so thin.
     pub gesture_edge: f32,
+    /// On-screen keyboard: layouts the language key goes through (EN, RU,
+    /// UK, DE, FR, ES, KO, JA, PL, KZ, UZ, HI).
+    pub osk_layouts: Vec<String>,
+    /// Its width (of the screen's), middle (of the screen's width) and gap
+    /// to the bottom (of the screen's height).
+    pub osk_width: f32,
+    pub osk_x: f32,
+    pub osk_y: f32,
+    /// "dark", "light", "glass" or "black".
+    pub osk_theme: String,
+    /// Pad buttons drawn on its keys.
+    pub osk_hints: bool,
+    /// Where it comes to rest when let go: "off", "edges" (pulled to the
+    /// edges and the middle) or "grid" (osk_grid places across ×
+    /// osk_grid_rows up).
+    pub osk_snap: String,
+    pub osk_grid: u32,
+    pub osk_grid_rows: u32,
 }
 
 impl Default for Config {
@@ -54,6 +72,15 @@ impl Default for Config {
             finger_size: 1.0,
             gestures: true,
             gesture_edge: 6.0,
+            osk_layouts: vec!["EN".into(), "RU".into()],
+            osk_width: 0.7,
+            osk_x: 0.5,
+            osk_y: 0.0,
+            osk_theme: "dark".into(),
+            osk_hints: true,
+            osk_snap: "grid".into(),
+            osk_grid: 3,
+            osk_grid_rows: 3,
         }
     }
 }

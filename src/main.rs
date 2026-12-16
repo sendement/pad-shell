@@ -5,6 +5,7 @@ mod config;
 mod game;
 mod hypr;
 mod plumber;
+mod profile;
 mod switcher;
 
 use chord::{Action, Btn, Chords, Out};
@@ -24,7 +25,7 @@ async fn main() -> anyhow::Result<()> {
         return demo().await;
     }
 
-    let ip = Plumber::connect().await?;
+    let ip = Plumber::connect(config::Config::load().pad_devices).await?;
     let (tx, mut rx) = mpsc::channel(256);
     tokio::spawn(ip.clone().watch(tx));
 
@@ -32,6 +33,7 @@ async fn main() -> anyhow::Result<()> {
     let ui = switcher::spawn(reply_tx)?;
 
     let mut hypr = hypr::Hypr::new();
+    profile::install(&mut hypr).await;
     let mut chords = Chords::default();
     // The switcher is up: buttons go to it, the pad stays ours.
     let mut ui_open = false;

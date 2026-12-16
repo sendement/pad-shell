@@ -5,6 +5,14 @@ use crate::hypr::Hypr;
 use crate::switcher::{Card, Open};
 use anyhow::{Context, Result};
 
+/// Window classes of the launcher (workspace 1, never closed by the shell).
+/// Keep in step with `P.launcher` in hypr/pad-shell.lua.
+pub const LAUNCHERS: &[&str] = &["io.github.sendement.Lenta", "lenta"];
+
+pub fn is_launcher(class: &str) -> bool {
+    LAUNCHERS.contains(&class)
+}
+
 pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
     match a {
         Action::WsNext => cycle(h, 1).await,
@@ -20,7 +28,23 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
                 .await
         }
         Action::FloatToggle => h.dispatch("hl.dsp.window.float({ action = \"toggle\" })").await,
-        Action::Close => h.dispatch("hl.dsp.window.close()").await,
+        Action::Close => {
+            let w = h.json("activewindow").await?;
+            if is_launcher(w["class"].as_str().unwrap_or_default()) {
+                h.note("Лаунчер не закрывается").await;
+                return Ok(());
+            }
+            h.dispatch("hl.dsp.window.close()").await
+        }
+        Action::ProfileToggle => {
+            h.eval("padshell.toggle_profile()").await?;
+            let text = match crate::profile::current().as_str() {
+                "pc" => "Профиль ПК",
+                _ => "Игровой профиль",
+            };
+            h.note(text).await;
+            Ok(())
+        }
         other => {
             h.note(&format!("pad-shell: «{}» пока не готово", label(other)))
                 .await;
@@ -36,7 +60,6 @@ fn label(a: Action) -> &'static str {
         Action::Osk => "клавиатура",
         Action::PointerMode => "режим стиков",
         Action::PresetNext => "пресет стиков",
-        Action::ProfileToggle => "профиль",
         Action::Screenshot => "скриншот",
         _ => "действие",
     }
@@ -121,6 +144,7 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
             ws,
             address: s("address"),
             stable_id: c["stableId"].as_str().map(str::to_owned).unwrap_or_else(|| c["stableId"].to_string()),
+            launcher: is_launcher(c["class"].as_str().unwrap_or_default()),
             class: s("class"),
             title: s("title"),
             at: ((num("at", 0) - mx) as f32, (num("at", 1) - my) as f32),

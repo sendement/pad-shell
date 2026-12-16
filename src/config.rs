@@ -3,11 +3,27 @@
 use serde::Deserialize;
 use std::path::PathBuf;
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// Picture behind the app switcher. Unset: hyprpaper's, else a gradient.
     pub wallpaper: Option<PathBuf>,
+    /// What InputPlumber shows the system in place of the built-in pad:
+    /// its device kinds (xbox-elite, xbox-series, ds5, deck-uhid, mouse,
+    /// keyboard…). Empty list: leave InputPlumber's own choice.
+    pub pad_devices: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config {
+            wallpaper: None,
+            // A plain Xbox pad every program sees (the Steam Deck pad
+            // InputPlumber picks on handhelds is for Steam alone), plus the
+            // mouse and keyboard InputPlumber's own mappings type into.
+            pad_devices: ["xbox-elite", "mouse", "keyboard"].map(String::from).to_vec(),
+        }
+    }
 }
 
 fn home() -> PathBuf {

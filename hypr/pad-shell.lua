@@ -1,0 +1,206 @@
+-- pad-shell: game and PC profiles for Hyprland.
+--
+-- Loaded by hyprland.lua with `require("pad-shell")`; pad-shell writes this
+-- file on start and reloads it with dofile(), so it must be safe to run
+-- again on a live session (old hooks are removed first).
+--
+-- Game profile: one app = one workspace, filling it (no gaps, borders,
+-- rounding); dialogs float centred on their app; workspace 1 belongs to
+-- the launcher. PC profile: plain Hyprland tiling.
+
+padshell = padshell or {}
+local P = padshell
+
+-- Window classes of the launcher that owns workspace 1, and how to start
+-- it (kept running: started with pad-shell, again after it closes).
+-- Keep in step with LAUNCHERS in src/actions.rs.
+P.launcher = { "io.github.sendement.Lenta", "lenta" }
+P.launcher_cmd = "flatpak run io.github.sendement.Lenta"
+-- The PC look, given back when leaving the game profile: taken from the
+-- config as hyprland.lua set it (on a reload by pad-shell the old one stays).
+local function current_look()
+    return {
+        gaps_in = hl.get_config("general.gaps_in"),
+        gaps_out = hl.get_config("general.gaps_out"),
+        border_size = hl.get_config("general.border_size"),
+        rounding = hl.get_config("decoration.rounding"),
+    }
+end
+P.pc_look = P.pc_look or current_look()
+
+local state_dir = (os.getenv("XDG_STATE_HOME") or (os.getenv("HOME") .. "/.local/state")) .. "/pad-shell"
+local state_file = state_dir .. "/profile"
+
+local function read_profile()
+    local f = io.open(state_file, "r")
+    if not f then return "game" end
+    local p = f:read("l")
+    f:close()
+    return (p == "pc") and "pc" or "game"
+end
+
+local function save_profile(p)
+    os.execute("mkdir -p '" .. state_dir .. "'")
+    local f = io.open(state_file, "w")
+    if f then
+        f:write(p, "\n")
+        f:close()
+    end
+end
+
+local function is_launcher(w)
+    for _, c in ipairs(P.launcher) do
+        if w.class == c or w.initial_class == c then return true end
+    end
+    return false
+end
+
+local function tiled(ws, except)
+    local n = {}
+    for _, o in ipairs(hl.get_workspace_windows(ws)) do
+        if o.address ~= except and not o.floating then n[#n + 1] = o end
+    end
+    return n
+end
+
+-- The lowest workspace from 2 up with no windows.
+local function free_workspace()
+    local used = {}
+    for _, w in ipairs(hl.get_windows()) do
+        if w.workspace then used[w.workspace.id] = true end
+    end
+    local id = 2
+    while used[id] do id = id + 1 end
+    return id
+end
+
+local function sel(w) return "address:" .. w.address end
+
+-- Put a window on its own workspace and show it.
+local function own_workspace(w, focus)
+    local id = free_workspace()
+    hl.dispatch(hl.dsp.window.move({ workspace = id, window = sel(w) }))
+    if focus then hl.dispatch(hl.dsp.focus({ workspace = id })) end
+end
+
+local function on_open(w)
+    if P.profile ~= "game" or not w then return end
+    if is_launcher(w) then
+        if not (w.workspace and w.workspace.id == 1) then
+            hl.dispatch(hl.dsp.window.move({ workspace = 1, window = sel(w) }))
+        end
+        return
+    end
+    if w.floating then
+        -- A dialog or popup: centred, over its app.
+        hl.dispatch(hl.dsp.window.center({ window = sel(w) }))
+        return
+    end
+    local ws = w.workspace and w.workspace.id
+    if ws == 1 or #tiled(w.workspace, w.address) > 0 then
+        own_workspace(w, true)
+    end
+end
+
+local function launcher_running(except)
+    for _, o in ipairs(hl.get_windows()) do
+        if o.address ~= except and is_launcher(o) then return true end
+    end
+    return false
+end
+
+-- Start the launcher on workspace 1 unless it is up.
+function P.ensure_launcher(show)
+    if not P.launcher_cmd or P.launcher_cmd == "" or launcher_running() then return end
+    hl.exec_cmd(P.launcher_cmd, { workspace = show and "1" or "1 silent" })
+end
+
+-- The app on screen closed: go to the nearest app before it, else after.
+local function on_close(w)
+    if not w then return end
+    if is_launcher(w) then
+        if launcher_running(w.address) then return end
+        -- Closed or crashed: back in a moment (not at once: a crash loop
+        -- should not hammer the machine), shown again if it was on screen.
+        local active = hl.get_active_workspace()
+        local shown = active and w.workspace and active.id == w.workspace.id
+        if P.relaunch then P.relaunch:set_enabled(false) end
+        P.relaunch = hl.timer(function() P.ensure_launcher(shown) end, { timeout = 2000, type = "oneshot" })
+        return
+    end
+    if P.profile ~= "game" or not w.workspace then return end
+    local id = w.workspace.id
+    local active = hl.get_active_workspace()
+    if not active or active.id ~= id then return end
+    for _, o in ipairs(hl.get_workspace_windows(id)) do
+        if o.address ~= w.address then return end
+    end
+    local best
+    for _, o in ipairs(hl.get_windows()) do
+        local oid = o.workspace and o.workspace.id
+        if o.address ~= w.address and oid and oid > 0 and oid ~= id then
+            if not best
+                or (oid < id and (best > id or oid > best))
+                or (oid > id and best > id and oid < best) then
+                best = oid
+            end
+        end
+    end
+    if best then hl.dispatch(hl.dsp.focus({ workspace = best })) end
+end
+
+local function look(game)
+    if game then
+        hl.config({
+            general = { gaps_in = 0, gaps_out = 0, border_size = 0 },
+            decoration = { rounding = 0 },
+        })
+    else
+        local l = P.pc_look
+        hl.config({
+            general = { gaps_in = l.gaps_in, gaps_out = l.gaps_out, border_size = l.border_size },
+            decoration = { rounding = l.rounding },
+        })
+    end
+end
+
+-- Game profile on a desktop that was tiled: every extra tiled window gets
+-- its own workspace, launcher windows go to 1.
+function P.spread()
+    for _, w in ipairs(hl.get_windows()) do
+        local ws = w.workspace
+        if ws and ws.id > 0 and not w.floating then
+            if is_launcher(w) then
+                if ws.id ~= 1 then hl.dispatch(hl.dsp.window.move({ workspace = 1, window = sel(w) })) end
+            else
+                local others = tiled(ws, w.address)
+                if ws.id == 1 or (#others > 0 and others[1].address < w.address) then
+                    own_workspace(w, false)
+                end
+            end
+        end
+    end
+end
+
+function P.set_profile(p)
+    P.profile = (p == "pc") and "pc" or "game"
+    look(P.profile == "game")
+    if P.profile == "game" then P.spread() end
+    save_profile(P.profile)
+    return P.profile
+end
+
+function P.toggle_profile()
+    return P.set_profile(P.profile == "game" and "pc" or "game")
+end
+
+-- (Re)install hooks: a reload must not leave the old ones behind.
+for _, s in ipairs(P.subs or {}) do s:remove() end
+P.subs = {
+    hl.on("window.open", on_open),
+    hl.on("window.close", on_close),
+}
+
+P.profile = P.profile or read_profile()
+look(P.profile == "game")
+if P.profile == "game" then P.spread() end

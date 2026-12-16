@@ -36,6 +36,8 @@ pub struct Card {
     pub stable_id: String,
     pub class: String,
     pub title: String,
+    /// The launcher's card: cannot be thrown away.
+    pub launcher: bool,
     /// Where the window sits on its monitor, in logical pixels.
     pub at: (f32, f32),
     pub size: (f32, f32),
@@ -355,7 +357,7 @@ impl Ui {
             Btn::A if !s.cards.is_empty() => s.phase = Phase::Zooming(Instant::now(), s.sel, false),
             Btn::B => self.cancel(),
             // Y, or up (d-pad, left stick flicked up): throw the card away.
-            Btn::Y | Btn::Up if s.throw.is_none() && !s.cards.is_empty() => s.throw = Some((s.sel, Instant::now())),
+            Btn::Y | Btn::Up if s.throw.is_none() && s.cards.get(s.sel).is_some_and(|c| !c.launcher) => s.throw = Some((s.sel, Instant::now())),
             _ => {}
         }
     }

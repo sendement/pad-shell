@@ -33,12 +33,15 @@ pub struct Event {
 #[derive(Clone)]
 pub struct Plumber {
     conn: Connection,
+    /// Device kinds each composite shows the system (config `pad_devices`).
+    pad_devices: Vec<String>,
 }
 
 impl Plumber {
-    pub async fn connect() -> Result<Self> {
+    pub async fn connect(pad_devices: Vec<String>) -> Result<Self> {
         Ok(Plumber {
             conn: Connection::system().await?,
+            pad_devices,
         })
     }
 
@@ -143,9 +146,38 @@ impl Plumber {
         }
     }
 
+    /// Makes the composite show `want` (device kinds) to the system, unless
+    /// it already does: changing them unplugs the pad from running games.
+    async fn set_targets(&self, p: &Proxy<'static>, want: &[String]) -> Result<()> {
+        if want.is_empty() {
+            return Ok(());
+        }
+        let paths: Vec<String> = p.get_property("TargetDevices").await?;
+        let mut have = Vec::new();
+        for t in paths {
+            let tp = Proxy::new(&self.conn, "org.shadowblip.InputPlumber", t, "org.shadowblip.Input.Target").await?;
+            if let Ok(k) = tp.get_property::<String>("DeviceType").await {
+                have.push(k);
+            }
+        }
+        let mut a = have.clone();
+        let mut b = want.to_vec();
+        a.sort();
+        b.sort();
+        if a == b {
+            return Ok(());
+        }
+        log::info!("pad devices {have:?} -> {want:?}");
+        p.call_method("SetTargetDevices", &(want.to_vec(),)).await?;
+        Ok(())
+    }
+
     async fn adopt(&self, c: &str, tx: &mpsc::Sender<Event>) -> Result<()> {
         let p = self.proxy(c).await?;
         let name: String = p.get_property("Name").await.unwrap_or_default();
+        if let Err(e) = self.set_targets(&p, &self.pad_devices).await {
+            log::warn!("pad devices: {e:#}");
+        }
         let devs: Vec<String> = p.get_property("DbusDevices").await?;
         if devs.is_empty() {
             anyhow::bail!("no DBus target device yet");

@@ -200,6 +200,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "osk_snap" => config::set("osk_snap", toml_edit::value(v.as_str().unwrap_or("grid"))),
         "osk_grid" => config::set("osk_grid", toml_edit::value(v.as_i64().or(v.as_f64().map(|f| f as i64)).unwrap_or(3))),
         "osk_grid_rows" => config::set("osk_grid_rows", toml_edit::value(v.as_i64().or(v.as_f64().map(|f| f as i64)).unwrap_or(3))),
+        "osk_auto" => config::set("osk_auto", toml_edit::value(v.as_bool().unwrap_or(true))),
         "osk_hints" => config::set("osk_hints", toml_edit::value(v.as_bool().unwrap_or(true))),
         id if id.starts_with("osk_lang_") => {
             let code = &id["osk_lang_".len()..];
@@ -242,6 +243,13 @@ fn keyboard_page(l: &Lang) -> Value {
         json!({ "type": "text", "text": l.t(
             "Xbox + Y shows and hides the keyboard. It types into the window in front. Move it by its top bar, size it by the corner, or press L3 and use the stick (LB/RB for size).",
             "Xbox + Y показывает и прячет клавиатуру. Она печатает в окно на переднем плане. Двигать — за верхнюю полоску, размер — за уголок, или L3 и стик (LB/RB — размер).") }),
+        json!({
+            "type": "toggle", "id": "osk_auto",
+            "label": l.t("Show by itself", "Показывать сама"),
+            "value": cfg.osk_auto,
+            "hint": l.t("When a text field takes the focus; hidden by hand, it waits till you leave the field",
+                        "Когда в фокусе текстовое поле; если скрыть вручную, ждёт, пока фокус не уйдёт из поля")
+        }),
         json!({
             "type": "slider", "id": "osk_width",
             "label": l.t("Width", "Ширина"),

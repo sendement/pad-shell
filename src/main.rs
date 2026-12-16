@@ -39,6 +39,22 @@ async fn main() -> anyhow::Result<()> {
         tokio::time::sleep(Duration::from_millis(500)).await;
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("tap-osk-close") {
+        // Tap the keyboard's ✕ with a virtual finger (for tests).
+        let mut hypr = hypr::Hypr::new();
+        let s = actions::finger_setup(&mut hypr).await?;
+        let mut f = finger::Fingers::new(cursor::spawn()?)?;
+        f.set(Some(s.clone()));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let (x, y) = osk::close_point(s.screen);
+        f.place(0, x, y);
+        f.button(evdev::KeyCode::BTN_TR, true);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        f.button(evdev::KeyCode::BTN_TR, false);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        f.set(None);
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("osk-demo") {
         return osk_demo().await;
     }
@@ -179,11 +195,22 @@ async fn main() -> anyhow::Result<()> {
                 continue;
             }
             r = osk_replies.recv() => {
-                let Some(osk::Reply::Closed) = r else { break };
-                osk_open = false;
-                if !ui_open {
-                    input.ui(false);
-                    input.pass().await;
+                let Some(r) = r else { break };
+                match r {
+                    osk::Reply::Closed => {
+                        osk_open = false;
+                        if !ui_open {
+                            input.ui(false);
+                            input.pass().await;
+                        }
+                    }
+                    osk::Reply::Field => {
+                        if !osk_open && !ui_open && auto_osk(&mut hypr).await && open_osk(&mut hypr, &osk, true).await {
+                            osk_open = true;
+                            input.hold();
+                            input.ui(true);
+                        }
+                    }
                 }
                 continue;
             }
@@ -239,15 +266,13 @@ async fn main() -> anyhow::Result<()> {
                 Out::Do(Action::Osk) if osk_open => {
                     let _ = osk.send(osk::Cmd::Close);
                 }
-                Out::Do(Action::Osk) => match actions::finger_setup(&mut hypr).await {
-                    Ok(s) => {
+                Out::Do(Action::Osk) => {
+                    if open_osk(&mut hypr, &osk, false).await {
                         osk_open = true;
                         input.hold();
                         input.ui(true);
-                        let _ = osk.send(osk::Cmd::Open(osk::Place { output: s.output, screen: s.screen }));
                     }
-                    Err(e) => log::warn!("keyboard: {e:#}"),
-                },
+                }
                 Out::Do(Action::PointerMode) => {
                     let Input::Own(pad) = &input else {
                         hypr.note("Палец работает только со своим падом (input = \"evdev\")").await;
@@ -290,6 +315,38 @@ enum Input {
     Own(pad::Handle),
     /// InputPlumber's, through its DBus intercept.
     Plumber(Plumber),
+}
+
+/// Show the keyboard on the focused monitor.
+async fn open_osk(
+    hypr: &mut hypr::Hypr,
+    osk: &smithay_client_toolkit::reexports::calloop::channel::Sender<osk::Cmd>,
+    auto: bool,
+) -> bool {
+    match actions::finger_setup(hypr).await {
+        Ok(s) => osk.send(osk::Cmd::Open(osk::Place { output: s.output, screen: s.screen, auto })).is_ok(),
+        Err(e) => {
+            log::warn!("keyboard: {e:#}");
+            false
+        }
+    }
+}
+
+/// May the keyboard come up by itself over the window in front?
+async fn auto_osk(hypr: &mut hypr::Hypr) -> bool {
+    let cfg = config::Config::load();
+    if !cfg.osk_auto {
+        return false;
+    }
+    let class = hypr
+        .json("activewindow")
+        .await
+        .ok()
+        .and_then(|w| w["class"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let ok = !cfg.osk_auto_skip.iter().any(|c| c.eq_ignore_ascii_case(&class));
+    log::debug!("text field in {class}: {}", if ok { "keyboard" } else { "skipped" });
+    ok
 }
 
 /// How long a guarded swipe waits for its second time.
@@ -504,7 +561,7 @@ async fn osk_demo() -> anyhow::Result<()> {
     let s = actions::finger_setup(&mut hypr).await?;
     let (tx, _rx) = mpsc::unbounded_channel();
     let k = osk::spawn(tx)?;
-    k.send(osk::Cmd::Open(osk::Place { output: s.output.clone(), screen: s.screen }))?;
+    k.send(osk::Cmd::Open(osk::Place { output: s.output.clone(), screen: s.screen, auto: false }))?;
     tokio::time::sleep(Duration::from_millis(400)).await;
     for b in [Btn::Right, Btn::Right, Btn::Up, Btn::L2, Btn::Select] {
         k.send(osk::Cmd::Input(b, true))?;

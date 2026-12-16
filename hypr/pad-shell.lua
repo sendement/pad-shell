@@ -5,7 +5,7 @@
 -- again on a live session (old hooks are removed first).
 --
 -- Game profile: one app = one workspace, filling it (no gaps, borders,
--- rounding); dialogs float centred on their app; workspace 1 belongs to
+-- rounding); dialogs float over their app where it puts them; workspace 1 belongs to
 -- the launcher. PC profile: plain Hyprland tiling.
 
 padshell = padshell or {}
@@ -92,8 +92,8 @@ local function on_open(w)
         return
     end
     if w.floating then
-        -- A dialog or popup: centred, over its app.
-        hl.dispatch(hl.dsp.window.center({ window = sel(w) }))
+        -- A dialog, menu or popup: over its app, where the app put it
+        -- (centring moved menus away from what opened them).
         return
     end
     local ws = w.workspace and w.workspace.id

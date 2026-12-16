@@ -53,6 +53,10 @@ pub struct Config {
     pub osk_snap: String,
     pub osk_grid: u32,
     pub osk_grid_rows: u32,
+    /// Show it when a text field takes the focus (and hide it after).
+    pub osk_auto: bool,
+    /// Window classes it does not come up over by itself (their own keyboard).
+    pub osk_auto_skip: Vec<String>,
 }
 
 impl Default for Config {
@@ -81,6 +85,10 @@ impl Default for Config {
             osk_snap: "grid".into(),
             osk_grid: 3,
             osk_grid_rows: 3,
+            osk_auto: true,
+            osk_auto_skip: ["io.github.sendement.Lenta", "lenta", "io.github.sendement.Polka", "polka"]
+                .map(String::from)
+                .to_vec(),
         }
     }
 }

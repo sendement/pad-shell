@@ -37,6 +37,10 @@ use vk::{Special, Vk};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
 use wayland_client::{Connection, Proxy, QueueHandle, delegate_noop};
+use wayland_protocols_misc::zwp_input_method_v2::client::{
+    zwp_input_method_manager_v2::ZwpInputMethodManagerV2,
+    zwp_input_method_v2::{self, ZwpInputMethodV2},
+};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1, zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
 };
@@ -47,6 +51,8 @@ pub struct Place {
     pub output: String,
     /// The monitor's logical size.
     pub screen: (f32, f32),
+    /// Shown because a text field took the focus: goes when it loses it.
+    pub auto: bool,
 }
 
 #[derive(Debug)]
@@ -62,7 +68,30 @@ pub enum Cmd {
 pub enum Reply {
     /// Gone (its hide key, B, or Close).
     Closed,
+    /// A text field has the focus (for a moment now): show the keyboard?
+    Field,
 }
+
+/// A text field's focus, as the compositor's input method hears of it.
+struct Field {
+    /// As the events so far say, and as of the last "done".
+    pending: bool,
+    on: bool,
+    since: Instant,
+    /// Shown-or-not already asked for this time the field has the focus.
+    asked: bool,
+    /// Hidden by hand while the field had the focus: not again till the
+    /// focus has really been elsewhere (fields that flicker their focus
+    /// would bring it back every second otherwise).
+    held_off: bool,
+}
+
+/// A field's focus has to last this long to show the keyboard, and be gone
+/// this long to hide it (apps flick it off and on as they redraw).
+const FIELD_ON: Duration = Duration::from_millis(150);
+const FIELD_OFF: Duration = Duration::from_millis(300);
+/// Gone this long, it counts as gone (the hand-hidden keyboard may come again).
+const FIELD_GONE: Duration = Duration::from_millis(700);
 
 const REPEAT_FIRST: Duration = Duration::from_millis(400);
 const REPEAT: Duration = Duration::from_millis(70);
@@ -255,6 +284,8 @@ struct Shown {
     touch: Option<Touch>,
     /// The character typed last, for accents and syllables built from it.
     prev: Option<char>,
+    /// Shown for a text field (hidden when it loses the focus).
+    auto: bool,
 }
 
 impl Shown {
@@ -343,6 +374,9 @@ struct Osk {
     layer_shell: LayerShell,
     vkm: Option<ZwpVirtualKeyboardManagerV1>,
     vk: Option<Vk>,
+    imm: Option<ZwpInputMethodManagerV2>,
+    im: Option<ZwpInputMethodV2>,
+    field: Field,
     touch_dev: Option<wl_touch::WlTouch>,
     pointer: Option<wl_pointer::WlPointer>,
     gl: Gl,
@@ -380,6 +414,9 @@ fn run(
         layer_shell: LayerShell::bind(&globals, &qh)?,
         vkm: globals.bind(&qh, 1..=1, ()).ok(),
         vk: None,
+        imm: globals.bind(&qh, 1..=1, ()).ok(),
+        im: None,
+        field: Field { pending: false, on: false, since: Instant::now(), asked: true, held_off: false },
         touch_dev: None,
         pointer: None,
         gl,
@@ -421,7 +458,10 @@ fn run(
             Some(_) => Duration::from_millis(200),
             None => Duration::from_secs(2),
         };
+        // Watching a field's focus settle.
+        let wait = if o.field.since.elapsed() < FIELD_GONE + Duration::from_millis(100) { wait.min(Duration::from_millis(30)) } else { wait };
         event_loop.dispatch(Some(wait), &mut o)?;
+        o.fields();
         o.repeat();
         o.render(&qh);
         let _ = conn.flush();
@@ -459,7 +499,7 @@ impl Osk {
     fn command(&mut self, cmd: Cmd, qh: &QueueHandle<Osk>) {
         match cmd {
             Cmd::Open(p) => self.open(p, qh),
-            Cmd::Close => self.close(),
+            Cmd::Close => self.close(true),
             Cmd::Input(b, down) => self.input(b, down),
             Cmd::Type(t) => match &mut self.vk {
                 Some(vk) => vk.text(&t, 0),
@@ -505,6 +545,7 @@ impl Osk {
             pad_down: None,
             touch: None,
             prev: None,
+            auto: p.auto,
         };
         let output = self
             .outputs
@@ -530,8 +571,12 @@ impl Osk {
         self.place();
     }
 
-    fn close(&mut self) {
+    /// Gone; `by_hand`: not for a field that lost the focus.
+    fn close(&mut self, by_hand: bool) {
         let Some(s) = self.shown.take() else { return };
+        if by_hand && self.field.on {
+            self.field.held_off = true;
+        }
         keys::set_last_layout(s.layout);
         if let Some(surf) = self.egl_surface.take() {
             let _ = self.gl.egl.destroy_surface(self.gl.display, surf);
@@ -541,6 +586,27 @@ impl Osk {
         self.configured = false;
         self.size = (0, 0);
         let _ = self.reply.send(Reply::Closed);
+    }
+
+    /// A text field's focus settling: ask for the keyboard, or put it away.
+    fn fields(&mut self) {
+        let f = &mut self.field;
+        let long = f.since.elapsed();
+        if f.on {
+            if !f.asked && !f.held_off && long >= FIELD_ON {
+                f.asked = true;
+                if self.shown.is_none() {
+                    let _ = self.reply.send(Reply::Field);
+                }
+            }
+        } else {
+            if long >= FIELD_GONE {
+                f.held_off = false;
+            }
+            if long >= FIELD_OFF && self.shown.as_ref().is_some_and(|s| s.auto && s.touch.is_none()) {
+                self.close(false);
+            }
+        }
     }
 
     /// Touches taken where the keyboard is now (sent with the next frame).
@@ -638,7 +704,7 @@ impl Osk {
                             s.prev = None;
                         }
                         OskKey::Ok => {
-                            self.close();
+                            self.close(true);
                             return;
                         }
                         _ => {}
@@ -705,7 +771,7 @@ impl Osk {
             return;
         }
         match b {
-            Btn::B => self.close(),
+            Btn::B => self.close(true),
             Btn::L3 => s.moving = true,
             Btn::A => {
                 let key = s.cur;
@@ -889,7 +955,7 @@ impl Osk {
                     self.save_place();
                 }
             }
-            Grab::Close if g.close().contains(pos2(t.at.0, t.at.1)) => self.close(),
+            Grab::Close if g.close().contains(pos2(t.at.0, t.at.1)) => self.close(true),
             _ => {}
         }
     }
@@ -1174,9 +1240,20 @@ pub fn bar_point(screen: (f32, f32)) -> (f32, f32) {
         pad_down: None,
         touch: None,
         prev: None,
+        auto: false,
     };
     let g = s.geo();
     (g.o.x + g.w * 0.3, g.o.y + g.bar * 0.5)
+}
+
+/// Where its ✕ is on a screen this size (for tests).
+pub fn close_point(screen: (f32, f32)) -> (f32, f32) {
+    let (bx, by) = bar_point(screen);
+    let w = Config::load().osk_width.clamp(MIN_W, MAX_W) * screen.0;
+    let g = Geo::new(w, base_widths());
+    let left = bx - w * 0.3;
+    let c = g.close().center();
+    (left + c.x, by - g.bar * 0.5 + c.y)
 }
 
 /// The pad button that does a key, as on the pad: (words, colour, round).
@@ -1273,6 +1350,11 @@ impl SeatHandler for Osk {
             self.vk = Some(Vk::new(m, &seat, qh));
             log::debug!("osk: virtual keyboard on a seat");
         }
+        if self.im.is_none()
+            && let Some(m) = &self.imm
+        {
+            self.im = Some(m.get_input_method(&seat, qh, ()));
+        }
         if cap == Capability::Touch && self.touch_dev.is_none() {
             self.touch_dev = self.seats.get_touch(qh, &seat).ok();
         }
@@ -1323,7 +1405,7 @@ impl OutputHandler for Osk {
 
 impl LayerShellHandler for Osk {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
-        self.close();
+        self.close(true);
     }
 
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface, cfg: LayerSurfaceConfigure, _: u32) {
@@ -1375,4 +1457,37 @@ delegate_pointer!(Osk);
 delegate_layer!(Osk);
 delegate_registry!(Osk);
 delegate_noop!(Osk: ZwpVirtualKeyboardManagerV1);
+delegate_noop!(Osk: ZwpInputMethodManagerV2);
+
+impl wayland_client::Dispatch<ZwpInputMethodV2, ()> for Osk {
+    fn event(
+        o: &mut Self,
+        im: &ZwpInputMethodV2,
+        ev: zwp_input_method_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use zwp_input_method_v2::Event;
+        match ev {
+            Event::Activate => o.field.pending = true,
+            Event::Deactivate => o.field.pending = false,
+            Event::Done => {
+                if o.field.pending != o.field.on {
+                    log::debug!("osk: text field {}", if o.field.pending { "focused" } else { "left" });
+                    o.field.on = o.field.pending;
+                    o.field.since = Instant::now();
+                    o.field.asked = false;
+                }
+            }
+            Event::Unavailable => {
+                // Another input method (IBus, fcitx…) has the seat.
+                log::warn!("osk: another input method is running: no showing by itself");
+                im.destroy();
+                o.im = None;
+            }
+            _ => {}
+        }
+    }
+}
 delegate_noop!(Osk: ZwpVirtualKeyboardV1);

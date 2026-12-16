@@ -201,12 +201,12 @@ P.subs = {
     hl.on("window.close", on_close),
 }
 
--- The finger circles and magnifiers come and go and move all the time:
+-- The finger circles, magnifiers and the radial menu come and go and move:
 -- no fading in (a magnifier would show through itself while it fades).
 if P.finger_rule then P.finger_rule:set_enabled(false) end
 P.finger_rule = hl.layer_rule({
     name = "pad-shell-fingers",
-    match = { namespace = "pad-shell-(finger|lens)[0-9]+" },
+    match = { namespace = "pad-shell-(finger|lens|radial)[0-9]+" },
     no_anim = true,
 })
 

@@ -13,6 +13,7 @@ mod osk;
 mod pad;
 mod plumber;
 mod profile;
+mod radial;
 mod switcher;
 
 use chord::{Action, Btn, Chords, Out};
@@ -68,6 +69,37 @@ async fn main() -> anyhow::Result<()> {
         }
         f.axis(evdev::AbsoluteAxisCode::ABS_RZ, 0);
         tokio::time::sleep(Duration::from_millis(400)).await;
+        f.set(None);
+        return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("screenshot") {
+        let mut hypr = hypr::Hypr::new();
+        return actions::run(&mut hypr, Action::Screenshot).await;
+    }
+    if std::env::args().nth(1).as_deref() == Some("radial-demo") {
+        // The right finger at (x, y): menu open, the stick to (sx, sy),
+        // a picture, let go; prints what was chosen (not done). Needs
+        // finger_trigger = "menu" in config.toml.
+        let arg = |n: usize, d: f32| std::env::args().nth(n).and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (x, y, sx, sy) = (arg(2, 960.0), arg(3, 540.0), arg(4, 1.0), arg(5, 0.0));
+        let mut hypr = hypr::Hypr::new();
+        let s = actions::finger_setup(&mut hypr).await?;
+        let mut f = finger::Fingers::new(cursor::spawn()?)?;
+        f.set(Some(s.clone()));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        f.place(0, x, y);
+        f.axis(evdev::AbsoluteAxisCode::ABS_RZ, 255);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        f.axis(evdev::AbsoluteAxisCode::ABS_RX, (sx * 30000.0) as i32);
+        f.axis(evdev::AbsoluteAxisCode::ABS_RY, (sy * 30000.0) as i32);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let dir = std::path::PathBuf::from(std::env::var("HOME")?).join(".cache/pad-shell");
+        capture::save_png(&capture::Capture::connect()?.output(&s.output)?, &dir.join("radial.png"))?;
+        f.axis(evdev::AbsoluteAxisCode::ABS_RZ, 0);
+        println!("chosen: {:?}", f.take_chosen().map(|c| c.action));
+        f.axis(evdev::AbsoluteAxisCode::ABS_RX, 0);
+        f.axis(evdev::AbsoluteAxisCode::ABS_RY, 0);
+        tokio::time::sleep(Duration::from_millis(200)).await;
         f.set(None);
         return Ok(());
     }
@@ -127,6 +159,8 @@ async fn main() -> anyhow::Result<()> {
 
     let cfg = config::Config::load();
     let (tx, mut rx) = mpsc::channel::<(Btn, bool)>(256);
+    // Radial menu choices (own pad only).
+    let (radial_tx, mut radial_rx) = mpsc::unbounded_channel::<finger::Chosen>();
     let input = if cfg.input == "inputplumber" {
         let ip = Plumber::connect(cfg.pad_devices).await?;
         let (ptx, mut prx) = mpsc::channel(256);
@@ -148,8 +182,15 @@ async fn main() -> anyhow::Result<()> {
         let h = pad::spawn(ptx, cursor::spawn()?)?;
         let tx = tx.clone();
         tokio::spawn(async move {
-            while let Some(pad::Event::Button(b, down)) = prx.recv().await {
-                let _ = tx.send((b, down)).await;
+            while let Some(ev) = prx.recv().await {
+                match ev {
+                    pad::Event::Button(b, down) => {
+                        let _ = tx.send((b, down)).await;
+                    }
+                    pad::Event::Radial(c) => {
+                        let _ = radial_tx.send(c);
+                    }
+                }
             }
         });
         Input::Own(h)
@@ -270,6 +311,14 @@ async fn main() -> anyhow::Result<()> {
                 }
                 continue;
             }
+            c = radial_rx.recv() => {
+                let Some(c) = c else { continue };
+                log::info!("radial menu: {}", c.action);
+                match radial_action(&mut hypr, &input, &osk, &c).await {
+                    Some(a) => vec![Out::Do(a)],
+                    None => continue,
+                }
+            }
             g = gestures.recv() => {
                 let Some(g) = g else { continue };
                 log::debug!("swipe {g:?}");
@@ -373,6 +422,55 @@ enum Input {
     Own(pad::Handle),
     /// InputPlumber's, through its DBus intercept.
     Plumber(Plumber),
+}
+
+/// Do a radial menu's choice; a shell action is handed back.
+async fn radial_action(
+    hypr: &mut hypr::Hypr,
+    input: &Input,
+    osk: &smithay_client_toolkit::reexports::calloop::channel::Sender<osk::Cmd>,
+    c: &finger::Chosen,
+) -> Option<Action> {
+    use osk::vk::{CTRL, SHIFT, Special};
+    // The menu has just gone: let the focus settle on what was under it.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let keys = |t: &str, m| {
+        let _ = osk.send(osk::Cmd::Keys(t.into(), m));
+    };
+    match c.action.as_str() {
+        "copy" => keys("c", CTRL),
+        "paste" => keys("v", CTRL),
+        "cut" => keys("x", CTRL),
+        "undo" => keys("z", CTRL),
+        "redo" => keys("z", CTRL | SHIFT),
+        "select_all" => keys("a", CTRL),
+        "enter" => {
+            let _ = osk.send(osk::Cmd::Key(Special::Return, 0));
+        }
+        "escape" => {
+            let _ = osk.send(osk::Cmd::Key(Special::Escape, 0));
+        }
+        "keyboard" => return Some(Action::Osk),
+        "screenshot" => return Some(Action::Screenshot),
+        "close" => return Some(Action::Close),
+        "right_click" => {
+            // The pointer to the finger, then a click there.
+            let mons = hypr.json("monitors").await.ok()?;
+            let m = mons.as_array()?.iter().find(|m| m["name"].as_str() == Some(c.output.as_str()))?;
+            let (x, y) = (m["x"].as_f64()? as f32 + c.at.0, m["y"].as_f64()? as f32 + c.at.1);
+            let lua = format!("hl.dsp.cursor.move({{ x = {}, y = {} }})", x.round(), y.round());
+            if let Err(e) = hypr.dispatch(&lua).await {
+                log::warn!("right click: {e:#}");
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if let Input::Own(pad) = input {
+                pad.click(evdev::KeyCode::BTN_RIGHT);
+            }
+        }
+        other => log::warn!("radial menu: unknown action {other}"),
+    }
+    None
 }
 
 /// Show the keyboard on the focused monitor.

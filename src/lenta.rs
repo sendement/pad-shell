@@ -5,6 +5,7 @@
 //! The shell puts the module in lenta's modules folder on start.
 
 use crate::config::{self, Config};
+use crate::radial;
 use crate::hypr::Hypr;
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -222,6 +223,21 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         }
         "stick_right" | "stick_left" => config::set(id, toml_edit::value(v.as_str().unwrap_or("none"))),
         "finger_style" | "finger_color" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())),
+        "finger_trigger" => config::set(id, toml_edit::value(v.as_str().unwrap_or("lens"))),
+        id if id.starts_with("radial_") => {
+            let what = &id["radial_".len()..];
+            let mut now = Config::load()
+                .radial_items
+                .unwrap_or_else(|| radial::DEFAULT.iter().map(|s| s.to_string()).collect());
+            now.retain(|i| i != what);
+            if v.as_bool().unwrap_or(false) {
+                now.push(what.to_owned());
+            }
+            // In the list's order.
+            let ordered: toml_edit::Array =
+                radial::ACTIONS.iter().map(|a| a.0).filter(|a| now.iter().any(|i| i == a)).collect();
+            config::set("radial_items", toml_edit::value(ordered))
+        }
         "finger_outline" | "finger_shadow" | "finger_glow" | "lens" => config::set(id, toml_edit::value(v.as_bool().unwrap_or_default())),
         "finger_opacity" => config::set(id, toml_edit::value((v.as_f64().unwrap_or(100.0) / 100.0 * 100.0).round() / 100.0)),
         "lens_zoom" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(200.0) / 100.0)),
@@ -317,6 +333,8 @@ fn keyboard_page(l: &Lang) -> Value {
 fn finger_page(l: &Lang) -> Value {
     let cfg = Config::load();
     let (right, left) = cfg.stick_modes();
+    let trigger = cfg.finger_trigger.clone().unwrap_or_else(|| if cfg.lens { "lens" } else { "none" }.to_owned());
+    let trigger = trigger.as_str();
     let modes = |side_bumper: &str| {
         json!([
             { "value": "none", "label": l.t("Nothing: left to games", "Ничего: остаётся играм") },
@@ -325,7 +343,7 @@ fn finger_page(l: &Lang) -> Value {
             { "value": "scroll", "label": l.t("Scroll", "Прокрутка") },
         ])
     };
-    let items = vec![
+    let mut items = vec![
         json!({ "type": "text", "text": l.t(
             "Xbox + R3 turns stick modes on and off. Finger: a circle, the bumper on its side touches (tap, hold, drag; two fingers with both sticks). Mouse: the pointer, the bumper clicks, pressing the stick is the right button. Scroll: a wheel both ways. Nothing: the stick stays the game's.",
             "Xbox + R3 включает и выключает режимы стиков. Палец — кружок, верхний курок с той же стороны касается (тап, удержание, перетаскивание; с двумя стиками — два пальца). Мышь — курсор, верхний курок кликает, нажатие стика — правая кнопка. Прокрутка — колёсико в обе стороны. Ничего — стик остаётся у игры.") }),
@@ -375,18 +393,34 @@ fn finger_page(l: &Lang) -> Value {
             "type": "slider", "id": "finger_opacity", "label": l.t("Opacity", "Непрозрачность"),
             "value": (cfg.finger_opacity * 100.0).round(), "min": 30, "max": 100, "step": 5, "unit": "%"
         }),
-        json!({ "type": "header", "text": l.t("Magnifier", "Лупа") }),
-        json!({ "type": "toggle", "id": "lens", "label": l.t("Lower trigger magnifies", "Нижний курок — лупа"), "value": cfg.lens,
-                "hint": l.t("RT for the right stick's finger, LT for the left's; shows the window under it, bigger. Off: the triggers stay the games'",
-                            "RT — у пальца правого стика, LT — у левого; показывает окно под ним крупнее. Выключено — курки остаются у игр") }),
+        json!({ "type": "header", "text": l.t("Lower trigger", "Нижний курок") }),
         json!({
-            "type": "slider", "id": "lens_zoom", "label": l.t("Magnification", "Увеличение"), "disabled": !cfg.lens,
+            "type": "choice", "id": "finger_trigger", "label": l.t("Lower trigger", "Нижний курок"), "value": trigger,
+            "hint": l.t("RT for the right stick's finger, LT for the left's", "RT — у пальца правого стика, LT — у левого"),
+            "options": [
+                { "value": "lens", "label": l.t("Magnifier: the window under the finger, bigger", "Лупа: окно под пальцем крупнее") },
+                { "value": "menu", "label": l.t("Radial menu: the stick points, letting go does it", "Радиальное меню: стик выбирает, отпустить — сделать") },
+                { "value": "none", "label": l.t("Nothing: left to games", "Ничего: остаётся играм") },
+            ]
+        }),
+        json!({
+            "type": "slider", "id": "lens_zoom", "label": l.t("Magnifier: magnification", "Лупа: увеличение"), "disabled": trigger != "lens",
             "value": (cfg.lens_zoom * 100.0).round(), "min": 150, "max": 500, "step": 25, "unit": "%"
         }),
         json!({
-            "type": "slider", "id": "lens_size", "label": l.t("Size", "Размер"), "disabled": !cfg.lens,
+            "type": "slider", "id": "lens_size", "label": l.t("Magnifier: size", "Лупа: размер"), "disabled": trigger != "lens",
             "value": cfg.lens_size.round(), "min": 120, "max": 500, "step": 10, "unit": l.t(" px", " пикс")
         }),
+        json!({ "type": "header", "text": l.t("Radial menu", "Радиальное меню") }),
+    ];
+    let items_now = cfg.radial_items.clone().unwrap_or_else(|| radial::DEFAULT.iter().map(|s| s.to_string()).collect());
+    for (id, en, ru) in radial::ACTIONS {
+        items.push(json!({
+            "type": "toggle", "id": format!("radial_{id}"), "label": l.t(en, ru),
+            "value": items_now.iter().any(|i| i == id), "disabled": trigger != "menu"
+        }));
+    }
+    items.extend([
         json!({ "type": "header", "text": l.t("Mouse and scroll", "Мышь и прокрутка") }),
         json!({
             "type": "slider", "id": "mouse_speed",
@@ -406,7 +440,7 @@ fn finger_page(l: &Lang) -> Value {
             "value": (cfg.finger_curve * 10.0).round(), "min": 10, "max": 35, "step": 1,
             "hint": l.t("For all modes. 10: even; higher: slower near the middle", "Для всех режимов. 10 — ровно; больше — медленнее у центра")
         }),
-    ];
+    ]);
     json!({ "title": l.t("Sticks", "Стики"), "items": items })
 }
 

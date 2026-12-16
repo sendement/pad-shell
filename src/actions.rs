@@ -49,12 +49,42 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
             h.note(text).await;
             Ok(())
         }
+        Action::Screenshot => {
+            let out = h.json("activeworkspace").await?["monitor"].as_str().unwrap_or("").to_owned();
+            let saved = tokio::task::spawn_blocking(move || screenshot(&out)).await??;
+            h.note(&format!("Скриншот: {}", saved.display())).await;
+            Ok(())
+        }
         other => {
             h.note(&format!("pad-shell: «{}» пока не готово", label(other)))
                 .await;
             Ok(())
         }
     }
+}
+
+/// The monitor into Pictures/Screenshots (the user's own pictures folder).
+fn screenshot(output: &str) -> Result<std::path::PathBuf> {
+    let pics = std::process::Command::new("xdg-user-dir")
+        .arg("PICTURES")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Pictures"));
+    let ru = std::env::var("LANG").unwrap_or_default().starts_with("ru");
+    let dir = pics.join(if ru { "Скриншоты" } else { "Screenshots" });
+    std::fs::create_dir_all(&dir)?;
+    let img = crate::capture::Capture::connect()?.output(output)?;
+    let now = std::process::Command::new("date")
+        .arg("+%Y-%m-%d %H-%M-%S")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default();
+    let path = dir.join(format!("{} {now}.png", if ru { "Снимок" } else { "Screenshot" }));
+    crate::capture::save_png(&img, &path)?;
+    Ok(path)
 }
 
 fn label(a: Action) -> &'static str {

@@ -39,6 +39,11 @@ pub struct Config {
     /// A finger's lower trigger opens a magnifier: on, its width (logical
     /// px, grows with the shell's zoom) and how much bigger it shows things.
     pub lens: bool,
+    /// What a finger's lower trigger does: "lens", "menu" or "none".
+    /// Unset: as `lens` says.
+    pub finger_trigger: Option<String>,
+    /// The radial menu's actions, in order (see radial::ACTIONS).
+    pub radial_items: Option<Vec<String>>,
     pub lens_size: f32,
     pub lens_zoom: f32,
     /// Mouse pointer, logical px a second with the stick pushed all the way.
@@ -101,6 +106,8 @@ impl Default for Config {
             finger_glow: false,
             finger_opacity: 1.0,
             lens: true,
+            finger_trigger: None,
+            radial_items: None,
             lens_size: 240.0,
             lens_zoom: 2.0,
             mouse_speed: 1500.0,

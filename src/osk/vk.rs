@@ -36,6 +36,7 @@ pub enum Special {
     Left,
     Right,
     Down,
+    Escape,
 }
 
 impl Special {
@@ -48,11 +49,13 @@ impl Special {
             Special::Left => 113,
             Special::Right => 114,
             Special::Down => 116,
+            Special::Escape => 9,
         }
     }
 }
 
 /// Modifier masks of the "complete" compat map: Control, Mod1 (Alt).
+pub const SHIFT: u32 = 1;
 pub const CTRL: u32 = 4;
 pub const ALT: u32 = 8;
 

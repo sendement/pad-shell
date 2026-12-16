@@ -19,7 +19,9 @@ use evdev::{
     AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, EventType, InputEvent, InputId, KeyCode, PropType,
     RelativeAxisCode, UinputAbsSetup,
 };
+use crate::radial;
 use smithay_client_toolkit::reexports::calloop::channel;
+use std::time::Instant;
 use std::time::SystemTime;
 
 /// The touch screen's coordinate range; Hyprland maps it onto the monitor.
@@ -68,6 +70,32 @@ impl Mode {
     }
 }
 
+/// What a finger's lower trigger does.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    /// Left to games.
+    None,
+    #[default]
+    Lens,
+    Menu,
+}
+
+/// An open radial menu: the item pointed at, and when the stick last
+/// pointed somewhere (let go of both at once, it still counts).
+#[derive(Clone, Copy)]
+struct Menu {
+    sel: Option<usize>,
+    out_at: Option<Instant>,
+}
+
+/// A menu item chosen with finger `i` at (x, y) on the monitor.
+#[derive(Debug, Clone)]
+pub struct Chosen {
+    pub action: String,
+    pub output: String,
+    pub at: (f32, f32),
+}
+
 /// Stick `i`: 0 = right stick and right bumper, 1 = left stick and left bumper.
 #[derive(Default, Clone, Copy)]
 struct F {
@@ -79,8 +107,9 @@ struct F {
     sy: f32,
     down: bool,
     id: i32,
-    /// Finger: the lower trigger holds its magnifier open.
-    lens: bool,
+    /// Finger: the lower trigger is held (magnifier or menu open).
+    trig: bool,
+    menu: Option<Menu>,
     /// Mouse: buttons held (bumper: left, stick press: right).
     left: bool,
     right: bool,
@@ -104,6 +133,10 @@ pub struct Fingers {
     size: u32,
     look: cursor::Look,
     lens: Option<cursor::Lens>,
+    trigger: Trigger,
+    items: Vec<String>,
+    radial: Option<channel::Sender<radial::Cmd>>,
+    chosen: Option<Chosen>,
     /// config.toml as last read, to follow changes made in lenta.
     seen: Option<SystemTime>,
 }
@@ -186,6 +219,10 @@ impl Fingers {
             size: 0,
             look: cursor::Look::default(),
             lens: None,
+            trigger: Trigger::Lens,
+            items: Vec::new(),
+            radial: None,
+            chosen: None,
             seen: None,
         })
     }
@@ -241,7 +278,18 @@ impl Fingers {
             glow: cfg.finger_glow,
             opacity: cfg.finger_opacity.clamp(0.1, 1.0),
         };
-        let lens = cfg.lens.then(|| cursor::Lens {
+        self.trigger = match cfg.finger_trigger.as_deref() {
+            Some("menu") => Trigger::Menu,
+            Some("none") => Trigger::None,
+            Some(_) => Trigger::Lens,
+            None if cfg.lens => Trigger::Lens,
+            None => Trigger::None,
+        };
+        self.items = cfg
+            .radial_items
+            .clone()
+            .unwrap_or_else(|| radial::DEFAULT.iter().map(|s| s.to_string()).collect());
+        let lens = (self.trigger == Trigger::Lens).then(|| cursor::Lens {
             size: cfg.lens_size.clamp(80.0, 900.0).round() as u32,
             zoom: cfg.lens_zoom.clamp(1.1, 8.0),
         });
@@ -297,13 +345,20 @@ impl Fingers {
             AbsoluteAxisCode::ABS_Z => Some(1),
             _ => None,
         } {
-            if !self.active() || self.f[i].mode != Mode::Finger || self.lens.is_none() {
+            if !self.active() || self.f[i].mode != Mode::Finger || self.trigger == Trigger::None {
                 return false;
             }
-            let on = if self.f[i].lens { v > 64 } else { v > 160 };
-            if on != self.f[i].lens {
-                self.f[i].lens = on;
-                let _ = self.cursor.send(cursor::Cmd::Lens { i, on });
+            let on = if self.f[i].trig { v > 64 } else { v > 160 };
+            if on != self.f[i].trig {
+                self.f[i].trig = on;
+                match self.trigger {
+                    Trigger::Lens => {
+                        let _ = self.cursor.send(cursor::Cmd::Lens { i, on });
+                    }
+                    Trigger::Menu if on => self.open_menu(i),
+                    Trigger::Menu => self.close_menu(i, true),
+                    Trigger::None => {}
+                }
             }
             return true;
         }
@@ -319,7 +374,76 @@ impl Fingers {
         }
         let f = (v as f32 / 32767.0).clamp(-1.0, 1.0);
         if is_x { self.f[i].sx = f } else { self.f[i].sy = f }
+        // A menu open: the stick points at its items, the finger stays.
+        if let Some(mut m) = self.f[i].menu {
+            let (x, y) = (self.f[i].sx, self.f[i].sy);
+            let mag = x.hypot(y);
+            let shown = if mag > 0.5 {
+                let n = self.items.len().max(1);
+                m.sel = Some(radial::item_at(x, y, n));
+                m.out_at = Some(Instant::now());
+                m.sel
+            } else if mag < 0.3 {
+                None
+            } else {
+                m.sel
+            };
+            self.f[i].menu = Some(m);
+            if let Some(r) = &self.radial {
+                let _ = r.send(radial::Cmd::Select(shown));
+            }
+        }
         true
+    }
+
+    fn open_menu(&mut self, i: usize) {
+        let Some(s) = self.setup.clone() else { return };
+        if self.items.is_empty() {
+            return;
+        }
+        if self.radial.is_none() {
+            match radial::spawn() {
+                Ok(r) => self.radial = Some(r),
+                Err(e) => {
+                    log::warn!("radial menu: {e:#}");
+                    return;
+                }
+            }
+        }
+        // Another finger's menu goes: there is one.
+        for j in 0..FINGERS {
+            if j != i && self.f[j].menu.is_some() {
+                self.f[j].menu = None;
+            }
+        }
+        self.f[i].menu = Some(Menu { sel: None, out_at: None });
+        let at = (self.f[i].x, self.f[i].y);
+        if let Some(r) = &self.radial {
+            let _ = r.send(radial::Cmd::Open { output: s.output.clone(), at, items: self.items.clone(), ui: s.ui });
+        }
+    }
+
+    /// Close finger `i`'s menu; `choose`: do what it points at (or did
+    /// a moment ago).
+    fn close_menu(&mut self, i: usize, choose: bool) {
+        let Some(m) = self.f[i].menu.take() else { return };
+        if let Some(r) = &self.radial {
+            let _ = r.send(radial::Cmd::Close);
+        }
+        let f = self.f[i];
+        let pointing = f.sx.hypot(f.sy) > 0.3 || m.out_at.is_some_and(|t| t.elapsed().as_millis() < 200);
+        if choose
+            && pointing
+            && let (Some(sel), Some(s)) = (m.sel, &self.setup)
+            && let Some(action) = self.items.get(sel)
+        {
+            self.chosen = Some(Chosen { action: action.clone(), output: s.output.clone(), at: (f.x, f.y) });
+        }
+    }
+
+    /// What a menu just chose, once.
+    pub fn take_chosen(&mut self) -> Option<Chosen> {
+        self.chosen.take()
     }
 
     /// Is this button a stick mode's (a finger's touch, a mouse button)?
@@ -354,13 +478,19 @@ impl Fingers {
         true
     }
 
+    /// A whole click (press and release).
+    pub fn click_now(&mut self, b: KeyCode) {
+        self.click(b, true);
+        self.click(b, false);
+    }
+
     fn click(&mut self, b: KeyCode, down: bool) {
         let _ = self.mouse.emit(&[key(b, down as i32)]);
     }
 
     /// Fingers that move: the stick is off the middle.
     pub fn moving(&self) -> bool {
-        self.active() && self.f.iter().any(|f| f.mode != Mode::None && f.sx.hypot(f.sy) > DEADZONE)
+        self.active() && self.f.iter().any(|f| f.mode != Mode::None && f.menu.is_none() && f.sx.hypot(f.sy) > DEADZONE)
     }
 
     /// Move by the sticks over `dt` seconds.
@@ -368,7 +498,7 @@ impl Fingers {
         let Some((w, h)) = self.setup.as_ref().map(|s| s.screen) else { return };
         for i in 0..FINGERS {
             let f = self.f[i];
-            if f.mode == Mode::None {
+            if f.mode == Mode::None || f.menu.is_some() {
                 continue;
             }
             let mag = f.sx.hypot(f.sy);
@@ -452,9 +582,10 @@ impl Fingers {
             if self.f[i].down {
                 self.lift(i);
             }
-            if std::mem::take(&mut self.f[i].lens) {
+            if std::mem::take(&mut self.f[i].trig) {
                 let _ = self.cursor.send(cursor::Cmd::Lens { i, on: false });
             }
+            self.close_menu(i, false);
             if std::mem::take(&mut self.f[i].left) {
                 self.click(KeyCode::BTN_LEFT, false);
             }

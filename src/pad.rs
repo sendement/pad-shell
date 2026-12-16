@@ -23,9 +23,11 @@ use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
 
 /// What the shell hears from the pad.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Event {
     Button(Btn, bool),
+    /// A radial menu item chosen.
+    Radial(finger::Chosen),
 }
 
 /// Lets the shell give the pad back to programs.
@@ -40,6 +42,8 @@ pub enum FingerCmd {
     Set(Option<finger::Setup>),
     /// The shell's own screen opened or closed: fingers work over it too.
     Ui(bool),
+    /// Click this mouse button (the pointer is where it should be).
+    Click(KeyCode),
 }
 
 impl Handle {
@@ -63,6 +67,10 @@ impl Handle {
     /// The shell's own screen (the switcher) is up, or gone.
     pub fn ui(&self, open: bool) {
         let _ = self.fingers.send(FingerCmd::Ui(open));
+    }
+
+    pub fn click(&self, b: KeyCode) {
+        let _ = self.fingers.send(FingerCmd::Click(b));
     }
 }
 
@@ -351,6 +359,10 @@ async fn run(
     let mut was_ok = true;
 
     loop {
+        // A radial menu chose something: the shell does it.
+        if let Some(c) = fingers.take_chosen() {
+            let _ = tx.send(Event::Radial(c)).await;
+        }
         // The shell took the pad (or gave it back): nothing stays held.
         let held = h.held.load(Ordering::SeqCst);
         if held != was_held {
@@ -544,6 +556,7 @@ async fn run(
                         out.rest(virt.device_mut());
                     }
                 }
+                Some(FingerCmd::Click(b)) => fingers.click_now(b),
                 Some(FingerCmd::Ui(open)) => {
                     ui = open;
                     if open && fingers.active() {

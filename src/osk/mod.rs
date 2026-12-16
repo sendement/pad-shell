@@ -62,6 +62,9 @@ pub enum Cmd {
     Input(Btn, bool),
     /// Type this text into the focused window (keyboard shown or not).
     Type(String),
+    /// Keys with modifiers (vk::CTRL…), e.g. ("c", CTRL) for copying.
+    Keys(String, u32),
+    Key(vk::Special, u32),
 }
 
 #[derive(Debug)]
@@ -503,6 +506,14 @@ impl Osk {
             Cmd::Input(b, down) => self.input(b, down),
             Cmd::Type(t) => match &mut self.vk {
                 Some(vk) => vk.text(&t, 0),
+                None => log::warn!("osk: no virtual keyboard to type with"),
+            },
+            Cmd::Keys(t, mods) => match &mut self.vk {
+                Some(vk) => vk.text(&t, mods),
+                None => log::warn!("osk: no virtual keyboard to type with"),
+            },
+            Cmd::Key(k, mods) => match &self.vk {
+                Some(vk) => vk.key(k, mods),
                 None => log::warn!("osk: no virtual keyboard to type with"),
             },
         }

@@ -81,6 +81,7 @@ pub async fn serve() -> Result<()> {
         "set" => set(&mut h, &l, req["id"].as_str().unwrap_or_default(), &req["value"]).await,
         _ => match page {
             "system" => system_page(&mut h, &l).await,
+            "finger" => finger_page(&l),
             _ => main_page(&mut h, &l).await,
         },
     };
@@ -91,6 +92,7 @@ pub async fn serve() -> Result<()> {
 fn nav(l: &Lang) -> Value {
     json!([
         { "page": "main", "label": l.t("Interface", "Интерфейс"), "icon": "sliders" },
+        { "page": "finger", "label": l.t("Finger", "Палец"), "icon": "play" },
         { "page": "system", "label": l.t("System", "Система"), "icon": "about" },
     ])
 }
@@ -136,6 +138,21 @@ async fn main_page(h: &mut Hypr, l: &Lang) -> Value {
             "value": format!("{t:.2}× ({}: {a:.2}×)", l.t("for the screen", "под экран")),
         }));
     }
+    items.push(json!({ "type": "header", "text": l.t("Touch", "Касания") }));
+    items.push(json!({
+        "type": "toggle", "id": "gestures",
+        "label": l.t("Swipes from the edges", "Жесты от краёв"),
+        "value": cfg.gestures,
+        "hint": l.t("Up from the bottom: launcher, up and hold: apps, down from the top: quick settings. Over games, twice.",
+                    "Снизу вверх — лаунчер, вверх и задержать — приложения, сверху вниз — быстрые настройки. Поверх игр — дважды.")
+    }));
+    items.push(json!({
+        "type": "slider", "id": "gesture_edge",
+        "label": l.t("Edge width", "Ширина края"),
+        "value": cfg.gesture_edge.round(), "min": 2, "max": 40, "step": 1, "unit": l.t(" px", " пикс"),
+        "disabled": !cfg.gestures,
+        "hint": l.t("Touches and clicks there go to the shell, not the app", "Касания и клики там достаются шеллу, а не приложению")
+    }));
     items.push(json!({ "type": "header", "text": l.t("Windows", "Окна") }));
     items.push(json!({
         "type": "choice", "id": "profile",
@@ -156,6 +173,12 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
             let z = v.as_f64().unwrap_or(100.0) / 100.0;
             config::set("ui_zoom", toml_edit::value((z * 100.0).round() / 100.0))
         }
+        "gesture_edge" => config::set("gesture_edge", toml_edit::value(v.as_f64().unwrap_or(6.0).round())),
+        "gestures" => config::set("gestures", toml_edit::value(v.as_bool().unwrap_or(true))),
+        "finger_stick" => config::set("finger_stick", toml_edit::value(v.as_str().unwrap_or("right"))),
+        "finger_speed" => config::set("finger_speed", toml_edit::value(v.as_f64().unwrap_or(1200.0).round())),
+        "finger_curve" => config::set("finger_curve", toml_edit::value((v.as_f64().unwrap_or(20.0)).round() / 10.0)),
+        "finger_size" => config::set("finger_size", toml_edit::value(v.as_f64().unwrap_or(100.0).round() / 100.0)),
         "profile" => {
             let p = if v.as_str() == Some("pc") { "pc" } else { "game" };
             h.eval(&format!("padshell.set_profile(\"{p}\")")).await
@@ -167,6 +190,44 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         Ok(()) => json!({}),
         Err(e) => json!({ "error": format!("{}: {e:#}", l.t("Not saved", "Не сохранено")) }),
     }
+}
+
+fn finger_page(l: &Lang) -> Value {
+    let cfg = Config::load();
+    let items = vec![
+        json!({ "type": "text", "text": l.t(
+            "Xbox + R3 turns the finger on and off. A stick moves the circle, the bumper on the same side touches: tap, hold, drag; with both sticks, two fingers.",
+            "Xbox + R3 включает и выключает палец. Стик водит кружок, верхний курок с той же стороны касается: тап, удержание, перетаскивание; с двумя стиками — два пальца.") }),
+        json!({
+            "type": "choice", "id": "finger_stick",
+            "label": l.t("Stick", "Стик"),
+            "value": cfg.finger_stick,
+            "options": [
+                { "value": "right", "label": l.t("Right (RB touches)", "Правый (касается RB)") },
+                { "value": "left", "label": l.t("Left (LB touches)", "Левый (касается LB)") },
+                { "value": "both", "label": l.t("Both: two fingers", "Оба: два пальца") },
+            ]
+        }),
+        json!({
+            "type": "slider", "id": "finger_speed",
+            "label": l.t("Speed", "Скорость"),
+            "value": cfg.finger_speed.round(), "min": 300, "max": 4000, "step": 100,
+            "unit": l.t(" px/s", " пикс/с"),
+            "hint": l.t("Stick pushed all the way", "Стик отклонён до упора")
+        }),
+        json!({
+            "type": "slider", "id": "finger_curve",
+            "label": l.t("Precision near the middle", "Точность у центра"),
+            "value": (cfg.finger_curve * 10.0).round(), "min": 10, "max": 35, "step": 1,
+            "hint": l.t("10: even; higher: slower near the middle", "10 — ровно; больше — медленнее у центра")
+        }),
+        json!({
+            "type": "slider", "id": "finger_size",
+            "label": l.t("Circle size", "Размер кружка"),
+            "value": (cfg.finger_size * 100.0).round(), "min": 50, "max": 250, "step": 10, "unit": "%"
+        }),
+    ];
+    json!({ "title": l.t("Finger", "Палец"), "items": items, "nav": nav(l) })
 }
 
 fn read(p: impl AsRef<Path>) -> Option<String> {

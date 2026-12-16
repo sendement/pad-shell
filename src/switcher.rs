@@ -15,16 +15,22 @@ use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::{EventLoop, channel};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::seat::touch::TouchHandler;
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure,
 };
-use smithay_client_toolkit::{delegate_compositor, delegate_layer, delegate_output, delegate_registry, registry_handlers};
+use smithay_client_toolkit::{
+    delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry, delegate_seat,
+    delegate_touch, registry_handlers,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_output, wl_surface};
+use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
@@ -116,10 +122,45 @@ struct Shown {
     /// Card being thrown away and since when.
     throw: Option<(usize, Instant)>,
     held: Option<(Btn, Instant)>,
+    /// A finger (or the mouse) on the cards.
+    drag: Option<Drag>,
+    /// A card pulled up by a finger: which, and how far (of the screen height).
+    lift: Option<(usize, f32)>,
+    /// Where a thrown card started from (of the screen height).
+    throw_from: f32,
     /// Pictures still to load: 2 = the screen (first frame), 1 = windows
     /// (after the first frame is up, so opening is not delayed).
     to_capture: u8,
     screen: Option<Rgba>,
+    last: Instant,
+}
+
+/// Touch id the mouse plays.
+const MOUSE: i32 = i32::MIN;
+/// Moving less than this (logical px) is a tap.
+const TAP: f32 = 14.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum DragKind {
+    /// Not moved enough to tell.
+    Undecided,
+    /// Sideways: the row of cards follows.
+    Scroll,
+    /// Up on card `.0`: it follows, let go high enough and it is closed.
+    Lift(usize),
+    /// Anything else: ignored till let go.
+    Nothing,
+}
+
+struct Drag {
+    id: i32,
+    start: (f32, f32),
+    at: (f32, f32),
+    since: Instant,
+    scroll0: f32,
+    kind: DragKind,
+    /// Speed (logical px/s), smoothed, and when it was last measured.
+    v: (f32, f32),
     last: Instant,
 }
 
@@ -134,6 +175,11 @@ struct Gl {
 struct Ui {
     registry: RegistryState,
     outputs: OutputState,
+    seats: SeatState,
+    touch: Option<wl_touch::WlTouch>,
+    pointer: Option<wl_pointer::WlPointer>,
+    /// Where the mouse is on the overlay.
+    mouse: (f32, f32),
     compositor: CompositorState,
     layer_shell: LayerShell,
     fractional: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
@@ -193,6 +239,10 @@ fn run(
     let mut ui = Ui {
         registry: RegistryState::new(&globals),
         outputs: OutputState::new(&globals, &qh),
+        seats: SeatState::new(&globals, &qh),
+        touch: None,
+        pointer: None,
+        mouse: (0.0, 0.0),
         compositor,
         layer_shell,
         fractional: globals.bind(&qh, 1..=1, ()).ok(),
@@ -276,6 +326,9 @@ impl Ui {
             phase: Phase::Opening(Instant::now()),
             throw: None,
             held: None,
+            drag: None,
+            lift: None,
+            throw_from: 0.0,
             to_capture: 2,
             screen,
             last: Instant::now(),
@@ -379,11 +432,21 @@ impl Ui {
             s.held = Some((b, at + REPEAT));
             s.nudge(b);
         }
-        s.scroll += (s.sel as f32 - s.scroll) * (1.0 - (-dt * 16.0).exp());
+        if s.drag.as_ref().is_none_or(|d| d.kind != DragKind::Scroll) {
+            s.scroll += (s.sel as f32 - s.scroll) * (1.0 - (-dt * 16.0).exp());
+        }
+        if s.drag.as_ref().is_none_or(|d| !matches!(d.kind, DragKind::Lift(_)))
+            && let Some((i, l)) = s.lift
+        {
+            // Let go too low: back into the row.
+            let l = l * (-dt * 18.0).exp();
+            s.lift = (l.abs() > 0.002).then_some((i, l));
+        }
         if let Some((i, t)) = s.throw
             && t.elapsed().as_secs_f32() >= THROW
         {
             s.throw = None;
+            s.throw_from = 0.0;
             let card = s.cards.remove(i);
             s.pics.remove(i);
             s.current = match s.current {
@@ -417,6 +480,127 @@ impl Ui {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The card under a point of the overlay (logical px), if any.
+    fn card_at(&self, x: f32, y: f32) -> Option<usize> {
+        let s = self.shown.as_ref()?;
+        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+        let step = w * (CARD + GAP);
+        (0..s.cards.len()).find(|&i| {
+            let cx = w / 2.0 + (i as f32 - s.scroll) * step;
+            let cy = h * 0.53;
+            (x - cx).abs() <= w * CARD / 2.0 && (y - cy).abs() <= h * CARD / 2.0
+        })
+    }
+
+    fn touch_down(&mut self, id: i32, x: f32, y: f32) {
+        log::debug!("switcher: touch {id} down at {x:.0},{y:.0}, card {:?}", self.card_at(x, y));
+        let Some(s) = &mut self.shown else { return };
+        if s.drag.is_some() || s.phase != Phase::Browsing || s.throw.is_some() {
+            return;
+        }
+        s.held = None;
+        s.drag = Some(Drag {
+            id,
+            start: (x, y),
+            at: (x, y),
+            since: Instant::now(),
+            scroll0: s.scroll,
+            kind: DragKind::Undecided,
+            v: (0.0, 0.0),
+            last: Instant::now(),
+        });
+    }
+
+    fn touch_move(&mut self, id: i32, x: f32, y: f32) {
+        let start_card = match &self.shown {
+            Some(Shown { drag: Some(d), .. }) if d.id == id && d.kind == DragKind::Undecided => {
+                self.card_at(d.start.0, d.start.1)
+            }
+            _ => None,
+        };
+        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+        let Some(s) = &mut self.shown else { return };
+        let Some(d) = s.drag.as_mut().filter(|d| d.id == id) else { return };
+        let now = Instant::now();
+        let dt = now.duration_since(d.last).as_secs_f32();
+        if dt > 0.0 {
+            let k = (dt / 0.05).min(1.0);
+            d.v.0 += ((x - d.at.0) / dt - d.v.0) * k;
+            d.v.1 += ((y - d.at.1) / dt - d.v.1) * k;
+        }
+        d.last = now;
+        d.at = (x, y);
+        let (dx, dy) = (x - d.start.0, y - d.start.1);
+        if d.kind == DragKind::Undecided && dx.hypot(dy) > TAP {
+            d.kind = if dx.abs() >= dy.abs() {
+                DragKind::Scroll
+            } else if let Some(i) = start_card.filter(|&i| dy < 0.0 && !s.cards[i].launcher) {
+                DragKind::Lift(i)
+            } else {
+                DragKind::Nothing
+            };
+            // The row follows from here, not with a jump.
+            d.start = (x, y);
+            d.scroll0 = s.scroll;
+        }
+        let (dx, dy) = (x - d.start.0, y - d.start.1);
+        match d.kind {
+            DragKind::Scroll => {
+                let n = s.cards.len() as f32;
+                let mut sc = d.scroll0 - dx / (w * (CARD + GAP));
+                // Past the ends: give, but less.
+                if sc < 0.0 {
+                    sc /= 3.0;
+                } else if sc > n - 1.0 {
+                    sc = n - 1.0 + (sc - (n - 1.0)) / 3.0;
+                }
+                s.scroll = sc;
+                s.sel = (sc.round().max(0.0) as usize).min(s.cards.len().saturating_sub(1));
+            }
+            DragKind::Lift(i) => s.lift = Some((i, (dy / h).min(0.0))),
+            _ => {}
+        }
+    }
+
+    fn touch_up(&mut self, id: i32) {
+        let tapped = match &self.shown {
+            Some(Shown { drag: Some(d), .. }) if d.id == id => {
+                (d.kind == DragKind::Undecided && d.since.elapsed() < Duration::from_millis(600)).then(|| self.card_at(d.at.0, d.at.1))
+            }
+            _ => return,
+        };
+        let w = self.size.0 as f32;
+        let Some(s) = &mut self.shown else { return };
+        let Some(d) = s.drag.take() else { return };
+        log::debug!("switcher: touch {id} up at {:.0},{:.0}, {:?}", d.at.0, d.at.1, tapped);
+        match d.kind {
+            DragKind::Scroll => {
+                // A flick carries on a little.
+                let t = s.scroll - d.v.0 * 0.12 / (w * (CARD + GAP));
+                s.sel = (t.round().max(0.0) as usize).min(s.cards.len().saturating_sub(1));
+            }
+            DragKind::Lift(i) => {
+                let l = s.lift.map(|(_, l)| l).unwrap_or(0.0);
+                if l < -0.2 || (l < -0.05 && d.v.1 < -1000.0) {
+                    s.sel = i;
+                    s.lift = None;
+                    s.throw_from = l;
+                    s.throw = Some((i, Instant::now()));
+                }
+            }
+            DragKind::Undecided => match tapped {
+                Some(Some(i)) => {
+                    s.sel = i;
+                    s.phase = Phase::Zooming(Instant::now(), i, false);
+                }
+                // A tap beside the cards: back to the app.
+                Some(None) => self.cancel(),
+                None => {}
+            },
+            DragKind::Nothing => {}
         }
     }
 
@@ -612,11 +796,17 @@ fn draw(ui: &mut egui::Ui, s: &Shown, wall: Option<(egui::TextureId, egui::Vec2)
             alpha = 1.0;
             round *= 1.0 - z;
         }
+        if let Some((li, l)) = s.lift
+            && li == i
+        {
+            r = r.translate(vec2(0.0, sh * l));
+            alpha *= (1.0 + l * 1.5).clamp(0.3, 1.0);
+        }
         if let Some((ti, t)) = s.throw
             && ti == i
         {
             let q = ease(t.elapsed().as_secs_f32() / THROW);
-            r = r.translate(vec2(0.0, -sh * 0.6 * q));
+            r = r.translate(vec2(0.0, sh * s.throw_from - sh * 0.6 * q));
             alpha *= 1.0 - q;
         }
         if !r.intersects(screen) || alpha <= 0.0 {
@@ -678,7 +868,7 @@ fn draw(ui: &mut egui::Ui, s: &Shown, wall: Option<(egui::TextureId, egui::Vec2)
         p.text(
             pos2(sw / 2.0, sh - 14.0),
             egui::Align2::CENTER_BOTTOM,
-            "A открыть    B назад    Y закрыть",
+            "A открыть    B назад    Y закрыть    касание: листать, открыть, смахнуть вверх",
             FontId::proportional(13.0),
             Color32::from_white_alpha((150.0 * k) as u8),
         );
@@ -751,12 +941,94 @@ impl LayerShellHandler for Ui {
     }
 }
 
+impl TouchHandler for Ui {
+    fn down(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: u32,
+        _: u32,
+        surface: wl_surface::WlSurface,
+        id: i32,
+        p: (f64, f64),
+    ) {
+        if self.layer.as_ref().is_some_and(|l| *l.wl_surface() == surface) {
+            self.touch_down(id, p.0 as f32, p.1 as f32);
+        }
+    }
+    fn up(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, _: u32, id: i32) {
+        self.touch_up(id);
+    }
+    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, id: i32, p: (f64, f64)) {
+        self.touch_move(id, p.0 as f32, p.1 as f32);
+    }
+    fn shape(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64, _: f64) {}
+    fn orientation(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64) {}
+    fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
+        if let Some(s) = &mut self.shown {
+            s.drag = None;
+        }
+    }
+}
+
+impl PointerHandler for Ui {
+    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        const BTN_LEFT: u32 = 0x110;
+        for e in events {
+            if self.layer.as_ref().is_none_or(|l| *l.wl_surface() != e.surface) {
+                continue;
+            }
+            let (x, y) = (e.position.0 as f32, e.position.1 as f32);
+            self.mouse = (x, y);
+            match e.kind {
+                PointerEventKind::Press { button: BTN_LEFT, .. } => self.touch_down(MOUSE, x, y),
+                PointerEventKind::Motion { .. } => self.touch_move(MOUSE, x, y),
+                PointerEventKind::Release { button: BTN_LEFT, .. } => self.touch_up(MOUSE),
+                _ => {}
+            }
+        }
+    }
+}
+
+impl SeatHandler for Ui {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seats
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
+        if cap == Capability::Touch && self.touch.is_none() {
+            self.touch = self.seats.get_touch(qh, &seat).ok();
+        }
+        if cap == Capability::Pointer && self.pointer.is_none() {
+            self.pointer = self.seats.get_pointer(qh, &seat).ok();
+        }
+    }
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
+        if cap == Capability::Touch
+            && let Some(t) = self.touch.take()
+        {
+            t.release();
+        }
+        if cap == Capability::Pointer
+            && let Some(p) = self.pointer.take()
+        {
+            p.release();
+        }
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
 impl ProvidesRegistryState for Ui {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry
     }
-    registry_handlers![OutputState];
+    registry_handlers![OutputState, SeatState];
 }
+
+delegate_seat!(Ui);
+delegate_touch!(Ui);
+delegate_pointer!(Ui);
 
 impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Ui {
     fn event(

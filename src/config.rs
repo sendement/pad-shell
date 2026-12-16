@@ -21,6 +21,20 @@ pub struct Config {
     pub ui_scale: toml::Value,
     /// On top of "auto": bigger (1.2) or smaller (0.9).
     pub ui_zoom: f32,
+    /// Virtual finger (Xbox + R3): which stick drives it, "right", "left"
+    /// or "both"; the bumper on its side touches.
+    pub finger_stick: String,
+    /// Logical pixels a second, stick pushed all the way.
+    pub finger_speed: f32,
+    /// How slow it is near the middle: 1 = even, 2 = fine near the middle.
+    pub finger_curve: f32,
+    /// The circle's size, × the shell's zoom.
+    pub finger_size: f32,
+    /// Swipes from the bottom and top edges.
+    pub gestures: bool,
+    /// How tall the edges that take swipes are (logical px). They take every
+    /// touch and click there, so thin.
+    pub gesture_edge: f32,
 }
 
 impl Default for Config {
@@ -34,6 +48,12 @@ impl Default for Config {
             input: "evdev".into(),
             ui_scale: toml::Value::String("auto".into()),
             ui_zoom: 1.0,
+            finger_stick: "right".into(),
+            finger_speed: 1200.0,
+            finger_curve: 2.0,
+            finger_size: 1.0,
+            gestures: true,
+            gesture_edge: 6.0,
         }
     }
 }
@@ -56,7 +76,7 @@ fn expand(p: &str) -> PathBuf {
     }
 }
 
-fn path() -> PathBuf {
+pub fn path() -> PathBuf {
     config_dir().join("pad-shell/config.toml")
 }
 

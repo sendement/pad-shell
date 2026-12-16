@@ -84,6 +84,8 @@ impl Dir {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Menu,
+    /// The launcher (workspace 1).
+    Home,
     QuickSettings,
     WsPrev,
     WsNext,

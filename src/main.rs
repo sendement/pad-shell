@@ -2,6 +2,9 @@ mod actions;
 mod capture;
 mod chord;
 mod config;
+mod cursor;
+mod edges;
+mod finger;
 mod game;
 mod hypr;
 mod lenta;
@@ -25,6 +28,12 @@ async fn main() -> anyhow::Result<()> {
     }
     if std::env::args().nth(1).as_deref() == Some("demo") {
         return demo().await;
+    }
+    if std::env::args().nth(1).as_deref() == Some("swipe-demo") {
+        return swipe_demo(std::env::args().nth(2).unwrap_or_default()).await;
+    }
+    if std::env::args().nth(1).as_deref() == Some("finger-demo") {
+        return finger_demo().await;
     }
     if std::env::args().nth(1).as_deref() == Some("lenta-module") {
         return lenta::serve().await;
@@ -51,7 +60,7 @@ async fn main() -> anyhow::Result<()> {
         Input::Plumber(ip)
     } else {
         let (ptx, mut prx) = mpsc::channel(256);
-        let h = pad::spawn(ptx)?;
+        let h = pad::spawn(ptx, cursor::spawn()?)?;
         let tx = tx.clone();
         tokio::spawn(async move {
             while let Some(pad::Event::Button(b, down)) = prx.recv().await {
@@ -64,11 +73,20 @@ async fn main() -> anyhow::Result<()> {
     let (reply_tx, mut replies) = mpsc::unbounded_channel();
     let ui = switcher::spawn(reply_tx)?;
 
+    let (gesture_tx, mut gestures) = mpsc::unbounded_channel();
+    if let Err(e) = edges::spawn(gesture_tx) {
+        log::warn!("edge swipes: {e:#}");
+    }
+    // A guarded swipe done once, waiting for its second time.
+    let mut armed: Option<(edges::Gesture, Instant)> = None;
+
     let mut hypr = hypr::Hypr::new();
     profile::install(&mut hypr).await;
     let mut chords = Chords::default();
     // The switcher is up: buttons go to it, the pad stays ours.
     let mut ui_open = false;
+    // Virtual fingers are on (Xbox + R3).
+    let mut fingers_on = false;
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
     let mut hup = signal(SignalKind::hangup())?;
@@ -113,6 +131,7 @@ async fn main() -> anyhow::Result<()> {
                             let _ = hypr.eval("hl.config({ animations = { enabled = true } })").await;
                         }
                         ui_open = false;
+                        input.ui(false);
                         input.pass().await;
                     }
                     Reply::CloseApp { address } => {
@@ -123,10 +142,35 @@ async fn main() -> anyhow::Result<()> {
                     }
                     Reply::Cancelled => {
                         ui_open = false;
+                        input.ui(false);
                         input.pass().await;
                     }
                 }
                 continue;
+            }
+            g = gestures.recv() => {
+                let Some(g) = g else { continue };
+                log::debug!("swipe {g:?}");
+                if ui_open {
+                    continue;
+                }
+                if actions::guarded(&mut hypr).await
+                    && armed.is_none_or(|(a, t)| a != g || t.elapsed() > ARMED)
+                {
+                    armed = Some((g, Instant::now()));
+                    hypr.note("Повторите жест, чтобы выйти из игры").await;
+                    continue;
+                }
+                armed = None;
+                match g {
+                    edges::Gesture::Home => vec![Out::Do(Action::Home)],
+                    edges::Gesture::Switcher => {
+                        // Its buttons then go to the switcher, as after Xbox.
+                        input.hold();
+                        vec![Out::Do(Action::Menu)]
+                    }
+                    edges::Gesture::QuickSettings => vec![Out::Do(Action::QuickSettings)],
+                }
             }
             _ = sleep_until(deadline) => chords.tick(Instant::now()),
             _ = term.recv() => break,
@@ -146,9 +190,33 @@ async fn main() -> anyhow::Result<()> {
                         log::info!("switcher: {} cards", open.cards.len());
                         ui_open = true;
                         let _ = ui.send(Cmd::Open(open));
+                        input.ui(true);
                     }
-                    Err(e) => log::warn!("switcher: {e:#}"),
+                    Err(e) => {
+                        log::warn!("switcher: {e:#}");
+                        input.pass().await;
+                    }
                 },
+                Out::Do(Action::PointerMode) => {
+                    let Input::Own(pad) = &input else {
+                        hypr.note("Палец работает только со своим падом (input = \"evdev\")").await;
+                        continue;
+                    };
+                    if fingers_on {
+                        pad.fingers(None);
+                        fingers_on = false;
+                        hypr.note("Палец выключен").await;
+                    } else {
+                        match actions::finger_setup(&mut hypr).await {
+                            Ok(s) => {
+                                pad.fingers(Some(s));
+                                fingers_on = true;
+                                hypr.note("Палец: стик водит, верхний курок касается").await;
+                            }
+                            Err(e) => log::warn!("fingers: {e:#}"),
+                        }
+                    }
+                }
                 Out::Do(a) => {
                     log::info!("action {a:?}");
                     if let Err(e) = actions::run(&mut hypr, a).await {
@@ -173,7 +241,24 @@ enum Input {
     Plumber(Plumber),
 }
 
+/// How long a guarded swipe waits for its second time.
+const ARMED: Duration = Duration::from_secs(3);
+
 impl Input {
+    /// The shell's screen is up or gone (fingers work over it).
+    fn ui(&self, open: bool) {
+        if let Input::Own(h) = self {
+            h.ui(open);
+        }
+    }
+
+    /// The shell takes the pad.
+    fn hold(&self) {
+        if let Input::Own(h) = self {
+            h.hold();
+        }
+    }
+
     /// Programs get the pad again.
     async fn pass(&self) {
         match self {
@@ -265,4 +350,98 @@ async fn demo() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// `pad-shell finger-demo`: show the fingers, move the right one with a
+/// pretend stick, touch and hold, and save the screen (for testing).
+async fn finger_demo() -> anyhow::Result<()> {
+    let mut hypr = hypr::Hypr::new();
+    let setup = actions::finger_setup(&mut hypr).await?;
+    let output = setup.output.clone();
+    let mut f = finger::Fingers::new(cursor::spawn()?)?;
+    f.set(Some(setup));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    f.axis(evdev::AbsoluteAxisCode::ABS_RX, 20000);
+    f.axis(evdev::AbsoluteAxisCode::ABS_RY, -12000);
+    for _ in 0..40 {
+        f.tick(0.008);
+        tokio::time::sleep(Duration::from_millis(8)).await;
+    }
+    f.axis(evdev::AbsoluteAxisCode::ABS_RX, 0);
+    f.axis(evdev::AbsoluteAxisCode::ABS_RY, 0);
+    f.button(evdev::KeyCode::BTN_TR, true);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let dir = std::path::PathBuf::from(std::env::var("HOME")?).join(".cache/pad-shell");
+    let img = capture::Capture::connect()?.output(&output)?;
+    capture::save_png(&img, &dir.join("finger.png"))?;
+    f.button(evdev::KeyCode::BTN_TR, false);
+    f.set(None);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    println!("shot {}", dir.join("finger.png").display());
+    Ok(())
+}
+
+/// `pad-shell swipe-demo home|hold|top`: a virtual finger swipes from an
+/// edge, as a person would (the running shell sees it; for testing).
+async fn swipe_demo(what: String) -> anyhow::Result<()> {
+    use evdev::KeyCode as K;
+    let mut hypr = hypr::Hypr::new();
+    let setup = actions::finger_setup(&mut hypr).await?;
+    let mut f = finger::Fingers::new(cursor::spawn()?)?;
+    f.set(Some(setup));
+    // Hyprland needs a moment to take the new touch screen.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let toward_edge = if what == "top" { -32767 } else { 32767 };
+    push(&mut f, toward_edge, 900).await;
+    f.button(K::BTN_TR, true);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    push(&mut f, -toward_edge, 200).await;
+    if what == "hold" {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    f.button(K::BTN_TR, false);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    if what == "hold" {
+        // In the switcher now: drag the row sideways, then tap a card.
+        let dir = std::path::PathBuf::from(std::env::var("HOME")?).join(".cache/pad-shell");
+        let out = actions::finger_setup(&mut hypr).await?.output;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        capture::save_png(&capture::Capture::connect()?.output(&out)?, &dir.join("swipe1.png"))?;
+        push(&mut f, -32767, 250).await;
+        f.button(K::BTN_TR, true);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        f.axis(evdev::AbsoluteAxisCode::ABS_RX, -32767);
+        for _ in 0..demo_ms(240) / 8 {
+            f.tick(0.008);
+            tokio::time::sleep(Duration::from_millis(8)).await;
+        }
+        f.axis(evdev::AbsoluteAxisCode::ABS_RX, 0);
+        f.button(K::BTN_TR, false);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        capture::save_png(&capture::Capture::connect()?.output(&out)?, &dir.join("swipe2.png"))?;
+        f.button(K::BTN_TR, true);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        f.button(K::BTN_TR, false);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    }
+    f.set(None);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    Ok(())
+}
+
+/// Hold the right stick up or down for `ms` (as long at 1200 px/s).
+async fn push(f: &mut finger::Fingers, ry: i32, ms: u64) {
+    let ms = demo_ms(ms);
+    f.axis(evdev::AbsoluteAxisCode::ABS_RY, ry);
+    for _ in 0..ms / 8 {
+        f.tick(0.008);
+        tokio::time::sleep(Duration::from_millis(8)).await;
+    }
+    f.axis(evdev::AbsoluteAxisCode::ABS_RY, 0);
+}
+
+/// A stick push's length for the configured finger speed.
+fn demo_ms(ms: u64) -> u64 {
+    let speed = config::Config::load().finger_speed.clamp(100.0, 10000.0);
+    (ms as f32 * 1200.0 / speed) as u64
 }

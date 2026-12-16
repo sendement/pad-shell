@@ -16,6 +16,10 @@ pub fn is_launcher(class: &str) -> bool {
 pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
     match a {
         Action::WsNext => cycle(h, 1).await,
+        Action::Home => {
+            let _ = h.eval("padshell.ensure_launcher(true)").await;
+            h.dispatch("hl.dsp.focus({ workspace = 1 })").await
+        }
         Action::WsPrev => cycle(h, -1).await,
         Action::MoveNext => h.dispatch("hl.dsp.window.move({ workspace = \"r+1\" })").await,
         Action::MovePrev => h.dispatch("hl.dsp.window.move({ workspace = \"r-1\" })").await,
@@ -93,6 +97,40 @@ async fn cycle(h: &mut Hypr, step: i64) -> Result<()> {
     let next = ids[((i + step).rem_euclid(n)) as usize];
     h.dispatch(&format!("hl.dsp.focus({{ workspace = {next} }})"))
         .await
+}
+
+/// A game, or anything full screen, is on screen (not the launcher): edge
+/// swipes there want doing twice, so a game's own swipe does not leave it.
+pub async fn guarded(h: &mut Hypr) -> bool {
+    let Ok(w) = h.json("activewindow").await else { return false };
+    if is_launcher(w["class"].as_str().unwrap_or_default()) {
+        return false;
+    }
+    w["fullscreen"].as_i64().unwrap_or(0) == 2 || crate::game::on_screen(h).await
+}
+
+/// Where virtual fingers go: the focused monitor.
+pub async fn finger_setup(h: &mut Hypr) -> Result<crate::finger::Setup> {
+    let mons = h.json("monitors").await?;
+    let m = mons
+        .as_array()
+        .and_then(|a| a.iter().find(|m| m["focused"].as_bool() == Some(true)))
+        .context("no focused monitor")?;
+    let f = |k: &str| m[k].as_f64().unwrap_or(0.0);
+    let scale = f("scale").max(0.1);
+    let ui = crate::config::Config::load().ui_scale(
+        (f("width"), f("height")),
+        scale,
+        (f("physicalWidth"), f("physicalHeight")),
+    );
+    let (w, h) = (f("width"), f("height"));
+    // A rotated monitor lies the other way.
+    let (w, h) = if m["transform"].as_i64().unwrap_or(0) % 2 == 1 { (h, w) } else { (w, h) };
+    Ok(crate::finger::Setup {
+        output: m["name"].as_str().unwrap_or_default().to_owned(),
+        screen: ((w / scale) as f32, (h / scale) as f32),
+        ui,
+    })
 }
 
 /// One card per occupied workspace of the focused monitor, in workspace

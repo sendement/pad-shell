@@ -8,6 +8,7 @@
 //! Rumble sent to it is played on the real one.
 
 use crate::chord::Btn;
+use crate::finger::{self, Fingers};
 use anyhow::{Context, Result};
 use evdev::uinput::VirtualDevice;
 use evdev::{
@@ -32,6 +33,13 @@ pub enum Event {
 pub struct Handle {
     held: Arc<AtomicBool>,
     wake: Arc<Notify>,
+    fingers: mpsc::UnboundedSender<FingerCmd>,
+}
+
+pub enum FingerCmd {
+    Set(Option<finger::Setup>),
+    /// The shell's own screen opened or closed: fingers work over it too.
+    Ui(bool),
 }
 
 impl Handle {
@@ -39,6 +47,22 @@ impl Handle {
     pub fn pass(&self) {
         self.held.store(false, Ordering::SeqCst);
         self.wake.notify_one();
+    }
+
+    /// The shell takes the pad (a switcher opened by touch).
+    pub fn hold(&self) {
+        self.held.store(true, Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+
+    /// Virtual fingers on (on this monitor) or off.
+    pub fn fingers(&self, setup: Option<finger::Setup>) {
+        let _ = self.fingers.send(FingerCmd::Set(setup));
+    }
+
+    /// The shell's own screen (the switcher) is up, or gone.
+    pub fn ui(&self, open: bool) {
+        let _ = self.fingers.send(FingerCmd::Ui(open));
     }
 }
 
@@ -54,15 +78,21 @@ const VIRTUAL_ID: (u16, u16, u16) = (0x045e, 0x028e, 0x0114);
 const STICK_ON: f32 = 0.6;
 const STICK_OFF: f32 = 0.35;
 
-pub fn spawn(tx: mpsc::Sender<Event>) -> Result<Handle> {
+pub fn spawn(
+    tx: mpsc::Sender<Event>,
+    cursor: smithay_client_toolkit::reexports::calloop::channel::Sender<crate::cursor::Cmd>,
+) -> Result<Handle> {
     let virt = make_virtual().context("virtual pad (is /dev/uinput writable?)")?;
+    let fingers = Fingers::new(cursor).context("virtual touch screen")?;
+    let (ftx, frx) = mpsc::unbounded_channel();
     let handle = Handle {
         held: Arc::new(AtomicBool::new(false)),
         wake: Arc::new(Notify::new()),
+        fingers: ftx,
     };
     let h = handle.clone();
     tokio::spawn(async move {
-        if let Err(e) = run(virt, tx, h).await {
+        if let Err(e) = run(virt, fingers, frx, tx, h).await {
             log::error!("pad: {e:#}");
         }
     });
@@ -269,7 +299,13 @@ impl StickDirs {
     }
 }
 
-async fn run(virt: VirtualDevice, tx: mpsc::Sender<Event>, h: Handle) -> Result<()> {
+async fn run(
+    virt: VirtualDevice,
+    mut fingers: Fingers,
+    mut finger_cmds: mpsc::UnboundedReceiver<FingerCmd>,
+    tx: mpsc::Sender<Event>,
+    h: Handle,
+) -> Result<()> {
     let mut virt = virt.into_event_stream()?;
     let mut src: Option<Source> = None;
     let mut out = Out::default();
@@ -279,6 +315,20 @@ async fn run(virt: VirtualDevice, tx: mpsc::Sender<Event>, h: Handle) -> Result<
     let mut effects: HashMap<i16, (evdev::FFEffectData, Option<FFEffect>)> = HashMap::new();
     let mut was_held = false;
     let mut rescan = tokio::time::interval(Duration::from_secs(2));
+    // Fingers move at the screen's pace while a stick is tilted.
+    let mut frame = tokio::time::interval(Duration::from_millis(8));
+    frame.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_frame = std::time::Instant::now();
+    let mut settings = tokio::time::interval(Duration::from_secs(1));
+    // The shell's screen is up; Guide is pressed now.
+    let mut ui = false;
+    let mut guide_down = false;
+    // Put the circles back on top once the shell's screen is up.
+    let mut raise_at: Option<tokio::time::Instant> = None;
+    // Fingers work while programs have the pad, and over the shell's
+    // screen except while Guide is held (chords).
+    let fingers_ok = |held: bool, ui: bool, guide: bool| !held || (ui && !guide);
+    let mut was_ok = true;
 
     loop {
         // The shell took the pad (or gave it back): nothing stays held.
@@ -288,6 +338,13 @@ async fn run(virt: VirtualDevice, tx: mpsc::Sender<Event>, h: Handle) -> Result<
                 out.rest(virt.device_mut());
             }
             was_held = held;
+        }
+        let ok = fingers_ok(held, ui, guide_down);
+        if ok != was_ok {
+            if !ok {
+                fingers.lift_all();
+            }
+            was_ok = ok;
         }
         tokio::select! {
             ev = async { src.as_mut().unwrap().stream.next_event().await }, if src.is_some() => {
@@ -309,6 +366,9 @@ async fn run(virt: VirtualDevice, tx: mpsc::Sender<Event>, h: Handle) -> Result<
                     EventSummary::Key(_, k, v) if v != 2 => {
                         let down = v == 1;
                         let b = btn_of(k);
+                        if b == Some(Btn::Guide) {
+                            guide_down = down;
+                        }
                         if b == Some(Btn::Guide) && down {
                             // Guide: the shell has the pad until it gives it back.
                             h.held.store(true, Ordering::SeqCst);
@@ -316,6 +376,10 @@ async fn run(virt: VirtualDevice, tx: mpsc::Sender<Event>, h: Handle) -> Result<
                             was_held = true;
                         }
                         let held = h.held.load(Ordering::SeqCst);
+                        // A finger's bumper touches instead.
+                        if fingers_ok(held, ui, guide_down) && fingers.button(k, down) {
+                            continue;
+                        }
                         if let Some(b) = b
                             && (held || b == Btn::Guide || b == Btn::Quick)
                         {
@@ -337,7 +401,17 @@ async fn run(virt: VirtualDevice, tx: mpsc::Sender<Event>, h: Handle) -> Result<
                         let s = src.as_ref().unwrap();
                         let from = s.ranges.get(&a.0).copied().unwrap_or(virtual_range(a.0));
                         let nv = rescale(v, from, virtual_range(a.0));
-                        if held {
+                        if fingers_ok(held, ui, guide_down) && {
+                            // A finger's stick: not the games'. Movement time
+                            // counts from when it starts, not from the last stop.
+                            let was = fingers.moving();
+                            let took = fingers.axis(a, nv);
+                            if took && !was && fingers.moving() {
+                                last_frame = std::time::Instant::now();
+                            }
+                            took
+                        } {
+                        } else if held {
                             // The shell's UI: left stick and d-pad as buttons.
                             match a {
                                 AbsoluteAxisCode::ABS_X | AbsoluteAxisCode::ABS_Y => {
@@ -426,6 +500,34 @@ async fn run(virt: VirtualDevice, tx: mpsc::Sender<Event>, h: Handle) -> Result<
                 }
             }
             _ = h.wake.notified() => {}
+            cmd = finger_cmds.recv() => match cmd {
+                None => continue,
+                Some(FingerCmd::Set(setup)) => {
+                    let on = setup.is_some();
+                    fingers.set(setup);
+                    if on {
+                        // Its sticks and bumpers no longer reach games: let go of them there.
+                        out.rest(virt.device_mut());
+                    }
+                }
+                Some(FingerCmd::Ui(open)) => {
+                    ui = open;
+                    if open && fingers.active() {
+                        raise_at = Some(tokio::time::Instant::now() + Duration::from_millis(150));
+                    }
+                }
+            },
+            _ = async { tokio::time::sleep_until(raise_at.unwrap()).await }, if raise_at.is_some() => {
+                raise_at = None;
+                fingers.raise();
+            }
+            _ = frame.tick(), if fingers.moving() && fingers_ok(h.held.load(Ordering::SeqCst), ui, guide_down) => {
+                let now = std::time::Instant::now();
+                let dt = (now - last_frame).as_secs_f32().min(0.05);
+                last_frame = now;
+                fingers.tick(dt);
+            }
+            _ = settings.tick(), if fingers.active() => fingers.reload(),
             _ = rescan.tick(), if src.is_none() => {
                 src = find_source();
             }

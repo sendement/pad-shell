@@ -1,0 +1,109 @@
+//! Hyprland IPC over its request socket. Hyprland 0.57 takes Lua in
+//! `dispatch` (e.g. `dispatch hl.dsp.window.close()`).
+
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use std::path::PathBuf;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+
+pub struct Hypr {
+    sock: Option<PathBuf>,
+}
+
+fn find_socket() -> Result<PathBuf> {
+    let run = std::env::var("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR not set")?;
+    let base = PathBuf::from(run).join("hypr");
+    if let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") {
+        let p = base.join(sig).join(".socket.sock");
+        if p.exists() {
+            return Ok(p);
+        }
+    }
+    // Started outside Hyprland (ssh, systemd): newest live instance.
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for e in std::fs::read_dir(&base).with_context(|| format!("{base:?}"))? {
+        let p = e?.path().join(".socket.sock");
+        if let Ok(m) = std::fs::metadata(&p).and_then(|m| m.modified())
+            && best.as_ref().is_none_or(|(t, _)| m > *t)
+        {
+            best = Some((m, p));
+        }
+    }
+    best.map(|(_, p)| p).context("no running Hyprland found")
+}
+
+impl Hypr {
+    pub fn new() -> Self {
+        Hypr { sock: None }
+    }
+
+    async fn request_once(&mut self, req: &str) -> Result<String> {
+        if self.sock.is_none() {
+            self.sock = Some(find_socket()?);
+        }
+        let mut s = UnixStream::connect(self.sock.as_ref().unwrap()).await?;
+        s.write_all(req.as_bytes()).await?;
+        let mut out = String::new();
+        s.read_to_string(&mut out).await?;
+        Ok(out)
+    }
+
+    pub async fn request(&mut self, req: &str) -> Result<String> {
+        match self.request_once(req).await {
+            Ok(r) => Ok(r),
+            Err(_) => {
+                // Hyprland restarted: look the socket up again.
+                self.sock = None;
+                self.request_once(req).await
+            }
+        }
+    }
+
+    pub async fn dispatch(&mut self, lua: &str) -> Result<()> {
+        let r = self.request(&format!("dispatch {lua}")).await?;
+        if r.trim() != "ok" {
+            bail!("dispatch {lua}: {}", r.trim());
+        }
+        Ok(())
+    }
+
+    pub async fn json(&mut self, what: &str) -> Result<Value> {
+        let r = self.request(&format!("j/{what}")).await?;
+        serde_json::from_str(&r).with_context(|| format!("{what}: {r}"))
+    }
+
+    pub async fn eval(&mut self, lua: &str) -> Result<()> {
+        let r = self.request(&format!("eval {lua}")).await?;
+        if r.trim() != "ok" {
+            bail!("eval {lua}: {}", r.trim());
+        }
+        Ok(())
+    }
+
+    /// On-screen note through Hyprland's own notifications (no daemon needed).
+    pub async fn note(&mut self, text: &str) {
+        let lua = format!(
+            "hl.notification.create({{ text = {}, timeout = 2500, font_size = 18 }})",
+            lua_str(text)
+        );
+        if let Err(e) = self.eval(&lua).await {
+            log::debug!("note: {e}");
+        }
+    }
+}
+
+/// A Lua string literal.
+pub fn lua_str(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}

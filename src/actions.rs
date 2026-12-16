@@ -1,0 +1,131 @@
+//! What each shell action does in Hyprland.
+
+use crate::chord::Action;
+use crate::hypr::Hypr;
+use crate::switcher::{Card, Open};
+use anyhow::{Context, Result};
+
+pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
+    match a {
+        Action::WsNext => cycle(h, 1).await,
+        Action::WsPrev => cycle(h, -1).await,
+        Action::MoveNext => h.dispatch("hl.dsp.window.move({ workspace = \"r+1\" })").await,
+        Action::MovePrev => h.dispatch("hl.dsp.window.move({ workspace = \"r-1\" })").await,
+        Action::Focus(d) => {
+            h.dispatch(&format!("hl.dsp.focus({{ direction = \"{}\" }})", d.name()))
+                .await
+        }
+        Action::Fullscreen => {
+            h.dispatch("hl.dsp.window.fullscreen({ mode = \"fullscreen\", action = \"toggle\" })")
+                .await
+        }
+        Action::FloatToggle => h.dispatch("hl.dsp.window.float({ action = \"toggle\" })").await,
+        Action::Close => h.dispatch("hl.dsp.window.close()").await,
+        other => {
+            h.note(&format!("pad-shell: «{}» пока не готово", label(other)))
+                .await;
+            Ok(())
+        }
+    }
+}
+
+fn label(a: Action) -> &'static str {
+    match a {
+        Action::Menu => "меню",
+        Action::QuickSettings => "быстрые настройки",
+        Action::Osk => "клавиатура",
+        Action::PointerMode => "режим стиков",
+        Action::PresetNext => "пресет стиков",
+        Action::ProfileToggle => "профиль",
+        Action::Screenshot => "скриншот",
+        _ => "действие",
+    }
+}
+
+/// Next/previous occupied workspace on the focused monitor, wrapping
+/// around from the last to the first.
+async fn cycle(h: &mut Hypr, step: i64) -> Result<()> {
+    let active = h.json("activeworkspace").await?;
+    let cur = active["id"].as_i64().unwrap_or(1);
+    let mon = active["monitor"].as_str().unwrap_or_default().to_owned();
+    let mut ids: Vec<i64> = h
+        .json("workspaces")
+        .await?
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|w| w["monitor"].as_str() == Some(mon.as_str()))
+                .filter(|w| w["windows"].as_i64().unwrap_or(0) > 0 || w["id"].as_i64() == Some(cur))
+                .filter_map(|w| w["id"].as_i64())
+                .filter(|id| *id > 0) // no special workspaces
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort();
+    if ids.len() < 2 {
+        return Ok(());
+    }
+    let i = ids.iter().position(|&id| id == cur).unwrap_or(0) as i64;
+    let n = ids.len() as i64;
+    let next = ids[((i + step).rem_euclid(n)) as usize];
+    h.dispatch(&format!("hl.dsp.focus({{ workspace = {next} }})"))
+        .await
+}
+
+/// One card per occupied workspace of the focused monitor, in workspace
+/// order; each shows the workspace's last focused window.
+pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
+    let mons = h.json("monitors").await?;
+    let mon = mons
+        .as_array()
+        .and_then(|a| a.iter().find(|m| m["focused"].as_bool() == Some(true)))
+        .context("no focused monitor")?;
+    let output = mon["name"].as_str().unwrap_or_default().to_owned();
+    let mscale = mon["scale"].as_f64().unwrap_or(1.0).max(0.1);
+    let (mx, my) = (mon["x"].as_f64().unwrap_or(0.0), mon["y"].as_f64().unwrap_or(0.0));
+    let screen = (
+        (mon["width"].as_f64().unwrap_or(1920.0) / mscale) as f32,
+        (mon["height"].as_f64().unwrap_or(1080.0) / mscale) as f32,
+    );
+    let cur = mon["activeWorkspace"]["id"].as_i64().unwrap_or(1);
+    let clients = h.json("clients").await?;
+    let clients = clients.as_array().cloned().unwrap_or_default();
+    let mut wss: Vec<serde_json::Value> = h
+        .json("workspaces")
+        .await?
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|w| w["monitor"].as_str() == Some(output.as_str()))
+        .filter(|w| w["id"].as_i64().is_some_and(|id| id > 0))
+        .filter(|w| w["windows"].as_i64().unwrap_or(0) > 0)
+        .collect();
+    wss.sort_by_key(|w| w["id"].as_i64());
+    let mut cards = Vec::new();
+    let mut current = usize::MAX;
+    for w in wss {
+        let ws = w["id"].as_i64().unwrap_or(0);
+        let last = w["lastwindow"].as_str().unwrap_or_default();
+        let c = clients
+            .iter()
+            .find(|c| c["address"].as_str() == Some(last))
+            .or_else(|| clients.iter().find(|c| c["workspace"]["id"].as_i64() == Some(ws)));
+        let Some(c) = c else { continue };
+        if ws == cur {
+            current = cards.len();
+        }
+        let s = |k: &str| c[k].as_str().unwrap_or_default().to_owned();
+        let num = |k: &str, i: usize| c[k][i].as_f64().unwrap_or(0.0);
+        cards.push(Card {
+            ws,
+            address: s("address"),
+            stable_id: c["stableId"].as_str().map(str::to_owned).unwrap_or_else(|| c["stableId"].to_string()),
+            class: s("class"),
+            title: s("title"),
+            at: ((num("at", 0) - mx) as f32, (num("at", 1) - my) as f32),
+            size: (num("size", 0) as f32, num("size", 1) as f32),
+        });
+    }
+    Ok(Open { output, screen, cards, current })
+}

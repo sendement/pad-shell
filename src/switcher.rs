@@ -1,0 +1,808 @@
+//! The app switcher: an overlay over everything. On open it shows a fresh
+//! picture of the screen at full size and shrinks it into a card (so the
+//! running app seems to shrink), cards slide sideways, and the chosen card
+//! grows back to full screen before the overlay goes away.
+//!
+//! Runs on its own thread with its own Wayland connection; driven by
+//! [`Cmd`]s from the daemon, answers with [`Reply`]s.
+
+use crate::capture::{Capture, Rgba};
+use crate::chord::Btn;
+use egui::{Color32, FontId, Rect, Stroke, pos2, vec2};
+use khronos_egl as egl;
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
+use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::reexports::calloop::{EventLoop, channel};
+use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shell::wlr_layer::{
+    Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure,
+};
+use smithay_client_toolkit::{delegate_compositor, delegate_layer, delegate_output, delegate_registry, registry_handlers};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::UnboundedSender;
+use wayland_client::globals::registry_queue_init;
+use wayland_client::protocol::{wl_output, wl_surface};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
+use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+
+#[derive(Debug, Clone)]
+pub struct Card {
+    pub ws: i64,
+    pub address: String,
+    pub stable_id: String,
+    pub class: String,
+    pub title: String,
+    /// Where the window sits on its monitor, in logical pixels.
+    pub at: (f32, f32),
+    pub size: (f32, f32),
+}
+
+#[derive(Debug)]
+pub struct Open {
+    pub output: String,
+    /// The monitor's logical size.
+    pub screen: (f32, f32),
+    pub cards: Vec<Card>,
+    /// The card of the workspace on screen now.
+    pub current: usize,
+}
+
+#[derive(Debug)]
+pub enum Cmd {
+    Open(Open),
+    Input(Btn, bool),
+    /// Like B: back to the app that was on screen.
+    Cancel,
+    /// The daemon switched the workspace under us: go away now.
+    Hide,
+}
+
+#[derive(Debug)]
+pub enum Reply {
+    /// The chosen card fills the screen: switch to its workspace, then Hide.
+    Choose { ws: i64 },
+    /// A card was thrown away: close its window.
+    CloseApp { address: String },
+    /// Back where we were; the overlay is already gone.
+    Cancelled,
+}
+
+// Timings and layout.
+const OPEN: f32 = 0.24;
+const ZOOM: f32 = 0.22;
+const THROW: f32 = 0.2;
+const CARD: f32 = 0.6; // of the screen
+const GAP: f32 = 0.05; // of the screen width
+const REPEAT_FIRST: Duration = Duration::from_millis(350);
+const REPEAT: Duration = Duration::from_millis(130);
+
+fn ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
+    Rect::from_min_max(a.min.lerp(b.min, t), a.max.lerp(b.max, t))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Opening(Instant),
+    Browsing,
+    /// Growing card `.1` to full screen; `.2`: it is a cancel.
+    Zooming(Instant, usize, bool),
+    /// Chosen card fills the screen, waiting for Hide.
+    Held(usize),
+}
+
+struct Shown {
+    cards: Vec<Card>,
+    screen_size: (f32, f32),
+    pics: Vec<Option<egui::TextureHandle>>,
+    current: Option<usize>,
+    sel: usize,
+    scroll: f32,
+    phase: Phase,
+    /// Card being thrown away and since when.
+    throw: Option<(usize, Instant)>,
+    held: Option<(Btn, Instant)>,
+    /// Pictures still to load: 2 = the screen (first frame), 1 = windows
+    /// (after the first frame is up, so opening is not delayed).
+    to_capture: u8,
+    screen: Option<Rgba>,
+    last: Instant,
+}
+
+struct Gl {
+    egl: egl::Instance<egl::Static>,
+    display: egl::Display,
+    config: egl::Config,
+    context: egl::Context,
+    gl: Arc<glow::Context>,
+}
+
+struct Ui {
+    registry: RegistryState,
+    outputs: OutputState,
+    compositor: CompositorState,
+    layer_shell: LayerShell,
+    fractional: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    viewporter: Option<wp_viewporter::WpViewporter>,
+    gl: Gl,
+    painter: Option<egui_glow::Painter>,
+    ctx: egui::Context,
+    capture: Option<Capture>,
+    reply: UnboundedSender<Reply>,
+    /// Decoded wallpaper, made a texture on first use (needs the GL context).
+    wall_img: Option<egui::ColorImage>,
+    wall: Option<egui::TextureHandle>,
+    // The overlay while shown.
+    layer: Option<LayerSurface>,
+    viewport: Option<wp_viewport::WpViewport>,
+    frac: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
+    egl_window: Option<wayland_egl::WlEglSurface>,
+    egl_surface: Option<egl::Surface>,
+    size: (u32, u32),
+    scale: f64,
+    configured: bool,
+    frame_pending: bool,
+    shown: Option<Shown>,
+}
+
+pub fn spawn(reply: UnboundedSender<Reply>) -> anyhow::Result<channel::Sender<Cmd>> {
+    let (tx, rx) = channel::channel::<Cmd>();
+    let (ok_tx, ok_rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("switcher".into()).spawn(move || {
+        if let Err(e) = run(rx, reply, &ok_tx) {
+            let _ = ok_tx.send(Err(e));
+        }
+    })?;
+    ok_rx.recv()??;
+    Ok(tx)
+}
+
+fn run(
+    rx: channel::Channel<Cmd>,
+    reply: UnboundedSender<Reply>,
+    ok: &std::sync::mpsc::Sender<anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let conn = Connection::connect_to_env()?;
+    let (globals, queue) = registry_queue_init::<Ui>(&conn)?;
+    let qh = queue.handle();
+    let compositor = CompositorState::bind(&globals, &qh)?;
+    let layer_shell = LayerShell::bind(&globals, &qh)?;
+    let gl = init_egl(&conn).map_err(anyhow::Error::msg)?;
+    let painter = egui_glow::Painter::new(gl.gl.clone(), "", None, false).ok();
+    let capture = match Capture::connect() {
+        Ok(c) => Some(c),
+        Err(e) => {
+            log::warn!("switcher: no pictures: {e:#}");
+            None
+        }
+    };
+    let mut ui = Ui {
+        registry: RegistryState::new(&globals),
+        outputs: OutputState::new(&globals, &qh),
+        compositor,
+        layer_shell,
+        fractional: globals.bind(&qh, 1..=1, ()).ok(),
+        viewporter: globals.bind(&qh, 1..=1, ()).ok(),
+        gl,
+        painter,
+        ctx: egui::Context::default(),
+        capture,
+        reply,
+        wall_img: load_wallpaper(),
+        wall: None,
+        layer: None,
+        viewport: None,
+        frac: None,
+        egl_window: None,
+        egl_surface: None,
+        size: (0, 0),
+        scale: 1.0,
+        configured: false,
+        frame_pending: false,
+        shown: None,
+    };
+    let mut event_loop = EventLoop::<Ui>::try_new()?;
+    WaylandSource::new(conn.clone(), queue)
+        .insert(event_loop.handle())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let qh2 = qh.clone();
+    event_loop
+        .handle()
+        .insert_source(rx, move |ev, _, ui: &mut Ui| {
+            if let channel::Event::Msg(cmd) = ev {
+                ui.command(cmd, &qh2);
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let _ = ok.send(Ok(()));
+    loop {
+        let busy = ui.shown.is_some();
+        event_loop.dispatch(Some(if busy { Duration::from_millis(4) } else { Duration::from_secs(1) }), &mut ui)?;
+        if ui.shown.is_some() {
+            ui.step(&qh);
+            ui.render(&qh);
+        }
+        let _ = conn.flush();
+    }
+}
+
+impl Ui {
+    fn command(&mut self, cmd: Cmd, qh: &QueueHandle<Ui>) {
+        match cmd {
+            Cmd::Open(o) => self.open(o, qh),
+            Cmd::Input(b, down) => self.input(b, down),
+            Cmd::Cancel => self.cancel(),
+            Cmd::Hide => self.hide(),
+        }
+    }
+
+    fn open(&mut self, o: Open, qh: &QueueHandle<Ui>) {
+        if self.shown.is_some() {
+            return;
+        }
+        let t = Instant::now();
+        let screen = self.capture.as_mut().and_then(|c| match c.output(&o.output) {
+            Ok(i) => Some(i),
+            Err(e) => {
+                log::warn!("switcher: screen picture: {e:#}");
+                None
+            }
+        });
+        log::debug!("switcher: screen picture in {:?}", t.elapsed());
+        let n = o.cards.len();
+        let current = (o.current < n).then_some(o.current);
+        self.shown = Some(Shown {
+            pics: vec![None; n],
+            sel: o.current.min(n.saturating_sub(1)),
+            scroll: o.current as f32,
+            current,
+            cards: o.cards,
+            screen_size: o.screen,
+            phase: Phase::Opening(Instant::now()),
+            throw: None,
+            held: None,
+            to_capture: 2,
+            screen,
+            last: Instant::now(),
+        });
+        let output = self
+            .outputs
+            .outputs()
+            .find(|w| self.outputs.info(w).and_then(|i| i.name.clone()).as_deref() == Some(o.output.as_str()));
+        let surface = self.compositor.create_surface(qh);
+        let layer = self
+            .layer_shell
+            .create_layer_surface(qh, surface.clone(), Layer::Overlay, Some("pad-shell-switcher"), output.as_ref());
+        layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        self.frac = self.fractional.as_ref().map(|f| f.get_fractional_scale(&surface, qh, ()));
+        self.viewport = if self.frac.is_some() {
+            self.viewporter.as_ref().map(|v| v.get_viewport(&surface, qh, ()))
+        } else {
+            None
+        };
+        layer.commit();
+        self.layer = Some(layer);
+        self.configured = false;
+        self.frame_pending = false;
+    }
+
+    fn hide(&mut self) {
+        if let Some(s) = self.shown.take() {
+            for t in s.pics.into_iter().flatten() {
+                drop(t);
+            }
+        }
+        if let Some(surf) = self.egl_surface.take() {
+            let _ = self.gl.egl.destroy_surface(self.gl.display, surf);
+        }
+        self.egl_window = None;
+        if let Some(v) = self.viewport.take() {
+            v.destroy();
+        }
+        if let Some(f) = self.frac.take() {
+            f.destroy();
+        }
+        self.layer = None;
+        self.configured = false;
+        self.size = (0, 0);
+    }
+
+    fn cancel(&mut self) {
+        let Some(s) = &mut self.shown else { return };
+        if matches!(s.phase, Phase::Zooming(..) | Phase::Held(_)) {
+            return;
+        }
+        match s.current {
+            Some(c) => {
+                s.sel = c;
+                s.phase = Phase::Zooming(Instant::now(), c, true);
+            }
+            // The app that was on screen got closed: take the selected one.
+            None if !s.cards.is_empty() => s.phase = Phase::Zooming(Instant::now(), s.sel, false),
+            None => {
+                self.hide();
+                let _ = self.reply.send(Reply::Cancelled);
+            }
+        }
+    }
+
+    fn input(&mut self, b: Btn, down: bool) {
+        let Some(s) = &mut self.shown else { return };
+        if !down {
+            if s.held.is_some_and(|(h, _)| h == b) {
+                s.held = None;
+            }
+            return;
+        }
+        if matches!(s.phase, Phase::Zooming(..) | Phase::Held(_)) {
+            return;
+        }
+        match b {
+            Btn::Left | Btn::L1 | Btn::Right | Btn::R1 => {
+                s.held = Some((b, Instant::now() + REPEAT_FIRST));
+                s.nudge(b);
+            }
+            Btn::A if !s.cards.is_empty() => s.phase = Phase::Zooming(Instant::now(), s.sel, false),
+            Btn::B => self.cancel(),
+            // Y, or up (d-pad, left stick flicked up): throw the card away.
+            Btn::Y | Btn::Up if s.throw.is_none() && !s.cards.is_empty() => s.throw = Some((s.sel, Instant::now())),
+            _ => {}
+        }
+    }
+
+    /// Time passing: key repeat, finished animations.
+    fn step(&mut self, _qh: &QueueHandle<Ui>) {
+        let Some(s) = &mut self.shown else { return };
+        let now = Instant::now();
+        let dt = now.duration_since(s.last).as_secs_f32().min(0.05);
+        s.last = now;
+        if let Some((b, at)) = s.held
+            && now >= at
+        {
+            s.held = Some((b, at + REPEAT));
+            s.nudge(b);
+        }
+        s.scroll += (s.sel as f32 - s.scroll) * (1.0 - (-dt * 16.0).exp());
+        if let Some((i, t)) = s.throw
+            && t.elapsed().as_secs_f32() >= THROW
+        {
+            s.throw = None;
+            let card = s.cards.remove(i);
+            s.pics.remove(i);
+            s.current = match s.current {
+                Some(c) if c == i => None,
+                Some(c) if c > i => Some(c - 1),
+                c => c,
+            };
+            if s.sel >= s.cards.len() && s.sel > 0 {
+                s.sel -= 1;
+            }
+            if i < s.scroll.round() as usize {
+                s.scroll -= 1.0;
+            }
+            let _ = self.reply.send(Reply::CloseApp { address: card.address });
+            if s.cards.is_empty() {
+                self.hide();
+                let _ = self.reply.send(Reply::Cancelled);
+                return;
+            }
+        }
+        match s.phase {
+            Phase::Opening(t) if t.elapsed().as_secs_f32() >= OPEN => s.phase = Phase::Browsing,
+            Phase::Zooming(t, i, back) if t.elapsed().as_secs_f32() >= ZOOM => {
+                if back {
+                    self.hide();
+                    let _ = self.reply.send(Reply::Cancelled);
+                } else {
+                    let ws = s.cards[i].ws;
+                    s.phase = Phase::Held(i);
+                    let _ = self.reply.send(Reply::Choose { ws });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn load_pictures(&mut self) {
+        let Some(s) = &mut self.shown else { return };
+        if s.to_capture == 0 {
+            return;
+        }
+        s.to_capture -= 1;
+        if s.to_capture == 1 {
+            if let (Some(c), Some(img)) = (s.current, s.screen.take()) {
+                s.pics[c] = Some(texture(&self.ctx, "screen", &img));
+            }
+            return;
+        }
+        let Some(cap) = self.capture.as_mut() else { return };
+        if cap.toplevels().is_err() {
+            return;
+        }
+        let t = Instant::now();
+        for (i, card) in s.cards.iter().enumerate() {
+            if s.pics[i].is_some() {
+                continue;
+            }
+            match cap.window(&card.stable_id) {
+                // Never shown yet: the compositor has only an empty buffer.
+                Ok(img) if blank(&img) => log::debug!("switcher: {}: blank picture", card.class),
+                Ok(img) => s.pics[i] = Some(texture(&self.ctx, &card.stable_id, &img)),
+                Err(e) => log::debug!("switcher: {}: {e:#}", card.class),
+            }
+        }
+        log::debug!("switcher: window pictures in {:?}", t.elapsed());
+    }
+
+    fn render(&mut self, qh: &QueueHandle<Ui>) {
+        if !self.configured || self.frame_pending {
+            return;
+        }
+        let Some(surf) = self.egl_surface else { return };
+        let Some(wl) = self.layer.as_ref().map(|l| l.wl_surface().clone()) else { return };
+        if self.gl.egl.make_current(self.gl.display, Some(surf), Some(surf), Some(self.gl.context)).is_err() {
+            return;
+        }
+        self.load_pictures();
+        if self.wall.is_none()
+            && let Some(img) = self.wall_img.take()
+        {
+            self.wall = Some(self.ctx.load_texture("wallpaper", img, egui::TextureOptions::LINEAR));
+        }
+        let wall = self.wall.as_ref().map(|t| (t.id(), t.size_vec2()));
+        let Some(s) = &self.shown else { return };
+        let (w, h) = self.size;
+        let ppp = self.scale as f32;
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(w as f32, h as f32))),
+            max_texture_side: self.painter.as_ref().map(|p| p.max_texture_side()),
+            ..Default::default()
+        };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+        let mut out = self.ctx.run_ui(raw, |ui| draw(ui, s, wall));
+        let prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+        let px = ((w as f64 * self.scale).round() as u32, (h as f64 * self.scale).round() as u32);
+        if let Some(p) = &mut self.painter {
+            egui_glow::painter::clear(&self.gl.gl, [px.0, px.1], [0.0, 0.0, 0.0, 0.0]);
+            p.paint_and_update_textures([px.0, px.1], ppp, &prims, &mut out.textures_delta);
+        }
+        wl.frame(qh, wl.clone());
+        self.frame_pending = true;
+        let _ = self.gl.egl.swap_buffers(self.gl.display, surf);
+    }
+
+    fn resize(&mut self) {
+        let (w, h) = self.size;
+        if w == 0 || h == 0 {
+            return; // not configured yet
+        }
+        let pw = (w as f64 * self.scale).round() as i32;
+        let ph = (h as f64 * self.scale).round() as i32;
+        if let Some(win) = &self.egl_window {
+            win.resize(pw, ph, 0, 0);
+        }
+        if let Some(vp) = &self.viewport {
+            vp.set_destination(w as i32, h as i32);
+        }
+    }
+}
+
+impl Shown {
+    fn nudge(&mut self, b: Btn) {
+        let n = self.cards.len();
+        match b {
+            Btn::Left | Btn::L1 if self.sel > 0 => self.sel -= 1,
+            Btn::Right | Btn::R1 if self.sel + 1 < n => self.sel += 1,
+            _ => {}
+        }
+    }
+}
+
+/// The wallpaper (cover-fitted and dimmed) or a dark gradient, `k` shown.
+fn backdrop(ui: &mut egui::Ui, screen: Rect, wall: Option<(egui::TextureId, egui::Vec2)>, k: f32) {
+    let a = (255.0 * k) as u8;
+    match wall {
+        Some((id, size)) => {
+            // Cover: fill the screen, crop the overflow evenly.
+            let f = (screen.width() / size.x).max(screen.height() / size.y);
+            let shown = vec2(screen.width() / (size.x * f), screen.height() / size.y / f);
+            let uv = Rect::from_center_size(pos2(0.5, 0.5), shown);
+            ui.painter().image(id, screen, uv, Color32::from_white_alpha(a));
+            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha((90.0 * k) as u8));
+        }
+        None => {
+            let mut mesh = egui::Mesh::default();
+            let top = Color32::from_rgba_unmultiplied(22, 26, 44, a);
+            let bottom = Color32::from_rgba_unmultiplied(8, 9, 14, a);
+            mesh.colored_vertex(screen.left_top(), top);
+            mesh.colored_vertex(screen.right_top(), top);
+            mesh.colored_vertex(screen.right_bottom(), bottom);
+            mesh.colored_vertex(screen.left_bottom(), bottom);
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            ui.painter().add(mesh);
+        }
+    }
+}
+
+fn load_wallpaper() -> Option<egui::ColorImage> {
+    let path = crate::config::Config::load().wallpaper()?;
+    let t = Instant::now();
+    let img = match image::open(&path) {
+        Ok(i) => i,
+        Err(e) => {
+            log::warn!("wallpaper {}: {e}", path.display());
+            return None;
+        }
+    };
+    // Screens here are small: no need to keep a huge picture on the GPU.
+    let img = if img.width() > 2560 { img.resize(2560, 2560, image::imageops::FilterType::Triangle) } else { img };
+    let rgba = img.to_rgba8();
+    log::info!("wallpaper {} ({}x{}, {:?})", path.display(), rgba.width(), rgba.height(), t.elapsed());
+    Some(egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
+}
+
+/// One flat colour all over (sampled on a grid).
+fn blank(img: &Rgba) -> bool {
+    let px = |x: u32, y: u32| {
+        let o = ((y * img.w + x) * 4) as usize;
+        &img.data[o..o + 3]
+    };
+    let first = px(0, 0);
+    (0..16).all(|i| (0..16).all(|j| px(img.w * i / 16, img.h * j / 16) == first))
+}
+
+fn texture(ctx: &egui::Context, name: &str, img: &Rgba) -> egui::TextureHandle {
+    let ci = egui::ColorImage::from_rgba_unmultiplied([img.w as usize, img.h as usize], &img.data);
+    ctx.load_texture(name, ci, egui::TextureOptions::LINEAR)
+}
+
+/// Everything on screen for one frame.
+fn draw(ui: &mut egui::Ui, s: &Shown, wall: Option<(egui::TextureId, egui::Vec2)>) {
+    let screen = ui.max_rect();
+    let (sw, sh) = (screen.width(), screen.height());
+    let card_size = vec2(sw * CARD, sh * CARD);
+    let step = card_size.x + sw * GAP;
+    let card_rect = |i: usize| {
+        let cx = sw / 2.0 + (i as f32 - s.scroll) * step;
+        Rect::from_center_size(pos2(cx, sh * 0.53), card_size)
+    };
+    // 0 = full-screen picture of the app, 1 = cards.
+    let (k, zoom) = match s.phase {
+        Phase::Opening(t) => (ease(t.elapsed().as_secs_f32() / OPEN), None),
+        Phase::Browsing => (1.0, None),
+        Phase::Zooming(t, i, _) => (1.0, Some((i, ease(t.elapsed().as_secs_f32() / ZOOM)))),
+        Phase::Held(i) => (1.0, Some((i, 1.0))),
+    };
+    backdrop(ui, screen, wall, k);
+    let p = ui.painter();
+    let others = k * (1.0 - zoom.map_or(0.0, |(_, z)| z));
+    for (i, card) in s.cards.iter().enumerate() {
+        let mut r = card_rect(i);
+        let mut alpha = others;
+        let mut round = 18.0;
+        if Some(i) == s.current && matches!(s.phase, Phase::Opening(_)) {
+            r = lerp_rect(screen, r, k);
+            alpha = 1.0;
+            round *= k;
+        }
+        if let Some((zi, z)) = zoom
+            && zi == i
+        {
+            r = lerp_rect(r, screen, z);
+            alpha = 1.0;
+            round *= 1.0 - z;
+        }
+        if let Some((ti, t)) = s.throw
+            && ti == i
+        {
+            let q = ease(t.elapsed().as_secs_f32() / THROW);
+            r = r.translate(vec2(0.0, -sh * 0.6 * q));
+            alpha *= 1.0 - q;
+        }
+        if !r.intersects(screen) || alpha <= 0.0 {
+            continue;
+        }
+        let fade = Color32::from_white_alpha((255.0 * alpha) as u8);
+        p.rect_filled(r, round, Color32::from_rgba_unmultiplied(28, 28, 34, (255.0 * alpha) as u8));
+        match &s.pics[i] {
+            Some(tex) => {
+                let ts = tex.size_vec2();
+                let ir = if Some(i) == s.current {
+                    // The screen picture: the card is the screen.
+                    r
+                } else {
+                    // A window: where it sits on the screen, scaled to the card.
+                    let (mw, mh) = s.screen_size;
+                    let f = vec2(r.width() / mw.max(1.0), r.height() / mh.max(1.0));
+                    Rect::from_min_size(
+                        r.min + vec2(card.at.0 * f.x, card.at.1 * f.y),
+                        vec2(card.size.0 * f.x, card.size.1 * f.y),
+                    )
+                };
+                egui::Image::new((tex.id(), ts))
+                    .corner_radius(round)
+                    .tint(fade)
+                    .paint_at(ui, ir);
+            }
+            None => {
+                p.text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    &card.class,
+                    FontId::proportional(28.0),
+                    Color32::from_white_alpha((200.0 * alpha) as u8),
+                );
+            }
+        }
+        let label = (others * 255.0) as u8;
+        if label > 0 && zoom.is_none_or(|(zi, _)| zi != i) {
+            let name = if card.title.is_empty() { &card.class } else { &card.title };
+            p.text(
+                pos2(r.left() + 4.0, r.top() - 10.0),
+                egui::Align2::LEFT_BOTTOM,
+                name,
+                FontId::proportional(15.0),
+                Color32::from_white_alpha(label),
+            );
+            if i == s.sel && matches!(s.phase, Phase::Browsing) && s.throw.is_none() {
+                p.rect_stroke(
+                    r.expand(3.0),
+                    round + 3.0,
+                    Stroke::new(2.5, Color32::from_rgb(120, 170, 255)),
+                    egui::StrokeKind::Outside,
+                );
+            }
+        }
+    }
+    if k > 0.0 && zoom.is_none() {
+        p.text(
+            pos2(sw / 2.0, sh - 14.0),
+            egui::Align2::CENTER_BOTTOM,
+            "A открыть    B назад    Y закрыть",
+            FontId::proportional(13.0),
+            Color32::from_white_alpha((150.0 * k) as u8),
+        );
+    }
+}
+
+impl CompositorHandler for Ui {
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, factor: i32) {
+        if self.viewport.is_none() {
+            self.scale = factor as f64;
+            surface.set_buffer_scale(factor);
+            self.resize();
+        }
+    }
+    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        self.frame_pending = false;
+    }
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+}
+
+impl OutputHandler for Ui {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.outputs
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl LayerShellHandler for Ui {
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
+        if self.shown.is_some() {
+            self.hide();
+            let _ = self.reply.send(Reply::Cancelled);
+        }
+    }
+
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface, cfg: LayerSurfaceConfigure, _: u32) {
+        if self.layer.as_ref() != Some(layer) {
+            return;
+        }
+        self.size = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
+        if self.egl_window.is_none() {
+            let pw = (self.size.0 as f64 * self.scale).round() as i32;
+            let ph = (self.size.1 as f64 * self.scale).round() as i32;
+            let Ok(win) = wayland_egl::WlEglSurface::new(layer.wl_surface().id(), pw, ph) else {
+                return;
+            };
+            let surf = unsafe {
+                self.gl
+                    .egl
+                    .create_window_surface(self.gl.display, self.gl.config, win.ptr() as egl::NativeWindowType, None)
+            };
+            let Ok(surf) = surf else { return };
+            self.egl_window = Some(win);
+            self.egl_surface = Some(surf);
+            let _ = self.gl.egl.make_current(self.gl.display, Some(surf), Some(surf), Some(self.gl.context));
+            let _ = self.gl.egl.swap_interval(self.gl.display, 0);
+            if let Some(vp) = &self.viewport {
+                vp.set_destination(self.size.0 as i32, self.size.1 as i32);
+            } else {
+                layer.wl_surface().set_buffer_scale(self.scale.round() as i32);
+            }
+        } else {
+            self.resize();
+        }
+        self.configured = true;
+    }
+}
+
+impl ProvidesRegistryState for Ui {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry
+    }
+    registry_handlers![OutputState];
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Ui {
+    fn event(
+        ui: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        ev: wp_fractional_scale_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = ev {
+            ui.scale = scale as f64 / 120.0;
+            ui.resize();
+        }
+    }
+}
+
+delegate_noop!(Ui: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+delegate_noop!(Ui: ignore wp_viewporter::WpViewporter);
+delegate_noop!(Ui: ignore wp_viewport::WpViewport);
+delegate_compositor!(Ui);
+delegate_output!(Ui);
+delegate_layer!(Ui);
+delegate_registry!(Ui);
+
+fn init_egl(conn: &Connection) -> Result<Gl, String> {
+    let e = egl::Instance::new(egl::Static);
+    const PLATFORM_WAYLAND: egl::Enum = 0x31D8;
+    let display = unsafe { e.get_platform_display(PLATFORM_WAYLAND, conn.backend().display_ptr() as *mut _, &[egl::ATTRIB_NONE]) }
+        .map_err(|err| format!("EGL display: {err}"))?;
+    e.initialize(display).map_err(|err| format!("eglInitialize: {err}"))?;
+    e.bind_api(egl::OPENGL_ES_API).map_err(|err| err.to_string())?;
+    let attrs = [
+        egl::SURFACE_TYPE,
+        egl::WINDOW_BIT,
+        egl::RENDERABLE_TYPE,
+        egl::OPENGL_ES3_BIT,
+        egl::RED_SIZE,
+        8,
+        egl::GREEN_SIZE,
+        8,
+        egl::BLUE_SIZE,
+        8,
+        egl::ALPHA_SIZE,
+        8,
+        egl::NONE,
+    ];
+    let config = e
+        .choose_first_config(display, &attrs)
+        .map_err(|err| err.to_string())?
+        .ok_or("no EGL config")?;
+    let context = e
+        .create_context(display, config, None, &[egl::CONTEXT_MAJOR_VERSION, 3, egl::NONE])
+        .map_err(|err| format!("eglCreateContext: {err}"))?;
+    e.make_current(display, None, None, Some(context)).map_err(|err| err.to_string())?;
+    let gl = unsafe { glow::Context::from_loader_function(|s| e.get_proc_address(s).map_or(std::ptr::null(), |f| f as *const _)) };
+    Ok(Gl { egl: e, display, config, context, gl: Arc::new(gl) })
+}

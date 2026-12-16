@@ -151,6 +151,9 @@ struct Source {
     ranges: HashMap<u16, (i32, i32)>,
 }
 
+/// The hidden pad has been reported.
+static HIDDEN_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn find_source() -> Option<Source> {
     let mut paths: Vec<PathBuf> = std::fs::read_dir("/dev/input")
         .ok()?
@@ -160,7 +163,22 @@ fn find_source() -> Option<Source> {
         .collect();
     paths.sort();
     for path in paths {
-        let Ok(mut dev) = Device::open(&path) else { continue };
+        let mut dev = match Device::open(&path) {
+            Ok(d) => d,
+            Err(e) => {
+                // Hidden from us (InputPlumber makes them mode 000): say so,
+                // once, if it is the pad.
+                let name = path.file_name().map(|n| format!("/sys/class/input/{}/device/name", n.to_string_lossy()));
+                let name = name.and_then(|n| std::fs::read_to_string(n).ok()).unwrap_or_default();
+                if SOURCES.contains(&name.trim()) && !HIDDEN_SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    log::warn!(
+                        "{}: {e}: the pad is hidden (InputPlumber running? it is started by udev even when disabled: mask it)",
+                        path.display()
+                    );
+                }
+                continue;
+            }
+        };
         if !dev.name().is_some_and(|n| SOURCES.contains(&n)) {
             continue;
         }

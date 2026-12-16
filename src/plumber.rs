@@ -5,8 +5,8 @@
 
 use anyhow::Result;
 use futures_util::StreamExt;
-use std::collections::HashSet;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use zbus::{Connection, Proxy};
 
@@ -105,6 +105,10 @@ impl Plumber {
     /// pads plugged later and InputPlumber restarts.
     pub async fn watch(self, tx: mpsc::Sender<Event>) {
         let mut seen: HashSet<String> = HashSet::new();
+        // Composites whose pad devices could not be set, and since when.
+        let mut stuck: HashMap<String, Instant> = HashMap::new();
+        // DBus devices subscribed to.
+        let mut listening: HashSet<String> = HashSet::new();
         let mut owner: Option<String> = None;
         let dbus = zbus::fdo::DBusProxy::new(&self.conn).await.ok();
         loop {
@@ -120,6 +124,8 @@ impl Plumber {
                         log::info!("InputPlumber owner changed: {now:?}");
                     }
                     seen.clear();
+                    stuck.clear();
+                    listening.clear();
                     owner = now;
                 }
             }
@@ -129,9 +135,41 @@ impl Plumber {
                         seen.retain(|c| list.contains(c));
                         for c in list {
                             if seen.contains(&c) {
+                                // InputPlumber sometimes loses a virtual
+                                // device (uinput poll error 22) and never
+                                // makes it again: put it back.
+                                // When even that fails, InputPlumber holds
+                                // on to the dead one until it restarts:
+                                // say so once and try again now and then.
+                                if stuck.get(&c).is_none_or(|t| t.elapsed() > Duration::from_secs(30))
+                                    && let Ok(p) = self.proxy(&c).await
+                                {
+                                    match self.set_targets(&p, &self.pad_devices).await {
+                                        Ok(()) => {
+                                            if stuck.remove(&c).is_some() {
+                                                log::info!("{c}: pad devices back");
+                                            }
+                                        }
+                                        Err(e) => {
+                                            // A program that had the pad open
+                                            // quit and InputPlumber's device
+                                            // died with it (poll error 22).
+                                            // Only restarting InputPlumber
+                                            // brings it back: stopping the
+                                            // composite rebuilds it without
+                                            // the pad's own sources.
+                                            if !stuck.contains_key(&c) {
+                                                log::warn!(
+                                                    "{c}: pad devices: {e:#} (restart inputplumber.service)"
+                                                );
+                                            }
+                                            stuck.insert(c.clone(), Instant::now());
+                                        }
+                                    }
+                                }
                                 continue;
                             }
-                            match self.adopt(&c, &tx).await {
+                            match self.adopt(&c, &tx, &mut listening).await {
                                 Ok(()) => {
                                     seen.insert(c);
                                 }
@@ -152,14 +190,7 @@ impl Plumber {
         if want.is_empty() {
             return Ok(());
         }
-        let paths: Vec<String> = p.get_property("TargetDevices").await?;
-        let mut have = Vec::new();
-        for t in paths {
-            let tp = Proxy::new(&self.conn, "org.shadowblip.InputPlumber", t, "org.shadowblip.Input.Target").await?;
-            if let Ok(k) = tp.get_property::<String>("DeviceType").await {
-                have.push(k);
-            }
-        }
+        let have = self.kinds(p).await?;
         let mut a = have.clone();
         let mut b = want.to_vec();
         a.sort();
@@ -169,10 +200,35 @@ impl Plumber {
         }
         log::info!("pad devices {have:?} -> {want:?}");
         p.call_method("SetTargetDevices", &(want.to_vec(),)).await?;
-        Ok(())
+        // InputPlumber answers before it is done, and says nothing when it
+        // fails (a dead device it cannot drop): look again.
+        let mut now = Vec::new();
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            now = self.kinds(p).await?;
+            now.sort();
+            if now == b {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("still {now:?}")
     }
 
-    async fn adopt(&self, c: &str, tx: &mpsc::Sender<Event>) -> Result<()> {
+    /// The device kinds a composite shows, live ones only.
+    async fn kinds(&self, p: &Proxy<'static>) -> Result<Vec<String>> {
+        let paths: Vec<String> = p.get_property("TargetDevices").await?;
+        let mut have = Vec::new();
+        // A dead device stays listed but its object is gone: not counted.
+        for t in paths {
+            let tp = Proxy::new(&self.conn, DEST, t, "org.shadowblip.Input.Target").await?;
+            if let Ok(k) = tp.get_property::<String>("DeviceType").await {
+                have.push(k);
+            }
+        }
+        Ok(have)
+    }
+
+    async fn adopt(&self, c: &str, tx: &mpsc::Sender<Event>, listening: &mut HashSet<String>) -> Result<()> {
         let p = self.proxy(c).await?;
         let name: String = p.get_property("Name").await.unwrap_or_default();
         if let Err(e) = self.set_targets(&p, &self.pad_devices).await {
@@ -183,6 +239,10 @@ impl Plumber {
             anyhow::bail!("no DBus target device yet");
         }
         for d in devs {
+            // Same path after a rebuild: the old subscription still gets it.
+            if !listening.insert(d.clone()) {
+                continue;
+            }
             self.listen(d, tx.clone()).await?;
         }
         self.set_mode(c, Mode::Pass).await?;

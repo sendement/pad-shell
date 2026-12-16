@@ -51,6 +51,8 @@ pub struct Open {
     pub cards: Vec<Card>,
     /// The card of the workspace on screen now.
     pub current: usize,
+    /// The shell's own zoom (text, hints), on top of the monitor's scale.
+    pub ui: f32,
 }
 
 #[derive(Debug)]
@@ -104,6 +106,8 @@ enum Phase {
 struct Shown {
     cards: Vec<Card>,
     screen_size: (f32, f32),
+    /// The shell's own zoom.
+    ui: f32,
     pics: Vec<Option<egui::TextureHandle>>,
     current: Option<usize>,
     sel: usize,
@@ -268,6 +272,7 @@ impl Ui {
             current,
             cards: o.cards,
             screen_size: o.screen,
+            ui: o.ui,
             phase: Phase::Opening(Instant::now()),
             throw: None,
             held: None,
@@ -464,9 +469,11 @@ impl Ui {
         let wall = self.wall.as_ref().map(|t| (t.id(), t.size_vec2()));
         let Some(s) = &self.shown else { return };
         let (w, h) = self.size;
-        let ppp = self.scale as f32;
+        // Our zoom: fewer, bigger points on the same pixels.
+        let z = s.ui.max(0.1);
+        let ppp = self.scale as f32 * z;
         let mut raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(w as f32, h as f32))),
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(w as f32 / z, h as f32 / z))),
             max_texture_side: self.painter.as_ref().map(|p| p.max_texture_side()),
             ..Default::default()
         };

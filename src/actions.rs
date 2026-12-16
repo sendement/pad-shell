@@ -151,5 +151,10 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
             size: (num("size", 0) as f32, num("size", 1) as f32),
         });
     }
-    Ok(Open { output, screen, cards, current })
+    let ui = crate::config::Config::load().ui_scale(
+        (mon["width"].as_f64().unwrap_or(0.0), mon["height"].as_f64().unwrap_or(0.0)),
+        mscale,
+        (mon["physicalWidth"].as_f64().unwrap_or(0.0), mon["physicalHeight"].as_f64().unwrap_or(0.0)),
+    );
+    Ok(Open { output, screen, cards, current, ui })
 }

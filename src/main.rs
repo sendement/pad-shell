@@ -4,6 +4,7 @@ mod chord;
 mod config;
 mod game;
 mod hypr;
+mod pad;
 mod plumber;
 mod profile;
 mod switcher;
@@ -25,9 +26,35 @@ async fn main() -> anyhow::Result<()> {
         return demo().await;
     }
 
-    let ip = Plumber::connect(config::Config::load().pad_devices).await?;
-    let (tx, mut rx) = mpsc::channel(256);
-    tokio::spawn(ip.clone().watch(tx));
+    let cfg = config::Config::load();
+    let (tx, mut rx) = mpsc::channel::<(Btn, bool)>(256);
+    let input = if cfg.input == "inputplumber" {
+        let ip = Plumber::connect(cfg.pad_devices).await?;
+        let (ptx, mut prx) = mpsc::channel(256);
+        tokio::spawn(ip.clone().watch(ptx));
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = prx.recv().await {
+                match Btn::from_ui(&ev.name) {
+                    Some(b) => {
+                        let _ = tx.send((b, ev.value > 0.5)).await;
+                    }
+                    None => log::debug!("unhandled {} {}", ev.name, ev.value),
+                }
+            }
+        });
+        Input::Plumber(ip)
+    } else {
+        let (ptx, mut prx) = mpsc::channel(256);
+        let h = pad::spawn(ptx)?;
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            while let Some(pad::Event::Button(b, down)) = prx.recv().await {
+                let _ = tx.send((b, down)).await;
+            }
+        });
+        Input::Own(h)
+    };
 
     let (reply_tx, mut replies) = mpsc::unbounded_channel();
     let ui = switcher::spawn(reply_tx)?;
@@ -45,12 +72,7 @@ async fn main() -> anyhow::Result<()> {
         let deadline = chords.deadline();
         let outs = tokio::select! {
             ev = rx.recv() => {
-                let Some(ev) = ev else { break };
-                let Some(b) = Btn::from_ui(&ev.name) else {
-                    log::debug!("unhandled {} {}", ev.name, ev.value);
-                    continue;
-                };
-                let pressed = ev.value > 0.5;
+                let Some((b, pressed)) = ev else { break };
                 log::debug!("{b:?} {}", if pressed { "down" } else { "up" });
                 if ui_open && b != Btn::Guide && !chords.guide_held() {
                     let _ = ui.send(Cmd::Input(b, pressed));
@@ -86,7 +108,7 @@ async fn main() -> anyhow::Result<()> {
                             let _ = hypr.eval("hl.config({ animations = { enabled = true } })").await;
                         }
                         ui_open = false;
-                        ip.set_mode_all(Mode::Pass).await;
+                        input.pass().await;
                     }
                     Reply::CloseApp { address } => {
                         let lua = format!("hl.dsp.window.close({{ window = \"address:{address}\" }})");
@@ -96,7 +118,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                     Reply::Cancelled => {
                         ui_open = false;
-                        ip.set_mode_all(Mode::Pass).await;
+                        input.pass().await;
                     }
                 }
                 continue;
@@ -110,7 +132,7 @@ async fn main() -> anyhow::Result<()> {
             match o {
                 // The switcher keeps the pad till it closes.
                 Out::Release if ui_open => {}
-                Out::Release => ip.set_mode_all(Mode::Pass).await,
+                Out::Release => input.pass().await,
                 Out::Do(Action::Menu) if ui_open => {
                     let _ = ui.send(Cmd::Cancel);
                 }
@@ -133,9 +155,35 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Leave the pads as we found them: everything to games.
-    ip.set_mode_all(Mode::None).await;
+    input.release().await;
     log::info!("bye");
     Ok(())
+}
+
+/// Where the pad comes from.
+enum Input {
+    /// Our own virtual pad over the grabbed real one.
+    Own(pad::Handle),
+    /// InputPlumber's, through its DBus intercept.
+    Plumber(Plumber),
+}
+
+impl Input {
+    /// Programs get the pad again.
+    async fn pass(&self) {
+        match self {
+            Input::Own(h) => h.pass(),
+            Input::Plumber(ip) => ip.set_mode_all(Mode::Pass).await,
+        }
+    }
+
+    /// On the way out.
+    async fn release(&self) {
+        match self {
+            Input::Own(h) => h.pass(),
+            Input::Plumber(ip) => ip.set_mode_all(Mode::None).await,
+        }
+    }
 }
 
 async fn sleep_until(t: Option<Instant>) {

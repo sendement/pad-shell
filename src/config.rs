@@ -12,6 +12,15 @@ pub struct Config {
     /// its device kinds (xbox-elite, xbox-series, ds5, deck-uhid, mouse,
     /// keyboard…). Empty list: leave InputPlumber's own choice.
     pub pad_devices: Vec<String>,
+    /// Where the pad is read: "evdev" (our own virtual pad; InputPlumber
+    /// must be off) or "inputplumber".
+    pub input: String,
+    /// How big the shell's own screens are: "auto" (from the screen's real
+    /// size: a handheld held close gets bigger text than a desk monitor)
+    /// or a number (1 = as Hyprland lays it out).
+    pub ui_scale: toml::Value,
+    /// On top of "auto": bigger (1.2) or smaller (0.9).
+    pub ui_zoom: f32,
 }
 
 impl Default for Config {
@@ -22,6 +31,9 @@ impl Default for Config {
             // InputPlumber picks on handhelds is for Steam alone), plus the
             // mouse and keyboard InputPlumber's own mappings type into.
             pad_devices: ["xbox-elite", "mouse", "keyboard"].map(String::from).to_vec(),
+            input: "evdev".into(),
+            ui_scale: toml::Value::String("auto".into()),
+            ui_zoom: 1.0,
         }
     }
 }
@@ -73,5 +85,61 @@ impl Config {
             .map(|(_, v)| v.rsplit(',').next().unwrap_or(v).trim().trim_matches('"'))
             .map(expand)
             .find(|p| p.is_file())
+    }
+}
+
+/// Dots per inch one of the shell's points should have: a 7" handheld is
+/// held at ~35 cm, a 24" monitor sits at ~65 cm; between them it slides.
+fn target_ppi(diag_in: f64) -> f64 {
+    let t = ((diag_in - 8.0) / (20.0 - 8.0)).clamp(0.0, 1.0);
+    210.0 + (105.0 - 210.0) * t
+}
+
+impl Config {
+    /// The shell's own zoom on a monitor of `px` pixels (as Hyprland lays
+    /// them out, its scale included) and `mm` millimetres.
+    pub fn ui_scale(&self, px: (f64, f64), hypr_scale: f64, mm: (f64, f64)) -> f32 {
+        let fixed = match &self.ui_scale {
+            toml::Value::Float(f) => Some(*f),
+            toml::Value::Integer(i) => Some(*i as f64),
+            _ => None,
+        };
+        if let Some(f) = fixed {
+            return f.clamp(0.5, 4.0) as f32;
+        }
+        let (mut pw, mut ph) = mm;
+        // Unknown size (projectors, some TVs): as laid out.
+        if pw <= 0.0 || ph <= 0.0 || px.0 <= 0.0 {
+            return self.ui_zoom.clamp(0.5, 4.0);
+        }
+        // A rotated panel reports its size as mounted.
+        if (px.0 > px.1) != (pw > ph) {
+            std::mem::swap(&mut pw, &mut ph);
+        }
+        let diag = (pw * pw + ph * ph).sqrt() / 25.4;
+        let ppi = px.0 / (pw / 25.4);
+        // Hyprland's own scale already made things this much bigger.
+        let z = ppi / target_ppi(diag) / hypr_scale.max(0.1) * self.ui_zoom as f64;
+        ((z * 20.0).round() / 20.0).clamp(1.0, 4.0) as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_scale_by_size() {
+        let c = Config::default();
+        // ROG Ally: 7", 1080p.
+        assert_eq!(c.ui_scale((1920.0, 1080.0), 1.0, (150.0, 90.0)), 1.55);
+        // The same at Hyprland scale 1.5: little left to do.
+        assert_eq!(c.ui_scale((1920.0, 1080.0), 1.5, (150.0, 90.0)), 1.05);
+        // 24" 1080p desk monitor.
+        assert_eq!(c.ui_scale((1920.0, 1080.0), 1.0, (531.0, 299.0)), 1.0);
+        // 27" 4K.
+        assert_eq!(c.ui_scale((3840.0, 2160.0), 1.0, (597.0, 336.0)), 1.55);
+        // Unknown size.
+        assert_eq!(c.ui_scale((1920.0, 1080.0), 1.0, (0.0, 0.0)), 1.0);
     }
 }

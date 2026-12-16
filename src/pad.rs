@@ -1,0 +1,434 @@
+//! Our own pad: the built-in controller is read (and grabbed, so nothing
+//! else sees it), and programs get a virtual Xbox 360 pad made here through
+//! uinput. Guide and everything pressed while the shell has the pad (chords,
+//! the switcher) stay with us; the rest goes on to the virtual pad.
+//!
+//! The virtual pad lives as long as the shell does: when the real one goes
+//! away and comes back (suspend, a driver reload) games keep their pad.
+//! Rumble sent to it is played on the real one.
+
+use crate::chord::Btn;
+use anyhow::{Context, Result};
+use evdev::uinput::VirtualDevice;
+use evdev::{
+    AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, Device, EventSummary, EventType, FFEffect,
+    FFEffectCode, InputEvent, InputId, KeyCode, UInputCode, UinputAbsSetup,
+};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::sync::{Notify, mpsc};
+
+/// What the shell hears from the pad.
+#[derive(Debug, Clone, Copy)]
+pub enum Event {
+    Button(Btn, bool),
+}
+
+/// Lets the shell give the pad back to programs.
+#[derive(Clone)]
+pub struct Handle {
+    held: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+}
+
+impl Handle {
+    /// Programs get the pad again (after a chord, when the switcher closes).
+    pub fn pass(&self) {
+        self.held.store(false, Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+}
+
+/// Built-in controllers we know, by evdev name.
+const SOURCES: &[&str] = &["ASUS ROG Ally X Gamepad", "ASUS ROG Ally Gamepad"];
+
+/// The name, ids and ranges of the virtual pad: a wired Xbox 360 pad, which
+/// SDL, gilrs, Wine and Steam all know.
+const VIRTUAL_NAME: &str = "Microsoft X-Box 360 pad";
+const VIRTUAL_ID: (u16, u16, u16) = (0x045e, 0x028e, 0x0114);
+
+/// Stick pushed this far (of 1) is a d-pad press for the shell's own UI.
+const STICK_ON: f32 = 0.6;
+const STICK_OFF: f32 = 0.35;
+
+pub fn spawn(tx: mpsc::Sender<Event>) -> Result<Handle> {
+    let virt = make_virtual().context("virtual pad (is /dev/uinput writable?)")?;
+    let handle = Handle {
+        held: Arc::new(AtomicBool::new(false)),
+        wake: Arc::new(Notify::new()),
+    };
+    let h = handle.clone();
+    tokio::spawn(async move {
+        if let Err(e) = run(virt, tx, h).await {
+            log::error!("pad: {e:#}");
+        }
+    });
+    Ok(handle)
+}
+
+fn make_virtual() -> Result<VirtualDevice> {
+    let mut keys = AttributeSet::<KeyCode>::new();
+    for k in [
+        KeyCode::BTN_SOUTH,
+        KeyCode::BTN_EAST,
+        KeyCode::BTN_NORTH,
+        KeyCode::BTN_WEST,
+        KeyCode::BTN_TL,
+        KeyCode::BTN_TR,
+        KeyCode::BTN_SELECT,
+        KeyCode::BTN_START,
+        KeyCode::BTN_MODE,
+        KeyCode::BTN_THUMBL,
+        KeyCode::BTN_THUMBR,
+    ] {
+        keys.insert(k);
+    }
+    let stick = AbsInfo::new(0, -32768, 32767, 16, 128, 0);
+    let trigger = AbsInfo::new(0, 0, 255, 0, 0, 0);
+    let hat = AbsInfo::new(0, -1, 1, 0, 0, 0);
+    let mut ff = AttributeSet::<FFEffectCode>::new();
+    ff.insert(FFEffectCode::FF_RUMBLE);
+    let (v, p, ver) = VIRTUAL_ID;
+    let mut b = VirtualDevice::builder()?
+        .name(VIRTUAL_NAME)
+        .input_id(InputId::new(BusType::BUS_USB, v, p, ver))
+        .with_keys(&keys)?
+        .with_ff(&ff)?
+        .with_ff_effects_max(16);
+    for (code, info) in [
+        (AbsoluteAxisCode::ABS_X, stick),
+        (AbsoluteAxisCode::ABS_Y, stick),
+        (AbsoluteAxisCode::ABS_RX, stick),
+        (AbsoluteAxisCode::ABS_RY, stick),
+        (AbsoluteAxisCode::ABS_Z, trigger),
+        (AbsoluteAxisCode::ABS_RZ, trigger),
+        (AbsoluteAxisCode::ABS_HAT0X, hat),
+        (AbsoluteAxisCode::ABS_HAT0Y, hat),
+    ] {
+        b = b.with_absolute_axis(&UinputAbsSetup::new(code, info))?;
+    }
+    Ok(b.build()?)
+}
+
+/// A real controller we read from.
+struct Source {
+    stream: evdev::EventStream,
+    path: PathBuf,
+    /// Its axes' ranges, to turn values into the virtual pad's.
+    ranges: HashMap<u16, (i32, i32)>,
+}
+
+fn find_source() -> Option<Source> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir("/dev/input")
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("event")))
+        .collect();
+    paths.sort();
+    for path in paths {
+        let Ok(mut dev) = Device::open(&path) else { continue };
+        if !dev.name().is_some_and(|n| SOURCES.contains(&n)) {
+            continue;
+        }
+        let mut ranges = HashMap::new();
+        if let Ok(abs) = dev.get_absinfo() {
+            for (code, info) in abs {
+                ranges.insert(code.0, (info.minimum(), info.maximum()));
+            }
+        }
+        if let Err(e) = dev.grab() {
+            log::warn!("{}: grab: {e} (InputPlumber still running?)", path.display());
+            continue;
+        }
+        log::info!("pad: {} ({})", dev.name().unwrap_or("?"), path.display());
+        match dev.into_event_stream() {
+            Ok(stream) => return Some(Source { stream, path, ranges }),
+            Err(e) => log::warn!("{}: {e}", path.display()),
+        }
+    }
+    None
+}
+
+fn btn_of(k: KeyCode) -> Option<Btn> {
+    Some(match k {
+        KeyCode::BTN_SOUTH => Btn::A,
+        KeyCode::BTN_EAST => Btn::B,
+        // xpad's naming, which the Ally driver follows: BTN_X (= NORTH)
+        // is the X button, BTN_Y (= WEST) the Y one.
+        KeyCode::BTN_NORTH => Btn::X,
+        KeyCode::BTN_WEST => Btn::Y,
+        KeyCode::BTN_TL => Btn::L1,
+        KeyCode::BTN_TR => Btn::R1,
+        KeyCode::BTN_THUMBL => Btn::L3,
+        KeyCode::BTN_THUMBR => Btn::R3,
+        KeyCode::BTN_START => Btn::Start,
+        KeyCode::BTN_SELECT => Btn::Select,
+        KeyCode::BTN_MODE => Btn::Guide,
+        // The Ally's right extra button (Armoury Crate). The left one
+        // (Command Center, KEY_F16) is left free.
+        KeyCode::KEY_PROG1 => Btn::Quick,
+        _ => return None,
+    })
+}
+
+/// Buttons the virtual pad has: the same codes as the real one.
+fn forwarded(k: KeyCode) -> bool {
+    matches!(
+        k,
+        KeyCode::BTN_SOUTH
+            | KeyCode::BTN_EAST
+            | KeyCode::BTN_NORTH
+            | KeyCode::BTN_WEST
+            | KeyCode::BTN_TL
+            | KeyCode::BTN_TR
+            | KeyCode::BTN_SELECT
+            | KeyCode::BTN_START
+            | KeyCode::BTN_THUMBL
+            | KeyCode::BTN_THUMBR
+    )
+}
+
+/// The value range of a virtual axis.
+fn virtual_range(code: u16) -> (i32, i32) {
+    match AbsoluteAxisCode(code) {
+        AbsoluteAxisCode::ABS_Z | AbsoluteAxisCode::ABS_RZ => (0, 255),
+        AbsoluteAxisCode::ABS_HAT0X | AbsoluteAxisCode::ABS_HAT0Y => (-1, 1),
+        _ => (-32768, 32767),
+    }
+}
+
+fn rescale(v: i32, from: (i32, i32), to: (i32, i32)) -> i32 {
+    if from.1 <= from.0 {
+        return v;
+    }
+    let t = (v - from.0) as f64 / (from.1 - from.0) as f64;
+    (to.0 as f64 + t * (to.1 - to.0) as f64).round() as i32
+}
+
+/// Everything the virtual pad shows: what is held and where the axes are.
+#[derive(Default)]
+struct Out {
+    keys: HashMap<u16, bool>,
+    axes: HashMap<u16, i32>,
+}
+
+impl Out {
+    /// Lets go of everything programs see as held (the shell took the pad).
+    fn rest(&mut self, virt: &mut VirtualDevice) {
+        let mut ev = Vec::new();
+        for (k, down) in self.keys.iter_mut() {
+            if *down {
+                *down = false;
+                ev.push(InputEvent::new(EventType::KEY.0, *k, 0));
+            }
+        }
+        for (a, v) in self.axes.iter_mut() {
+            // Sticks centred, triggers out, d-pad free: all 0.
+            let rest = 0;
+            if *v != rest {
+                *v = rest;
+                ev.push(InputEvent::new(EventType::ABSOLUTE.0, *a, rest));
+            }
+        }
+        if !ev.is_empty() {
+            let _ = virt.emit(&ev);
+        }
+    }
+}
+
+/// The shell's UI moves with the left stick too: it reads as the d-pad.
+#[derive(Default)]
+struct StickDirs {
+    x: f32,
+    y: f32,
+    dir: Option<Btn>,
+}
+
+impl StickDirs {
+    fn update(&mut self) -> Option<(Option<Btn>, Option<Btn>)> {
+        let mag = self.x.abs().max(self.y.abs());
+        let on = if self.dir.is_some() { STICK_OFF } else { STICK_ON };
+        let want = if mag < on {
+            None
+        } else if self.x.abs() > self.y.abs() {
+            Some(if self.x > 0.0 { Btn::Right } else { Btn::Left })
+        } else {
+            // evdev: down is positive.
+            Some(if self.y > 0.0 { Btn::Down } else { Btn::Up })
+        };
+        if want == self.dir {
+            return None;
+        }
+        let before = self.dir;
+        self.dir = want;
+        Some((before, want))
+    }
+}
+
+async fn run(virt: VirtualDevice, tx: mpsc::Sender<Event>, h: Handle) -> Result<()> {
+    let mut virt = virt.into_event_stream()?;
+    let mut src: Option<Source> = None;
+    let mut out = Out::default();
+    let mut stick = StickDirs::default();
+    let mut hat = (0, 0);
+    // Rumble effects games uploaded: their id here, the real effect there.
+    let mut effects: HashMap<i16, (evdev::FFEffectData, Option<FFEffect>)> = HashMap::new();
+    let mut was_held = false;
+    let mut rescan = tokio::time::interval(Duration::from_secs(2));
+
+    loop {
+        // The shell took the pad (or gave it back): nothing stays held.
+        let held = h.held.load(Ordering::SeqCst);
+        if held != was_held {
+            if held {
+                out.rest(virt.device_mut());
+            }
+            was_held = held;
+        }
+        tokio::select! {
+            ev = async { src.as_mut().unwrap().stream.next_event().await }, if src.is_some() => {
+                let ev = match ev {
+                    Ok(ev) => ev,
+                    Err(e) => {
+                        let s = src.take().unwrap();
+                        log::warn!("pad {} gone: {e}", s.path.display());
+                        // The real effects went with it; the uploaded data stays.
+                        for (_, (_, real)) in effects.iter_mut() {
+                            *real = None;
+                        }
+                        out.rest(virt.device_mut());
+                        continue;
+                    }
+                };
+                let held = h.held.load(Ordering::SeqCst);
+                match ev.destructure() {
+                    EventSummary::Key(_, k, v) if v != 2 => {
+                        let down = v == 1;
+                        let b = btn_of(k);
+                        if b == Some(Btn::Guide) && down {
+                            // Guide: the shell has the pad until it gives it back.
+                            h.held.store(true, Ordering::SeqCst);
+                            out.rest(virt.device_mut());
+                            was_held = true;
+                        }
+                        let held = h.held.load(Ordering::SeqCst);
+                        if let Some(b) = b
+                            && (held || b == Btn::Guide || b == Btn::Quick)
+                        {
+                            let _ = tx.send(Event::Button(b, down)).await;
+                        }
+                        if forwarded(k) {
+                            let was = out.keys.get(&k.0).copied().unwrap_or(false);
+                            // Presses only while programs have the pad; a
+                            // release always, if they saw the press.
+                            if (down && !held) || (!down && was) {
+                                out.keys.insert(k.0, down);
+                                let _ = virt.device_mut().emit(&[InputEvent::new(EventType::KEY.0, k.0, v)]);
+                            }
+                        } else if b.is_none() {
+                            log::debug!("pad: key {k:?} {v}");
+                        }
+                    }
+                    EventSummary::AbsoluteAxis(_, a, v) => {
+                        let s = src.as_ref().unwrap();
+                        let from = s.ranges.get(&a.0).copied().unwrap_or(virtual_range(a.0));
+                        let nv = rescale(v, from, virtual_range(a.0));
+                        if held {
+                            // The shell's UI: left stick and d-pad as buttons.
+                            match a {
+                                AbsoluteAxisCode::ABS_X | AbsoluteAxisCode::ABS_Y => {
+                                    let f = nv as f32 / 32767.0;
+                                    if a == AbsoluteAxisCode::ABS_X { stick.x = f } else { stick.y = f }
+                                    if let Some((before, now)) = stick.update() {
+                                        if let Some(b) = before { let _ = tx.send(Event::Button(b, false)).await; }
+                                        if let Some(b) = now { let _ = tx.send(Event::Button(b, true)).await; }
+                                    }
+                                }
+                                AbsoluteAxisCode::ABS_HAT0X | AbsoluteAxisCode::ABS_HAT0Y => {
+                                    let (old, new) = if a == AbsoluteAxisCode::ABS_HAT0X {
+                                        let o = hat.0; hat.0 = nv; ((o, Btn::Left, Btn::Right), nv)
+                                    } else {
+                                        let o = hat.1; hat.1 = nv; ((o, Btn::Up, Btn::Down), nv)
+                                    };
+                                    let (o, neg, pos) = old;
+                                    let of = |x: i32| if x < 0 { Some(neg) } else if x > 0 { Some(pos) } else { None };
+                                    if of(o) != of(new) {
+                                        if let Some(b) = of(o) { let _ = tx.send(Event::Button(b, false)).await; }
+                                        if let Some(b) = of(new) { let _ = tx.send(Event::Button(b, true)).await; }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            // Keep the shell's view current for when it takes over.
+                            match a {
+                                AbsoluteAxisCode::ABS_X => stick.x = nv as f32 / 32767.0,
+                                AbsoluteAxisCode::ABS_Y => stick.y = nv as f32 / 32767.0,
+                                AbsoluteAxisCode::ABS_HAT0X => hat.0 = nv,
+                                AbsoluteAxisCode::ABS_HAT0Y => hat.1 = nv,
+                                _ => {}
+                            }
+                            stick.dir = None;
+                            if out.axes.get(&a.0) != Some(&nv) {
+                                out.axes.insert(a.0, nv);
+                                let _ = virt.device_mut().emit(&[InputEvent::new(EventType::ABSOLUTE.0, a.0, nv)]);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ev = virt.next_event() => {
+                let Ok(ev) = ev else { continue };
+                match ev.destructure() {
+                    EventSummary::UInput(ev, UInputCode::UI_FF_UPLOAD, _) => {
+                        let mut up = virt.device_mut().process_ff_upload(ev)?;
+                        let mut id = up.effect_id();
+                        if id < 0 {
+                            id = (0..16).find(|i| !effects.contains_key(i)).unwrap_or(15);
+                        }
+                        up.set_effect_id(id);
+                        let data = up.effect();
+                        let real = match effects.remove(&id) {
+                            Some((_, Some(mut r))) => r.update(data).ok().map(|_| r),
+                            _ => None,
+                        };
+                        let real = real.or_else(|| {
+                            src.as_mut().and_then(|s| s.stream.device_mut().upload_ff_effect(data).ok())
+                        });
+                        effects.insert(id, (data, real));
+                        up.set_retval(0);
+                    }
+                    EventSummary::UInput(ev, UInputCode::UI_FF_ERASE, _) => {
+                        let er = virt.device_mut().process_ff_erase(ev)?;
+                        effects.remove(&(er.effect_id() as i16));
+                    }
+                    EventSummary::ForceFeedback(_, code, v) => {
+                        if code == FFEffectCode::FF_GAIN {
+                            if let Some(s) = src.as_mut() {
+                                let _ = s.stream.device_mut().set_ff_gain(v.clamp(0, 0xffff) as u16);
+                            }
+                        } else if let Some((data, real)) = effects.get_mut(&(code.0 as i16)) {
+                            // Uploaded while the real pad was away: upload now.
+                            if real.is_none() {
+                                *real = src.as_mut().and_then(|s| s.stream.device_mut().upload_ff_effect(*data).ok());
+                            }
+                            if let Some(r) = real {
+                                let _ = if v > 0 { r.play(v) } else { r.stop() };
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ = h.wake.notified() => {}
+            _ = rescan.tick(), if src.is_none() => {
+                src = find_source();
+            }
+        }
+    }
+}

@@ -847,13 +847,20 @@ fn draw(ui: &mut egui::Ui, s: &Shown, wall: Option<(egui::TextureId, egui::Vec2)
         let label = (others * 255.0) as u8;
         if label > 0 && zoom.is_none_or(|(zi, _)| zi != i) {
             let name = if card.title.is_empty() { &card.class } else { &card.title };
-            p.text(
-                pos2(r.left() + 4.0, r.top() - 10.0),
-                egui::Align2::LEFT_BOTTOM,
-                name,
-                FontId::proportional(15.0),
-                Color32::from_white_alpha(label),
+            // One line no wider than the card (browsers name windows after
+            // the tab, which can be long): cut with "…".
+            let mut job = egui::text::LayoutJob::single_section(
+                name.clone(),
+                egui::TextFormat::simple(FontId::proportional(15.0), Color32::from_white_alpha(label)),
             );
+            job.wrap = egui::text::TextWrapping {
+                max_width: (r.width() - 8.0).max(20.0),
+                max_rows: 1,
+                break_anywhere: true,
+                overflow_character: Some('…'),
+            };
+            let galley = p.layout_job(job);
+            p.galley(pos2(r.left() + 4.0, r.top() - 10.0 - galley.size().y), galley, Color32::WHITE);
             if i == s.sel && matches!(s.phase, Phase::Browsing) && s.throw.is_none() {
                 p.rect_stroke(
                     r.expand(3.0),

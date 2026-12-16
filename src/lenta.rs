@@ -221,6 +221,11 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
             config::set("osk_layouts", toml_edit::value(arr))
         }
         "stick_right" | "stick_left" => config::set(id, toml_edit::value(v.as_str().unwrap_or("none"))),
+        "finger_style" | "finger_color" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())),
+        "finger_outline" | "finger_shadow" | "finger_glow" | "lens" => config::set(id, toml_edit::value(v.as_bool().unwrap_or_default())),
+        "finger_opacity" => config::set(id, toml_edit::value((v.as_f64().unwrap_or(100.0) / 100.0 * 100.0).round() / 100.0)),
+        "lens_zoom" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(200.0) / 100.0)),
+        "lens_size" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(240.0).round())),
         "mouse_speed" => config::set("mouse_speed", toml_edit::value(v.as_f64().unwrap_or(1500.0).round())),
         "scroll_speed" => config::set("scroll_speed", toml_edit::value(v.as_f64().unwrap_or(15.0).round())),
         "finger_speed" => config::set("finger_speed", toml_edit::value(v.as_f64().unwrap_or(1200.0).round())),
@@ -338,6 +343,49 @@ fn finger_page(l: &Lang) -> Value {
             "type": "slider", "id": "finger_size",
             "label": l.t("Circle size", "Размер кружка"),
             "value": (cfg.finger_size * 100.0).round(), "min": 50, "max": 250, "step": 10, "unit": "%"
+        }),
+        json!({ "type": "header", "text": l.t("Circle look", "Вид кружков") }),
+        json!({
+            "type": "choice", "id": "finger_style", "label": l.t("Shape", "Форма"), "value": cfg.finger_style,
+            "options": [
+                { "value": "ring", "label": l.t("Ring", "Кольцо") },
+                { "value": "dot", "label": l.t("Dot", "Точка") },
+                { "value": "target", "label": l.t("Ring and dot", "Кольцо с точкой") },
+                { "value": "cross", "label": l.t("Crosshair", "Прицел") },
+                { "value": "halo", "label": l.t("Soft spot", "Мягкое пятно") },
+            ]
+        }),
+        json!({
+            "type": "choice", "id": "finger_color", "label": l.t("Colour", "Цвет"), "value": cfg.finger_color,
+            "hint": l.t("The left stick's finger is a little warmer", "Палец левого стика чуть теплее"),
+            "options": [
+                { "value": "white", "label": l.t("White", "Белый") },
+                { "value": "blue", "label": l.t("Blue", "Синий") },
+                { "value": "green", "label": l.t("Green", "Зелёный") },
+                { "value": "yellow", "label": l.t("Yellow", "Жёлтый") },
+                { "value": "pink", "label": l.t("Pink", "Розовый") },
+                { "value": "red", "label": l.t("Red", "Красный") },
+            ]
+        }),
+        json!({ "type": "toggle", "id": "finger_outline", "label": l.t("Dark edge", "Тёмная обводка"), "value": cfg.finger_outline,
+                "hint": l.t("Shows on light pictures", "Видно на светлом") }),
+        json!({ "type": "toggle", "id": "finger_shadow", "label": l.t("Shadow", "Тень"), "value": cfg.finger_shadow }),
+        json!({ "type": "toggle", "id": "finger_glow", "label": l.t("Glow", "Свечение"), "value": cfg.finger_glow }),
+        json!({
+            "type": "slider", "id": "finger_opacity", "label": l.t("Opacity", "Непрозрачность"),
+            "value": (cfg.finger_opacity * 100.0).round(), "min": 30, "max": 100, "step": 5, "unit": "%"
+        }),
+        json!({ "type": "header", "text": l.t("Magnifier", "Лупа") }),
+        json!({ "type": "toggle", "id": "lens", "label": l.t("Lower trigger magnifies", "Нижний курок — лупа"), "value": cfg.lens,
+                "hint": l.t("RT for the right stick's finger, LT for the left's; shows the window under it, bigger. Off: the triggers stay the games'",
+                            "RT — у пальца правого стика, LT — у левого; показывает окно под ним крупнее. Выключено — курки остаются у игр") }),
+        json!({
+            "type": "slider", "id": "lens_zoom", "label": l.t("Magnification", "Увеличение"), "disabled": !cfg.lens,
+            "value": (cfg.lens_zoom * 100.0).round(), "min": 150, "max": 500, "step": 25, "unit": "%"
+        }),
+        json!({
+            "type": "slider", "id": "lens_size", "label": l.t("Size", "Размер"), "disabled": !cfg.lens,
+            "value": cfg.lens_size.round(), "min": 120, "max": 500, "step": 10, "unit": l.t(" px", " пикс")
         }),
         json!({ "type": "header", "text": l.t("Mouse and scroll", "Мышь и прокрутка") }),
         json!({

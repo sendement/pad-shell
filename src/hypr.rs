@@ -33,6 +33,17 @@ fn find_socket() -> Result<PathBuf> {
     best.map(|(_, p)| p).context("no running Hyprland found")
 }
 
+/// One request, blocking (for threads without tokio).
+pub fn request_blocking(req: &str) -> Result<String> {
+    use std::io::{Read, Write};
+    let mut s = std::os::unix::net::UnixStream::connect(find_socket()?)?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(1)))?;
+    s.write_all(req.as_bytes())?;
+    let mut out = String::new();
+    s.read_to_string(&mut out)?;
+    Ok(out)
+}
+
 impl Hypr {
     pub fn new() -> Self {
         Hypr { sock: None }

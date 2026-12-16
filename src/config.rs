@@ -27,6 +27,20 @@ pub struct Config {
     pub stick_left: Option<String>,
     /// Older: which stick was the finger, "right", "left" or "both".
     pub finger_stick: String,
+    /// The finger circles' look: style "ring" | "dot" | "target" | "cross" |
+    /// "halo", colour "white" | "blue" | "green" | "yellow" | "pink" | "red",
+    /// dark outline, shadow, glow, opacity 0..1.
+    pub finger_style: String,
+    pub finger_color: String,
+    pub finger_outline: bool,
+    pub finger_shadow: bool,
+    pub finger_glow: bool,
+    pub finger_opacity: f32,
+    /// A finger's lower trigger opens a magnifier: on, its width (logical
+    /// px, grows with the shell's zoom) and how much bigger it shows things.
+    pub lens: bool,
+    pub lens_size: f32,
+    pub lens_zoom: f32,
     /// Mouse pointer, logical px a second with the stick pushed all the way.
     pub mouse_speed: f32,
     /// Wheel steps a second, stick pushed all the way.
@@ -80,6 +94,15 @@ impl Default for Config {
             stick_right: None,
             stick_left: None,
             finger_stick: "right".into(),
+            finger_style: "ring".into(),
+            finger_color: "white".into(),
+            finger_outline: true,
+            finger_shadow: false,
+            finger_glow: false,
+            finger_opacity: 1.0,
+            lens: true,
+            lens_size: 240.0,
+            lens_zoom: 2.0,
             mouse_speed: 1500.0,
             scroll_speed: 15.0,
             finger_speed: 1200.0,

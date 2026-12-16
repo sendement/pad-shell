@@ -39,6 +39,42 @@ async fn main() -> anyhow::Result<()> {
         tokio::time::sleep(Duration::from_millis(500)).await;
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("lens-demo") {
+        // The right stick's finger at (x, y) with its magnifier open, a
+        // picture of the screen, then closed (for tests).
+        let arg = |n: usize, d: f32| std::env::args().nth(n).and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (x, y) = (arg(2, 700.0), arg(3, 400.0));
+        let mut hypr = hypr::Hypr::new();
+        let s = actions::finger_setup(&mut hypr).await?;
+        let mut f = finger::Fingers::new(cursor::spawn()?)?;
+        f.set(Some(s.clone()));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        f.place(0, x, y);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        f.axis(evdev::AbsoluteAxisCode::ABS_RZ, 255);
+        tokio::time::sleep(Duration::from_millis(arg(4, 600.0) as u64)).await;
+        let dir = std::path::PathBuf::from(std::env::var("HOME")?).join(".cache/pad-shell");
+        capture::save_png(&capture::Capture::connect()?.output(&s.output)?, &dir.join("lens.png"))?;
+        // Then along, for a few seconds (to see what moving costs).
+        let moving = arg(5, 0.0);
+        if moving > 0.0 {
+            f.axis(evdev::AbsoluteAxisCode::ABS_RX, 9000);
+            let t = std::time::Instant::now();
+            while t.elapsed().as_secs_f32() < moving {
+                f.tick(0.008);
+                tokio::time::sleep(Duration::from_millis(8)).await;
+            }
+            f.axis(evdev::AbsoluteAxisCode::ABS_RX, 0);
+        }
+        f.axis(evdev::AbsoluteAxisCode::ABS_RZ, 0);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        f.set(None);
+        return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("finger-looks") {
+        let out = std::env::args().nth(2).unwrap_or_else(|| "finger-looks.png".into());
+        return cursor::sheet(std::path::Path::new(&out));
+    }
     if std::env::args().nth(1).as_deref() == Some("stick-demo") {
         // Push the right stick right and down for a moment, then press its
         // bumper (for tests; the stick does what config.toml says).

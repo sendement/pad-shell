@@ -421,7 +421,9 @@ async fn run(
                         let s = src.as_ref().unwrap();
                         let from = s.ranges.get(&a.0).copied().unwrap_or(virtual_range(a.0));
                         let nv = rescale(v, from, virtual_range(a.0));
-                        if fingers_ok(held, ui, guide_down) && {
+                        // Over the shell's own screens the lower triggers stay its.
+                        let trigger = matches!(a, AbsoluteAxisCode::ABS_Z | AbsoluteAxisCode::ABS_RZ);
+                        if fingers_ok(held, ui, guide_down) && !(held && trigger) && {
                             // A finger's stick: not the games'. Movement time
                             // counts from when it starts, not from the last stop.
                             let was = fingers.moving();

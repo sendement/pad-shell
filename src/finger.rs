@@ -79,6 +79,8 @@ struct F {
     sy: f32,
     down: bool,
     id: i32,
+    /// Finger: the lower trigger holds its magnifier open.
+    lens: bool,
     /// Mouse: buttons held (bumper: left, stick press: right).
     left: bool,
     right: bool,
@@ -98,8 +100,10 @@ pub struct Fingers {
     mouse: VirtualDevice,
     cursor: channel::Sender<cursor::Cmd>,
     next_id: i32,
-    /// The circles' size now.
+    /// The circles' size and look now.
     size: u32,
+    look: cursor::Look,
+    lens: Option<cursor::Lens>,
     /// config.toml as last read, to follow changes made in lenta.
     seen: Option<SystemTime>,
 }
@@ -180,6 +184,8 @@ impl Fingers {
             cursor,
             next_id: 1,
             size: 0,
+            look: cursor::Look::default(),
+            lens: None,
             seen: None,
         })
     }
@@ -227,10 +233,25 @@ impl Fingers {
         let (right, left) = cfg.stick_modes();
         let (right, left) = (Mode::parse(&right), Mode::parse(&left));
         let size = (40.0 * s.ui * cfg.finger_size.clamp(0.3, 4.0)).round() as u32;
-        if first || self.size != size {
-            let _ = self.cursor.send(cursor::Cmd::Show { output: s.output.clone(), size });
+        let look = cursor::Look {
+            style: cfg.finger_style.clone(),
+            color: cfg.finger_color.clone(),
+            outline: cfg.finger_outline,
+            shadow: cfg.finger_shadow,
+            glow: cfg.finger_glow,
+            opacity: cfg.finger_opacity.clamp(0.1, 1.0),
+        };
+        let lens = cfg.lens.then(|| cursor::Lens {
+            size: cfg.lens_size.clamp(80.0, 900.0).round() as u32,
+            zoom: cfg.lens_zoom.clamp(1.1, 8.0),
+        });
+        if first || self.size != size || self.look != look || self.lens.map(|l| (l.size, l.zoom)) != lens.map(|l| (l.size, l.zoom)) {
+            let shown = lens.unwrap_or(cursor::Lens { size: size * 4, zoom: 2.0 });
+            let _ = self.cursor.send(cursor::Cmd::Show { output: s.output.clone(), size, look: look.clone(), lens: shown });
             self.size = size;
+            self.look = look;
         }
+        self.lens = lens;
         self.lift_all();
         self.f[0].mode = right;
         self.f[1].mode = left;
@@ -243,7 +264,8 @@ impl Fingers {
     /// appeared after them.
     pub fn raise(&mut self) {
         let Some(s) = &self.setup else { return };
-        let _ = self.cursor.send(cursor::Cmd::Show { output: s.output.clone(), size: self.size });
+        let lens = self.lens.unwrap_or(cursor::Lens { size: self.size * 4, zoom: 2.0 });
+        let _ = self.cursor.send(cursor::Cmd::Show { output: s.output.clone(), size: self.size, look: self.look.clone(), lens });
         for i in 0..FINGERS {
             self.show(i);
         }
@@ -268,6 +290,23 @@ impl Fingers {
 
     /// Does finger `i` read this axis? (x or y of its stick)
     pub fn axis(&mut self, code: AbsoluteAxisCode, v: i32) -> bool {
+        // A finger's lower trigger: its magnifier (virtual range 0..255,
+        // with some give).
+        if let Some(i) = match code {
+            AbsoluteAxisCode::ABS_RZ => Some(0),
+            AbsoluteAxisCode::ABS_Z => Some(1),
+            _ => None,
+        } {
+            if !self.active() || self.f[i].mode != Mode::Finger || self.lens.is_none() {
+                return false;
+            }
+            let on = if self.f[i].lens { v > 64 } else { v > 160 };
+            if on != self.f[i].lens {
+                self.f[i].lens = on;
+                let _ = self.cursor.send(cursor::Cmd::Lens { i, on });
+            }
+            return true;
+        }
         let (i, is_x) = match code {
             AbsoluteAxisCode::ABS_RX => (0, true),
             AbsoluteAxisCode::ABS_RY => (0, false),
@@ -412,6 +451,9 @@ impl Fingers {
         for i in 0..FINGERS {
             if self.f[i].down {
                 self.lift(i);
+            }
+            if std::mem::take(&mut self.f[i].lens) {
+                let _ = self.cursor.send(cursor::Cmd::Lens { i, on: false });
             }
             if std::mem::take(&mut self.f[i].left) {
                 self.click(KeyCode::BTN_LEFT, false);

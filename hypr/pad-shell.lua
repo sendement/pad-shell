@@ -201,6 +201,15 @@ P.subs = {
     hl.on("window.close", on_close),
 }
 
+-- The finger circles and magnifiers come and go and move all the time:
+-- no fading in (a magnifier would show through itself while it fades).
+if P.finger_rule then P.finger_rule:set_enabled(false) end
+P.finger_rule = hl.layer_rule({
+    name = "pad-shell-fingers",
+    match = { namespace = "pad-shell-(finger|lens)[0-9]+" },
+    no_anim = true,
+})
+
 P.profile = P.profile or read_profile()
 look(P.profile == "game")
 if P.profile == "game" then P.spread() end

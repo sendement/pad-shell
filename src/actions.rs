@@ -49,6 +49,7 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
             h.note(text).await;
             Ok(())
         }
+        Action::Previous => h.dispatch("hl.dsp.focus({ workspace = \"previous\" })").await,
         Action::Screenshot => {
             let out = h.json("activeworkspace").await?["monitor"].as_str().unwrap_or("").to_owned();
             let saved = tokio::task::spawn_blocking(move || screenshot(&out)).await??;

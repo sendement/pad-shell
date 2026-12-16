@@ -46,6 +46,14 @@ pub struct Config {
     pub radial_items: Option<Vec<String>>,
     pub lens_size: f32,
     pub lens_zoom: f32,
+    /// What the back paddles do (Ally: KEY_F14 = paddle1, KEY_F15 =
+    /// paddle2): "desk" (PC layout on/off), "previous" (the app before),
+    /// "menu" (switcher), "home", "keyboard", "screenshot" or "none".
+    pub paddle1: String,
+    pub paddle2: String,
+    /// The sticks in PC layout: "mouse", "scroll", "finger" or "none".
+    pub desk_right: String,
+    pub desk_left: String,
     /// Mouse pointer, logical px a second with the stick pushed all the way.
     pub mouse_speed: f32,
     /// Wheel steps a second, stick pushed all the way.
@@ -110,6 +118,10 @@ impl Default for Config {
             radial_items: None,
             lens_size: 240.0,
             lens_zoom: 2.0,
+            paddle1: "desk".into(),
+            paddle2: "previous".into(),
+            desk_right: "mouse".into(),
+            desk_left: "scroll".into(),
             mouse_speed: 1500.0,
             scroll_speed: 15.0,
             finger_speed: 1200.0,

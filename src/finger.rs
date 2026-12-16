@@ -59,6 +59,16 @@ impl Mode {
         }
     }
 
+    /// In words, for the PC layout's note.
+    pub fn desk_words(self) -> &'static str {
+        match self {
+            Mode::None => "ничего",
+            Mode::Finger => "палец",
+            Mode::Mouse => "курсор",
+            Mode::Scroll => "прокрутка",
+        }
+    }
+
     /// In words, for notes.
     pub fn words(self) -> &'static str {
         match self {
@@ -137,6 +147,8 @@ pub struct Fingers {
     items: Vec<String>,
     radial: Option<channel::Sender<radial::Cmd>>,
     chosen: Option<Chosen>,
+    /// PC layout: right stick the mouse, left the wheel, buttons not ours.
+    desk: bool,
     /// config.toml as last read, to follow changes made in lenta.
     seen: Option<SystemTime>,
 }
@@ -223,6 +235,7 @@ impl Fingers {
             items: Vec::new(),
             radial: None,
             chosen: None,
+            desk: false,
             seen: None,
         })
     }
@@ -301,8 +314,15 @@ impl Fingers {
         }
         self.lens = lens;
         self.lift_all();
-        self.f[0].mode = right;
-        self.f[1].mode = left;
+        if self.desk {
+            // A finger keeps its lower trigger (magnifier, menu); other
+            // sticks leave theirs as clicks (see pad.rs).
+            self.f[0].mode = Mode::parse(&cfg.desk_right);
+            self.f[1].mode = Mode::parse(&cfg.desk_left);
+        } else {
+            self.f[0].mode = right;
+            self.f[1].mode = left;
+        }
         for i in 0..FINGERS {
             self.show(i);
         }
@@ -446,6 +466,12 @@ impl Fingers {
         self.chosen.take()
     }
 
+    /// PC layout on or off (takes effect with the next `set`).
+    pub fn set_desk(&mut self, on: bool) {
+        self.desk = on;
+        self.seen = None;
+    }
+
     /// Is this button a stick mode's (a finger's touch, a mouse button)?
     /// Does it if so.
     pub fn button(&mut self, code: KeyCode, down: bool) -> bool {
@@ -457,6 +483,10 @@ impl Fingers {
             _ => return false,
         };
         if !self.active() {
+            return false;
+        }
+        // PC layout keeps the buttons, but a finger's bumper still touches.
+        if self.desk && !(bumper && self.f[i].mode == Mode::Finger) {
             return false;
         }
         match (self.f[i].mode, bumper) {
@@ -484,7 +514,7 @@ impl Fingers {
         self.click(b, false);
     }
 
-    fn click(&mut self, b: KeyCode, down: bool) {
+    pub fn click(&mut self, b: KeyCode, down: bool) {
         let _ = self.mouse.emit(&[key(b, down as i32)]);
     }
 

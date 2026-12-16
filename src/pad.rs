@@ -44,6 +44,8 @@ pub enum FingerCmd {
     Ui(bool),
     /// Click this mouse button (the pointer is where it should be).
     Click(KeyCode),
+    /// PC layout on (on this monitor) or off.
+    Desk(Option<finger::Setup>),
 }
 
 impl Handle {
@@ -67,6 +69,11 @@ impl Handle {
     /// The shell's own screen (the switcher) is up, or gone.
     pub fn ui(&self, open: bool) {
         let _ = self.fingers.send(FingerCmd::Ui(open));
+    }
+
+    /// PC layout: the pad as keyboard and mouse (`None`: off).
+    pub fn desk(&self, setup: Option<finger::Setup>) {
+        let _ = self.fingers.send(FingerCmd::Desk(setup));
     }
 
     pub fn click(&self, b: KeyCode) {
@@ -105,6 +112,80 @@ pub fn spawn(
         }
     });
     Ok(handle)
+}
+
+/// Keys the PC layout presses.
+const DESK_KEYS: &[KeyCode] = &[
+    KeyCode::KEY_ENTER,
+    KeyCode::KEY_ESC,
+    KeyCode::KEY_BACKSPACE,
+    KeyCode::KEY_SPACE,
+    KeyCode::KEY_TAB,
+    KeyCode::KEY_COMPOSE,
+    KeyCode::KEY_LEFTALT,
+    KeyCode::KEY_LEFT,
+    KeyCode::KEY_RIGHT,
+    KeyCode::KEY_UP,
+    KeyCode::KEY_DOWN,
+];
+
+fn make_keys() -> Result<VirtualDevice> {
+    let mut keys = AttributeSet::<KeyCode>::new();
+    for k in DESK_KEYS {
+        keys.insert(*k);
+    }
+    Ok(VirtualDevice::builder()?
+        .name("pad-shell keys")
+        .input_id(InputId::new(BusType::BUS_VIRTUAL, 0x1209, 0x5048, 1))
+        .with_keys(&keys)?
+        .build()?)
+}
+
+/// PC layout: what a pad button presses (keys, in order; let go in reverse).
+fn desk_keys(k: KeyCode) -> Option<&'static [KeyCode]> {
+    Some(match k {
+        KeyCode::BTN_SOUTH => &[KeyCode::KEY_ENTER],
+        KeyCode::BTN_EAST => &[KeyCode::KEY_ESC],
+        KeyCode::BTN_NORTH => &[KeyCode::KEY_BACKSPACE],
+        KeyCode::BTN_WEST => &[KeyCode::KEY_SPACE],
+        KeyCode::BTN_TL => &[KeyCode::KEY_LEFTALT, KeyCode::KEY_LEFT],
+        KeyCode::BTN_TR => &[KeyCode::KEY_LEFTALT, KeyCode::KEY_RIGHT],
+        KeyCode::BTN_SELECT => &[KeyCode::KEY_TAB],
+        KeyCode::BTN_START => &[KeyCode::KEY_COMPOSE],
+        _ => return None,
+    })
+}
+
+fn press(dev: &mut VirtualDevice, keys: &[KeyCode], down: bool) {
+    let mut ev: Vec<InputEvent> = keys.iter().map(|k| InputEvent::new(EventType::KEY.0, k.0, down as i32)).collect();
+    if !down {
+        ev.reverse();
+    }
+    let _ = dev.emit(&ev);
+}
+
+/// The back paddles' device (Ally: its keyboard, KEY_F14/F15). Read
+/// without taking it: its other keys stay the system's.
+fn find_paddles() -> Option<evdev::EventStream> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir("/dev/input")
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("event")))
+        .collect();
+    paths.sort();
+    for path in paths {
+        let Ok(dev) = Device::open(&path) else { continue };
+        if !dev.name().is_some_and(|n| n.contains("N-KEY")) {
+            continue;
+        }
+        if !dev.supported_keys().is_some_and(|k| k.contains(KeyCode::KEY_F14) && k.contains(KeyCode::KEY_F15)) {
+            continue;
+        }
+        log::info!("paddles: {} ({})", dev.name().unwrap_or("?"), path.display());
+        return dev.into_event_stream().ok();
+    }
+    None
 }
 
 fn make_virtual() -> Result<VirtualDevice> {
@@ -343,6 +424,14 @@ async fn run(
     let mut effects: HashMap<i16, (evdev::FFEffectData, Option<FFEffect>)> = HashMap::new();
     let mut was_held = false;
     let mut rescan = tokio::time::interval(Duration::from_secs(2));
+    // PC layout: its keyboard, its monitor (on), the fingers asked for
+    // apart from it, and its keys held now.
+    let mut keys = make_keys().context("virtual keyboard")?;
+    let mut desk: Option<finger::Setup> = None;
+    let mut want: Option<finger::Setup> = None;
+    let mut desk_held: Vec<&'static [KeyCode]> = Vec::new();
+    let mut desk_clicks = [false; 2];
+    let mut paddles = find_paddles();
     // Fingers move at the screen's pace while a stick is tilted.
     let mut frame = tokio::time::interval(Duration::from_millis(8));
     frame.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -408,6 +497,24 @@ async fn run(
                             was_held = true;
                         }
                         let held = h.held.load(Ordering::SeqCst);
+                        // PC layout: keys instead (a finger's bumper still touches).
+                        if desk.is_some() && !held {
+                            if fingers.button(k, down) {
+                                continue;
+                            }
+                            if k == KeyCode::BTN_THUMBR {
+                                fingers.click(KeyCode::BTN_MIDDLE, down);
+                                continue;
+                            }
+                            if let Some(ks) = desk_keys(k) {
+                                press(&mut keys, ks, down);
+                                desk_held.retain(|x| *x != ks);
+                                if down {
+                                    desk_held.push(ks);
+                                }
+                                continue;
+                            }
+                        }
                         // A finger's bumper touches instead.
                         if fingers_ok(held, ui, guide_down) && fingers.button(k, down) {
                             continue;
@@ -421,7 +528,7 @@ async fn run(
                             let was = out.keys.get(&k.0).copied().unwrap_or(false);
                             // Presses only while programs have the pad; a
                             // release always, if they saw the press.
-                            if (down && !held) || (!down && was) {
+                            if (down && !held && desk.is_none()) || (!down && was) {
                                 out.keys.insert(k.0, down);
                                 let _ = virt.device_mut().emit(&[InputEvent::new(EventType::KEY.0, k.0, v)]);
                             }
@@ -435,7 +542,35 @@ async fn run(
                         let nv = rescale(v, from, virtual_range(a.0));
                         // Over the shell's own screens the lower triggers stay its.
                         let trigger = matches!(a, AbsoluteAxisCode::ABS_Z | AbsoluteAxisCode::ABS_RZ);
-                        if fingers_ok(held, ui, guide_down) && !(held && trigger) && {
+                        if desk.is_some() && !held && match a {
+                            // PC layout: d-pad arrows, RT left click, LT right click.
+                            AbsoluteAxisCode::ABS_HAT0X | AbsoluteAxisCode::ABS_HAT0Y => {
+                                let (old, neg, pos) = if a == AbsoluteAxisCode::ABS_HAT0X {
+                                    let o = hat.0; hat.0 = nv; (o, KeyCode::KEY_LEFT, KeyCode::KEY_RIGHT)
+                                } else {
+                                    let o = hat.1; hat.1 = nv; (o, KeyCode::KEY_UP, KeyCode::KEY_DOWN)
+                                };
+                                let of = |x: i32| if x < 0 { Some(neg) } else if x > 0 { Some(pos) } else { None };
+                                if of(old) != of(nv) {
+                                    if let Some(k) = of(old) { press(&mut keys, &[k], false); }
+                                    if let Some(k) = of(nv) { press(&mut keys, &[k], true); }
+                                }
+                                true
+                            }
+                            // A finger's own trigger (magnifier, menu) first.
+                            AbsoluteAxisCode::ABS_Z | AbsoluteAxisCode::ABS_RZ if fingers.axis(a, nv) => true,
+                            AbsoluteAxisCode::ABS_Z | AbsoluteAxisCode::ABS_RZ => {
+                                let i = (a == AbsoluteAxisCode::ABS_RZ) as usize;
+                                let on = if desk_clicks[i] { nv > 64 } else { nv > 160 };
+                                if on != desk_clicks[i] {
+                                    desk_clicks[i] = on;
+                                    fingers.click(if i == 1 { KeyCode::BTN_LEFT } else { KeyCode::BTN_RIGHT }, on);
+                                }
+                                true
+                            }
+                            _ => false,
+                        } {
+                        } else if fingers_ok(held, ui, guide_down) && !(held && trigger) && {
                             // A finger's stick: not the games'. Movement time
                             // counts from when it starts, not from the last stop.
                             let was = fingers.moving();
@@ -493,6 +628,10 @@ async fn run(
                                 _ => {}
                             }
                             stick.dir = None;
+                            if desk.is_some() {
+                                // PC layout: nothing reaches games.
+                                continue;
+                            }
                             if out.axes.get(&a.0) != Some(&nv) {
                                 out.axes.insert(a.0, nv);
                                 let _ = virt.device_mut().emit(&[InputEvent::new(EventType::ABSOLUTE.0, a.0, nv)]);
@@ -548,7 +687,31 @@ async fn run(
             _ = h.wake.notified() => {}
             cmd = finger_cmds.recv() => match cmd {
                 None => continue,
+                Some(FingerCmd::Desk(d)) => {
+                    // Let go of what it holds, either way.
+                    for ks in desk_held.drain(..) {
+                        press(&mut keys, ks, false);
+                    }
+                    for (i, c) in desk_clicks.iter_mut().enumerate() {
+                        if std::mem::take(c) {
+                            fingers.click(if i == 1 { KeyCode::BTN_LEFT } else { KeyCode::BTN_RIGHT }, false);
+                        }
+                    }
+                    for k in [KeyCode::KEY_LEFT, KeyCode::KEY_RIGHT, KeyCode::KEY_UP, KeyCode::KEY_DOWN] {
+                        press(&mut keys, &[k], false);
+                    }
+                    desk = d;
+                    fingers.set_desk(desk.is_some());
+                    fingers.set(desk.clone().or(want.clone()));
+                    if desk.is_some() {
+                        out.rest(virt.device_mut());
+                    }
+                }
                 Some(FingerCmd::Set(setup)) => {
+                    want = setup.clone();
+                    if desk.is_some() {
+                        continue;
+                    }
                     let on = setup.is_some();
                     fingers.set(setup);
                     if on {
@@ -575,8 +738,34 @@ async fn run(
                 fingers.tick(dt);
             }
             _ = settings.tick(), if fingers.active() => fingers.reload(),
-            _ = rescan.tick(), if src.is_none() => {
-                src = find_source();
+            ev = async { paddles.as_mut().unwrap().next_event().await }, if paddles.is_some() => {
+                match ev {
+                    Ok(ev) => {
+                        if let EventSummary::Key(_, k, v) = ev.destructure()
+                            && v != 2
+                            && let Some(b) = match k {
+                                KeyCode::KEY_F14 => Some(Btn::Paddle1),
+                                KeyCode::KEY_F15 => Some(Btn::Paddle2),
+                                _ => None,
+                            }
+                        {
+                            log::info!("paddle {k:?} {}", if v == 1 { "down" } else { "up" });
+                            let _ = tx.send(Event::Button(b, v == 1)).await;
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("paddles gone: {e}");
+                        paddles = None;
+                    }
+                }
+            }
+            _ = rescan.tick(), if src.is_none() || paddles.is_none() => {
+                if src.is_none() {
+                    src = find_source();
+                }
+                if paddles.is_none() {
+                    paddles = find_paddles();
+                }
             }
         }
     }

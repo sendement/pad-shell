@@ -26,6 +26,9 @@ pub enum Btn {
     Quick2,
     Osk,
     Screenshot,
+    /// The back paddles (Ally: KEY_F14, KEY_F15 on its keyboard device).
+    Paddle1,
+    Paddle2,
 }
 
 impl Btn {
@@ -100,6 +103,10 @@ pub enum Action {
     PresetNext,
     ProfileToggle,
     Screenshot,
+    /// PC layout on or off: the pad as keyboard and mouse.
+    Desk,
+    /// Back to the workspace before (the app used last).
+    Previous,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

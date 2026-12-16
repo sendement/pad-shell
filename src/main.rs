@@ -218,6 +218,8 @@ async fn main() -> anyhow::Result<()> {
     let mut ui_open = false;
     // Virtual fingers are on (Xbox + R3).
     let mut fingers_on = false;
+    // PC layout is on (a paddle).
+    let mut desk_on = false;
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
     let mut hup = signal(SignalKind::hangup())?;
@@ -228,19 +230,28 @@ async fn main() -> anyhow::Result<()> {
             ev = rx.recv() => {
                 let Some((b, pressed)) = ev else { break };
                 log::debug!("{b:?} {}", if pressed { "down" } else { "up" });
-                if ui_open && b != Btn::Guide && !chords.guide_held() {
+                // Back paddles: their own actions, anywhere.
+                if matches!(b, Btn::Paddle1 | Btn::Paddle2) {
+                    if !pressed {
+                        continue;
+                    }
+                    let cfg = config::Config::load();
+                    let what = if b == Btn::Paddle1 { cfg.paddle1 } else { cfg.paddle2 };
+                    let Some(a) = paddle_action(&what) else { continue };
+                    vec![Out::Do(a)]
+                } else if ui_open && b != Btn::Guide && !chords.guide_held() {
                     let _ = ui.send(Cmd::Input(b, pressed));
                     continue;
-                }
-                if osk_open && b != Btn::Guide && !chords.guide_held() {
+                } else if osk_open && b != Btn::Guide && !chords.guide_held() {
                     let _ = osk.send(osk::Cmd::Input(b, pressed));
                     continue;
+                } else {
+                    if b == Btn::Guide && pressed {
+                        // In the switcher a tap closes it, as anywhere else.
+                        chords.menu_by_hold = !ui_open && game::on_screen(&mut hypr).await;
+                    }
+                    chords.event(b, pressed, Instant::now())
                 }
-                if b == Btn::Guide && pressed {
-                    // In the switcher a tap closes it, as anywhere else.
-                    chords.menu_by_hold = !ui_open && game::on_screen(&mut hypr).await;
-                }
-                chords.event(b, pressed, Instant::now())
             }
             r = replies.recv() => {
                 let Some(r) = r else { break };
@@ -400,6 +411,34 @@ async fn main() -> anyhow::Result<()> {
                         }
                     }
                 }
+                Out::Do(Action::Desk) => {
+                    let Input::Own(pad) = &input else {
+                        hypr.note("Режим ПК работает только со своим падом (input = \"evdev\")").await;
+                        continue;
+                    };
+                    log::info!("PC layout {}", if desk_on { "off" } else { "on" });
+                    if desk_on {
+                        pad.desk(None);
+                        desk_on = false;
+                        hypr.note("Режим ПК выключен").await;
+                    } else {
+                        match actions::finger_setup(&mut hypr).await {
+                            Ok(s) => {
+                                pad.desk(Some(s));
+                                desk_on = true;
+                                let c = config::Config::load();
+                                let (l, r) = (finger::Mode::parse(&c.desk_left), finger::Mode::parse(&c.desk_right));
+                                hypr.note(&format!(
+                                    "Режим ПК: левый стик — {}, правый — {}; RT/LT — клики, A — Enter, B — Esc",
+                                    l.desk_words(),
+                                    r.desk_words()
+                                ))
+                                .await;
+                            }
+                            Err(e) => log::warn!("PC layout: {e:#}"),
+                        }
+                    }
+                }
                 Out::Do(a) => {
                     log::info!("action {a:?}");
                     if let Err(e) = actions::run(&mut hypr, a).await {
@@ -422,6 +461,19 @@ enum Input {
     Own(pad::Handle),
     /// InputPlumber's, through its DBus intercept.
     Plumber(Plumber),
+}
+
+/// A paddle's action as set in config.toml.
+fn paddle_action(what: &str) -> Option<Action> {
+    Some(match what {
+        "desk" => Action::Desk,
+        "previous" => Action::Previous,
+        "menu" => Action::Menu,
+        "home" => Action::Home,
+        "keyboard" => Action::Osk,
+        "screenshot" => Action::Screenshot,
+        _ => return None,
+    })
 }
 
 /// Do a radial menu's choice; a shell action is handed back.

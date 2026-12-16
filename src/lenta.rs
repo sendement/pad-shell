@@ -89,6 +89,7 @@ pub async fn serve() -> Result<()> {
         _ => match page {
             "system" => system_page(&mut h, &l).await,
             "finger" => finger_page(&l),
+            "paddles" => paddles_page(&l),
             "keyboard" => keyboard_page(&l),
             p => match crate::lenta_net::page(&l, p) {
                 Some(a) => a,
@@ -114,6 +115,7 @@ fn nav(l: &Lang) -> Value {
         { "page": "bluetooth", "label": "Bluetooth", "icon": "bluetooth", "value": bt },
         { "page": "keyboard", "label": l.t("Keyboard", "Клавиатура"), "icon": "settings" },
         { "page": "finger", "label": l.t("Sticks", "Стики"), "icon": "play" },
+        { "page": "paddles", "label": l.t("Paddles", "Лепестки"), "icon": "play" },
         { "page": "system", "label": l.t("System", "Система"), "icon": "about" },
     ])
 }
@@ -223,6 +225,8 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         }
         "stick_right" | "stick_left" => config::set(id, toml_edit::value(v.as_str().unwrap_or("none"))),
         "finger_style" | "finger_color" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())),
+        "desk_left" | "desk_right" => config::set(id, toml_edit::value(v.as_str().unwrap_or("none"))),
+        "paddle1" | "paddle2" => config::set(id, toml_edit::value(v.as_str().unwrap_or("none"))),
         "finger_trigger" => config::set(id, toml_edit::value(v.as_str().unwrap_or("lens"))),
         id if id.starts_with("radial_") => {
             let what = &id["radial_".len()..];
@@ -328,6 +332,38 @@ fn keyboard_page(l: &Lang) -> Value {
         }));
     }
     json!({ "title": l.t("Keyboard", "Клавиатура"), "items": items })
+}
+
+fn paddles_page(l: &Lang) -> Value {
+    let cfg = Config::load();
+    let sticks = |bumper: &str| {
+        json!([
+            { "value": "mouse", "label": l.t("Pointer", "Курсор") },
+            { "value": "scroll", "label": l.t("Scroll", "Прокрутка") },
+            { "value": "finger", "label": format!("{} ({bumper} {})", l.t("Finger", "Палец"), l.t("touches", "касается")) },
+            { "value": "none", "label": l.t("Nothing", "Ничего") },
+        ])
+    };
+    let options = json!([
+        { "value": "desk", "label": l.t("PC layout on/off", "Режим ПК вкл/выкл") },
+        { "value": "previous", "label": l.t("The app before", "Предыдущее приложение") },
+        { "value": "menu", "label": l.t("App switcher", "Переключатель приложений") },
+        { "value": "home", "label": l.t("Launcher", "Лаунчер") },
+        { "value": "keyboard", "label": l.t("Keyboard", "Клавиатура") },
+        { "value": "screenshot", "label": l.t("Screenshot", "Скриншот") },
+        { "value": "none", "label": l.t("Nothing", "Ничего") },
+    ]);
+    let items = vec![
+        json!({ "type": "choice", "id": "paddle1", "label": l.t("Left paddle", "Левый лепесток"), "value": cfg.paddle1, "options": options }),
+        json!({ "type": "choice", "id": "paddle2", "label": l.t("Right paddle", "Правый лепесток"), "value": cfg.paddle2, "options": options }),
+        json!({ "type": "header", "text": l.t("PC layout", "Режим ПК") }),
+        json!({ "type": "choice", "id": "desk_left", "label": l.t("Left stick", "Левый стик"), "value": cfg.desk_left, "options": sticks("LB") }),
+        json!({ "type": "choice", "id": "desk_right", "label": l.t("Right stick", "Правый стик"), "value": cfg.desk_right, "options": sticks("RB") }),
+        json!({ "type": "text", "text": l.t(
+            "The pad as keyboard and mouse, as on the Steam Deck; games get nothing from it meanwhile, Xbox chords still work. Sticks: as set above (a finger's bumper touches instead of its key, its lower trigger does what it does for fingers). RT: left click (hold to drag), LT: right click (unless their stick is a finger), R3: middle click. D-pad: arrows. A: Enter, B: Esc, X: Backspace, Y: Space. LB/RB: back/forward (Alt+←/→). View: Tab, Menu: context menu.",
+            "Геймпад как клавиатура и мышь, как на Steam Deck; игры в это время его не получают, сочетания с Xbox работают. Стики — как выбрано выше (у пальца верхний курок касается вместо своей клавиши, а нижний делает то же, что у пальца: лупа или меню). RT — левый клик (удержание — перетаскивание), LT — правый клик (если их стик не палец), R3 — средний. Крестовина — стрелки. A — Enter, B — Esc, X — Backspace, Y — пробел. LB/RB — назад/вперёд (Alt+←/→). View — Tab, Menu — контекстное меню.") }),
+    ];
+    json!({ "title": l.t("Paddles", "Лепестки"), "items": items })
 }
 
 fn finger_page(l: &Lang) -> Value {

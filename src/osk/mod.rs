@@ -53,6 +53,23 @@ pub struct Place {
     pub screen: (f32, f32),
     /// Shown because a text field took the focus: goes when it loses it.
     pub auto: bool,
+    /// For a field of the shell's own: what is typed comes as `Reply::Typed`
+    /// and no window gets it.
+    pub own: bool,
+}
+
+/// Text or a key, with modifiers (vk::CTRL…).
+#[derive(Clone, PartialEq)]
+pub enum Typed {
+    Text(String, u32),
+    Key(Special, u32),
+}
+
+/// It may be a password: never in the log.
+impl std::fmt::Debug for Typed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Typed")
+    }
 }
 
 #[derive(Debug)]
@@ -73,6 +90,8 @@ pub enum Reply {
     Closed,
     /// A text field has the focus (for a moment now): show the keyboard?
     Field,
+    /// For the shell's own field (`Place::own`).
+    Typed(Typed),
 }
 
 /// A text field's focus, as the compositor's input method hears of it.
@@ -289,6 +308,7 @@ struct Shown {
     prev: Option<char>,
     /// Shown for a text field (hidden when it loses the focus).
     auto: bool,
+    own: bool,
 }
 
 impl Shown {
@@ -557,6 +577,7 @@ impl Osk {
             touch: None,
             prev: None,
             auto: p.auto,
+            own: p.own,
         };
         let output = self
             .outputs
@@ -648,21 +669,19 @@ impl Osk {
         let Some(s) = &mut self.shown else { return };
         let Some((slot, _)) = keys::row(key.0).get(key.1).copied() else { return };
         let mods = s.mods();
-        let vk = self.vk.as_mut();
+        let mut out = Vec::new();
         match slot {
             Slot::Ch(i) => {
                 let Some(c) = keys::char_at(s.layout, key.0, i, s.shift, s.caps) else { return };
-                if let Some(vk) = vk {
-                    match s.prev.filter(|_| mods == 0).and_then(|p| keys::compose(s.layout, p, c)) {
-                        Some(text) => {
-                            vk.key(Special::BackSpace, 0);
-                            vk.text(&text, 0);
-                            s.prev = text.chars().last();
-                        }
-                        None => {
-                            vk.text(&c.to_string(), mods);
-                            s.prev = (mods == 0).then_some(c);
-                        }
+                match s.prev.filter(|_| mods == 0).and_then(|p| keys::compose(s.layout, p, c)) {
+                    Some(text) => {
+                        s.prev = text.chars().last();
+                        out.push(Typed::Key(Special::BackSpace, 0));
+                        out.push(Typed::Text(text, 0));
+                    }
+                    None => {
+                        out.push(Typed::Text(c.to_string(), mods));
+                        s.prev = (mods == 0).then_some(c);
                     }
                 }
                 s.shift = false;
@@ -681,9 +700,7 @@ impl Osk {
                     _ => None,
                 };
                 if let Some(sp) = special {
-                    if let Some(vk) = vk {
-                        vk.key(sp, mods);
-                    }
+                    out.push(Typed::Key(sp, mods));
                     s.prev = None;
                     s.ctrl = false;
                     s.alt = false;
@@ -691,9 +708,7 @@ impl Osk {
                 } else {
                     match k {
                         OskKey::Space => {
-                            if let Some(vk) = vk {
-                                vk.text(" ", mods);
-                            }
+                            out.push(Typed::Text(" ".into(), mods));
                             s.prev = None;
                             s.ctrl = false;
                             s.alt = false;
@@ -709,9 +724,7 @@ impl Osk {
                         }
                         // The app's own paste.
                         OskKey::Paste => {
-                            if let Some(vk) = vk {
-                                vk.text("v", vk::CTRL);
-                            }
+                            out.push(Typed::Text("v".into(), vk::CTRL));
                             s.prev = None;
                         }
                         OskKey::Ok => {
@@ -721,6 +734,17 @@ impl Osk {
                         _ => {}
                     }
                 }
+            }
+        }
+        let own = s.own;
+        for t in out {
+            match (t, &mut self.vk) {
+                (t, _) if own => {
+                    let _ = self.reply.send(Reply::Typed(t));
+                }
+                (Typed::Text(t, mods), Some(vk)) => vk.text(&t, mods),
+                (Typed::Key(k, mods), Some(vk)) => vk.key(k, mods),
+                _ => {}
             }
         }
         self.dirty = true;
@@ -1252,6 +1276,7 @@ pub fn bar_point(screen: (f32, f32)) -> (f32, f32) {
         touch: None,
         prev: None,
         auto: false,
+        own: false,
     };
     let g = s.geo();
     (g.o.x + g.w * 0.3, g.o.y + g.bar * 0.5)

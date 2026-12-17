@@ -2,11 +2,14 @@
 //! asked the same way, by running ourselves as `lenta-module`, so a setting
 //! is written once and is in both places.
 
+use crate::osk::Typed;
+use crate::osk::vk::{CTRL, Special};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ask {
@@ -132,8 +135,8 @@ pub enum Kind {
     Choice { value: Value, words: String, options: Vec<(Value, String)>, open: bool },
     /// One of them, of the choice with this id.
     Opt { of: String, value: Value, on: bool },
-    /// Text to type; not here yet.
-    Input,
+    /// Text to type; dots instead of it.
+    Input { value: String, secret: bool },
     Button { text: String, danger: bool },
     Link { page: String, value: String },
     Progress(f32),
@@ -189,7 +192,7 @@ pub fn lines(page: &Value, set: &[(String, Value)], open: Option<&str>) -> Vec<L
                 let words = options.iter().find(|o| o.0 == *v).map_or_else(|| s(v), |o| o.1.clone());
                 Kind::Choice { value: v.clone(), words, options: options.clone(), open: open == Some(id.as_str()) }
             }
-            "input" | "file" => Kind::Input,
+            "input" => Kind::Input { value: s(v), secret: i["secret"] == true },
             "button" => Kind::Button { text: s(&i["text"]), danger: i["danger"] == true },
             "link" => {
                 key = format!("link:{}", s(&i["page"]));
@@ -211,6 +214,84 @@ pub fn lines(page: &Value, set: &[(String, Value)], open: Option<&str>) -> Vec<L
         }
     }
     out
+}
+
+/// Text being typed on the shell's keyboard.
+pub struct Edit {
+    pub page: String,
+    pub id: String,
+    pub label: String,
+    pub text: String,
+    /// Characters before the caret.
+    pub at: usize,
+    pub secret: bool,
+    /// Shown as it is, not as dots.
+    pub peek: bool,
+    /// The last character typed shows for a moment.
+    pub fresh: Option<Instant>,
+}
+
+/// What a key did.
+#[derive(Debug, PartialEq)]
+pub enum Did {
+    Typed,
+    Enter,
+    /// The clipboard's text is wanted.
+    Paste,
+}
+
+pub const FRESH: Duration = Duration::from_millis(1200);
+
+impl Edit {
+    pub fn new(page: String, id: &str, label: &str, text: String, secret: bool) -> Edit {
+        let at = text.chars().count();
+        Edit { page, id: id.into(), label: label.into(), text, at, secret, peek: false, fresh: None }
+    }
+
+    pub fn insert(&mut self, t: &str) {
+        let t: String = t.chars().filter(|c| !c.is_control()).collect();
+        let i = self.byte(self.at);
+        self.text.insert_str(i, &t);
+        self.at += t.chars().count();
+        self.fresh = Some(Instant::now());
+    }
+
+    pub fn typed(&mut self, t: Typed) -> Did {
+        let all = self.text.chars().count();
+        match t {
+            Typed::Text(t, 0) => self.insert(&t),
+            Typed::Text(t, CTRL) if t.eq_ignore_ascii_case("v") || t.eq_ignore_ascii_case("м") => return Did::Paste,
+            Typed::Text(..) => {}
+            Typed::Key(Special::Return, _) => return Did::Enter,
+            Typed::Key(Special::BackSpace, _) => {
+                if self.at > 0 {
+                    let i = self.byte(self.at - 1);
+                    self.text.remove(i);
+                    self.at -= 1;
+                }
+                self.fresh = None;
+            }
+            Typed::Key(Special::Left, _) => self.at = self.at.saturating_sub(1),
+            Typed::Key(Special::Right, _) => self.at = (self.at + 1).min(all),
+            Typed::Key(Special::Up, _) => self.at = 0,
+            Typed::Key(Special::Down, _) => self.at = all,
+            Typed::Key(..) => {}
+        }
+        Did::Typed
+    }
+
+    fn byte(&self, n: usize) -> usize {
+        self.text.char_indices().nth(n).map_or(self.text.len(), |c| c.0)
+    }
+
+    /// As it is shown.
+    pub fn shown(&self) -> String {
+        if !self.secret || self.peek {
+            return self.text.clone();
+        }
+        let last = self.fresh.is_some_and(|t| t.elapsed() < FRESH).then(|| self.at.wrapping_sub(1));
+        self.text.chars().enumerate().map(|(i, c)| if Some(i) == last { c } else { '•' }).collect()
+    }
 }
 
 /// The value so many steps on, within the range and on a step.
@@ -264,6 +345,26 @@ mod tests {
         let set = |v: i32| Ask::Set { page: "p".into(), id: "z".into(), value: json!(v) };
         let all = vec![set(1), Ask::Page("p".into()), set(2), set(3), Ask::Page("p".into())];
         assert_eq!(latest(all), vec![set(3), Ask::Page("p".into())]);
+    }
+
+    #[test]
+    fn typing_into_a_field() {
+        let mut e = Edit::new("net:x".into(), "password", "P", "пar".into(), true);
+        let key = |k| Typed::Key(k, 0);
+        e.typed(key(Special::Left));
+        e.typed(Typed::Text("ы".into(), 0));
+        assert_eq!((e.text.as_str(), e.at), ("пaыr", 3));
+        assert_eq!(e.shown(), "••ы•");
+        e.typed(key(Special::BackSpace));
+        e.typed(key(Special::Up));
+        e.typed(key(Special::BackSpace));
+        assert_eq!((e.text.as_str(), e.at), ("пar", 0));
+        assert_eq!(e.shown(), "•••");
+        e.insert("1\n2");
+        assert_eq!(e.text, "12пar");
+        assert_eq!(e.typed(key(Special::Return)), Did::Enter);
+        assert_eq!(e.typed(Typed::Text("v".into(), CTRL)), Did::Paste);
+        assert_eq!(format!("{:?}", Typed::Text("hunter2".into(), 0)), "Typed");
     }
 
     #[test]

@@ -241,6 +241,8 @@ async fn main() -> anyhow::Result<()> {
     let panel = panel::spawn(panel_tx)?;
     // The control panel is up: buttons go to it, the pad stays ours.
     let mut panel_open = false;
+    // The keyboard is up for the panel's own field.
+    let mut typing = false;
 
     let mut hypr = hypr::Hypr::new();
     profile::install(&mut hypr).await;
@@ -290,10 +292,15 @@ async fn main() -> anyhow::Result<()> {
                 } else if ui_open && b != Btn::Guide && !chords.guide_held() {
                     let _ = ui.send(Cmd::Input(b, pressed));
                     continue;
-                } else if panel_open && !matches!(b, Btn::Guide | Btn::Quick) && !chords.guide_held() {
+                } else if typing && b == Btn::R3 && !chords.guide_held() {
+                    if pressed {
+                        let _ = panel.send(panel::Cmd::Peek);
+                    }
+                    continue;
+                } else if panel_open && !typing && !matches!(b, Btn::Guide | Btn::Quick) && !chords.guide_held() {
                     let _ = panel.send(panel::Cmd::Input(b, pressed));
                     continue;
-                } else if osk_open && b != Btn::Guide && !chords.guide_held() {
+                } else if osk_open && b != Btn::Guide && !(typing && b == Btn::Quick) && !chords.guide_held() {
                     let _ = osk.send(osk::Cmd::Input(b, pressed));
                     continue;
                 } else {
@@ -356,15 +363,21 @@ async fn main() -> anyhow::Result<()> {
             r = osk_replies.recv() => {
                 let Some(r) = r else { break };
                 match r {
+                    osk::Reply::Typed(t) => {
+                        let _ = panel.send(panel::Cmd::Typed(t));
+                    }
                     osk::Reply::Closed => {
                         osk_open = false;
+                        if std::mem::take(&mut typing) {
+                            let _ = panel.send(panel::Cmd::Untype);
+                        }
                         if !ui_open && !panel_open {
                             input.ui(false);
                             input.pass().await;
                         }
                     }
                     osk::Reply::Field => {
-                        if !osk_open && !ui_open && !panel_open && auto_osk(&mut hypr).await && open_osk(&mut hypr, &osk, true).await {
+                        if !osk_open && !ui_open && !panel_open && auto_osk(&mut hypr).await && open_osk(&mut hypr, &osk, true, false).await {
                             osk_open = true;
                             input.hold();
                             input.ui(true);
@@ -374,8 +387,28 @@ async fn main() -> anyhow::Result<()> {
                 continue;
             }
             r = panel_replies.recv() => {
-                let Some(panel::Reply::Closed(then)) = r else { break };
+                let then = match r {
+                    None => break,
+                    Some(panel::Reply::Keyboard(true)) => {
+                        typing = panel_open && !osk_open && open_osk(&mut hypr, &osk, false, true).await;
+                        osk_open |= typing;
+                        if !typing {
+                            let _ = panel.send(panel::Cmd::Untype);
+                        }
+                        continue;
+                    }
+                    Some(panel::Reply::Keyboard(false)) => {
+                        if typing {
+                            let _ = osk.send(osk::Cmd::Close);
+                        }
+                        continue;
+                    }
+                    Some(panel::Reply::Closed(then)) => then,
+                };
                 panel_open = false;
+                if typing {
+                    let _ = osk.send(osk::Cmd::Close);
+                }
                 if !ui_open && !osk_open {
                     input.ui(false);
                     input.pass().await;
@@ -444,6 +477,10 @@ async fn main() -> anyhow::Result<()> {
                         let left = config::Config::load().panel_side == "left";
                         panel_open = panel.send(panel::Cmd::Open(panel::Open { output: s.output, ui: s.ui, left })).is_ok();
                         if panel_open {
+                            // It would lie over the panel, its buttons taken.
+                            if osk_open {
+                                let _ = osk.send(osk::Cmd::Close);
+                            }
                             input.hold();
                             input.ui(true);
                         }
@@ -473,7 +510,7 @@ async fn main() -> anyhow::Result<()> {
                     let _ = osk.send(osk::Cmd::Close);
                 }
                 Out::Do(Action::Osk) => {
-                    if open_osk(&mut hypr, &osk, false).await {
+                    if open_osk(&mut hypr, &osk, false, false).await {
                         osk_open = true;
                         input.hold();
                         input.ui(true);
@@ -637,9 +674,10 @@ async fn open_osk(
     hypr: &mut hypr::Hypr,
     osk: &smithay_client_toolkit::reexports::calloop::channel::Sender<osk::Cmd>,
     auto: bool,
+    own: bool,
 ) -> bool {
     match actions::finger_setup(hypr).await {
-        Ok(s) => osk.send(osk::Cmd::Open(osk::Place { output: s.output, screen: s.screen, auto })).is_ok(),
+        Ok(s) => osk.send(osk::Cmd::Open(osk::Place { output: s.output, screen: s.screen, auto, own })).is_ok(),
         Err(e) => {
             log::warn!("keyboard: {e:#}");
             false
@@ -777,7 +815,8 @@ async fn demo() -> anyhow::Result<()> {
 }
 
 /// `pad-shell panel-demo [steps]`: the control panel without a pad, for
-/// testing. Steps: wait:<ms>, shot:<name>, u, d, l, r, a, b, y, lb, rb, start
+/// testing. Steps: wait:<ms>, shot:<name>, u, d, l, r, a, b, y, lb, rb, start,
+/// peek; k-<button>: to the keyboard, when the panel has it up
 /// (real: `a` on a tile switches it).
 async fn panel_demo() -> anyhow::Result<()> {
     let steps = std::env::args().nth(2).unwrap_or_else(|| "wait:1500,shot:quick,rb,wait:200,shot:power".into());
@@ -787,9 +826,34 @@ async fn panel_demo() -> anyhow::Result<()> {
     let mut hypr = hypr::Hypr::new();
     let s = actions::finger_setup(&mut hypr).await?;
     let left = config::Config::load().panel_side == "left";
+    let (ktx, mut typed) = mpsc::unbounded_channel();
+    let keys = osk::spawn(ktx)?;
     p.send(panel::Cmd::Open(panel::Open { output: s.output.clone(), ui: s.ui, left }))?;
     for step in steps.split(',') {
+        // The daemon's part between the panel and the keyboard.
+        while let Ok(r) = replies.try_recv() {
+            println!("reply {r:?}");
+            if let panel::Reply::Keyboard(on) = r {
+                keys.send(if on {
+                    osk::Cmd::Open(osk::Place { output: s.output.clone(), screen: s.screen, auto: false, own: true })
+                } else {
+                    osk::Cmd::Close
+                })?;
+            }
+        }
+        while let Ok(r) = typed.try_recv() {
+            p.send(match r {
+                osk::Reply::Typed(t) => panel::Cmd::Typed(t),
+                osk::Reply::Closed => panel::Cmd::Untype,
+                osk::Reply::Field => continue,
+            })?;
+        }
         let (k, v) = step.split_once(':').unwrap_or((step, ""));
+        // k-…: the button goes to the keyboard.
+        let (to_keys, k) = match k.strip_prefix("k-") {
+            Some(k) => (true, k),
+            None => (false, k),
+        };
         let b = match k {
             "wait" => {
                 tokio::time::sleep(Duration::from_millis(v.parse()?)).await;
@@ -809,12 +873,23 @@ async fn panel_demo() -> anyhow::Result<()> {
             "b" => Btn::B,
             "y" => Btn::Y,
             "start" => Btn::Start,
+            "rt" => Btn::R2,
+            "peek" => {
+                p.send(panel::Cmd::Peek)?;
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                continue;
+            }
             "lb" => Btn::L1,
             "rb" => Btn::R1,
             _ => anyhow::bail!("unknown step {step}"),
         };
-        p.send(panel::Cmd::Input(b, true))?;
-        p.send(panel::Cmd::Input(b, false))?;
+        for down in [true, false] {
+            if to_keys {
+                keys.send(osk::Cmd::Input(b, down))?;
+            } else {
+                p.send(panel::Cmd::Input(b, down))?;
+            }
+        }
         // A frame, for where things are now.
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
@@ -925,7 +1000,7 @@ async fn osk_demo() -> anyhow::Result<()> {
     let s = actions::finger_setup(&mut hypr).await?;
     let (tx, _rx) = mpsc::unbounded_channel();
     let k = osk::spawn(tx)?;
-    k.send(osk::Cmd::Open(osk::Place { output: s.output.clone(), screen: s.screen, auto: false }))?;
+    k.send(osk::Cmd::Open(osk::Place { output: s.output.clone(), screen: s.screen, auto: false, own: false }))?;
     tokio::time::sleep(Duration::from_millis(400)).await;
     for b in [Btn::Right, Btn::Right, Btn::Up, Btn::L2, Btn::Select] {
         k.send(osk::Cmd::Input(b, true))?;

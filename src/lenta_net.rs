@@ -241,7 +241,8 @@ fn net_page(l: &Lang, ssid: &str) -> Value {
 }
 
 fn wifi_connect(l: &Lang, ssid: &str, password: Option<&str>) -> Value {
-    let (ok, msg) = if saved_wifi().iter().any(|s| s == ssid) {
+    let saved = saved_wifi().iter().any(|s| s == ssid);
+    let (ok, msg) = if saved {
         act("nmcli", &["--wait", "15", "con", "up", "id", ssid], 18)
     } else if let Some(p) = password {
         act("nmcli", &["--wait", "15", "dev", "wifi", "connect", ssid, "password", p], 18)
@@ -251,7 +252,21 @@ fn wifi_connect(l: &Lang, ssid: &str, password: Option<&str>) -> Value {
     if ok {
         json!({ "toast": format!("{}{ssid}", l.t("Connected to ", "Подключено к ")), "back": true })
     } else {
-        json!({ "error": if msg.is_empty() { l.t("Couldn't connect", "Не удалось подключиться").to_owned() } else { msg } })
+        if !saved && password.is_some() {
+            // NetworkManager keeps what it tried: with a wrong password the
+            // network would count as saved and never ask again.
+            act("nmcli", &["con", "delete", "id", ssid], 10);
+        }
+        let msg = if msg.contains("security.psk") {
+            l.t("A password is 8 characters or longer", "Пароль — от 8 символов").to_owned()
+        } else if msg.contains("Secrets were required") {
+            l.t("The password didn't fit", "Пароль не подошёл").to_owned()
+        } else if msg.is_empty() {
+            l.t("Couldn't connect", "Не удалось подключиться").to_owned()
+        } else {
+            msg
+        };
+        json!({ "error": msg })
     }
 }
 

@@ -14,7 +14,8 @@ use crate::bar::{self, PadMode};
 use crate::chord::{Action, Btn};
 use crate::power;
 use crate::quick::{Do, Level, Levels, List, Net, News, Quick, Row};
-use crate::settings::{self, Answer, Ask, Kind, Line, Pages, Part};
+use crate::osk::Typed;
+use crate::settings::{self, Answer, Ask, Did, Edit, Kind, Line, Pages, Part};
 use crate::switcher::{Gl, init_egl};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2, vec2};
 use khronos_egl as egl;
@@ -60,12 +61,21 @@ pub enum Cmd {
     Input(Btn, bool),
     News(News),
     Page(Answer),
+    /// From the shell's keyboard, asked for by `Reply::Keyboard`.
+    Typed(Typed),
+    Pasted(String),
+    /// Show the password or hide it.
+    Peek,
+    /// The keyboard was put away: never mind.
+    Untype,
 }
 
 #[derive(Debug)]
 pub enum Reply {
     /// Gone; something to do after it, if chosen.
     Closed(Option<Action>),
+    /// Our field wants the keyboard, or is done with it.
+    Keyboard(bool),
 }
 
 /// A thing on the panel that can be chosen.
@@ -90,6 +100,7 @@ enum W {
     Back,
     Line(String),
     Track(String),
+    Peek,
 }
 
 /// Drawn here; in the window the pages of `settings.rs` come after them.
@@ -195,6 +206,9 @@ struct Shown {
     chase: bool,
     /// Where the mouse is.
     hover: Option<Pos2>,
+    edit: Option<Edit>,
+    /// What was typed last, to mend rather than type anew: page, id, text.
+    tried: Option<(String, String, String)>,
 }
 
 struct Panel {
@@ -211,6 +225,8 @@ struct Panel {
     painter: Option<egui_glow::Painter>,
     ctx: egui::Context,
     reply: UnboundedSender<Reply>,
+    /// To ourselves, from helpers.
+    me: channel::Sender<Cmd>,
     quick: Quick,
     levels: Levels,
     net: Net,
@@ -244,12 +260,13 @@ pub fn spawn(reply: UnboundedSender<Reply>) -> anyhow::Result<channel::Sender<Cm
     let quick = Quick::new(move |n| {
         let _ = news.send(Cmd::News(n));
     })?;
+    let me = tx.clone();
     let answers = tx.clone();
     let pages = Pages::new(move |a| {
         let _ = answers.send(Cmd::Page(a));
     })?;
     std::thread::Builder::new().name("panel".into()).spawn(move || {
-        if let Err(e) = run(rx, reply, quick, pages, &ok_tx) {
+        if let Err(e) = run(rx, reply, me, quick, pages, &ok_tx) {
             log::error!("panel: {e:#}");
             let _ = ok_tx.send(Err(e));
         }
@@ -261,6 +278,7 @@ pub fn spawn(reply: UnboundedSender<Reply>) -> anyhow::Result<channel::Sender<Cm
 fn run(
     rx: channel::Channel<Cmd>,
     reply: UnboundedSender<Reply>,
+    me: channel::Sender<Cmd>,
     quick: Quick,
     pages: Pages,
     ok: &std::sync::mpsc::Sender<anyhow::Result<()>>,
@@ -284,6 +302,7 @@ fn run(
         painter,
         ctx: egui::Context::default(),
         reply,
+        me,
         quick,
         levels: Levels::default(),
         net: Net::default(),
@@ -407,7 +426,7 @@ impl Shown {
 /// Can the pad walk onto it? (Sections are LB/RB's, and the window's are
 /// walked by `steer`.)
 fn reachable(w: &W, win: bool) -> bool {
-    !matches!(w, W::Section(_) | W::Mute(_) | W::Shut | W::Back | W::Track(_)) && !(win && *w == W::Expand)
+    !matches!(w, W::Section(_) | W::Mute(_) | W::Shut | W::Back | W::Track(_) | W::Peek) && !(win && *w == W::Expand)
 }
 
 impl Panel {
@@ -419,6 +438,23 @@ impl Panel {
             Cmd::Input(b, down) => self.input(b, down),
             Cmd::News(n) => self.news(n),
             Cmd::Page(a) => self.answer(a),
+            Cmd::Typed(t) => self.typed(t),
+            Cmd::Pasted(t) => {
+                if let Some(s) = &mut self.shown
+                    && let Some(e) = &mut s.edit
+                {
+                    e.insert(&t);
+                    if t.is_empty() {
+                        s.say = Some(("Нечего вставить (нужен ещё пакет wl-clipboard)".into(), false, Instant::now()));
+                    }
+                }
+            }
+            Cmd::Peek => self.press(W::Peek),
+            Cmd::Untype => {
+                if let Some(s) = &mut self.shown {
+                    s.edit = None;
+                }
+            }
         }
     }
 
@@ -522,6 +558,8 @@ impl Panel {
             tracks: HashMap::new(),
             chase: false,
             hover: None,
+            edit: None,
+            tried: None,
         });
         self.quick.send(Do::Open(true));
         // For the window's list of sections, should it be wanted.
@@ -535,6 +573,7 @@ impl Panel {
         {
             // A window goes by the side it came from.
             s.turn(false);
+            s.edit = None;
             s.closing = Some((Instant::now(), then));
             s.held = None;
             s.touch = None;
@@ -741,6 +780,11 @@ impl Panel {
             W::Expand => self.window(!self.shown.as_ref().is_some_and(|s| s.win)),
             W::Shut => self.close(None),
             W::Back => self.back(),
+            W::Peek => {
+                if let Some(e) = self.shown.as_mut().and_then(|s| s.edit.as_mut()) {
+                    e.peek = !e.peek;
+                }
+            }
             W::Line(k) | W::Track(k) => self.press_line(&k),
             W::Row(id) => self.row(id),
         }
@@ -756,7 +800,7 @@ impl Panel {
         if list == List::Wifi && row.on {
             s.say = Some(("Уже подключено".into(), false, Instant::now()));
         } else if !row.ready {
-            s.say = Some(("Новая сеть: пароль пока вводится в лаунчере, раздел «Шелл»".into(), false, Instant::now()));
+            self.new_network(id);
         } else if !(list == List::Output && row.on) {
             s.busy = Some(id.clone());
             s.say = None;
@@ -1024,11 +1068,72 @@ impl Panel {
                 s.say = None;
                 self.pages.ask(Ask::Press { page, id: key.to_owned() });
             }
-            Kind::Input => {
-                s.say = Some(("Ввод текста здесь ещё не готов: пароль пока вводится в лаунчере, раздел «Шелл»".into(), false, Instant::now()));
+            Kind::Input { value, secret } => {
+                if s.busy.is_none() {
+                    self.type_into(Edit::new(page, key, &l.label, value, secret));
+                }
             }
             _ => {}
         }
+    }
+
+    /// The keyboard for this field.
+    fn type_into(&mut self, mut e: Edit) {
+        let Some(s) = &mut self.shown else { return };
+        if let Some((_, _, t)) = s.tried.take().filter(|t| t.0 == e.page && t.1 == e.id) {
+            e = Edit::new(e.page, &e.id, &e.label, t, e.secret);
+        }
+        s.edit = Some(e);
+        s.say = None;
+        s.held = None;
+        let _ = self.reply.send(Reply::Keyboard(true));
+    }
+
+    fn untype(&mut self) {
+        if let Some(s) = &mut self.shown
+            && s.edit.take().is_some()
+        {
+            self.dirty = true;
+            let _ = self.reply.send(Reply::Keyboard(false));
+        }
+    }
+
+    fn typed(&mut self, t: Typed) {
+        let Some(s) = &mut self.shown else { return };
+        let Some(e) = &mut s.edit else { return };
+        match e.typed(t) {
+            Did::Typed => {}
+            Did::Paste => {
+                let me = self.me.clone();
+                std::thread::spawn(move || {
+                    let t = crate::lenta_net::run("wl-paste", &["--no-newline", "--type", "text"]);
+                    let _ = me.send(Cmd::Pasted(t));
+                });
+            }
+            // Nothing typed: nothing to send.
+            Did::Enter if e.text.is_empty() => {}
+            Did::Enter => {
+                let (page, id, text) = (e.page.clone(), e.id.clone(), e.text.clone());
+                s.busy = Some(id.clone());
+                s.tried = Some((page.clone(), id.clone(), text.clone()));
+                self.pages.ask(Ask::Set { page, id, value: json!(text) });
+                self.untype();
+            }
+        }
+    }
+
+    /// A network without a password yet: to its page in the window, typing.
+    fn new_network(&mut self, ssid: String) {
+        let Some(i) = self.parts.iter().position(|p| p.page == "wifi") else { return };
+        self.window(true);
+        self.section(SECTIONS + i);
+        let page = format!("net:{ssid}");
+        if let Some(s) = &mut self.shown {
+            s.stack.push(page.clone());
+            s.focus = W::Line("password".into());
+        }
+        self.fresh();
+        self.type_into(Edit::new(page, "password", "Пароль", String::new(), true));
     }
 
     fn answer(&mut self, a: Answer) {
@@ -1050,6 +1155,9 @@ impl Panel {
             if bad {
                 log::warn!("settings {page}: {t}");
                 self.set.retain(|x| x.0 != page);
+            }
+            if !bad {
+                s.tried = None;
             }
         } else if value.is_null() {
             s.say = Some(("Не удалось прочитать эту страницу".into(), true, now));
@@ -1117,6 +1225,12 @@ impl Panel {
         {
             s.focus = W::Switch(l);
         }
+        if let Some(e) = &mut s.edit
+            && e.fresh.is_some_and(|t| t.elapsed() > settings::FRESH)
+        {
+            e.fresh = None;
+            self.dirty = true;
+        }
         if s.armed.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(4)) {
             s.armed = None;
             self.dirty = true;
@@ -1168,6 +1282,10 @@ impl Panel {
         let hit = self.hit(at);
         let whole = if s.win { window(self.size, s.ui) } else { sheet(self.size, s.ui, s.left, 1.0) };
         let outside = !whole.contains(at);
+        if s.edit.is_some() && !matches!(hit, Some((_, W::Peek))) {
+            self.untype();
+            return;
+        }
         if outside {
             self.close(None);
             return;
@@ -1569,6 +1687,39 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
         }
         _ => page_section(d, s, &all.lines, body),
     }
+    if let Some(e) = &s.edit {
+        d.hits.clear();
+        p.rect_filled(Rect::from_min_max(c.left_top() + vec2(-8.0, 36.0), c.max + vec2(8.0, 0.0)), 0.0, Color32::from_rgba_unmultiplied(18, 20, 27, 235));
+        field(d, e, body);
+    }
+}
+
+/// What is being typed, at the top, clear of the keyboard.
+fn field(d: &mut Draw, e: &Edit, body: Rect) {
+    let p = d.p.clone();
+    line(&p, body.min + vec2(4.0, 2.0), Align2::LEFT_TOP, &e.label, 13.0, Color32::from_rgb(140, 175, 245), body.width());
+    let r = Rect::from_min_size(body.min + vec2(0.0, 24.0), vec2(body.width(), 52.0));
+    p.rect_filled(r, 12.0, BOX);
+    p.rect_stroke(r, 12.0, Stroke::new(2.0, ACCENT), StrokeKind::Inside);
+    let inner = Rect::from_min_max(r.min + vec2(14.0, 4.0), r.max - vec2(if e.secret { 60.0 } else { 14.0 }, 4.0));
+    let text = e.shown();
+    let font = FontId::proportional(20.0);
+    let before: String = text.chars().take(e.at).collect();
+    let caret = p.layout_no_wrap(before, font.clone(), FG).size().x;
+    let g = p.layout_no_wrap(text, font, FG);
+    // The caret stays in sight.
+    let shift = (caret - inner.width() + 6.0).max(0.0);
+    let q = p.with_clip_rect(inner.intersect(p.clip_rect()));
+    let x = inner.left() - shift;
+    q.galley(pos2(x, inner.center().y - g.size().y / 2.0), g, FG);
+    q.rect_filled(Rect::from_center_size(pos2(x + caret + 1.0, inner.center().y), vec2(2.0, 26.0)), 1.0, FOCUS);
+    if e.secret {
+        let b = Rect::from_center_size(pos2(r.right() - 32.0, r.center().y), vec2(44.0, 44.0));
+        eye_icon(&p, b.center(), 24.0, if e.peek { FOCUS } else { DIM }, !e.peek);
+        d.hit(b, W::Peek, 10.0);
+    }
+    let words = if e.secret { "RT готово    R3 показать    B отмена" } else { "RT готово    B отмена" };
+    line(&p, pos2(r.left() + 4.0, r.bottom() + 10.0), Align2::LEFT_TOP, words, 12.0, DIM, r.width());
 }
 
 /// A page of settings.
@@ -1685,7 +1836,12 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
                 d.p.rect_filled(t, 4.0, Color32::from_rgb(52, 57, 72));
                 d.p.rect_filled(Rect::from_min_max(t.min, pos2(t.left() + t.width() * v.clamp(0.0, 1.0), t.bottom())), 4.0, ACCENT);
             }
-            Kind::Input => pencil_icon(&d.p, pos2(right - 10.0, mid), 18.0, dim),
+            Kind::Input { value, secret } => {
+                pencil_icon(&d.p, pos2(right - 10.0, mid), 18.0, dim);
+                let busy = s.busy.as_deref() == Some(l.key.as_str());
+                let t = if busy { "Подождите…" } else if *secret { "" } else { value.as_str() };
+                line(&d.p, pos2(right - 30.0, mid), Align2::RIGHT_CENTER, t, 13.0, dim, w - share - 60.0);
+            }
             Kind::Header | Kind::Text => {}
         }
         if l.live() {
@@ -1964,6 +2120,20 @@ fn expand_icon(p: &Painter, c: Pos2, s: f32, col: Color32, out: bool) {
         let at = |x: f32, y: f32| c + vec2(x, -y) * s * k;
         let (tip, a, b) = if out { ((0.45, 0.45), (0.1, 0.45), (0.45, 0.1)) } else { ((0.1, 0.1), (0.1, 0.45), (0.45, 0.1)) };
         p.add(egui::Shape::line(vec![at(a.0, a.1), at(tip.0, tip.1), at(b.0, b.1)], Stroke::new(1.8, col)));
+    }
+}
+
+fn eye_icon(p: &Painter, c: Pos2, s: f32, col: Color32, shut: bool) {
+    for k in [1.0, -1.0] {
+        let pts = (0..=12).map(|i| {
+            let x = i as f32 / 6.0 - 1.0;
+            c + vec2(x * s * 0.46, k * s * 0.3 * (1.0 - x * x))
+        });
+        p.add(egui::Shape::line(pts.collect(), pen(s, col)));
+    }
+    p.circle_filled(c, s * 0.12, col);
+    if shut {
+        p.line_segment([c + vec2(-s * 0.36, s * 0.36), c + vec2(s * 0.36, -s * 0.36)], pen(s, col));
     }
 }
 

@@ -12,6 +12,8 @@
 
 use crate::bar::{self, PadMode};
 use crate::chord::{Action, Btn};
+use crate::icons::{Pic, Textures};
+use crate::{notes, tray};
 use crate::tune;
 use crate::quick::{Do, Level, Levels, List, Net, News, Quick, Row};
 use crate::osk::Typed;
@@ -61,6 +63,8 @@ pub enum Cmd {
     Input(Btn, bool),
     News(News),
     Page(Answer),
+    /// The notifications or the tray changed.
+    Own,
     /// From the shell's keyboard, asked for by `Reply::Keyboard`.
     Typed(Typed),
     Pasted(String),
@@ -106,7 +110,7 @@ enum W {
 /// Drawn here; the pages of `settings.rs` come after it: the first of them
 /// (power) at the side too, all in the window.
 const SECTIONS: usize = 1;
-const AT_SIDE: usize = 2;
+const AT_SIDE: usize = 4;
 /// The way to the middle of the screen and back.
 const MORPH: f32 = 0.34;
 const SLIDE: f32 = 0.2;
@@ -153,6 +157,8 @@ fn ease(t: f32) -> f32 {
 struct Touch {
     id: i32,
     start: Pos2,
+    /// Where it first came down (`start` moves on once it scrolls).
+    from: Pos2,
     at: Pos2,
     since: Instant,
     on: Option<W>,
@@ -252,6 +258,7 @@ struct Panel {
     read: HashMap<String, Value>,
     /// Set here lately: page, id, value.
     set: Vec<(String, String, Value, Instant)>,
+    pics: Textures,
 }
 
 pub fn spawn(reply: UnboundedSender<Reply>) -> anyhow::Result<channel::Sender<Cmd>> {
@@ -261,6 +268,13 @@ pub fn spawn(reply: UnboundedSender<Reply>) -> anyhow::Result<channel::Sender<Cm
     let quick = Quick::new(move |n| {
         let _ = news.send(Cmd::News(n));
     })?;
+    let own = std::sync::Mutex::new(tx.clone());
+    let own2 = std::sync::Mutex::new(tx.clone());
+    let poke = |t: &std::sync::Mutex<channel::Sender<Cmd>>| {
+        let _ = t.lock().unwrap_or_else(|e| e.into_inner()).send(Cmd::Own);
+    };
+    notes::hear(move |_| poke(&own));
+    tray::hear(move || poke(&own2));
     let me = tx.clone();
     let answers = tx.clone();
     let pages = Pages::new(move |a| {
@@ -322,7 +336,8 @@ fn run(
         dirty: false,
         shown: None,
         pages,
-        parts: Vec::new(),
+        parts: ordered(Vec::new()),
+        pics: Textures::default(),
         read: HashMap::new(),
         set: Vec::new(),
     };
@@ -439,6 +454,16 @@ impl Panel {
             Cmd::Input(b, down) => self.input(b, down),
             Cmd::News(n) => self.news(n),
             Cmd::Page(a) => self.answer(a),
+            Cmd::Own => {
+                // There was nothing to choose but the settings: the new one.
+                if let Some(s) = &mut self.shown
+                    && s.focus == W::Line("link:notes_set".into())
+                    && s.tops.iter().filter(|t| t.3).count() == 1
+                {
+                    s.focus = W::Line(String::new());
+                }
+                self.settle();
+            }
             Cmd::Typed(t) => self.typed(t),
             Cmd::Pasted(t) => {
                 if let Some(s) = &mut self.shown
@@ -561,6 +586,12 @@ impl Panel {
             edit: None,
             tried: None,
         });
+        // One just came: to it.
+        if notes::fresh()
+            && let Some(i) = self.parts.iter().position(|p| p.page == notes::PAGE)
+        {
+            self.section(SECTIONS + i);
+        }
         self.quick.send(Do::Open(true));
         // For the window's list of sections, should it be wanted.
         self.pages.ask(Ask::Page("main".into()));
@@ -578,10 +609,12 @@ impl Panel {
             s.held = None;
             s.touch = None;
             self.quick.send(Do::Open(false));
+            self.looked();
         }
     }
 
     fn gone(&mut self) {
+        notes::watch(false);
         let then = self.shown.take().and_then(|s| s.closing).and_then(|c| c.1);
         if let Some(surf) = self.egl_surface.take() {
             let _ = self.gl.egl.destroy_surface(self.gl.display, surf);
@@ -611,6 +644,15 @@ impl Panel {
             if b == Btn::A && was.is_some() {
                 let w = s.focus.clone();
                 self.press(w);
+                return;
+            }
+            // So does X on a notification: held, it clears them all.
+            if b == Btn::X
+                && was.is_some()
+                && let W::Line(k) = &s.focus
+                && let Some((id, _)) = notes::parse(k)
+            {
+                notes::act(notes::Do::Drop(id));
             }
             return;
         }
@@ -626,6 +668,7 @@ impl Panel {
                 self.window(win);
             }
             Btn::A => s.held = Some((b, Instant::now() + LONG)),
+            Btn::X if page_of(s, &self.parts).as_deref() == Some(notes::PAGE) => s.held = Some((b, Instant::now() + LONG)),
             Btn::Y | Btn::X => {
                 let w = s.focus.clone();
                 self.unfold_or(w);
@@ -652,6 +695,8 @@ impl Panel {
         if s.section == n {
             return;
         }
+        self.looked();
+        let Some(s) = &mut self.shown else { return };
         s.section = n;
         s.list = None;
         s.focus = if s.win { W::Section(n) } else { W::Wifi };
@@ -664,6 +709,41 @@ impl Panel {
         self.quick.send(Do::Look(None));
     }
 
+    /// The notifications on the screen till now were seen.
+    fn looked(&self) {
+        if self.page().as_deref() == Some(notes::PAGE) {
+            notes::seen();
+        }
+    }
+
+    /// Unfold a notification or a program of the tray, or fold it.
+    fn turn_line(&mut self, key: &str) {
+        let Some(l) = self.lines().into_iter().find(|l| l.key == key) else { return };
+        let open = match l.kind {
+            Kind::Note { open, .. } => open,
+            Kind::Item { menu: true, open, .. } => open,
+            Kind::Act { more: Some(open), .. } => open,
+            _ => return,
+        };
+        if !open && let Some((svc, id)) = tray::parse(key) {
+            tray::act(tray::Do::Menu(svc.to_owned(), id.unwrap_or(0)));
+        }
+        let Some(s) = &mut self.shown else { return };
+        s.choice = if open { key.rsplit_once('|').map(|k| k.0.to_owned()) } else { Some(key.to_owned()) };
+        s.focus = W::Line(key.to_owned());
+        s.chase = true;
+        self.dirty = true;
+    }
+
+    /// Is there something behind it, for a long press?
+    fn unfolds(&self, w: &W) -> bool {
+        match w {
+            W::Wifi | W::Bluetooth | W::Output => true,
+            W::Line(k) => self.lines().iter().any(|l| l.key == *k && matches!(l.kind, Kind::Note { .. } | Kind::Item { menu: true, .. })),
+            _ => false,
+        }
+    }
+
     /// Y, or a long press: the list behind a tile, sound off on a slider.
     fn unfold_or(&mut self, w: W) {
         match w {
@@ -671,6 +751,7 @@ impl Panel {
             W::Bluetooth => self.unfold(List::Bluetooth),
             W::Output => self.unfold(List::Output),
             W::Slider(l) => self.mute(l),
+            W::Line(k) => self.turn_line(&k),
             _ => {}
         }
     }
@@ -868,7 +949,7 @@ impl Panel {
     }
 
     fn ask_page(&self) {
-        if let Some(p) = self.page() {
+        if let Some(p) = self.page().filter(|p| !own_page(p)) {
             self.pages.ask(Ask::Page(p));
         }
     }
@@ -887,7 +968,7 @@ impl Panel {
 
     /// Into the section from the list of them.
     fn enter(&mut self) {
-        let first = self.lines().into_iter().find(|l| l.live()).map(|l| l.stop()).unwrap_or_default();
+        let first = first(&self.lines());
         let Some(s) = &mut self.shown else { return };
         s.focus = match s.section {
             0 => W::Wifi,
@@ -910,6 +991,8 @@ impl Panel {
         if let Some(s) = &mut self.shown
             && let Some(id) = s.choice.take()
         {
+            // Out of a submenu: into the menu it is in.
+            s.choice = id.rsplit_once('|').filter(|_| id.starts_with("t:")).map(|k| k.0.to_owned());
             s.focus = W::Line(id);
             s.chase = true;
         }
@@ -1012,6 +1095,10 @@ impl Panel {
                 }
             }
             Kind::Choice { .. } | Kind::Opt { .. } => {}
+            // Right unfolds, left folds.
+            Kind::Note { open, .. } | Kind::Item { menu: true, open, .. } | Kind::Act { more: Some(open), .. }
+                if !again && open == (sign < 0.0) => self.turn_line(key),
+            Kind::Act { .. } if sign < 0.0 && !again => self.unchoose(),
             _ if sign < 0.0 && !again => self.leave_page(),
             _ => {}
         }
@@ -1077,6 +1164,38 @@ impl Panel {
                 s.stack.push(page);
                 s.focus = W::Line(String::new());
                 self.fresh();
+            }
+            Kind::Button { .. } if page == notes::PAGE => notes::act(notes::Do::Clear),
+            Kind::Note { .. } => {
+                if let Some((id, _)) = notes::parse(key) {
+                    notes::act(notes::Do::Open(id));
+                    self.close(None);
+                }
+            }
+            Kind::Item { menu, .. } => {
+                let Some((svc, _)) = tray::parse(key) else { return };
+                // Some can do nothing but show their menu.
+                if menu && tray::list().iter().any(|i| i.svc == svc && i.only_menu) {
+                    self.turn_line(key);
+                } else {
+                    tray::act(tray::Do::Open(svc.to_owned()));
+                    self.close(None);
+                }
+            }
+            Kind::Act { more: Some(_), .. } => self.turn_line(key),
+            Kind::Act { mark, .. } => {
+                if let Some((id, act)) = notes::parse(key) {
+                    match act.filter(|a| !a.is_empty()) {
+                        Some(a) => notes::act(notes::Do::Act(id, a.to_owned())),
+                        None => notes::act(notes::Do::Drop(id)),
+                    }
+                } else if let Some((svc, Some(id))) = tray::parse(key) {
+                    tray::act(tray::Do::Click(svc.to_owned(), id));
+                    // A tick is looked at; the rest show something.
+                    if mark.is_none() {
+                        self.close(None);
+                    }
+                }
             }
             Kind::Button { danger, .. } => {
                 if s.busy.is_some() {
@@ -1163,9 +1282,7 @@ impl Panel {
         let now = Instant::now();
         let here = self.page().as_deref() == Some(page.as_str());
         if value["nav"].is_array() {
-            self.parts = settings::parts(&value["nav"]);
-            // At the side it has the second place.
-            self.parts.sort_by_key(|p| p.page != "power");
+            self.parts = ordered(settings::parts(&value["nav"]));
         }
         // A page read before a value was set does not know it.
         self.set.retain(|x| x.3.elapsed() < OURS);
@@ -1209,16 +1326,22 @@ impl Panel {
         self.settle();
     }
 
-    /// The chosen line went away: the first one instead.
+    /// The chosen line went away: the one after it, or the first.
     fn settle(&mut self) {
         let Some(W::Line(k)) = self.shown.as_ref().map(|s| s.focus.clone()) else { return };
         let lines = self.lines();
         if lines.is_empty() || lines.iter().any(|l| l.has(&k) && l.live()) {
             return;
         }
-        let first = lines.into_iter().find(|l| l.live()).map(|l| l.stop()).unwrap_or_default();
+        let tops = self.shown.as_ref().map_or(&[][..], |s| &s.tops);
+        let near = tops.iter().position(|t| t.0 == k).and_then(|i| {
+            let mut by = tops[i + 1..].iter().chain(tops[..i].iter().rev());
+            by.find_map(|t| lines.iter().find(|l| l.live() && l.has(&t.0)))
+        });
+        let to = near.map(|l| l.stop()).unwrap_or_else(|| first(&lines));
         if let Some(s) = &mut self.shown {
-            s.focus = W::Line(first);
+            s.focus = W::Line(to);
+            s.chase = true;
         }
     }
 
@@ -1275,7 +1398,12 @@ impl Panel {
             if b == Btn::A {
                 s.held = None;
                 // Nothing behind it: as if pressed.
-                if matches!(w, W::Wifi | W::Bluetooth | W::Output) { self.unfold_or(w) } else { self.press(w) }
+                if self.unfolds(&w) { self.unfold_or(w) } else { self.press(w) }
+                return;
+            }
+            if b == Btn::X {
+                s.held = None;
+                notes::act(notes::Do::Clear);
                 return;
             }
             s.held = Some((b, now + REPEAT));
@@ -1283,13 +1411,15 @@ impl Panel {
             return;
         }
         // A finger held on a tile unfolds it.
-        if let Some(t) = &mut s.touch
+        if let Some(t) = &s.touch
             && !t.spent
             && t.since.elapsed() >= LONG
             && let Some(w) = t.on.clone()
-            && matches!(w, W::Wifi | W::Bluetooth | W::Output)
+            && self.unfolds(&w)
         {
-            t.spent = true;
+            if let Some(t) = self.shown.as_mut().and_then(|s| s.touch.as_mut()) {
+                t.spent = true;
+            }
             self.dirty = true;
             self.unfold_or(w);
         }
@@ -1322,7 +1452,7 @@ impl Panel {
         s.held = None;
         s.hover = None;
         let on = hit.as_ref().map(|h| h.1.clone());
-        s.touch = Some(Touch { id, start: at, at, since: Instant::now(), on, spent: false, sliding: false, scroll0: s.scroll });
+        s.touch = Some(Touch { id, start: at, from: at, at, since: Instant::now(), on, spent: false, sliding: false, scroll0: s.scroll });
         self.dirty = true;
         if let Some((r, W::Slider(l))) = hit {
             self.slide_to(r, l, at.x);
@@ -1382,6 +1512,12 @@ impl Panel {
         match t.on {
             Some(W::Slider(_)) | None => {}
             Some(W::Track(k)) if !t.spent => self.slide_line(&k, t.at.x),
+            // Swiped aside: away with it.
+            Some(W::Line(k)) if t.spent && (t.at.x - t.from.x).abs() > 90.0 && (t.at.x - t.from.x).abs() > 2.0 * (t.at.y - t.from.y).abs() => {
+                if let Some((id, None)) = notes::parse(&k) {
+                    notes::act(notes::Do::Drop(id));
+                }
+            }
             Some(w) if !t.spent => {
                 if reachable(&w, s.win) {
                     s.focus = w.clone();
@@ -1403,6 +1539,7 @@ impl Panel {
             return;
         }
         self.dirty = false;
+        notes::watch(s.closing.is_none() && page_of(s, &self.parts).as_deref() == Some(notes::PAGE));
         let (w, h) = self.size;
         let ppp = self.scale as f32 * s.ui;
         let mut raw = egui::RawInput {
@@ -1421,7 +1558,9 @@ impl Panel {
             lines: lines.unwrap_or_default(),
         };
         let size = self.size;
-        let mut out = self.ctx.run_ui(raw, |ui| draw(ui, s, &all, size));
+        self.pics.turn();
+        let pics = &mut self.pics;
+        let mut out = self.ctx.run_ui(raw, |ui| draw(ui, s, &all, size, pics));
         let prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
         let px = [(w as f64 * self.scale).round() as u32, (h as f64 * self.scale).round() as u32];
         if let Some(p) = &mut self.painter {
@@ -1448,6 +1587,28 @@ impl Panel {
     }
 }
 
+/// Where a page is entered: a notification or a program before the buttons.
+fn first(lines: &[Line]) -> String {
+    let card = lines.iter().find(|l| matches!(l.kind, Kind::Note { .. } | Kind::Item { .. }));
+    card.or(lines.iter().find(|l| l.live())).map(|l| l.stop()).unwrap_or_default()
+}
+
+/// Pages made here, not read.
+fn own_page(page: &str) -> bool {
+    matches!(page, notes::PAGE | tray::PAGE)
+}
+
+/// The sections after ours: first those at the side too.
+fn ordered(all: Vec<Part>) -> Vec<Part> {
+    let mut rest = all;
+    let power = rest.iter().position(|p| p.page == "power").map(|i| rest.remove(i));
+    let part = |page: &str, label: &str| Part { page: page.into(), label: label.into(), value: String::new() };
+    let mut out = vec![power.unwrap_or_else(|| part("power", "Производительность")), part(notes::PAGE, "Уведомления"), part(tray::PAGE, "В фоне")];
+    // Reached from the notifications themselves.
+    out.extend(rest.into_iter().filter(|p| p.page != "notes_set"));
+    out
+}
+
 /// The page the window is at, if it is one of `settings.rs`.
 fn page_of(s: &Shown, parts: &[Part]) -> Option<String> {
     let own = parts.get(s.section.checked_sub(SECTIONS)?)?;
@@ -1460,6 +1621,11 @@ fn lines_of(
     set: &[(String, String, Value, Instant)],
     choice: Option<&str>,
 ) -> Vec<Line> {
+    match page {
+        notes::PAGE => return notes::page(choice),
+        tray::PAGE => return tray::page(choice),
+        _ => {}
+    }
     let set: Vec<(String, Value)> = set.iter().filter(|x| x.0 == page).map(|x| (x.1.clone(), x.2.clone())).collect();
     read.get(page).map(|v| settings::lines(v, &set, choice)).unwrap_or_default()
 }
@@ -1508,6 +1674,7 @@ struct Draw<'a> {
     focus: Option<&'a W>,
     hover: Option<Pos2>,
     clip: Rect,
+    pics: &'a mut Textures,
 }
 
 impl Draw<'_> {
@@ -1541,7 +1708,7 @@ struct All<'a> {
     lines: Vec<Line>,
 }
 
-fn draw(ui: &mut egui::Ui, s: &mut Shown, all: &All, size: (u32, u32)) {
+fn draw(ui: &mut egui::Ui, s: &mut Shown, all: &All, size: (u32, u32), pics: &mut Textures) {
     let k = match &s.closing {
         Some((t, _)) => 1.0 - ease(t.elapsed().as_secs_f32() / s.slide()),
         None => ease(s.since.elapsed().as_secs_f32() / SLIDE),
@@ -1553,7 +1720,7 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown, all: &All, size: (u32, u32)) {
     p.rect_filled(ui.max_rect(), 0.0, Color32::from_black_alpha((70.0 * k + 60.0 * m) as u8));
     p.rect_filled(r, ROUND * m, Color32::from_rgba_unmultiplied(18, 20, 27, 246));
     let focus = s.pad.then(|| s.focus.clone());
-    let mut d = Draw { p: p.with_clip_rect(r), hits: Vec::new(), focus: focus.as_ref(), hover: s.hover, clip: r };
+    let mut d = Draw { p: p.with_clip_rect(r), hits: Vec::new(), focus: focus.as_ref(), hover: s.hover, clip: r, pics };
     // One fades into the other on the way, each laid out as it will stand.
     if m < 0.5 {
         d.p.multiply_opacity(1.0 - m * 2.0);
@@ -1587,6 +1754,12 @@ fn foot(p: &Painter, s: &Shown, c: Rect, words: &str) {
     }
 }
 
+/// What kind of line is chosen.
+fn focused<'a>(s: &Shown, lines: &'a [Line]) -> Option<&'a Kind> {
+    let W::Line(k) = &s.focus else { return None };
+    lines.iter().find(|l| l.has(k)).map(|l| &l.kind)
+}
+
 /// The sheet at the side.
 fn side(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     let p = d.p.clone();
@@ -1604,9 +1777,13 @@ fn side(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
             p.rect_filled(b, 12.0, ACCENT);
         }
         let c = if on { Color32::WHITE } else { DIM };
-        match n {
-            0 => sliders_icon(&p, b.center(), 22.0, c),
-            _ => bolt_icon(&p, b.center(), 24.0, c),
+        let page = n.checked_sub(SECTIONS).map_or("quick", |i| all.parts[i].page.as_str());
+        part_icon(&p, b.center(), 22.0, c, page);
+        let new = if page == notes::PAGE { notes::unread() } else { 0 };
+        if new > 0 && !on {
+            let at = b.right_top() + vec2(-9.0, 10.0);
+            p.circle_filled(at, 8.5, BAD);
+            line(&p, at, Align2::CENTER_CENTER, &new.min(99).to_string(), 10.0, Color32::from_rgb(30, 8, 8), 20.0);
         }
         d.hit(b, W::Section(n), 12.0);
     }
@@ -1617,7 +1794,11 @@ fn side(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
         Rect::from_min_max(r.min, pos2(rail.left(), r.bottom()))
     }
     .shrink2(vec2(PAD, 14.0));
-    let title = if s.section == 0 { OWN[0] } else { all.title.as_str() };
+    let title = match s.section.checked_sub(SECTIONS).and_then(|i| all.parts.get(i)) {
+        None => OWN[0],
+        Some(x) if s.stack.is_empty() => x.label.as_str(),
+        Some(_) => all.title.as_str(),
+    };
     line(&p, c.left_top(), Align2::LEFT_TOP, title, 19.0, FG, c.width() - 50.0);
     let b = Rect::from_center_size(pos2(c.right() - 17.0, c.top() + 11.0), vec2(34.0, 34.0));
     expand_icon(&p, b.center(), 17.0, DIM, true);
@@ -1626,7 +1807,14 @@ fn side(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
         (0, Some(List::Output)) => "A выбрать    B свернуть",
         (0, Some(_)) => "A подключить    B свернуть",
         (0, None) => "A вкл/выкл    Y раскрыть    Menu в окно    B закрыть",
-        _ => "A выбрать    ◀ ▶ изменить    Menu в окно    B закрыть",
+        _ => match focused(s, &all.lines) {
+            Some(Kind::Note { .. }) => "A открыть    X убрать    Y раскрыть    B закрыть",
+            Some(Kind::Item { .. }) => "A открыть    Y меню    Menu в окно    B закрыть",
+            Some(Kind::Act { .. }) => "A выбрать    B свернуть",
+            Some(Kind::Button { .. } | Kind::Link { .. }) => "A выбрать    Menu в окно    B закрыть",
+            _ if !s.stack.is_empty() => "A выбрать    ◀ ▶ изменить    B назад",
+            _ => "A выбрать    ◀ ▶ изменить    Menu в окно    B закрыть",
+        },
     };
     foot(&p, s, c, words);
     let body = Rect::from_min_max(pos2(c.left(), c.top() + 38.0), pos2(c.right(), c.bottom() - 40.0));
@@ -1645,6 +1833,7 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     let round = ROUND as u8;
     p.rect_filled(nav, egui::CornerRadius { nw: round, sw: round, ne: 0, se: 0 }, Color32::from_rgb(12, 13, 18));
     let n = SECTIONS + all.parts.len();
+    let new = Some(notes::unread()).filter(|n| *n > 0).map(|n| n.to_string()).unwrap_or_default();
     let step = ((nav.height() - 24.0) / n as f32).min(48.0);
     for i in 0..n {
         let b = Rect::from_min_size(pos2(nav.left() + 12.0, nav.top() + 12.0 + i as f32 * step), vec2(NAV - 24.0, step - 5.0));
@@ -1654,6 +1843,7 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
         }
         let (c, dim) = if on { (Color32::WHITE, Color32::from_rgb(215, 226, 250)) } else { (FG, DIM) };
         let (page, name, value) = match i.checked_sub(SECTIONS).map(|i| &all.parts[i]) {
+            Some(x) if x.page == notes::PAGE => (x.page.as_str(), x.label.as_str(), new.as_str()),
             Some(x) => (x.page.as_str(), x.label.as_str(), x.value.as_str()),
             None => ("quick", OWN[i], ""),
         };
@@ -1691,6 +1881,8 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     d.hit(b, W::Expand, 10.0);
     let words = match &s.focus {
         W::Section(_) => "A открыть    LB/RB разделы    B или Menu сбоку",
+        W::Line(_) if matches!(focused(s, &all.lines), Some(Kind::Note { .. })) => "A открыть    X убрать    Y раскрыть    держать X: убрать все    B к разделам",
+        W::Line(_) if matches!(focused(s, &all.lines), Some(Kind::Item { .. })) => "A открыть    Y меню    B к разделам",
         W::Line(_) if s.choice.is_some() => "A выбрать    B назад",
         W::Line(k) => match all.lines.iter().find(|l| l.has(k)).map(|l| &l.kind) {
             Some(Kind::Tiles { .. }) => "◀ ▶ выбор    A включить    B к разделам",
@@ -1716,6 +1908,92 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
         d.hits.clear();
         p.rect_filled(Rect::from_min_max(c.left_top() + vec2(-8.0, 36.0), c.max + vec2(8.0, 0.0)), 0.0, Color32::from_rgba_unmultiplied(18, 20, 27, 235));
         field(d, e, body);
+    }
+}
+
+/// A notification or a program of the tray: picture, name, words. How tall.
+fn card(d: &mut Draw, l: &Line, at: Pos2, w: f32, view: Rect) -> f32 {
+    let (pic, when, open) = match &l.kind {
+        Kind::Note { pic, when, open, .. } => (pic, when.as_str(), *open),
+        Kind::Item { pic, open, .. } => (pic, "", *open),
+        _ => return 0.0,
+    };
+    let x = at.x + 60.0;
+    let inner = w - 60.0 - 14.0;
+    let when_w = if when.is_empty() { 34.0 } else { 62.0 };
+    let title = d.p.layout_job(cut(&l.label, 14.5, FG, inner - when_w, if open { 4 } else { 1 }));
+    let body = (!l.hint.is_empty()).then(|| d.p.layout_job(cut(&l.hint, 12.5, DIM, inner - 18.0, if open { 20 } else { 2 })));
+    let words = title.size().y + body.as_ref().map_or(0.0, |b| b.size().y + 3.0);
+    let h = (words + 22.0).max(58.0);
+    let r = Rect::from_min_size(at, vec2(w, h));
+    if !r.intersects(view) {
+        return h;
+    }
+    d.p.rect_filled(r, 12.0, if open { Color32::from_rgb(44, 49, 64) } else { BOX });
+    let c = pos2(at.x + 31.0, if h > 90.0 { at.y + 32.0 } else { r.center().y });
+    picture(d, pic.as_ref(), c, 36.0, &l.label);
+    let ty = r.center().y - words / 2.0;
+    let th = title.size().y;
+    d.p.galley(pos2(x, ty), title, FG);
+    if let Some(b) = body {
+        d.p.galley(pos2(x, ty + th + 3.0), b, DIM);
+    }
+    let right = r.right() - 14.0;
+    match &l.kind {
+        Kind::Note { fresh, urgent, more, .. } => {
+            line(&d.p, pos2(right, ty + th / 2.0), Align2::RIGHT_CENTER, when, 11.5, DIM, 60.0);
+            if *urgent {
+                d.p.rect_filled(Rect::from_min_max(pos2(r.left(), r.top() + 12.0), pos2(r.left() + 4.0, r.bottom() - 12.0)), 2.0, BAD);
+            }
+            if *fresh {
+                d.p.circle_filled(c + vec2(17.0, -17.0), 5.5, ACCENT);
+            }
+            if *more > 0 {
+                chevron(&d.p, pos2(right - 5.0, r.bottom() - 14.0), if open { FOCUS } else { DIM });
+            }
+        }
+        Kind::Item { alert, menu, .. } => {
+            if *alert {
+                d.p.circle_filled(c + vec2(17.0, -17.0), 5.5, BAD);
+            }
+            if *menu {
+                chevron(&d.p, pos2(right - 5.0, r.center().y), if open { FOCUS } else { DIM });
+            }
+        }
+        _ => {}
+    }
+    d.hit(r, W::Line(l.key.clone()), 12.0);
+    h
+}
+
+/// A program's picture, or its first letter.
+fn picture(d: &mut Draw, pic: Option<&Pic>, c: Pos2, s: f32, name: &str) {
+    let r = Rect::from_center_size(c, vec2(s, s));
+    match pic {
+        Some(p) => d.pics.paint(&d.p, p, r),
+        None => {
+            d.p.circle_filled(c, s * 0.5, Color32::from_rgb(62, 70, 94));
+            let l: String = name.chars().find(|c| c.is_alphanumeric()).map_or("•".into(), |c| c.to_uppercase().collect());
+            line(&d.p, c, Align2::CENTER_CENTER, &l, s * 0.5, FG, s);
+        }
+    }
+}
+
+/// So many lines at most, the last cut with "…".
+fn cut(text: &str, size: f32, c: Color32, width: f32, rows: usize) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::single_section(text.to_owned(), egui::TextFormat::simple(FontId::proportional(size), c));
+    job.wrap = egui::text::TextWrapping { max_width: width.max(10.0), max_rows: rows, break_anywhere: false, overflow_character: Some('…') };
+    job
+}
+
+/// A menu entry's tick.
+fn tick(p: &Painter, c: Pos2, on: bool, fade: f32) {
+    let r = Rect::from_center_size(c, vec2(16.0, 16.0));
+    if on {
+        p.rect_filled(r, 4.0, ACCENT.gamma_multiply(fade));
+        p.add(egui::Shape::line(vec![c + vec2(-4.0, 0.0), c + vec2(-1.0, 3.5), c + vec2(4.5, -3.5)], Stroke::new(2.0, Color32::WHITE)));
+    } else {
+        p.rect_stroke(r, 4.0, Stroke::new(1.5, DIM.gamma_multiply(fade)), StrokeKind::Inside);
     }
 }
 
@@ -1797,6 +2075,37 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
                 }
             }
             y += h + LINE_GAP + 2.0;
+            continue;
+        }
+        if l.kind == Kind::Rule {
+            d.p.hline(view.left() + 40.0..=view.left() + w - 14.0, top + 4.0, Stroke::new(1.0, Color32::from_white_alpha(26)));
+            s.tops.push((l.key.clone(), y, 9.0, false));
+            y += 9.0 + LINE_GAP;
+            continue;
+        }
+        if let Kind::Note { .. } | Kind::Item { .. } = &l.kind {
+            let h = card(d, l, pos2(view.left(), top), w, view);
+            s.tops.push((l.key.clone(), y, h, true));
+            y += h + LINE_GAP;
+            continue;
+        }
+        if let Kind::Act { depth, mark, more } = &l.kind {
+            let indent = 22.0 * (*depth).min(5) as f32;
+            let r = Rect::from_min_size(pos2(view.left() + indent, top), vec2(w - indent, 40.0));
+            s.tops.push((l.key.clone(), y, 40.0, l.live()));
+            y += 40.0 + LINE_GAP - 2.0;
+            if r.intersects(view) {
+                d.p.rect_filled(r, 10.0, Color32::from_rgb(30, 34, 45));
+                let (x, mid) = (r.left() + 14.0, r.center().y);
+                let x = if let Some(on) = mark { tick(&d.p, pos2(x + 7.0, mid), *on, fade); x + 24.0 } else { x };
+                line(&d.p, pos2(x, mid), Align2::LEFT_CENTER, &l.label, 14.0, fg, r.right() - x - 30.0);
+                if let Some(open) = more {
+                    chevron(&d.p, pos2(r.right() - 18.0, mid), if *open { FOCUS } else { dim });
+                }
+                if l.live() {
+                    d.hit(r, W::Line(l.key.clone()), 10.0);
+                }
+            }
             continue;
         }
         let opt = matches!(l.kind, Kind::Opt { .. });
@@ -1900,7 +2209,8 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
                 let t = if busy { "Подождите…" } else if *secret { "" } else { value.as_str() };
                 line(&d.p, pos2(right - 30.0, mid), Align2::RIGHT_CENTER, t, 13.0, dim, w - share - 60.0);
             }
-            Kind::Header | Kind::Text | Kind::Tiles { .. } => {}
+            // Drawn above.
+            Kind::Header | Kind::Text | Kind::Tiles { .. } | Kind::Note { .. } | Kind::Item { .. } | Kind::Act { .. } | Kind::Rule => {}
         }
         if l.live() {
             d.hit(r, W::Line(l.key.clone()), 12.0);
@@ -2119,6 +2429,8 @@ fn part_icon(p: &Painter, c: Pos2, s: f32, col: Color32, page: &str) {
         "quick" => sliders_icon(p, c, s, col),
         "power" => bolt_icon(p, c, s * 1.1, col),
         "main" => windows_icon(p, c, s, col),
+        "notes" => bell_icon(p, c, s, col),
+        "tray" => tray_icon(p, c, s, col),
         "wifi" => wifi_icon_full(p, c, s, col),
         "bluetooth" => bluetooth_icon(p, c, s, col),
         "keyboard" => {
@@ -2151,6 +2463,25 @@ fn part_icon(p: &Painter, c: Pos2, s: f32, col: Color32, page: &str) {
             p.line_segment([c - vec2(0.0, s * 0.02), c + vec2(0.0, s * 0.2)], pen(s * 1.2, col));
         }
     }
+}
+
+pub fn bell_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    let at = |x: f32, y: f32| c + vec2(x, y) * s;
+    let mut pts = vec![at(-0.4, 0.24), at(-0.29, 0.1), at(-0.29, -0.1)];
+    pts.extend((1..12).map(|i| c + vec2(0.0, -s * 0.1) + Vec2::angled(std::f32::consts::PI * (1.0 + i as f32 / 12.0)) * s * 0.29));
+    pts.extend([at(0.29, -0.1), at(0.29, 0.1), at(0.4, 0.24)]);
+    p.add(egui::Shape::closed_line(pts, pen(s, col)));
+    arc(p, at(0.0, 0.3), s * 0.12, 0.2, std::f32::consts::PI - 0.2, pen(s, col));
+}
+
+/// A tray with something lying in it.
+pub fn tray_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    let at = |x: f32, y: f32| c + vec2(x, y) * s;
+    p.add(egui::Shape::line(vec![at(-0.44, 0.02), at(-0.44, 0.38), at(0.44, 0.38), at(0.44, 0.02)], pen(s, col)));
+    for x in [-0.2, 0.2] {
+        p.rect_filled(Rect::from_center_size(at(x, 0.08), vec2(s * 0.26, s * 0.26)), s * 0.06, col);
+    }
+    p.circle_filled(at(0.0, -0.26), s * 0.13, col);
 }
 
 /// A power profile's: a moon, scales, a bolt, sliders.

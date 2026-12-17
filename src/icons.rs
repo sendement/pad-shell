@@ -120,7 +120,7 @@ fn folder_size(name: &str) -> Option<u32> {
 }
 
 /// The theme's picture nearest to `px` (bigger rather than smaller).
-fn in_theme(root: &Path, icon: &str, px: u32) -> Option<PathBuf> {
+fn in_theme(root: &Path, icon: &str, px: u32, kinds: &[&str]) -> Option<PathBuf> {
     let mut best: Option<(u32, PathBuf)> = None;
     let mut offer = |dir: &Path, size: Option<u32>| {
         for ext in ["svg", "png"] {
@@ -142,24 +142,26 @@ fn in_theme(root: &Path, icon: &str, px: u32) -> Option<PathBuf> {
     // Both ways round: hicolor/48x48/apps and breeze/apps/48.
     for e in std::fs::read_dir(root).ok()?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if name == "apps" {
+        if kinds.contains(&name.as_str()) {
             for s in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
                 offer(&s.path(), folder_size(&s.file_name().to_string_lossy()));
             }
-        } else if name != "symbolic" {
-            offer(&e.path().join("apps"), folder_size(&name));
+        } else if name != "symbolic" || icon.ends_with("-symbolic") {
+            for k in kinds {
+                offer(&e.path().join(k), folder_size(&name));
+            }
         }
     }
     best.map(|b| b.1)
 }
 
-fn file(icon: &str, px: u32, dirs: &[PathBuf]) -> Option<PathBuf> {
+fn file(icon: &str, px: u32, dirs: &[PathBuf], kinds: &[&str]) -> Option<PathBuf> {
     if icon.starts_with('/') {
         return Some(PathBuf::from(icon)).filter(|p| p.is_file());
     }
     for t in themes(dirs) {
         for d in dirs {
-            if let Some(f) = in_theme(&d.join("icons").join(&t), icon, px) {
+            if let Some(f) = in_theme(&d.join("icons").join(&t), icon, px, kinds) {
                 return Some(f);
             }
         }
@@ -183,11 +185,17 @@ fn load(path: &Path, px: u32) -> Option<egui::ColorImage> {
         resvg::render(&tree, t, &mut pm.as_mut());
         return Some(egui::ColorImage::from_rgba_premultiplied(size, pm.data()));
     }
-    let img = image::open(path).ok()?.resize(px, px, image::imageops::FilterType::CatmullRom).to_rgba8();
+    Some(fit(image::open(path).ok()?, px))
+}
+
+/// Into a square, `px` on a side.
+fn fit(img: image::DynamicImage, px: u32) -> egui::ColorImage {
+    let size = [px as usize, px as usize];
+    let img = img.resize(px, px, image::imageops::FilterType::CatmullRom).to_rgba8();
     let mut out = image::RgbaImage::new(px, px);
     let (x, y) = ((px - img.width()) / 2, (px - img.height()) / 2);
     image::imageops::replace(&mut out, &img, x as i64, y as i64);
-    Some(egui::ColorImage::from_rgba_unmultiplied(size, out.as_raw()))
+    egui::ColorImage::from_rgba_unmultiplied(size, out.as_raw())
 }
 
 /// The icon of the program with this window class.
@@ -203,7 +211,127 @@ pub fn of(class: &str, px: u32) -> Option<egui::ColorImage> {
     }
     names.push(class.to_owned());
     names.push(class.to_lowercase());
-    names.iter().find_map(|n| load(&file(n, px, &dirs)?, px))
+    names.iter().find_map(|n| load(&file(n, px, &dirs, &["apps"])?, px))
+}
+
+/// Where a theme keeps what programs show in notifications and the tray.
+const ANY: &[&str] =
+    &["apps", "status", "panel", "devices", "actions", "categories", "places", "emblems", "emotes", "mimetypes", "preferences"];
+
+/// A picture by the name (or path, or file: address) a program gave;
+/// `own`: a folder of its own icons.
+pub fn by_name(icon: &str, px: u32, own: Option<&str>) -> Option<egui::ColorImage> {
+    if icon.is_empty() {
+        return None;
+    }
+    let icon = icon.strip_prefix("file://").unwrap_or(icon);
+    if let Some(own) = own.filter(|o| o.starts_with('/') && !icon.contains('/')).map(Path::new) {
+        let lone = ["svg", "png"].map(|x| own.join(format!("{icon}.{x}"))).into_iter().find(|f| f.is_file());
+        if let Some(f) = lone.or_else(|| in_theme(&own.join("hicolor"), icon, px, ANY)).or_else(|| in_theme(own, icon, px, ANY)) {
+            return load(&f, px);
+        }
+    }
+    if icon.contains('/') && !icon.starts_with('/') {
+        return None;
+    }
+    let dirs = data_dirs();
+    load(&file(icon, px, &dirs, ANY)?, px)
+}
+
+/// Raw pixels from a program, `px` on a side; `None` when the numbers do
+/// not add up. `argb`: as in the tray (network order), else RGB or RGBA.
+pub fn raw(w: i32, h: i32, stride: i32, channels: i32, argb: bool, data: &[u8], px: u32) -> Option<egui::ColorImage> {
+    let (w, h, stride, n) = (usize::try_from(w).ok()?, usize::try_from(h).ok()?, usize::try_from(stride).ok()?, usize::try_from(channels).ok()?);
+    if !(1..=4096).contains(&w) || !(1..=4096).contains(&h) || !(3..=4).contains(&n) || stride < w * n || stride > 1 << 20 {
+        return None;
+    }
+    // The last line may lack its padding.
+    if data.len() < stride * (h - 1) + w * n {
+        return None;
+    }
+    let img = image::RgbaImage::from_fn(w as u32, h as u32, |x, y| {
+        let at = y as usize * stride + x as usize * n;
+        let d = &data[at..at + n];
+        image::Rgba(match (argb, n) {
+            (true, 4) => [d[1], d[2], d[3], d[0]],
+            (_, 4) => [d[0], d[1], d[2], d[3]],
+            _ => [d[0], d[1], d[2], 255],
+        })
+    });
+    Some(fit(image::DynamicImage::ImageRgba8(img), px))
+}
+
+/// A one-colour dark icon, made for a light bar, turned light.
+pub fn for_dark(mut img: egui::ColorImage) -> egui::ColorImage {
+    let mut seen = false;
+    for c in &img.pixels {
+        if c.a() < 40 {
+            continue;
+        }
+        seen = true;
+        let [r, g, b, _] = c.to_srgba_unmultiplied();
+        let (hi, lo) = (r.max(g).max(b), r.min(g).min(b));
+        if hi > 100 || hi - lo > 24 {
+            return img;
+        }
+    }
+    if seen {
+        for c in &mut img.pixels {
+            *c = egui::Color32::from_rgba_unmultiplied(226, 229, 236, c.a());
+        }
+    }
+    img
+}
+
+/// A picture ready to draw; the number tells pictures apart.
+#[derive(Clone)]
+pub struct Pic {
+    pub id: u64,
+    pub img: std::sync::Arc<egui::ColorImage>,
+}
+
+impl Pic {
+    pub fn new(img: egui::ColorImage) -> Pic {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Pic { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), img: img.into() }
+    }
+}
+
+impl PartialEq for Pic {
+    fn eq(&self, o: &Pic) -> bool {
+        self.id == o.id
+    }
+}
+
+impl std::fmt::Debug for Pic {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Pic {}", self.id)
+    }
+}
+
+/// Pictures as one thread's textures; those not asked for lately go.
+#[derive(Default)]
+pub struct Textures {
+    all: std::collections::HashMap<u64, (egui::TextureHandle, u64)>,
+    frame: u64,
+}
+
+impl Textures {
+    /// Once a frame, before drawing.
+    pub fn turn(&mut self) {
+        self.frame += 1;
+        let now = self.frame;
+        self.all.retain(|_, t| now - t.1 < 120);
+    }
+
+    pub fn paint(&mut self, p: &egui::Painter, pic: &Pic, r: egui::Rect) {
+        let t = self.all.entry(pic.id).or_insert_with(|| {
+            (p.ctx().load_texture("pic", egui::ImageData::Color(pic.img.clone()), egui::TextureOptions::LINEAR), 0)
+        });
+        t.1 = self.frame;
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        p.image(t.0.id(), r, uv, egui::Color32::WHITE);
+    }
 }
 
 #[cfg(test)]
@@ -228,13 +356,32 @@ mod tests {
     }
 
     #[test]
+    fn raw_pixels_are_checked() {
+        // One red pixel, as the tray sends it.
+        let i = raw(1, 1, 4, 4, true, &[255, 255, 0, 0], 2).unwrap();
+        assert_eq!(i.pixels[0], egui::Color32::from_rgb(255, 0, 0));
+        // Rows with padding, the last without it.
+        assert!(raw(1, 2, 4, 3, false, &[1, 2, 3, 0, 4, 5, 6], 2).is_some());
+        assert!(raw(2, 2, 8, 4, true, &[0; 15], 2).is_none());
+        assert!(raw(-1, 2, 8, 4, true, &[0; 99], 2).is_none());
+        assert!(raw(2, 2, 2, 4, true, &[0; 99], 2).is_none());
+    }
+
+    #[test]
+    fn dark_icons_turn_light() {
+        let one = |c| egui::ColorImage::filled([2, 2], c);
+        assert!(for_dark(one(egui::Color32::from_rgb(35, 38, 41))).pixels[0].r() > 200);
+        assert_eq!(for_dark(one(egui::Color32::from_rgb(90, 10, 10))).pixels[0].r(), 90);
+    }
+
+    #[test]
     fn nearest_bigger_picture_wins() {
         let root = std::env::temp_dir().join(format!("pad-shell-icons-{}", std::process::id()));
         for s in ["16x16", "64x64", "256x256"] {
             std::fs::create_dir_all(root.join(s).join("apps")).unwrap();
             std::fs::write(root.join(s).join("apps/a.png"), "").unwrap();
         }
-        let got = in_theme(&root, "a", 48);
+        let got = in_theme(&root, "a", 48, &["apps"]);
         std::fs::remove_dir_all(&root).unwrap();
         assert!(got.unwrap().ends_with("64x64/apps/a.png"));
     }

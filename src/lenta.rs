@@ -84,6 +84,7 @@ pub async fn serve() -> Result<()> {
         "set" if page == "power" => tune::set(&l, id, &req["value"]),
         "press" if page == "power" => tune::press(&l, id),
         "press" if page == "code" => code_press(&l, id),
+        "press" if page == "notes_set" && id == "sample" => notes_sample(&l),
         "set" => match crate::lenta_net::set(&l, page, id, &req["value"]) {
             Some(a) => a,
             None => set(&mut h, &l, id, &req["value"]).await,
@@ -96,6 +97,7 @@ pub async fn serve() -> Result<()> {
             "finger" => finger_page(&l),
             "paddles" => paddles_page(&l),
             "bar" => bar_page(&l),
+            "notes_set" => notes_page(&l),
             "keyboard" => keyboard_page(&l),
             p => match crate::lenta_net::page(&l, p) {
                 Some(a) => a,
@@ -124,6 +126,7 @@ fn nav(l: &Lang) -> Value {
         { "page": "finger", "label": l.t("Sticks", "Стики"), "icon": "play" },
         { "page": "paddles", "label": l.t("Paddles", "Лепестки"), "icon": "play" },
         { "page": "bar", "label": l.t("Dock bar", "Док-панель"), "icon": "sliders" },
+        { "page": "notes_set", "label": l.t("Notifications", "Уведомления"), "icon": "about" },
         { "page": "code", "label": l.t("Gamepad code", "Код для sudo"), "icon": "about" },
         { "page": "system", "label": l.t("System", "Система"), "icon": "about" },
     ])
@@ -236,6 +239,11 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "finger_style" | "finger_color" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())),
         "desk_left" | "desk_right" => config::set(id, toml_edit::value(v.as_str().unwrap_or("none"))),
         "bar" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))),
+        "notes_toast" | "notes_full" => config::set(id, toml_edit::value(v.as_str().unwrap_or("all"))),
+        "notes_stack" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))),
+        "notes_game_pos" | "notes_pc_pos" => config::set(id, toml_edit::value(v.as_str().unwrap_or("top"))),
+        "notes_game_size" | "notes_pc_size" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0).round() / 100.0)),
+        "notes_time" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(5.0).round())),
         "panel_side" => config::set(id, toml_edit::value(v.as_str().unwrap_or("right"))),
         "bar_edge" => config::set(id, toml_edit::value(v.as_str().unwrap_or("top"))),
         "bar_size" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0)),
@@ -361,6 +369,57 @@ fn keyboard_page(l: &Lang) -> Value {
     json!({ "title": l.t("Keyboard", "Клавиатура"), "items": items })
 }
 
+fn notes_page(l: &Lang) -> Value {
+    let cfg = Config::load();
+    let place = |id: &str, v: &str| json!({ "type": "choice", "id": id, "label": l.t("Place", "Положение"), "value": v, "options": [
+        { "value": "top-left", "label": l.t("Top left", "Сверху слева") },
+        { "value": "top", "label": l.t("Top", "Сверху по центру") },
+        { "value": "top-right", "label": l.t("Top right", "Сверху справа") },
+        { "value": "bottom-left", "label": l.t("Bottom left", "Снизу слева") },
+        { "value": "bottom", "label": l.t("Bottom", "Снизу по центру") },
+        { "value": "bottom-right", "label": l.t("Bottom right", "Снизу справа") },
+    ] });
+    let size = |id: &str, v: f32| json!({ "type": "slider", "id": id, "label": l.t("Size", "Размер"), "value": (v * 100.0).round(),
+        "min": 50, "max": 160, "step": 10, "unit": "%" });
+    let which = || json!([
+        { "value": "all", "label": l.t("All", "Все") },
+        { "value": "important", "label": l.t("Important only", "Только важные") },
+        { "value": "none", "label": l.t("None", "Никакие") },
+    ]);
+    json!({ "title": l.t("Notifications", "Уведомления"), "items": [
+        { "type": "text", "text": l.t(
+            "New ones come up for a moment and then wait in the control panel.",
+            "Новые ненадолго всплывают, а потом ждут в панели управления.") },
+        { "type": "choice", "id": "notes_toast", "label": l.t("Come up", "Всплывают"), "value": cfg.notes_toast, "options": which() },
+        { "type": "choice", "id": "notes_full", "label": l.t("Over full-screen games", "Поверх полноэкранных игр"), "value": cfg.notes_full, "options": which(),
+          "hint": l.t("The rest are kept quietly", "Остальные тихо копятся в панели") },
+        { "type": "slider", "id": "notes_time", "label": l.t("For", "Держатся"), "value": cfg.notes_time.round(), "min": 2, "max": 15, "step": 1, "unit": l.t("s", "с"),
+          "hint": l.t("Important ones three times longer", "Важные втрое дольше") },
+        { "type": "toggle", "id": "notes_stack", "label": l.t("In a stack", "Складывать в стопку"), "value": cfg.notes_stack,
+          "hint": l.t("A tap or the mouse spreads it, a swipe puts all of it away", "Касание или мышь раскладывает, смахивание убирает всю") },
+        { "type": "header", "text": l.t("In the game profile", "В игровом профиле") },
+        place("notes_game_pos", &cfg.notes_game_pos), size("notes_game_size", cfg.notes_game_size),
+        { "type": "header", "text": l.t("In the PC profile", "В профиле ПК") },
+        place("notes_pc_pos", &cfg.notes_pc_pos), size("notes_pc_size", cfg.notes_pc_size),
+        { "type": "button", "id": "sample", "label": l.t("How it looks", "Как это выглядит"), "text": l.t("Show one", "Показать пример"),
+          "hint": l.t("In the profile on now; several make a stack", "В текущем профиле; несколько подряд лягут стопкой") },
+    ] })
+}
+
+/// A made-up notification, sent as any program would.
+fn notes_sample(l: &Lang) -> Value {
+    let (title, body) = (l.t("A sample", "Пример"), l.t("This is how notifications look now", "Так сейчас выглядят уведомления"));
+    let (ok, e) = crate::lenta_net::act(
+        "busctl",
+        &[
+            "--user", "call", "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+            "Notify", "susssasa{sv}i", "pad-shell", "0", "", title, body, "0", "2", "transient", "b", "true", "x-pad-shell-sample", "b", "true", "--", "-1",
+        ],
+        5,
+    );
+    if ok { json!({}) } else { json!({ "error": e }) }
+}
+
 fn bar_page(l: &Lang) -> Value {
     let cfg = Config::load();
     let mut items = vec![
@@ -384,7 +443,8 @@ fn bar_page(l: &Lang) -> Value {
     items.push(json!({ "type": "text", "text": l.t(
         "There the bar gives way to islands: the items chosen here, each on its own, not clickable.",
         "Там вместо панели — островки: выбранные здесь элементы, каждый отдельно, некликабельные.") }));
-    for (id, en, ru) in bar::ITEMS {
+    // The tray is for the mouse: nothing to do with it there.
+    for (id, en, ru) in bar::ITEMS.iter().filter(|i| i.0 != "tray") {
         items.push(json!({ "type": "toggle", "id": format!("bar_island_{id}"), "label": l.t(en, ru),
                            "value": cfg.bar_islands.iter().any(|i| i == id), "disabled": !cfg.bar }));
     }

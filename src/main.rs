@@ -12,12 +12,15 @@ mod game;
 mod hypr;
 mod icons;
 mod lenta;
+mod notes;
+mod tray;
 mod lenta_net;
 mod machine;
 mod osk;
 mod pad;
 mod plumber;
 mod panel;
+mod popup;
 mod polkit;
 mod power;
 mod profile;
@@ -109,6 +112,12 @@ async fn main() -> anyhow::Result<()> {
         tokio::time::sleep(Duration::from_millis(400)).await;
         f.set(None);
         return Ok(());
+    }
+    // `shot <file>`: the focused monitor, with nothing said about it.
+    if std::env::args().nth(1).as_deref() == Some("shot") {
+        let s = actions::finger_setup(&mut hypr::Hypr::new()).await?;
+        let path = std::env::args().nth(2).unwrap_or_else(|| "shot.png".into());
+        return capture::save_png(&capture::Capture::connect()?.output(&s.output)?, std::path::Path::new(&path));
     }
     if std::env::args().nth(1).as_deref() == Some("screenshot") {
         let mut hypr = hypr::Hypr::new();
@@ -269,6 +278,11 @@ async fn main() -> anyhow::Result<()> {
     let mut auth_types = false;
 
     tune::spawn();
+    if let Err(e) = popup::spawn() {
+        log::warn!("popups: {e:#}");
+    }
+    notes::spawn();
+    tray::spawn();
 
     let mut hypr = hypr::Hypr::new();
     profile::install(&mut hypr).await;
@@ -924,14 +938,17 @@ async fn demo() -> anyhow::Result<()> {
 }
 
 /// `pad-shell panel-demo [steps]`: the control panel without a pad, for
-/// testing. Steps: wait:<ms>, shot:<name>, u, d, l, r, a, b, y, lb, rb, start,
-/// peek; k-<button>: to the keyboard, when the panel has it up
+/// testing. Steps: wait:<ms>, shot:<name>, u, d, l, r, a, b, x, y, lb, rb,
+/// start, peek; k-<button>: to the keyboard, when the panel has it up
 /// (real: `a` on a tile switches it).
 async fn panel_demo() -> anyhow::Result<()> {
     let steps = std::env::args().nth(2).unwrap_or_else(|| "wait:1500,shot:quick,rb,wait:200,shot:power".into());
     let (tx, mut replies) = mpsc::unbounded_channel();
     let p = panel::spawn(tx)?;
     bar::gather_once();
+    // Ours too, unless the daemon has them already.
+    notes::spawn();
+    tray::spawn();
     let mut hypr = hypr::Hypr::new();
     let s = actions::finger_setup(&mut hypr).await?;
     let left = config::Config::load().panel_side == "left";
@@ -981,6 +998,7 @@ async fn panel_demo() -> anyhow::Result<()> {
             "a" => Btn::A,
             "b" => Btn::B,
             "y" => Btn::Y,
+            "x" => Btn::X,
             "start" => Btn::Start,
             "rt" => Btn::R2,
             "peek" => {

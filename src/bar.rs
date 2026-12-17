@@ -7,6 +7,8 @@
 //! (egui on layer-shell surfaces).
 
 use crate::config::Config;
+use crate::popup::{self, Which};
+use crate::{notes, tray};
 use crate::switcher::{Gl, init_egl};
 use egui::{Color32, FontId, Pos2, Rect, Stroke, pos2, vec2};
 use khronos_egl as egl;
@@ -19,10 +21,16 @@ use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure,
 };
-use smithay_client_toolkit::{delegate_compositor, delegate_layer, delegate_output, delegate_registry, registry_handlers};
+use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::seat::touch::TouchHandler;
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::{
+    delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry, delegate_seat, delegate_touch,
+    registry_handlers,
+};
 use std::time::{Duration, Instant, SystemTime};
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_output, wl_surface};
+use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
 use wayland_client::{Connection, Proxy, QueueHandle};
 
 /// What the pad does now, for the bar.
@@ -40,12 +48,16 @@ pub enum PadMode {
 pub enum Cmd {
     Mode(PadMode),
     Data(Data),
+    /// The notifications or the tray changed.
+    Own,
 }
 
 /// The bar's items: id, words (for settings).
 pub const ITEMS: &[(&str, &str, &str)] = &[
     ("mode", "Pad mode", "Режим геймпада"),
     ("clock", "Clock", "Часы"),
+    ("tray", "Background programs (PC profile)", "Лоток (в профиле ПК)"),
+    ("notes", "Notifications", "Уведомления"),
     ("devices", "Bluetooth gear", "Bluetooth-аксессуары"),
     ("tdp", "TDP", "TDP"),
     ("battery", "Battery", "Батарея"),
@@ -135,7 +147,7 @@ pub fn paint_over(ui: &mut egui::Ui, ui_scale: f32, z: f32, full: f32) -> f32 {
         let top = if data.bottom { screen.bottom() - h } else { screen.top() };
         ui.scope(|ui| {
             ui.multiply_opacity(a);
-            draw(ui, kind, &data, mode, &clock, look, (screen.width(), h), top);
+            draw(ui, kind, &data, mode, &clock, look, (screen.width(), h), top, &mut Vec::new());
         });
     }
     if data.bottom { bar as f32 / z * full } else { 0.0 }
@@ -150,6 +162,12 @@ pub fn spawn() -> anyhow::Result<channel::Sender<Cmd>> {
         }
     })?;
     ok_rx.recv()??;
+    let (a, b) = (std::sync::Mutex::new(tx.clone()), std::sync::Mutex::new(tx.clone()));
+    let poke = |t: &std::sync::Mutex<channel::Sender<Cmd>>| {
+        let _ = t.lock().unwrap_or_else(|e| e.into_inner()).send(Cmd::Own);
+    };
+    notes::hear(move |_| poke(&a));
+    tray::hear(move || poke(&b));
     let gather = tx.clone();
     std::thread::Builder::new().name("bar-data".into()).spawn(move || gather_loop(gather))?;
     Ok(tx)
@@ -341,11 +359,18 @@ struct Surf {
     configured: bool,
     frame_pending: bool,
     dirty: bool,
+    /// What can be pointed at, as last drawn.
+    hits: Vec<(Which, Rect)>,
 }
 
 struct Bar {
     registry: RegistryState,
     outputs: OutputState,
+    seats: SeatState,
+    touch: Option<wl_touch::WlTouch>,
+    pointer: Option<wl_pointer::WlPointer>,
+    /// The icon the mouse is on.
+    over: Option<Which>,
     compositor: CompositorState,
     layer_shell: LayerShell,
     gl: Gl,
@@ -367,6 +392,10 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
     let mut b = Bar {
         registry: RegistryState::new(&globals),
         outputs: OutputState::new(&globals, &qh),
+        seats: SeatState::new(&globals, &qh),
+        touch: None,
+        pointer: None,
+        over: None,
         compositor: CompositorState::bind(&globals, &qh)?,
         layer_shell: LayerShell::bind(&globals, &qh)?,
         gl,
@@ -392,6 +421,7 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
                         tell(&b.data, m);
                         b.dirty_all();
                     }
+                    Cmd::Own => b.dirty_all(),
                     Cmd::Data(d) => {
                         b.data = d;
                         tell(&b.data, b.mode);
@@ -515,6 +545,7 @@ impl Bar {
                 configured: false,
                 frame_pending: false,
                 dirty: true,
+                hits: Vec::new(),
             });
         }
     }
@@ -539,9 +570,11 @@ impl Bar {
             let look = Look { ui: s.ui * self.data.size, big: self.data.game_profile };
             let (kind, data, mode) = (s.kind, &self.data, self.mode);
             let empty = kind == Kind::Bar && data.monitors.iter().any(|m| m.name == s.output && m.fullscreen);
+            let mut hits = Vec::new();
             let mut out = self.ctx.run_ui(raw, |ui| {
+                hits.clear();
                 if !empty {
-                    draw(ui, kind, data, mode, &clock, look, (w as f32, h as f32), 0.0)
+                    draw(ui, kind, data, mode, &clock, look, (w as f32, h as f32), 0.0, &mut hits)
                 }
             });
             let prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
@@ -552,6 +585,18 @@ impl Bar {
             let s = &mut self.surfs[i];
             s.dirty = false;
             let wl = s.layer.wl_surface().clone();
+            // Islands lie over games: nothing there takes a touch.
+            if kind == Kind::Bar
+                && s.hits != hits
+                && let Ok(region) = smithay_client_toolkit::compositor::Region::new(&self.compositor)
+            {
+                for (_, r) in &hits {
+                    region.add(r.left() as i32, 0, r.width().ceil() as i32, h as i32);
+                }
+                wl.set_input_region(Some(region.wl_region()));
+                log::debug!("dock: {hits:?}");
+                s.hits = hits;
+            }
             wl.frame(qh, wl.clone());
             s.frame_pending = true;
             let _ = self.gl.egl.swap_buffers(self.gl.display, surf);
@@ -606,6 +651,32 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
             let Some(w) = d.tdp else { return 0.0 };
             text(&format!("{w} Вт"), x, FG)
         }
+        "tray" => {
+            // In the game profile the panel has them.
+            let (n, alert) = tray::count();
+            if n == 0 || d.game_profile {
+                return 0.0;
+            }
+            if !measure {
+                let c = pos2(x + icon * 0.6, y);
+                crate::panel::tray_icon(p, c, icon * 1.1, FG);
+                if alert {
+                    p.circle_filled(c + vec2(icon * 0.5, -icon * 0.4), icon * 0.2, Color32::from_rgb(255, 110, 100));
+                }
+            }
+            icon * 1.2
+        }
+        "notes" => {
+            let n = notes::unread();
+            if n == 0 {
+                return 0.0;
+            }
+            let col = Color32::from_rgb(140, 190, 255);
+            if !measure {
+                crate::panel::bell_icon(p, pos2(x + icon * 0.5, y), icon * 1.1, col);
+            }
+            icon + gap * 0.7 + text(&n.to_string(), x + icon + gap * 0.7, col)
+        }
         "battery" => {
             let Some((pct, charging)) = d.battery else { return 0.0 };
             let col = if pct <= 15 && !charging { Color32::from_rgb(255, 110, 100) } else { FG };
@@ -635,11 +706,12 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
 
 /// `w` × `h` with its top edge at `top`.
 #[allow(clippy::too_many_arguments)]
-fn draw(ui: &mut egui::Ui, kind: Kind, d: &Data, mode: PadMode, clock: &str, lk: Look, (w, h): (f32, f32), top: f32) {
+fn draw(ui: &mut egui::Ui, kind: Kind, d: &Data, mode: PadMode, clock: &str, lk: Look, (w, h): (f32, f32), top: f32, hits: &mut Vec<(Which, Rect)>) {
     let p = ui.painter();
     let shown: Vec<&str> = match kind {
         Kind::Bar => d.items.iter().map(String::as_str).collect(),
-        Kind::Islands => d.islands.iter().map(String::as_str).collect(),
+        // The tray is for the mouse.
+        Kind::Islands => d.islands.iter().map(String::as_str).filter(|i| *i != "tray").collect(),
     };
     let has = |id: &str| shown.contains(&id) && item(p, id, d, mode, clock, lk, 0.0, 0.0, true) > 0.0;
     let pad = 10.0 * lk.ui;
@@ -648,7 +720,7 @@ fn draw(ui: &mut egui::Ui, kind: Kind, d: &Data, mode: PadMode, clock: &str, lk:
     // rest right.
     let left: Vec<&str> = ["mode"].into_iter().filter(|i| has(i)).collect();
     let mid: Vec<&str> = ["clock"].into_iter().filter(|i| has(i)).collect();
-    let right: Vec<&str> = ["devices", "tdp", "battery"].into_iter().filter(|i| has(i)).collect();
+    let right: Vec<&str> = ["tray", "notes", "devices", "tdp", "battery"].into_iter().filter(|i| has(i)).collect();
     let width = |id: &str| item(p, id, d, mode, clock, lk, 0.0, 0.0, true);
     match kind {
         Kind::Bar => {
@@ -665,7 +737,16 @@ fn draw(ui: &mut egui::Ui, kind: Kind, d: &Data, mode: PadMode, clock: &str, lk:
             let total: f32 = right.iter().map(|id| width(id)).sum::<f32>() + gap * right.len().saturating_sub(1) as f32;
             let mut x = w - pad - total;
             for id in &right {
-                x += item(p, id, d, mode, clock, lk, x, y, false) + gap;
+                let iw = item(p, id, d, mode, clock, lk, x, y, false);
+                let which = match *id {
+                    "tray" => Some(Which::Tray),
+                    "notes" => Some(Which::Notes),
+                    _ => None,
+                };
+                if let Some(which) = which {
+                    hits.push((which, Rect::from_min_max(pos2(x - gap / 2.0, top), pos2(x + iw + gap / 2.0, top + h))));
+                }
+                x += iw + gap;
             }
         }
         Kind::Islands => {
@@ -825,13 +906,96 @@ impl ProvidesRegistryState for Bar {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry
     }
-    registry_handlers![OutputState];
+    registry_handlers![OutputState, SeatState];
+}
+
+impl Bar {
+    fn icon_at(&self, surface: &wl_surface::WlSurface, x: f64) -> Option<(Which, popup::Place)> {
+        let s = self.surfs.iter().find(|s| s.layer.wl_surface() == surface)?;
+        let (which, r) = s.hits.iter().find(|h| (h.1.left()..h.1.right()).contains(&(x as f32)))?;
+        Some((*which, popup::Place { output: s.output.clone(), ui: s.ui, x: r.center().x, bottom: s.bottom }))
+    }
+}
+
+impl TouchHandler for Bar {
+    fn down(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: u32,
+        _: u32,
+        surface: wl_surface::WlSurface,
+        _: i32,
+        p: (f64, f64),
+    ) {
+        if let Some((which, at)) = self.icon_at(&surface, p.0) {
+            popup::send(popup::Cmd::Dock { which, at, tap: true });
+        }
+    }
+    fn up(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, _: u32, _: i32) {}
+    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, _: i32, _: (f64, f64)) {}
+    fn shape(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64, _: f64) {}
+    fn orientation(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64) {}
+    fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {}
+}
+
+impl PointerHandler for Bar {
+    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        for e in events {
+            let on = match e.kind {
+                PointerEventKind::Leave { .. } => None,
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => self.icon_at(&e.surface, e.position.0),
+                _ => continue,
+            };
+            let now = on.as_ref().map(|o| o.0);
+            if now == self.over {
+                continue;
+            }
+            self.over = now;
+            popup::send(match on {
+                Some((which, at)) => popup::Cmd::Dock { which, at, tap: false },
+                None => popup::Cmd::Leave,
+            });
+        }
+    }
+}
+
+impl SeatHandler for Bar {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seats
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
+        if cap == Capability::Touch && self.touch.is_none() {
+            self.touch = self.seats.get_touch(qh, &seat).ok();
+        }
+        if cap == Capability::Pointer && self.pointer.is_none() {
+            self.pointer = self.seats.get_pointer(qh, &seat).ok();
+        }
+    }
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
+        if cap == Capability::Touch
+            && let Some(t) = self.touch.take()
+        {
+            t.release();
+        }
+        if cap == Capability::Pointer
+            && let Some(p) = self.pointer.take()
+        {
+            p.release();
+        }
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
 }
 
 delegate_compositor!(Bar);
 delegate_output!(Bar);
 delegate_layer!(Bar);
 delegate_registry!(Bar);
+delegate_seat!(Bar);
+delegate_touch!(Bar);
+delegate_pointer!(Bar);
 
 #[cfg(test)]
 mod tests {

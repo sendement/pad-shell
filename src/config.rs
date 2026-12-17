@@ -56,6 +56,20 @@ pub struct Config {
     pub bar_size: f32,
     pub bar_items: Vec<String>,
     pub bar_islands: Vec<String>,
+    /// Which new notifications come up for a moment: "all", "important" or
+    /// "none"; the same over a full-screen window; for how long (s).
+    pub notes_toast: String,
+    pub notes_full: String,
+    pub notes_time: f32,
+    /// Several at once lie in a stack, the latest on top.
+    pub notes_stack: bool,
+    /// Where they come up ("top", "top-left", "top-right", "bottom",
+    /// "bottom-left", "bottom-right") and how big, in the game profile and
+    /// in the PC one.
+    pub notes_game_pos: String,
+    pub notes_game_size: f32,
+    pub notes_pc_pos: String,
+    pub notes_pc_size: f32,
     /// What the back paddles do (Ally: KEY_F14 = paddle1, KEY_F15 =
     /// paddle2): "desk" (PC layout on/off), "previous" (the app before),
     /// "menu" (switcher), "home", "keyboard", "screenshot" or "none".
@@ -131,8 +145,16 @@ impl Default for Config {
             bar: true,
             bar_edge: "top".into(),
             bar_size: 1.0,
-            bar_items: ["mode", "clock", "devices", "tdp", "battery"].map(String::from).to_vec(),
+            bar_items: ["mode", "clock", "tray", "notes", "devices", "tdp", "battery"].map(String::from).to_vec(),
             bar_islands: ["clock", "battery"].map(String::from).to_vec(),
+            notes_toast: "all".into(),
+            notes_full: "important".into(),
+            notes_time: 5.0,
+            notes_stack: true,
+            notes_game_pos: "top".into(),
+            notes_game_size: 1.0,
+            notes_pc_pos: "top-right".into(),
+            notes_pc_size: 0.8,
             panel_side: "right".into(),
             paddle1: "desk".into(),
             paddle2: "previous".into(),

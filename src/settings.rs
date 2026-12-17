@@ -2,6 +2,7 @@
 //! asked the same way, by running ourselves as `lenta-module`, so a setting
 //! is written once and is in both places.
 
+use crate::icons::Pic;
 use crate::osk::Typed;
 use crate::osk::vk::{CTRL, Special};
 use serde_json::{Value, json};
@@ -142,6 +143,16 @@ pub enum Kind {
     Button { text: String, danger: bool },
     Link { page: String, value: String },
     Progress(f32),
+    /// A notification: the label is its title, the hint its text; `more`:
+    /// how many buttons are behind Y.
+    Note { pic: Option<Pic>, when: String, fresh: bool, urgent: bool, more: usize, open: bool },
+    /// A program in the tray; does it have a menu, is it unfolded?
+    Item { pic: Option<Pic>, alert: bool, menu: bool, open: bool },
+    /// A button or an entry of a menu under one of those: how deep, ticked
+    /// or not, a submenu unfolded or not.
+    Act { depth: u8, mark: Option<bool>, more: Option<bool> },
+    /// A line between entries.
+    Rule,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -157,7 +168,7 @@ pub struct Line {
 impl Line {
     /// Can it be chosen?
     pub fn live(&self) -> bool {
-        !self.off && !matches!(self.kind, Kind::Header | Kind::Text | Kind::Info(_) | Kind::Progress(_))
+        !self.off && !matches!(self.kind, Kind::Header | Kind::Text | Kind::Info(_) | Kind::Progress(_) | Kind::Rule)
     }
 
     /// Is this key in it? (Its own, or one of its tiles'.)

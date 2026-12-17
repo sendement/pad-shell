@@ -23,6 +23,14 @@ use std::sync::Mutex;
 use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
 
+/// The saver's, not to be chosen: over any other while it is on.
+const SAVER: &str = "saver";
+
+/// The least power the machine can be held to, W.
+pub fn least() -> Option<u32> {
+    crate::power::find_at(Path::new("/")).map(|t| t.range.min.sustained)
+}
+
 const SOCKET: &str = "/run/pad-shell-power.sock";
 
 /// Id, English, Russian.
@@ -154,6 +162,18 @@ struct Plan {
 }
 
 fn plan(c: &Choice, s: &State) -> Option<Plan> {
+    if c.profile == SAVER {
+        return Some(Plan {
+            base: "power-saver",
+            all: Change {
+                tdp: s.range.map(|r| peaks(&r, r.min.sustained, None, None)),
+                boost: None,
+                cpu: s.cpu.map(|_| 100),
+                gpu: s.gpu.map(|(_, _, hi)| hi),
+                charge: None,
+            },
+        });
+    }
     if !PROFILES.iter().any(|p| p.0 == c.profile) {
         return None;
     }
@@ -343,7 +363,9 @@ pub fn spawn() {
                 class = front().map(|f| f.0);
             }
             let ac = machine::plugged_in(Path::new("/"));
-            let want = (store.choice(class.as_deref()).clone(), ac, store.charge);
+            let saver = crate::saver::on() && crate::config::Config::load().saver_tdp;
+            let choice = if saver { Choice { profile: SAVER.into(), ..Choice::default() } } else { store.choice(class.as_deref()).clone() };
+            let want = (choice, ac, store.charge);
             if held.as_ref() == Some(&want) {
                 next = None;
             } else if next.as_ref().is_none_or(|n| n.0 != want) {
@@ -421,6 +443,11 @@ fn page_of(l: &Lang, store: &Store, s: &State, front: Option<(String, String)>, 
         items.push(json!({ "type": "text", "text": l.t(
             "The power service isn't installed yet: the ready profiles work through the system's own, the rest is only shown.",
             "Служба питания ещё не установлена: готовые профили работают через системные, остальное только показывается.") }));
+    }
+    if crate::saver::on() {
+        items.push(json!({ "type": "text", "text": l.t(
+            "The saver is on and holds the least power; what is chosen here waits till it is off.",
+            "Включена экономия, она держит минимальный TDP. Выбранное здесь вернётся, когда её выключишь.") }));
     }
     let options: Vec<Value> = PROFILES
         .iter()
@@ -603,6 +630,14 @@ mod tests {
 
     fn game() -> Option<(String, String)> {
         Some(("steam_app_1".into(), "A Game".into()))
+    }
+
+    #[test]
+    fn saver_holds_the_least() {
+        let p = plan(&Choice { profile: SAVER.into(), ..Choice::default() }, &ally(false)).unwrap();
+        assert_eq!((p.base, p.all.tdp.unwrap().sustained), ("power-saver", 7));
+        // It is not on the page, nor to be chosen.
+        assert!(change(&mut Store::default(), &ally(false), None, "profile", &json!(SAVER)).is_err());
     }
 
     #[test]

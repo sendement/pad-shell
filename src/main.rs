@@ -12,6 +12,7 @@ mod game;
 mod hypr;
 mod icons;
 mod lenta;
+mod lights;
 mod notes;
 mod off;
 mod tray;
@@ -29,6 +30,7 @@ mod quick;
 mod settings;
 mod shapes;
 mod radial;
+mod saver;
 mod screen;
 mod sfx;
 mod switcher;
@@ -299,6 +301,7 @@ async fn main() -> anyhow::Result<()> {
     let mut auth_types = false;
 
     tune::spawn();
+    saver::spawn();
     if let Err(e) = popup::spawn() {
         log::warn!("popups: {e:#}");
     }

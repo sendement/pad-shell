@@ -85,6 +85,27 @@ pub struct Config {
     /// The device's power button: "sleep", "menu" (the panel's section;
     /// a hold opens it anyway) or "none" (left to the system).
     pub power_button: String,
+    /// A monitor's refresh rate, by its description (one not here: as
+    /// Hyprland has it), and changing rates: "off", "full" (full-screen
+    /// windows), "on", or "" (left to Hyprland's config).
+    pub hz: std::collections::BTreeMap<String, f64>,
+    pub vrr: String,
+    /// The lights round the sticks: "" (the device's own), "off" or "color";
+    /// which (lights::COLORS), how bright (0..1).
+    pub lights: String,
+    pub lights_color: String,
+    /// What `lights` was before the panel put them out.
+    pub lights_was: String,
+    pub lights_level: f32,
+    /// The saver: comes by itself at this much battery (%, 0 = never); what
+    /// it does: the least power, the screen no brighter than that, 60 Hz,
+    /// the sticks dark.
+    pub saver_below: u32,
+    pub saver_tdp: bool,
+    pub saver_light: bool,
+    pub saver_level: f32,
+    pub saver_hz: bool,
+    pub saver_lights: bool,
     /// The shell's sounds: on, whose ("": as in lenta, "steam", or a pack's
     /// name), how loud (0..1), and those of the on-screen keyboard and of
     /// notifications.
@@ -180,6 +201,18 @@ impl Default for Config {
             paddle1: "desk".into(),
             paddle2: "previous".into(),
             power_button: "sleep".into(),
+            hz: Default::default(),
+            vrr: String::new(),
+            lights: String::new(),
+            lights_color: "white".into(),
+            lights_was: String::new(),
+            lights_level: 0.5,
+            saver_below: 0,
+            saver_tdp: true,
+            saver_light: true,
+            saver_level: 0.25,
+            saver_hz: true,
+            saver_lights: true,
             sounds: true,
             sound_pack: String::new(),
             sound_volume: 0.5,
@@ -326,6 +359,17 @@ impl Config {
         let z = ppi / target_ppi(diag) / hypr_scale.max(0.1) * self.ui_zoom as f64;
         ((z * 20.0).round() / 20.0).clamp(1.0, 4.0) as f32
     }
+}
+
+/// A monitor's refresh rate; `None`: Hyprland's again.
+pub fn set_hz(id: &str, hz: Option<f64>) -> anyhow::Result<()> {
+    let mut map = Config::load().hz;
+    match hz {
+        Some(h) => map.insert(id.to_owned(), (h * 100.0).round() / 100.0),
+        None => map.remove(id),
+    };
+    let table: toml_edit::InlineTable = map.iter().map(|(k, v)| (k.as_str(), toml_edit::Value::from(*v))).collect();
+    set("hz", toml_edit::value(table))
 }
 
 /// A monitor's scale in a profile; `None`: by itself again.

@@ -16,7 +16,7 @@ use crate::icons::{Pic, Textures};
 use crate::sfx::{self, Sound};
 use crate::{notes, off, tray};
 use crate::tune;
-use crate::quick::{Do, Level, Levels, List, Net, News, Quick, Row};
+use crate::quick::{Do, Flip, Level, Levels, List, Net, News, Quick, Row};
 use crate::osk::Typed;
 use crate::settings::{self, Answer, Ask, Did, Edit, Kind, Line, Pages, Part};
 use crate::switcher::{Gl, init_egl};
@@ -98,6 +98,7 @@ enum W {
     Mute(Level),
     Output,
     Do(Action),
+    Flip(Flip),
     /// The switch at the top of an unfolded list.
     Switch(List),
     Row(String),
@@ -142,6 +143,7 @@ const PAD: f32 = 16.0;
 const TILE_H: f32 = 126.0;
 const GAP: f32 = 12.0;
 const ROW_H: f32 = 48.0;
+const SMALL_H: f32 = 60.0;
 const LINE_H: f32 = 52.0;
 /// The window at most, and its list of sections.
 const WINDOW: Vec2 = Vec2::new(1080.0, 720.0);
@@ -262,6 +264,7 @@ struct Panel {
     net: Net,
     /// Set here lately: level, and Wi-Fi / Bluetooth.
     ours: Vec<(Level, Instant)>,
+    ours_flip: Option<Instant>,
     ours_wifi: Option<Instant>,
     ours_bluetooth: Option<Instant>,
     layer: Option<LayerSurface>,
@@ -345,6 +348,7 @@ fn run(
         levels: Levels::default(),
         net: Net::default(),
         ours: Vec::new(),
+        ours_flip: None,
         ours_wifi: None,
         ours_bluetooth: None,
         layer: None,
@@ -524,6 +528,9 @@ impl Panel {
                         Level::Mic => l.mic = self.levels.mic,
                     }
                 }
+                if self.ours_flip.is_some_and(|t| t.elapsed() < OURS) {
+                    l.flips = self.levels.flips;
+                }
                 self.levels = l;
             }
             News::Net(mut n) => {
@@ -540,6 +547,7 @@ impl Panel {
                     log::warn!("panel: {text}");
                     // What we showed ahead of time may not have happened.
                     self.ours.clear();
+                    self.ours_flip = None;
                     self.ours_wifi = None;
                     self.ours_bluetooth = None;
                 }
@@ -938,6 +946,7 @@ impl Panel {
             W::Output => self.unfold(List::Output),
             W::Switch(List::Output) => self.fold(),
             W::Do(a) => self.close(Some(a)),
+            W::Flip(f) => self.flip(f),
             W::Expand => self.window(!self.shown.as_ref().is_some_and(|s| s.win)),
             W::Shut => self.close(None),
             W::Back => self.back(),
@@ -949,6 +958,26 @@ impl Panel {
             W::Line(k) | W::Track(k) => self.press_line(&k),
             W::Row(id) => self.row(id),
         }
+    }
+
+    fn flip(&mut self, f: Flip) {
+        let flips = &mut self.levels.flips;
+        let on = match f {
+            Flip::Hz => {
+                let Some((_, top)) = &mut flips.hz else { return };
+                *top = !*top;
+                *top
+            }
+            Flip::Vrr => *flips.vrr.insert(!flips.vrr.unwrap_or_default()),
+            Flip::Lights => *flips.lights.insert(!flips.lights.unwrap_or_default()),
+            Flip::Saver => {
+                flips.saver = !flips.saver;
+                flips.saver
+            }
+        };
+        self.ours_flip = Some(Instant::now());
+        self.snd = Some(toggled(on));
+        self.quick.send(Do::Flip(f, on));
     }
 
     fn row(&mut self, id: String) {
@@ -2005,7 +2034,7 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     let body = Rect::from_min_max(pos2(c.left(), c.top() + 42.0), pos2(c.right(), c.bottom() - 30.0));
     match s.section {
         0 => {
-            let w = body.width().min(560.0);
+            let w = body.width().min(680.0);
             quick_section(d, s, all.levels, all.net, Rect::from_min_size(body.min, vec2(w, body.height())));
         }
         _ => page_section(d, s, &all.lines, body),
@@ -2361,7 +2390,9 @@ fn quick_section(d: &mut Draw, s: &mut Shown, levels: &Levels, net: &Net, body: 
     let top = body.top();
     let half = (body.width() - GAP) / 2.0;
     // The window is a little lower than the sheet: the big tiles give way.
-    let tile_h = TILE_H.min(body.height() - 310.0).max(90.0);
+    // The window is wide: all the small ones in one line.
+    let wide = body.width() > 560.0;
+    let tile_h = TILE_H.min(body.height() - if wide { 296.0 } else { 364.0 }).max(84.0);
     let wifi = Rect::from_min_size(body.min, vec2(half, tile_h));
     let bt = wifi.translate(vec2(half + GAP, 0.0));
     let kept = d.hits.len();
@@ -2395,13 +2426,24 @@ fn quick_section(d: &mut Draw, s: &mut Shown, levels: &Levels, net: &Net, body: 
         (Action::ProfileToggle, if console { "Консоль" } else { "ПК" }, false, if console { screen_icon } else { windows_icon }),
         (Action::Screenshot, "Снимок", false, camera_icon),
     ];
-    let w = (body.width() - GAP * 3.0) / 4.0;
+    let w = if wide { (body.width() - GAP * 7.0) / 8.0 } else { (body.width() - GAP * 3.0) / 4.0 };
+    let place = |i: usize, y: f32| Rect::from_min_size(pos2(body.left() + i as f32 * (w + GAP), y), vec2(w, SMALL_H));
     for (i, (a, name, on, icon)) in small.into_iter().enumerate() {
-        let r = Rect::from_min_size(pos2(body.left() + i as f32 * (w + GAP), y), vec2(w, 74.0));
-        d.p.rect_filled(r, 14.0, if on { ACCENT } else { BOX });
-        icon(&d.p, pos2(r.center().x, r.top() + 27.0), 22.0, if on { Color32::WHITE } else { FG });
-        line(&d.p, pos2(r.center().x, r.bottom() - 9.0), Align2::CENTER_BOTTOM, name, 11.5, if on { Color32::WHITE } else { DIM }, w - 6.0);
-        d.hit(r, W::Do(a), 14.0);
+        small_tile(d, place(i, y), W::Do(a), name, on, icon);
+    }
+    if !wide {
+        y += SMALL_H + 10.0;
+    }
+    let f = levels.flips;
+    let rate = f.hz.map(|(hz, _)| format!("{hz} Гц")).unwrap_or_default();
+    let flips: [(Flip, &str, Option<bool>, fn(&Painter, Pos2, f32, Color32)); 4] = [
+        (Flip::Hz, &rate, f.hz.map(|h| h.1), rate_icon),
+        (Flip::Vrr, "VRR", f.vrr, vrr_icon),
+        (Flip::Lights, "Подсветка", f.lights, ring_icon),
+        (Flip::Saver, "Экономия", Some(f.saver), leaf_icon),
+    ];
+    for (i, (f, name, on, icon)) in flips.into_iter().filter_map(|f| Some((f.0, f.1, f.2?, f.3))).enumerate() {
+        small_tile(d, place(i + if wide { 4 } else { 0 }, y), W::Flip(f), name, on, icon);
     }
     d.p = base;
     if !live {
@@ -2491,18 +2533,29 @@ fn tile(d: &mut Draw, r: Rect, w: W, name: &str, on: Option<bool>, to: &str, ico
     let lit = on == Some(true);
     let (fill, fg, dim) = if lit { (ACCENT, Color32::WHITE, Color32::from_rgb(215, 226, 250)) } else { (BOX, FG, DIM) };
     d.p.rect_filled(r, 18.0, fill);
-    icon(&d.p, r.min + vec2(32.0, 34.0), 28.0, if on.is_some() { fg } else { DIM });
+    // A low one has its words beside the picture, not under it.
+    let low = r.height() < 112.0;
+    let (at, size) = if low { (pos2(r.left() + 30.0, r.center().y), 26.0) } else { (r.min + vec2(32.0, 34.0), 28.0) };
+    icon(&d.p, at, size, if on.is_some() { fg } else { DIM });
     chevron(&d.p, pos2(r.right() - 20.0, r.top() + 22.0), dim);
-    let x = r.left() + 14.0;
-    line(&d.p, pos2(x, r.bottom() - 32.0), Align2::LEFT_BOTTOM, name, 16.0, fg, r.width() - 28.0);
+    let (x, up) = if low { (r.left() + 56.0, r.height() / 2.0 - 19.0) } else { (r.left() + 14.0, 13.0) };
+    let room = r.right() - 12.0 - x;
+    line(&d.p, pos2(x, r.bottom() - up - 19.0), Align2::LEFT_BOTTOM, name, 16.0, fg, room - if low { 18.0 } else { 0.0 });
     let note = match on {
         None => "Недоступен",
         Some(false) => "Выключен",
         Some(true) if to.is_empty() => "Включён",
         Some(true) => to,
     };
-    line(&d.p, pos2(x, r.bottom() - 13.0), Align2::LEFT_BOTTOM, note, 12.0, dim, r.width() - 28.0);
+    line(&d.p, pos2(x, r.bottom() - up), Align2::LEFT_BOTTOM, note, 12.0, dim, room);
     d.hit(r, w, 18.0);
+}
+
+fn small_tile(d: &mut Draw, r: Rect, w: W, name: &str, on: bool, icon: fn(&Painter, Pos2, f32, Color32)) {
+    d.p.rect_filled(r, 14.0, if on { ACCENT } else { BOX });
+    icon(&d.p, pos2(r.center().x, r.top() + 22.0), 20.0, if on { Color32::WHITE } else { FG });
+    line(&d.p, pos2(r.center().x, r.bottom() - 7.0), Align2::CENTER_BOTTOM, name, 11.5, if on { Color32::WHITE } else { DIM }, r.width() - 6.0);
+    d.hit(r, w, 14.0);
 }
 
 fn slider(d: &mut Draw, r: Rect, l: Level, v: f32, muted: bool) {
@@ -2541,6 +2594,8 @@ fn part_icon(p: &Painter, c: Pos2, s: f32, col: Color32, page: &str) {
             p.line_segment([c - vec2(0.0, s * 0.46), c - vec2(0.0, s * 0.02)], pen(s, col));
         }
         "notes" => bell_icon(p, c, s, col),
+        crate::saver::PAGE => leaf_icon(p, c, s, col),
+        crate::lights::PAGE => ring_icon(p, c, s, col),
         sfx::PAGE => speaker_icon(p, c, s, col, false),
         "tray" => tray_icon(p, c, s, col),
         "wifi" => wifi_icon_full(p, c, s, col),
@@ -2677,6 +2732,46 @@ fn wifi_icon(p: &Painter, c: Pos2, s: f32, col: Color32, signal: u8) {
 
 fn wifi_icon_full(p: &Painter, c: Pos2, s: f32, col: Color32) {
     wifi_icon(p, c, s, col, 100);
+}
+
+/// Frames one after another.
+fn rate_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    for (i, k) in [0.35, 0.65, 1.0].into_iter().enumerate() {
+        let r = Rect::from_center_size(c + vec2((i as f32 - 1.0) * s * 0.24, 0.0), vec2(s * 0.46, s * 0.72));
+        p.rect_stroke(r, s * 0.1, pen(s, col.gamma_multiply(k)), StrokeKind::Inside);
+    }
+}
+
+/// Steps of different widths.
+fn vrr_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    for x in [-0.46, -0.3, -0.04, 0.2, 0.46] {
+        p.line_segment([c + vec2(x * s, -s * 0.34), c + vec2(x * s, s * 0.34)], pen(s, col));
+    }
+}
+
+/// A stick and the light round it.
+fn ring_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    p.circle_filled(c, s * 0.17, col);
+    p.circle_stroke(c, s * 0.34, pen(s, col));
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::FRAC_PI_4;
+        let v = vec2(a.cos(), a.sin());
+        p.line_segment([c + v * s * 0.46, c + v * s * 0.54], pen(s, col));
+    }
+}
+
+fn leaf_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    // Between two arcs from the stem's end to the tip.
+    let (a, b) = (c + vec2(-0.34, 0.34) * s, c + vec2(0.42, -0.42) * s);
+    let bow = |k: f32| (0..=12).map(move |i| {
+        let t = i as f32 / 12.0;
+        let m = a + (b - a) * t;
+        m + vec2(0.707, 0.707) * (k * s * (t * std::f32::consts::PI).sin())
+    });
+    let mut pts: Vec<Pos2> = bow(0.32).collect();
+    pts.extend(bow(-0.32).collect::<Vec<_>>().into_iter().rev());
+    p.add(egui::Shape::closed_line(pts, pen(s, col)));
+    p.line_segment([c + vec2(-0.48, 0.48) * s, c + vec2(0.12, -0.12) * s], pen(s, col));
 }
 
 fn bluetooth_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {

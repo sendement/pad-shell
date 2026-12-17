@@ -2,7 +2,9 @@
 //! Bluetooth. Two threads, so sliders never wait for the network; both
 //! work only while the panel is open.
 
+use crate::config::{self, Config};
 use crate::lenta::Lang;
+use crate::{lights, screen};
 use crate::lenta_net as net;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -45,6 +47,25 @@ pub struct Levels {
     pub speaker: Option<(f32, bool)>,
     pub mic: Option<(f32, bool)>,
     pub outputs: Vec<Row>,
+    pub flips: Flips,
+}
+
+/// The small switches; `None` = there is no such thing here.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Flips {
+    /// The screen's refresh rate, and is it the highest.
+    pub hz: Option<(u32, bool)>,
+    pub vrr: Option<bool>,
+    pub lights: Option<bool>,
+    pub saver: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flip {
+    Hz,
+    Vrr,
+    Lights,
+    Saver,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -67,6 +88,7 @@ pub enum Do {
     Look(Option<List>),
     Set(Level, f32),
     Mute(Level, bool),
+    Flip(Flip, bool),
     Wifi(bool),
     Bluetooth(bool),
     /// A row chosen: join, connect or disconnect, play there.
@@ -106,7 +128,7 @@ impl Quick {
                 let _ = self.levels.send(d.clone());
                 let _ = self.net.send(d);
             }
-            Do::Set(..) | Do::Mute(..) | Do::Row(List::Output, _) => {
+            Do::Set(..) | Do::Mute(..) | Do::Flip(..) | Do::Row(List::Output, _) => {
                 let _ = self.levels.send(d);
             }
             _ => {
@@ -174,16 +196,60 @@ fn outputs() -> Vec<Row> {
     rows
 }
 
-fn levels(old: &Levels, with_outputs: bool) -> Levels {
-    Levels {
-        brightness: backlight().and_then(|b| Some(number(b.join("brightness"))? / number(b.join("max_brightness"))?.max(1.0))),
-        speaker: volume(&net::run("wpctl", &["get-volume", SPEAKER])),
-        mic: volume(&net::run("wpctl", &["get-volume", MIC])),
-        outputs: if with_outputs { outputs() } else { old.outputs.clone() },
+pub fn brightness() -> Option<f32> {
+    let b = backlight()?;
+    Some(number(b.join("brightness"))? / number(b.join("max_brightness"))?.max(1.0))
+}
+
+fn flips() -> Flips {
+    let (cfg, saver) = (Config::load(), crate::saver::on());
+    let mons = screen::monitors();
+    let m = mons.iter().find(|m| m.focused).or(mons.first());
+    Flips {
+        hz: m.filter(|m| m.rates.len() > 1).map(|m| (m.hz.round() as u32, (m.hz - m.rates[0]).abs() < 0.5)),
+        vrr: m.map(|_| screen::vrr() > 0),
+        lights: lights::find().map(|_| lights::wanted(&cfg, saver) != lights::Want::Dark),
+        saver,
     }
 }
 
-fn set_level(l: Level, v: f32) -> (bool, String) {
+/// One of the small switches; what went wrong, if it did.
+fn flip(f: Flip, on: bool) -> Result<(), String> {
+    let (cfg, saver) = (Config::load(), crate::saver::on());
+    let done = match f {
+        Flip::Saver => crate::saver::set(on).map_err(Into::into),
+        Flip::Vrr => config::set("vrr", toml_edit::value(if on { "full" } else { "off" })),
+        Flip::Hz if saver && cfg.saver_hz => return Err("Частоту сейчас держит экономия".into()),
+        Flip::Hz => {
+            let mons = screen::monitors();
+            let Some(m) = mons.iter().find(|m| m.focused).or(mons.first()) else { return Ok(()) };
+            match if on { m.rates.first().copied() } else { m.low() } {
+                Some(hz) => config::set_hz(&m.id, Some(hz)),
+                None => Ok(()),
+            }
+        }
+        Flip::Lights if saver && cfg.saver_lights => return Err("Подсветку погасила экономия".into()),
+        // On again: the colour chosen last, or the device's own.
+        Flip::Lights => {
+            let back = if cfg.lights_was.is_empty() { "" } else { "color" };
+            let was = config::set("lights_was", toml_edit::value(if on { "" } else { cfg.lights.trim_start_matches("off") }));
+            was.and_then(|()| config::set("lights", toml_edit::value(if on { back } else { "off" })))
+        }
+    };
+    done.map_err(|e| format!("{e:#}"))
+}
+
+fn levels(old: &Levels, with_outputs: bool) -> Levels {
+    Levels {
+        brightness: brightness(),
+        speaker: volume(&net::run("wpctl", &["get-volume", SPEAKER])),
+        mic: volume(&net::run("wpctl", &["get-volume", MIC])),
+        outputs: if with_outputs { outputs() } else { old.outputs.clone() },
+        flips: flips(),
+    }
+}
+
+pub fn set_level(l: Level, v: f32) -> (bool, String) {
     let v = v.clamp(0.0, 1.0);
     let sound = |what| net::act("wpctl", &["set-volume", what, &format!("{v:.2}")], 3);
     match l {
@@ -243,6 +309,10 @@ fn levels_loop(rx: Receiver<Do>, tell: impl Fn(News)) {
                     let what = if l == Level::Mic { MIC } else { SPEAKER };
                     net::act("wpctl", &["set-mute", what, if m { "1" } else { "0" }], 3)
                 }
+                Do::Flip(f, on) => match flip(f, on) {
+                    Ok(()) => continue,
+                    Err(e) => (false, e),
+                },
                 Do::Row(List::Output, id) => {
                     outputs_at = None;
                     let r = net::act("pactl", &["set-default-sink", &id], 5);

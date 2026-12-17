@@ -93,6 +93,8 @@ pub struct Data {
     pub tdp: Option<u32>,
     /// What the chip takes now, W (asked for only when shown).
     pub draw: Option<u32>,
+    /// The saver is on.
+    pub saver: bool,
     pub devices: Vec<Device>,
     pub game_profile: bool,
     pub monitors: Vec<Mon>,
@@ -177,7 +179,7 @@ fn read(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok().map(|s| s.trim().to_owned())
 }
 
-fn battery() -> Option<(u8, bool)> {
+pub fn battery() -> Option<(u8, bool)> {
     for e in std::fs::read_dir("/sys/class/power_supply").ok()?.flatten() {
         let p = e.path();
         let p = p.to_string_lossy();
@@ -302,6 +304,7 @@ fn gather(devices: Vec<Device>) -> Data {
         battery: battery(),
         tdp: tdp().filter(|_| cfg.bar_tdp != "draw" || draw.is_none()),
         draw,
+        saver: crate::saver::on(),
         devices,
         game_profile: crate::profile::current() != "pc",
         monitors: monitors(&cfg),
@@ -961,7 +964,11 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
         }
         "battery" => {
             let Some((pct, charging)) = d.battery else { return 0.0 };
-            let col = if pct <= 15 && !charging { Color32::from_rgb(255, 110, 100) } else { FG };
+            let col = match () {
+                _ if d.saver && !charging => Color32::from_rgb(255, 200, 110),
+                _ if pct <= 15 && !charging => Color32::from_rgb(255, 110, 100),
+                _ => FG,
+            };
             if !measure {
                 battery_icon(p, pos2(x, y), icon, pct, charging, col);
             }

@@ -101,6 +101,8 @@ pub async fn serve() -> Result<()> {
             "notes_set" => notes_page(&l),
             "screen" => screen_page(&l),
             crate::off::PAGE => crate::off::page(&l),
+            crate::saver::PAGE => crate::saver::page(&l),
+            crate::lights::PAGE => crate::lights::page(&l),
             crate::sfx::PAGE => crate::sfx::page(&l),
             "keyboard" => keyboard_page(&l),
             p => match crate::lenta_net::page(&l, p) {
@@ -121,9 +123,10 @@ pub async fn serve() -> Result<()> {
 
 fn nav(l: &Lang) -> Value {
     let (wifi, bt) = crate::lenta_net::nav_values(l);
-    json!([
+    let mut all = json!([
         { "page": "main", "label": l.t("Interface", "Интерфейс"), "icon": "sliders" },
         { "page": "power", "label": l.t("Performance", "Производительность"), "icon": "sliders", "value": tune::nav_value(l) },
+        { "page": "saver", "label": l.t("Saver", "Экономия"), "icon": "sliders", "value": crate::saver::nav_value(l) },
         { "page": "screen", "label": l.t("Screen", "Экран"), "icon": "sliders" },
         { "page": "wifi", "label": "Wi-Fi", "icon": "wifi", "value": wifi },
         { "page": "bluetooth", "label": "Bluetooth", "icon": "bluetooth", "value": bt },
@@ -136,7 +139,14 @@ fn nav(l: &Lang) -> Value {
         { "page": "code", "label": l.t("Gamepad code", "Код для sudo"), "icon": "about" },
         { "page": "system", "label": l.t("System", "Система"), "icon": "about" },
         { "page": "off", "label": l.t("Power", "Питание"), "icon": "about" },
-    ])
+    ]);
+    if crate::lights::find().is_some()
+        && let Some(a) = all.as_array_mut()
+    {
+        let at = a.iter().position(|p| p["page"] == "wifi").unwrap_or(0);
+        a.insert(at, json!({ "page": crate::lights::PAGE, "label": l.t("Lights", "Подсветка"), "icon": "settings" }));
+    }
+    all
 }
 
 /// The focused monitor as Hyprland reports it.
@@ -255,6 +265,12 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "notes_game_pos" | "notes_pc_pos" => config::set(id, toml_edit::value(v.as_str().unwrap_or("top"))),
         "notes_game_size" | "notes_pc_size" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0).round() / 100.0)),
         "notes_time" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(5.0).round())),
+        "saver" => crate::saver::set(v.as_bool() == Some(true)).map_err(Into::into),
+        "saver_below" => config::set(id, toml_edit::value(v.as_i64().unwrap_or(0))),
+        "saver_level" | "lights_level" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(25.0).round() / 100.0)),
+        "saver_tdp" | "saver_light" | "saver_hz" | "saver_lights" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))),
+        "lights" | "lights_color" | "vrr" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())),
+        id if id.starts_with("hz:") => config::set_hz(&id[3..], v.as_str().and_then(|s| s.parse().ok())),
         "sounds" | "sound_keys" | "sound_notes" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))),
         "sound_pack" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())),
         "sound_volume" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(50.0).round() / 100.0)),
@@ -396,6 +412,13 @@ fn screen_page(l: &Lang) -> Value {
         items.push(json!({ "type": "header", "text": name }));
         let size = m.diag().map(|d| format!(", {d:.0} {}", l.t("in", "дюйм."))).unwrap_or_default();
         items.push(json!({ "type": "info", "label": m.name, "value": format!("{}×{}{size}, {:.0} {}", m.px.0, m.px.1, m.hz, l.t("Hz", "Гц")) }));
+        if m.rates.len() > 1 {
+            let mut options = vec![json!({ "value": "", "label": l.t("As Hyprland has it", "Как настроено в Hyprland") })];
+            options.extend(m.rates.iter().map(|r| json!({ "value": format!("{r:.2}"), "label": format!("{r:.0} {}", l.t("Hz", "Гц")) })));
+            let value = cfg.hz.get(&m.id).and_then(|h| m.rates.iter().find(|r| (*r - h).abs() < 0.6)).map_or(String::new(), |r| format!("{r:.2}"));
+            items.push(json!({ "type": "choice", "id": format!("hz:{}", m.id), "label": l.t("Refresh rate", "Частота"), "value": value, "options": options,
+                "hint": if crate::saver::on() && cfg.saver_hz && m.built_in() { l.t("The saver holds 60 Hz now", "Сейчас экономия держит 60 Гц") } else { "" } }));
+        }
         for (key, pc, label) in [("scale_game", false, l.t("In the game profile", "В игровом профиле")), ("scale_pc", true, l.t("In the PC profile", "В профиле ПК"))] {
             let mut options = vec![json!({ "value": "auto", "label": format!("{} ({})", l.t("Auto", "Авто"), pct(m.auto())) })];
             options.extend(m.choices().into_iter().map(|s| json!({ "value": format!("{s:.4}"), "label": pct(s) })));
@@ -403,6 +426,13 @@ fn screen_page(l: &Lang) -> Value {
             items.push(json!({ "type": "choice", "id": format!("{key}:{}", m.id), "label": label, "value": value, "options": options }));
         }
     }
+    items.push(json!({ "type": "header", "text": l.t("All screens", "Все экраны") }));
+    items.push(json!({ "type": "choice", "id": "vrr", "label": l.t("Changing refresh rate (VRR)", "Переменная частота (VRR)"), "value": cfg.vrr, "options": [
+        { "value": "", "label": l.t("As Hyprland has it", "Как настроено в Hyprland") },
+        { "value": "off", "label": l.t("Off", "Выключена") },
+        { "value": "full", "label": l.t("In full screen", "В полноэкранных играх") },
+        { "value": "on", "label": l.t("Always", "Всегда") },
+    ], "hint": l.t("The screen waits for the game's frames: smoother below the full rate", "Экран подстраивается под кадры игры: плавнее, когда она не вытягивает полную частоту") }));
     items.push(json!({ "type": "text", "text": l.t(
         "Steam and other X11 programs learn the scale when they start: restart them after a change.",
         "Steam и другие программы X11 узнают масштаб при запуске: после смены их надо перезапустить.") }));

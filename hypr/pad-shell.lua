@@ -219,6 +219,10 @@ P.bar_rule = hl.layer_rule({
     order = 10,
 })
 
+-- X11 programs (Steam, games) in the monitor's own pixels: by default they
+-- are drawn small and stretched to the nearest pixel, all steps and ripples.
+hl.config({ xwayland = { force_zero_scaling = true, use_nearest_neighbor = false } })
+
 P.profile = P.profile or read_profile()
 look(P.profile == "game")
 if P.profile == "game" then P.spread() end

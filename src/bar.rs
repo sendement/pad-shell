@@ -33,8 +33,10 @@ use smithay_client_toolkit::{
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime};
 use wayland_client::globals::registry_queue_init;
+use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
-use wayland_client::{Connection, Proxy, QueueHandle};
+use wayland_client::{Connection, Proxy, QueueHandle, Dispatch, delegate_noop};
 
 /// What the pad does now, for the bar.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -413,6 +415,11 @@ struct Seen {
 
 struct Surf {
     output: String,
+    /// The monitor's scale: so many pixels to a logical one, or the
+    /// compositor would stretch it.
+    scale: f64,
+    frac: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
+    viewport: Option<wp_viewport::WpViewport>,
     ui: f32,
     /// On the bottom edge.
     bottom: bool,
@@ -443,6 +450,25 @@ struct Surf {
 }
 
 impl Surf {
+    /// Its size in real pixels.
+    fn px(&self) -> (u32, u32) {
+        let p = |v: u32| ((v as f64 * self.scale).round() as u32).max(1);
+        (p(self.size.0), p(self.size.1))
+    }
+
+    fn fit(&mut self) {
+        let (w, h) = self.px();
+        if let Some(win) = &self.egl_window {
+            win.resize(w as i32, h as i32, 0, 0);
+        }
+        if let Some(vp) = &self.viewport
+            && self.size.0 > 0
+        {
+            vp.set_destination(self.size.0 as i32, self.size.1 as i32);
+        }
+        self.dirty = true;
+    }
+
     fn moving(&self) -> bool {
         [&self.full, &self.big, &self.zoom, &self.show].iter().any(|f| f.moving()) || self.seen.values().any(|s| s.k.moving())
     }
@@ -461,6 +487,8 @@ struct Bar {
     gl: Gl,
     painter: Option<egui_glow::Painter>,
     ctx: egui::Context,
+    fractional: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    viewporter: Option<wp_viewporter::WpViewporter>,
     surfs: Vec<Surf>,
     /// Something was in motion at the last frame: one more is due.
     flowing: bool,
@@ -488,6 +516,8 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
         gl,
         painter,
         ctx: egui::Context::default(),
+        fractional: globals.bind(&qh, 1..=1, ()).ok(),
+        viewporter: globals.bind(&qh, 1..=1, ()).ok(),
         surfs: Vec::new(),
         flowing: false,
         data: Data::default(),
@@ -622,6 +652,8 @@ impl Bar {
             }
             let over = !m.fullscreen || islands(&self.data);
             let kind = if over { Layer::Overlay } else { Layer::Top };
+            let frac = self.fractional.as_ref().map(|f| f.get_fractional_scale(&surface, qh, ()));
+            let viewport = if frac.is_some() { self.viewporter.as_ref().map(|v| v.get_viewport(&surface, qh, ())) } else { None };
             let layer = self.layer_shell.create_layer_surface(qh, surface, kind, Some("pad-shell-bar".to_owned()), Some(&out));
             let edge = if self.data.bottom { Anchor::BOTTOM } else { Anchor::TOP };
             layer.set_anchor(edge | Anchor::LEFT | Anchor::RIGHT);
@@ -636,6 +668,9 @@ impl Bar {
             show.go(1.0);
             self.surfs.push(Surf {
                 output: m.name.clone(),
+                scale: 1.0,
+                frac,
+                viewport,
                 ui: m.ui,
                 bottom: self.data.bottom,
                 layer,
@@ -703,12 +738,13 @@ impl Bar {
             if self.gl.egl.make_current(self.gl.display, Some(surf), Some(surf), Some(self.gl.context)).is_err() {
                 continue;
             }
-            let (w, h) = s.size;
-            let raw = egui::RawInput {
+            let ((w, h), (pw, ph), ppp) = (s.size, s.px(), s.scale as f32);
+            let mut raw = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32))),
                 max_texture_side: self.painter.as_ref().map(|p| p.max_texture_side()),
                 ..Default::default()
             };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
             let lk = Look { ui: s.ui * s.zoom.now(), big: s.big.now() };
             let (data, mode) = (&self.data, self.mode);
             let mut hits = Vec::new();
@@ -732,10 +768,10 @@ impl Bar {
                 draw(p, data, mode, &clock, lk, w as f32, edge, &how, &mut hits)
             });
             self.flowing |= s.seen.values().any(|s| s.k.moving());
-            let prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
+            let prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
             if let Some(p) = &mut self.painter {
-                egui_glow::painter::clear(&self.gl.gl, [w, h], [0.0, 0.0, 0.0, 0.0]);
-                p.paint_and_update_textures([w, h], 1.0, &prims, &mut out.textures_delta);
+                egui_glow::painter::clear(&self.gl.gl, [pw, ph], [0.0, 0.0, 0.0, 0.0]);
+                p.paint_and_update_textures([pw, ph], ppp, &prims, &mut out.textures_delta);
             }
             s.dirty = false;
             let wl = s.layer.wl_surface().clone();
@@ -771,6 +807,12 @@ impl Surf {
 fn drop_egl(gl: &Gl, s: &mut Surf) -> bool {
     if let Some(e) = s.egl_surface.take() {
         let _ = gl.egl.destroy_surface(gl.display, e);
+    }
+    if let Some(v) = s.viewport.take() {
+        v.destroy();
+    }
+    if let Some(f) = s.frac.take() {
+        f.destroy();
     }
     false
 }
@@ -1073,11 +1115,11 @@ impl LayerShellHandler for Bar {
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface, cfg: LayerSurfaceConfigure, _: u32) {
         let Some(s) = self.surfs.iter_mut().find(|s| &s.layer == layer) else { return };
         s.size = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
-        let (w, h) = (s.size.0 as i32, s.size.1 as i32);
         match &s.egl_window {
-            Some(win) => win.resize(w, h, 0, 0),
+            Some(_) => {}
             None => {
-                let Ok(win) = wayland_egl::WlEglSurface::new(layer.wl_surface().id(), w, h) else { return };
+                let (w, h) = s.px();
+                let Ok(win) = wayland_egl::WlEglSurface::new(layer.wl_surface().id(), w as i32, h as i32) else { return };
                 let surf = unsafe {
                     self.gl.egl.create_window_surface(self.gl.display, self.gl.config, win.ptr() as egl::NativeWindowType, None)
                 };
@@ -1093,7 +1135,7 @@ impl LayerShellHandler for Bar {
             s.show.since = Instant::now();
         }
         s.configured = true;
-        s.dirty = true;
+        s.fit();
     }
 }
 
@@ -1184,6 +1226,26 @@ impl SeatHandler for Bar {
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
 }
 
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Bar {
+    fn event(
+        me: &mut Self,
+        of: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        ev: wp_fractional_scale_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = ev {
+            let Some(s) = me.surfs.iter_mut().find(|s| s.frac.as_ref() == Some(of)) else { return };
+            s.scale = scale as f64 / 120.0;
+            s.fit();
+        }
+    }
+}
+
+delegate_noop!(Bar: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+delegate_noop!(Bar: ignore wp_viewporter::WpViewporter);
+delegate_noop!(Bar: ignore wp_viewport::WpViewport);
 delegate_compositor!(Bar);
 delegate_output!(Bar);
 delegate_layer!(Bar);

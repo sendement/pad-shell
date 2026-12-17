@@ -20,8 +20,10 @@ use smithay_client_toolkit::shell::wlr_layer::{
 use smithay_client_toolkit::{delegate_compositor, delegate_layer, delegate_output, delegate_registry, registry_handlers};
 use std::time::{Duration, Instant};
 use wayland_client::globals::registry_queue_init;
+use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_client::protocol::{wl_output, wl_surface};
-use wayland_client::{Connection, Proxy, QueueHandle};
+use wayland_client::{Connection, Proxy, QueueHandle, Dispatch, delegate_noop};
 
 /// What the menu can hold: id, words.
 pub const ACTIONS: &[(&str, &str, &str)] = &[
@@ -93,7 +95,14 @@ struct Radial {
     gl: Gl,
     painter: Option<egui_glow::Painter>,
     ctx: egui::Context,
+    fractional: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    viewporter: Option<wp_viewporter::WpViewporter>,
     layer: Option<LayerSurface>,
+    /// The monitor's scale: so many pixels to a logical one, or the
+    /// compositor would stretch it.
+    scale: f64,
+    frac: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
+    viewport: Option<wp_viewport::WpViewport>,
     egl_window: Option<wayland_egl::WlEglSurface>,
     egl_surface: Option<egl::Surface>,
     size: u32,
@@ -117,7 +126,12 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
         gl,
         painter,
         ctx: egui::Context::default(),
+        fractional: globals.bind(&qh, 1..=1, ()).ok(),
+        viewporter: globals.bind(&qh, 1..=1, ()).ok(),
         layer: None,
+        scale: 1.0,
+        frac: None,
+        viewport: None,
         egl_window: None,
         egl_surface: None,
         size: 0,
@@ -170,6 +184,10 @@ impl Radial {
                 if let Ok(region) = smithay_client_toolkit::compositor::Region::new(&self.compositor) {
                     surface.set_input_region(Some(region.wl_region()));
                 }
+                self.scale = 1.0;
+                self.frac = self.fractional.as_ref().map(|f| f.get_fractional_scale(&surface, qh, ()));
+                let vp = self.viewporter.as_ref().filter(|_| self.frac.is_some());
+                self.viewport = vp.map(|v| v.get_viewport(&surface, qh, ()));
                 let layer = self.layer_shell.create_layer_surface(
                     qh,
                     surface,
@@ -206,10 +224,34 @@ impl Radial {
             let _ = self.gl.egl.destroy_surface(self.gl.display, surf);
         }
         self.egl_window = None;
+        if let Some(v) = self.viewport.take() {
+            v.destroy();
+        }
+        if let Some(f) = self.frac.take() {
+            f.destroy();
+        }
         self.layer = None;
         self.shown = None;
         self.configured = false;
         self.frame_pending = false;
+    }
+
+    /// Its side in real pixels.
+    fn px(&self) -> u32 {
+        ((self.size as f64 * self.scale).round() as u32).max(1)
+    }
+
+    fn fit(&mut self) {
+        let px = self.px() as i32;
+        if let Some(win) = &self.egl_window {
+            win.resize(px, px, 0, 0);
+        }
+        if let Some(vp) = &self.viewport
+            && self.size > 0
+        {
+            vp.set_destination(self.size as i32, self.size as i32);
+        }
+        self.dirty = true;
     }
 
     fn render(&mut self, qh: &QueueHandle<Radial>) {
@@ -221,18 +263,18 @@ impl Radial {
             return;
         }
         self.dirty = false;
-        let side = self.size as f32;
-        let raw = egui::RawInput {
+        let (side, ppp, px) = (self.size as f32, self.scale as f32, [self.px(); 2]);
+        let mut raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(side, side))),
             max_texture_side: self.painter.as_ref().map(|p| p.max_texture_side()),
             ..Default::default()
         };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
         let mut out = self.ctx.run_ui(raw, |ui| draw(ui, s, side));
-        let prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
-        let px = [self.size, self.size];
+        let prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
         if let Some(p) = &mut self.painter {
             egui_glow::painter::clear(&self.gl.gl, px, [0.0, 0.0, 0.0, 0.0]);
-            p.paint_and_update_textures(px, 1.0, &prims, &mut out.textures_delta);
+            p.paint_and_update_textures(px, ppp, &prims, &mut out.textures_delta);
         }
         let wl = layer.wl_surface().clone();
         wl.frame(qh, wl.clone());
@@ -342,7 +384,7 @@ impl LayerShellHandler for Radial {
             return;
         }
         if self.egl_window.is_none() {
-            let px = self.size as i32;
+            let px = self.px() as i32;
             let Ok(win) = wayland_egl::WlEglSurface::new(layer.wl_surface().id(), px, px) else { return };
             let surf = unsafe {
                 self.gl.egl.create_window_surface(self.gl.display, self.gl.config, win.ptr() as egl::NativeWindowType, None)
@@ -354,7 +396,7 @@ impl LayerShellHandler for Radial {
             let _ = self.gl.egl.swap_interval(self.gl.display, 0);
         }
         self.configured = true;
-        self.dirty = true;
+        self.fit();
     }
 }
 
@@ -365,6 +407,27 @@ impl ProvidesRegistryState for Radial {
     registry_handlers![OutputState];
 }
 
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Radial {
+    fn event(
+        me: &mut Self,
+        of: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        ev: wp_fractional_scale_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = ev {
+            if me.frac.as_ref() == Some(of) {
+                me.scale = scale as f64 / 120.0;
+                me.fit();
+            }
+        }
+    }
+}
+
+delegate_noop!(Radial: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+delegate_noop!(Radial: ignore wp_viewporter::WpViewporter);
+delegate_noop!(Radial: ignore wp_viewport::WpViewport);
 delegate_compositor!(Radial);
 delegate_output!(Radial);
 delegate_layer!(Radial);

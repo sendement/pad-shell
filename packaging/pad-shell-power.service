@@ -3,8 +3,14 @@ Description=pad-shell power settings
 
 [Service]
 ExecStart=/usr/local/lib/pad-shell/pad-shell-power
-# It writes a few files in /sys and needs nothing else.
-CapabilityBoundingSet=
+# It writes a few files in /sys and needs nothing else; ryzenadj, where it
+# is installed with it, reaches the processor through /dev/mem and the PCI
+# configuration.
+CapabilityBoundingSet=CAP_SYS_RAWIO CAP_SYS_ADMIN
+# What ryzenadj set (/run/pad-shell-power/tdp).
+RuntimeDirectory=pad-shell-power
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

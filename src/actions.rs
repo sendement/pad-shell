@@ -2,7 +2,7 @@
 
 use crate::chord::Action;
 use crate::hypr::Hypr;
-use crate::switcher::{Card, Open};
+use crate::switcher::{Card, Open, Win};
 use anyhow::{Context, Result};
 
 /// Window classes of the launcher (workspace 1, never closed by the shell).
@@ -164,6 +164,38 @@ pub async fn finger_setup(h: &mut Hypr) -> Result<crate::finger::Setup> {
     })
 }
 
+/// A workspace's windows as they lie on the screen, the topmost last, and
+/// whether a full-screen one is in front.
+fn windows_seen(clients: &[serde_json::Value], ws: i64, (mx, my): (f64, f64)) -> (Vec<Win>, bool) {
+    let age = |c: &serde_json::Value| c["focusHistoryID"].as_i64().unwrap_or(i64::MAX);
+    let is = |c: &serde_json::Value, k: &str| c[k].as_bool() == Some(true);
+    let mut list: Vec<_> = clients
+        .iter()
+        .filter(|c| c["workspace"]["id"].as_i64() == Some(ws) && !is(c, "hidden") && c["mapped"].as_bool() != Some(false))
+        .collect();
+    // Tiled below floating; those focused later on top.
+    list.sort_by_key(|c| (is(c, "floating"), std::cmp::Reverse(age(c))));
+    let mut fullscreen = false;
+    if let Some(f) = list.iter().copied().find(|c| c["fullscreen"].as_i64().unwrap_or(0) > 0) {
+        fullscreen = f["fullscreen"].as_i64() == Some(2);
+        // It hides the rest, but for dialogs opened over it.
+        list.retain(|c| is(c, "floating") && age(c) < age(f) && c["address"] != f["address"]);
+        list.insert(0, f);
+    }
+    let wins = list
+        .into_iter()
+        .map(|c| {
+            let num = |k: &str, i: usize| c[k][i].as_f64().unwrap_or(0.0);
+            Win {
+                stable_id: c["stableId"].as_str().map(str::to_owned).unwrap_or_else(|| c["stableId"].to_string()),
+                at: ((num("at", 0) - mx) as f32, (num("at", 1) - my) as f32),
+                size: (num("size", 0) as f32, num("size", 1) as f32),
+            }
+        })
+        .collect();
+    (wins, fullscreen)
+}
+
 /// One card per occupied workspace of the focused monitor, in workspace
 /// order; each shows the workspace's last focused window.
 pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
@@ -208,16 +240,15 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
             current = cards.len();
         }
         let s = |k: &str| c[k].as_str().unwrap_or_default().to_owned();
-        let num = |k: &str, i: usize| c[k][i].as_f64().unwrap_or(0.0);
+        let (windows, windows_fs) = windows_seen(&clients, ws, (mx, my));
         cards.push(Card {
             ws,
             address: s("address"),
-            stable_id: c["stableId"].as_str().map(str::to_owned).unwrap_or_else(|| c["stableId"].to_string()),
             launcher: is_launcher(c["class"].as_str().unwrap_or_default()),
             class: s("class"),
             title: s("title"),
-            at: ((num("at", 0) - mx) as f32, (num("at", 1) - my) as f32),
-            size: (num("size", 0) as f32, num("size", 1) as f32),
+            fullscreen: windows_fs,
+            windows,
         });
     }
     let ui = crate::config::Config::load().ui_scale(

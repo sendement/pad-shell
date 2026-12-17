@@ -85,6 +85,54 @@ pub struct Data {
     pub islands: Vec<String>,
 }
 
+/// What the bar shows now, for drawing it elsewhere too (the switcher).
+static NOW: std::sync::Mutex<Option<(Data, PadMode)>> = std::sync::Mutex::new(None);
+
+fn tell(data: &Data, mode: PadMode) {
+    *NOW.lock().unwrap_or_else(|e| e.into_inner()) = Some((data.clone(), mode));
+}
+
+/// Fill in what [`paint_over`] shows with no bar running (for tests).
+pub fn gather_once() {
+    tell(&gather(devices()), PadMode::Games);
+}
+
+/// What the bar takes of the top and the bottom of a monitor, logical px.
+pub fn strip(ui_scale: f32) -> (f32, f32) {
+    match &*NOW.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some((d, _)) if d.on && d.bottom => (0.0, height(d, ui_scale) as f32),
+        Some((d, _)) if d.on => (height(d, ui_scale) as f32, 0.0),
+        _ => (0.0, 0.0),
+    }
+}
+
+/// The bar's picture over something full-screen that hides the bar itself.
+/// `ui_scale` is the monitor's, `z` logical pixels to a point of `ui`;
+/// `full`: 1 = the bar, 0 = islands, between = one turning into the other.
+/// Returns how much of the bottom edge it takes, in points.
+pub fn paint_over(ui: &mut egui::Ui, ui_scale: f32, z: f32, full: f32) -> f32 {
+    let Some((data, mode)) = NOW.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return 0.0 };
+    if !data.on {
+        return 0.0;
+    }
+    let screen = ui.max_rect();
+    let clock = clock();
+    let look = Look { ui: ui_scale * data.size / z, big: data.game_profile };
+    let bar = height(&data, ui_scale);
+    for (kind, a) in [(Kind::Islands, 1.0 - full), (Kind::Bar, full)] {
+        if a <= 0.0 {
+            continue;
+        }
+        let h = island_or_bar(bar, kind) as f32 / z;
+        let top = if data.bottom { screen.bottom() - h } else { screen.top() };
+        ui.scope(|ui| {
+            ui.multiply_opacity(a);
+            draw(ui, kind, &data, mode, &clock, look, (screen.width(), h), top);
+        });
+    }
+    if data.bottom { bar as f32 / z * full } else { 0.0 }
+}
+
 pub fn spawn() -> anyhow::Result<channel::Sender<Cmd>> {
     let (tx, rx) = channel::channel::<Cmd>();
     let (ok_tx, ok_rx) = std::sync::mpsc::channel();
@@ -197,6 +245,22 @@ fn monitors(cfg: &Config) -> Vec<Mon> {
         .unwrap_or_default()
 }
 
+fn gather(devices: Vec<Device>) -> Data {
+    let cfg = Config::load();
+    Data {
+        battery: battery(),
+        tdp: tdp(),
+        devices,
+        game_profile: crate::profile::current() != "pc",
+        monitors: monitors(&cfg),
+        on: cfg.bar,
+        bottom: cfg.bar_edge == "bottom",
+        size: cfg.bar_size.clamp(0.5, 2.0),
+        items: cfg.bar_items.clone(),
+        islands: cfg.bar_islands.clone(),
+    }
+}
+
 /// Gathers now and then, and at once when Hyprland's windows change.
 fn gather_loop(tx: channel::Sender<Cmd>) {
     // Hyprland's events only wake us; what they mean is asked for again.
@@ -229,22 +293,10 @@ fn gather_loop(tx: channel::Sender<Cmd>) {
     let mut last = Data::default();
     let mut devs: (Vec<Device>, Option<Instant>) = (Vec::new(), None);
     loop {
-        let cfg = Config::load();
         if devs.1.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
             devs = (devices(), Some(Instant::now()));
         }
-        let d = Data {
-            battery: battery(),
-            tdp: tdp(),
-            devices: devs.0.clone(),
-            game_profile: crate::profile::current() != "pc",
-            monitors: monitors(&cfg),
-            on: cfg.bar,
-            bottom: cfg.bar_edge == "bottom",
-            size: cfg.bar_size.clamp(0.5, 2.0),
-            items: cfg.bar_items.clone(),
-            islands: cfg.bar_islands.clone(),
-        };
+        let d = gather(devs.0.clone());
         if d != last {
             last = d.clone();
             if tx.send(Cmd::Data(d)).is_err() {
@@ -329,10 +381,12 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
                 match cmd {
                     Cmd::Mode(m) => {
                         b.mode = m;
+                        tell(&b.data, m);
                         b.dirty_all();
                     }
                     Cmd::Data(d) => {
                         b.data = d;
+                        tell(&b.data, b.mode);
                         b.layout(&qh2);
                         b.dirty_all();
                     }
@@ -367,6 +421,12 @@ fn clock() -> String {
     }
 }
 
+/// Bar height, logical px, on a monitor of this zoom.
+fn height(d: &Data, ui: f32) -> u32 {
+    let base = if d.game_profile { 26.0 } else { 17.0 };
+    (base * ui * d.size).round() as u32
+}
+
 impl Bar {
     fn dirty_all(&mut self) {
         for s in &mut self.surfs {
@@ -374,29 +434,23 @@ impl Bar {
         }
     }
 
-    /// Bar height, logical px, on a monitor of this zoom.
-    fn height(&self, ui: f32) -> u32 {
-        let base = if self.data.game_profile { 26.0 } else { 17.0 };
-        (base * ui * self.data.size).round() as u32
-    }
-
     /// Make or drop surfaces so each monitor has what it should.
     fn layout(&mut self, qh: &QueueHandle<Bar>) {
         let mut want: Vec<(String, Kind, f32)> = Vec::new();
         if self.data.on {
             for m in &self.data.monitors {
-                // Over a full-screen window: islands only (the bar would be
-                // under it, showing through where it is see-through).
-                if !m.fullscreen {
-                    want.push((m.name.clone(), Kind::Bar, m.ui));
-                } else if !self.data.islands.is_empty() {
+                // Over a full-screen window: islands only. The bar is still
+                // there but empty (see `render`): its place stays taken, or
+                // windows elsewhere would be resized there and back.
+                want.push((m.name.clone(), Kind::Bar, m.ui));
+                if m.fullscreen && !self.data.islands.is_empty() {
                     want.push((m.name.clone(), Kind::Islands, m.ui));
                 }
             }
         }
         let bottom = self.data.bottom;
         // Gone, or now of another size or edge: made again.
-        let heights: Vec<u32> = want.iter().map(|w| self.height(w.2)).collect();
+        let heights: Vec<u32> = want.iter().map(|w| height(&self.data, w.2)).collect();
         let keep: Vec<bool> = self
             .surfs
             .iter()
@@ -476,7 +530,12 @@ impl Bar {
             };
             let look = Look { ui: s.ui * self.data.size, big: self.data.game_profile };
             let (kind, data, mode) = (s.kind, &self.data, self.mode);
-            let mut out = self.ctx.run_ui(raw, |ui| draw(ui, kind, data, mode, &clock, look, (w as f32, h as f32)));
+            let empty = kind == Kind::Bar && data.monitors.iter().any(|m| m.name == s.output && m.fullscreen);
+            let mut out = self.ctx.run_ui(raw, |ui| {
+                if !empty {
+                    draw(ui, kind, data, mode, &clock, look, (w as f32, h as f32), 0.0)
+                }
+            });
             let prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
             if let Some(p) = &mut self.painter {
                 egui_glow::painter::clear(&self.gl.gl, [w, h], [0.0, 0.0, 0.0, 0.0]);
@@ -537,12 +596,7 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
         }
         "tdp" => {
             let Some(w) = d.tdp else { return 0.0 };
-            let small = FontId::proportional(fs * 0.7);
-            let lw = p.layout_no_wrap("TDP".into(), small.clone(), DIM).size().x;
-            if !measure {
-                p.text(pos2(x, y), egui::Align2::LEFT_CENTER, "TDP", small, DIM);
-            }
-            lw + gap * 0.7 + text(&format!("{w} Вт"), x + lw + gap * 0.7, FG)
+            text(&format!("{w} Вт"), x, FG)
         }
         "battery" => {
             let Some((pct, charging)) = d.battery else { return 0.0 };
@@ -571,7 +625,9 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
     }
 }
 
-fn draw(ui: &mut egui::Ui, kind: Kind, d: &Data, mode: PadMode, clock: &str, lk: Look, (w, h): (f32, f32)) {
+/// `w` × `h` with its top edge at `top`.
+#[allow(clippy::too_many_arguments)]
+fn draw(ui: &mut egui::Ui, kind: Kind, d: &Data, mode: PadMode, clock: &str, lk: Look, (w, h): (f32, f32), top: f32) {
     let p = ui.painter();
     let shown: Vec<&str> = match kind {
         Kind::Bar => d.items.iter().map(String::as_str).collect(),
@@ -588,8 +644,8 @@ fn draw(ui: &mut egui::Ui, kind: Kind, d: &Data, mode: PadMode, clock: &str, lk:
     let width = |id: &str| item(p, id, d, mode, clock, lk, 0.0, 0.0, true);
     match kind {
         Kind::Bar => {
-            p.rect_filled(Rect::from_min_size(Pos2::ZERO, vec2(w, h)), 0.0, Color32::from_rgba_unmultiplied(14, 16, 22, 225));
-            let y = h / 2.0;
+            p.rect_filled(Rect::from_min_size(pos2(0.0, top), vec2(w, h)), 0.0, Color32::from_rgba_unmultiplied(14, 16, 22, 225));
+            let y = top + h / 2.0;
             let mut x = pad;
             for id in &left {
                 x += item(p, id, d, mode, clock, lk, x, y, false) + gap;
@@ -608,7 +664,7 @@ fn draw(ui: &mut egui::Ui, kind: Kind, d: &Data, mode: PadMode, clock: &str, lk:
             // Each item a pill of its own, off the edge.
             let ph = h * 0.8;
             let off = (h - ph) / 2.0;
-            let y = if d.bottom { h - off - ph / 2.0 } else { off + ph / 2.0 } ;
+            let y = top + if d.bottom { h - off - ph / 2.0 } else { off + ph / 2.0 };
             let pill = |x: f32, iw: f32| {
                 let r = Rect::from_min_size(pos2(x - ph * 0.45, y - ph / 2.0), vec2(iw + ph * 0.9, ph));
                 p.rect_filled(r, ph / 2.0, Color32::from_rgba_unmultiplied(10, 12, 18, 190));

@@ -1,7 +1,9 @@
-//! The app switcher: an overlay over everything. On open it shows a fresh
-//! picture of the screen at full size and shrinks it into a card (so the
+//! The app switcher: an overlay over everything. On open it shows fresh
+//! pictures of the windows on screen at full size and shrinks it into a card (so the
 //! running app seems to shrink), cards slide sideways, and the chosen card
-//! grows back to full screen before the overlay goes away.
+//! grows back to full screen before the overlay goes away. The pictures are
+//! of windows, not of the screen, so the shell's own things (the bar, the
+//! fingers) are not in them; the bar is drawn over the cards, in its place.
 //!
 //! Runs on its own thread with its own Wayland connection; driven by
 //! [`Cmd`]s from the daemon, answers with [`Reply`]s.
@@ -26,6 +28,7 @@ use smithay_client_toolkit::{
     delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry, delegate_seat,
     delegate_touch, registry_handlers,
 };
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
@@ -39,14 +42,31 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 pub struct Card {
     pub ws: i64,
     pub address: String,
-    pub stable_id: String,
     pub class: String,
     pub title: String,
     /// The launcher's card: cannot be thrown away.
     pub launcher: bool,
-    /// Where the window sits on its monitor, in logical pixels.
+    /// A full-screen window is in front.
+    pub fullscreen: bool,
+    /// The workspace's windows, the topmost last.
+    pub windows: Vec<Win>,
+}
+
+/// A window and where it sits on its monitor, in logical pixels.
+#[derive(Debug, Clone)]
+pub struct Win {
+    pub stable_id: String,
     pub at: (f32, f32),
     pub size: (f32, f32),
+}
+
+/// A picture, where it was on the monitor and how big.
+type Placed = (Rgba, (f32, f32), (f32, f32));
+
+struct Pic {
+    tex: egui::TextureHandle,
+    at: (f32, f32),
+    size: (f32, f32),
 }
 
 #[derive(Debug)]
@@ -84,15 +104,26 @@ pub enum Reply {
 // Timings and layout.
 const OPEN: f32 = 0.24;
 const ZOOM: f32 = 0.22;
-const THROW: f32 = 0.2;
+const THROW: f32 = 0.34;
+/// The row closing up where a card was.
+const CLOSE_UP: f32 = 0.38;
 const CARD: f32 = 0.6; // of the screen
 const GAP: f32 = 0.05; // of the screen width
+/// The program's icon by its card's title, and the picture kept for it.
+const ICON: f32 = 22.0;
+const ICON_PX: u32 = 96;
 const REPEAT_FIRST: Duration = Duration::from_millis(350);
 const REPEAT: Duration = Duration::from_millis(130);
 
 fn ease(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t).powi(3)
+}
+
+/// Slow at both ends.
+fn ease_both(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
@@ -114,13 +145,17 @@ struct Shown {
     screen_size: (f32, f32),
     /// The shell's own zoom.
     ui: f32,
-    pics: Vec<Option<egui::TextureHandle>>,
+    /// Each card's windows; none = not known (yet).
+    pics: Vec<Vec<Pic>>,
     current: Option<usize>,
     sel: usize,
     scroll: f32,
     phase: Phase,
     /// Card being thrown away and since when.
     throw: Option<(usize, Instant)>,
+    /// After a card went: how far (in cards) each one stood from its new
+    /// place, and since when they close up.
+    slide: Option<(Vec<f32>, Instant)>,
     held: Option<(Btn, Instant)>,
     /// A finger (or the mouse) on the cards.
     drag: Option<Drag>,
@@ -128,10 +163,10 @@ struct Shown {
     lift: Option<(usize, f32)>,
     /// Where a thrown card started from (of the screen height).
     throw_from: f32,
-    /// Pictures still to load: 2 = the screen (first frame), 1 = windows
+    /// Pictures still to load: 2 = the app on screen (first frame), 1 = others
     /// (after the first frame is up, so opening is not delayed).
     to_capture: u8,
-    screen: Option<Rgba>,
+    first: Vec<Placed>,
     last: Instant,
 }
 
@@ -203,6 +238,10 @@ struct Ui {
     configured: bool,
     frame_pending: bool,
     shown: Option<Shown>,
+    /// Programs' icons by window class; `None` = being looked for, or none.
+    icons: HashMap<String, Option<egui::TextureHandle>>,
+    icons_tx: std::sync::mpsc::Sender<(String, Option<egui::ColorImage>)>,
+    icons_rx: std::sync::mpsc::Receiver<(String, Option<egui::ColorImage>)>,
 }
 
 pub fn spawn(reply: UnboundedSender<Reply>) -> anyhow::Result<channel::Sender<Cmd>> {
@@ -236,6 +275,7 @@ fn run(
             None
         }
     };
+    let (icons_tx, icons_rx) = std::sync::mpsc::channel();
     let mut ui = Ui {
         registry: RegistryState::new(&globals),
         outputs: OutputState::new(&globals, &qh),
@@ -264,6 +304,9 @@ fn run(
         configured: false,
         frame_pending: false,
         shown: None,
+        icons: HashMap::new(),
+        icons_tx,
+        icons_rx,
     };
     let mut event_loop = EventLoop::<Ui>::try_new()?;
     WaylandSource::new(conn.clone(), queue)
@@ -296,7 +339,11 @@ impl Ui {
             Cmd::Open(o) => self.open(o, qh),
             Cmd::Input(b, down) => self.input(b, down),
             Cmd::Cancel => self.cancel(),
-            Cmd::Hide => self.hide(),
+            Cmd::Hide => {
+                // A card still flying away is closed all the same.
+                self.finish_throw();
+                self.hide();
+            }
         }
     }
 
@@ -305,18 +352,24 @@ impl Ui {
             return;
         }
         let t = Instant::now();
-        let screen = self.capture.as_mut().and_then(|c| match c.output(&o.output) {
-            Ok(i) => Some(i),
-            Err(e) => {
-                log::warn!("switcher: screen picture: {e:#}");
-                None
+        let mut first = Vec::new();
+        if let (Some(cap), Some(card)) = (self.capture.as_mut(), o.cards.get(o.current)) {
+            let _ = cap.toplevels();
+            // On screen now: all one colour is how it looks (a loading game).
+            first = windows(cap, card, true);
+            if first.is_empty() {
+                // Better with the shell's own things than nothing.
+                match cap.output(&o.output) {
+                    Ok(i) => first.push((i, (0.0, 0.0), o.screen)),
+                    Err(e) => log::warn!("switcher: screen picture: {e:#}"),
+                }
             }
-        });
-        log::debug!("switcher: screen picture in {:?}", t.elapsed());
+        }
+        log::debug!("switcher: first picture in {:?}", t.elapsed());
         let n = o.cards.len();
         let current = (o.current < n).then_some(o.current);
         self.shown = Some(Shown {
-            pics: vec![None; n],
+            pics: (0..n).map(|_| Vec::new()).collect(),
             sel: o.current.min(n.saturating_sub(1)),
             scroll: o.current as f32,
             current,
@@ -325,14 +378,16 @@ impl Ui {
             ui: o.ui,
             phase: Phase::Opening(Instant::now()),
             throw: None,
+            slide: None,
             held: None,
             drag: None,
             lift: None,
             throw_from: 0.0,
             to_capture: 2,
-            screen,
+            first,
             last: Instant::now(),
         });
+        self.find_icons();
         let output = self
             .outputs
             .outputs()
@@ -358,9 +413,7 @@ impl Ui {
 
     fn hide(&mut self) {
         if let Some(s) = self.shown.take() {
-            for t in s.pics.into_iter().flatten() {
-                drop(t);
-            }
+            drop(s.pics);
         }
         if let Some(surf) = self.egl_surface.take() {
             let _ = self.gl.egl.destroy_surface(self.gl.display, surf);
@@ -377,11 +430,69 @@ impl Ui {
         self.size = (0, 0);
     }
 
-    fn cancel(&mut self) {
+    /// Look for the icons of cards not seen yet, off this thread.
+    fn find_icons(&mut self) {
+        let Some(s) = &self.shown else { return };
+        let mut new: Vec<String> = s.cards.iter().map(|c| c.class.clone()).filter(|c| self.icons.get(c).is_none_or(Option::is_none)).collect();
+        new.sort();
+        new.dedup();
+        if new.is_empty() {
+            return;
+        }
+        let tx = self.icons_tx.clone();
+        let _ = std::thread::Builder::new().name("icons".into()).spawn(move || {
+            for c in new {
+                let t = Instant::now();
+                let i = crate::icons::of(&c, ICON_PX);
+                log::debug!("icon of {c}: {} in {:?}", if i.is_some() { "found" } else { "none" }, t.elapsed());
+                if tx.send((c, i)).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// The thrown card is gone: ask to close its app, close up the row.
+    fn finish_throw(&mut self) {
         let Some(s) = &mut self.shown else { return };
+        let Some((i, _)) = s.throw.take() else { return };
+        s.throw_from = 0.0;
+        let mut off: Vec<f32> = (0..s.cards.len()).map(|j| s.offset(j)).collect();
+        let card = s.cards.remove(i);
+        s.pics.remove(i);
+        off.remove(i);
+        s.current = match s.current {
+            Some(c) if c == i => None,
+            Some(c) if c > i => Some(c - 1),
+            c => c,
+        };
+        if s.sel > i || (s.sel >= s.cards.len() && s.sel > 0) {
+            s.sel -= 1;
+        }
+        // Nothing moves at once: the row slides to its new places, from the
+        // right, or from the left if there is nothing more on the right.
+        if i >= s.cards.len() || i < s.scroll.round().max(0.0) as usize {
+            s.scroll -= 1.0;
+            off[..i].iter_mut().for_each(|o| *o -= 1.0);
+        } else {
+            off[i..].iter_mut().for_each(|o| *o += 1.0);
+        }
+        s.slide = Some((off, Instant::now()));
+        let empty = s.cards.is_empty();
+        let _ = self.reply.send(Reply::CloseApp { address: card.address });
+        if empty {
+            self.hide();
+            let _ = self.reply.send(Reply::Cancelled);
+        }
+    }
+
+    fn cancel(&mut self) {
+        let Some(s) = &self.shown else { return };
         if matches!(s.phase, Phase::Zooming(..) | Phase::Held(_)) {
             return;
         }
+        self.finish_throw();
+        let Some(s) = &mut self.shown else { return };
         match s.current {
             Some(c) => {
                 s.sel = c;
@@ -412,7 +523,8 @@ impl Ui {
                 s.held = Some((b, Instant::now() + REPEAT_FIRST));
                 s.nudge(b);
             }
-            Btn::A if !s.cards.is_empty() => s.phase = Phase::Zooming(Instant::now(), s.sel, false),
+            // Not while a card flies away: it is the selected one.
+            Btn::A if !s.cards.is_empty() && s.throw.is_none() => s.phase = Phase::Zooming(Instant::now(), s.sel, false),
             Btn::B => self.cancel(),
             // Y, or up (d-pad, left stick flicked up): throw the card away.
             Btn::Y | Btn::Up if s.throw.is_none() && s.cards.get(s.sel).is_some_and(|c| !c.launcher) => s.throw = Some((s.sel, Instant::now())),
@@ -442,31 +554,13 @@ impl Ui {
             let l = l * (-dt * 18.0).exp();
             s.lift = (l.abs() > 0.002).then_some((i, l));
         }
-        if let Some((i, t)) = s.throw
-            && t.elapsed().as_secs_f32() >= THROW
-        {
-            s.throw = None;
-            s.throw_from = 0.0;
-            let card = s.cards.remove(i);
-            s.pics.remove(i);
-            s.current = match s.current {
-                Some(c) if c == i => None,
-                Some(c) if c > i => Some(c - 1),
-                c => c,
-            };
-            if s.sel >= s.cards.len() && s.sel > 0 {
-                s.sel -= 1;
-            }
-            if i < s.scroll.round() as usize {
-                s.scroll -= 1.0;
-            }
-            let _ = self.reply.send(Reply::CloseApp { address: card.address });
-            if s.cards.is_empty() {
-                self.hide();
-                let _ = self.reply.send(Reply::Cancelled);
-                return;
-            }
+        if s.slide.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs_f32() >= CLOSE_UP) {
+            s.slide = None;
         }
+        if s.throw.is_some_and(|(_, t)| t.elapsed().as_secs_f32() >= THROW) {
+            self.finish_throw();
+        }
+        let Some(s) = &mut self.shown else { return };
         match s.phase {
             Phase::Opening(t) if t.elapsed().as_secs_f32() >= OPEN => s.phase = Phase::Browsing,
             Phase::Zooming(t, i, back) if t.elapsed().as_secs_f32() >= ZOOM => {
@@ -489,7 +583,7 @@ impl Ui {
         let (w, h) = (self.size.0 as f32, self.size.1 as f32);
         let step = w * (CARD + GAP);
         (0..s.cards.len()).find(|&i| {
-            let cx = w / 2.0 + (i as f32 - s.scroll) * step;
+            let cx = w / 2.0 + (i as f32 + s.offset(i) - s.scroll) * step;
             let cy = h * 0.53;
             (x - cx).abs() <= w * CARD / 2.0 && (y - cy).abs() <= h * CARD / 2.0
         })
@@ -611,8 +705,9 @@ impl Ui {
         }
         s.to_capture -= 1;
         if s.to_capture == 1 {
-            if let (Some(c), Some(img)) = (s.current, s.screen.take()) {
-                s.pics[c] = Some(texture(&self.ctx, "screen", &img));
+            let first = std::mem::take(&mut s.first);
+            if let Some(c) = s.current {
+                s.pics[c] = first.iter().map(|(img, at, size)| pic(&self.ctx, img, *at, *size)).collect();
             }
             return;
         }
@@ -622,14 +717,8 @@ impl Ui {
         }
         let t = Instant::now();
         for (i, card) in s.cards.iter().enumerate() {
-            if s.pics[i].is_some() {
-                continue;
-            }
-            match cap.window(&card.stable_id) {
-                // Never shown yet: the compositor has only an empty buffer.
-                Ok(img) if blank(&img) => log::debug!("switcher: {}: blank picture", card.class),
-                Ok(img) => s.pics[i] = Some(texture(&self.ctx, &card.stable_id, &img)),
-                Err(e) => log::debug!("switcher: {}: {e:#}", card.class),
+            if s.pics[i].is_empty() {
+                s.pics[i] = windows(cap, card, false).iter().map(|(img, at, size)| pic(&self.ctx, img, *at, *size)).collect();
             }
         }
         log::debug!("switcher: window pictures in {:?}", t.elapsed());
@@ -650,6 +739,10 @@ impl Ui {
         {
             self.wall = Some(self.ctx.load_texture("wallpaper", img, egui::TextureOptions::LINEAR));
         }
+        while let Ok((class, img)) = self.icons_rx.try_recv() {
+            let tex = img.map(|i| self.ctx.load_texture(&class, i, egui::TextureOptions::LINEAR));
+            self.icons.insert(class, tex);
+        }
         let wall = self.wall.as_ref().map(|t| (t.id(), t.size_vec2()));
         let Some(s) = &self.shown else { return };
         let (w, h) = self.size;
@@ -662,7 +755,7 @@ impl Ui {
             ..Default::default()
         };
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
-        let mut out = self.ctx.run_ui(raw, |ui| draw(ui, s, wall));
+        let mut out = self.ctx.run_ui(raw, |ui| draw(ui, s, wall, &self.icons, z));
         let prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
         let px = ((w as f64 * self.scale).round() as u32, (h as f64 * self.scale).round() as u32);
         if let Some(p) = &mut self.painter {
@@ -691,6 +784,14 @@ impl Ui {
 }
 
 impl Shown {
+    /// How far card `i` still is from its place, in cards.
+    fn offset(&self, i: usize) -> f32 {
+        match &self.slide {
+            Some((from, t)) => from.get(i).copied().unwrap_or(0.0) * (1.0 - ease_both(t.elapsed().as_secs_f32() / CLOSE_UP)),
+            None => 0.0,
+        }
+    }
+
     fn nudge(&mut self, b: Btn) {
         let n = self.cards.len();
         match b {
@@ -755,19 +856,44 @@ fn blank(img: &Rgba) -> bool {
     (0..16).all(|i| (0..16).all(|j| px(img.w * i / 16, img.h * j / 16) == first))
 }
 
+/// Pictures of a card's windows. One that has nothing yet is left out,
+/// unless `blanks` are wanted too.
+fn windows(cap: &mut Capture, card: &Card, blanks: bool) -> Vec<Placed> {
+    let mut list = Vec::new();
+    for w in &card.windows {
+        match cap.window(&w.stable_id) {
+            // Never shown yet: the compositor has only an empty buffer.
+            Ok(img) if !blanks && blank(&img) => log::debug!("switcher: {}: blank picture", card.class),
+            Ok(img) => list.push((img, w.at, w.size)),
+            Err(e) => log::debug!("switcher: {}: {e:#}", card.class),
+        }
+    }
+    list
+}
+
+fn pic(ctx: &egui::Context, img: &Rgba, at: (f32, f32), size: (f32, f32)) -> Pic {
+    Pic { tex: texture(ctx, "window", img), at, size }
+}
+
 fn texture(ctx: &egui::Context, name: &str, img: &Rgba) -> egui::TextureHandle {
     let ci = egui::ColorImage::from_rgba_unmultiplied([img.w as usize, img.h as usize], &img.data);
     ctx.load_texture(name, ci, egui::TextureOptions::LINEAR)
 }
 
 /// Everything on screen for one frame.
-fn draw(ui: &mut egui::Ui, s: &Shown, wall: Option<(egui::TextureId, egui::Vec2)>) {
+fn draw(
+    ui: &mut egui::Ui,
+    s: &Shown,
+    wall: Option<(egui::TextureId, egui::Vec2)>,
+    icons: &HashMap<String, Option<egui::TextureHandle>>,
+    z: f32,
+) {
     let screen = ui.max_rect();
     let (sw, sh) = (screen.width(), screen.height());
     let card_size = vec2(sw * CARD, sh * CARD);
     let step = card_size.x + sw * GAP;
     let card_rect = |i: usize| {
-        let cx = sw / 2.0 + (i as f32 - s.scroll) * step;
+        let cx = sw / 2.0 + (i as f32 + s.offset(i) - s.scroll) * step;
         Rect::from_center_size(pos2(cx, sh * 0.53), card_size)
     };
     // 0 = full-screen picture of the app, 1 = cards.
@@ -778,15 +904,19 @@ fn draw(ui: &mut egui::Ui, s: &Shown, wall: Option<(egui::TextureId, egui::Vec2)
         Phase::Held(i) => (1.0, Some((i, 1.0))),
     };
     backdrop(ui, screen, wall, k);
-    let p = ui.painter();
+    let p = ui.painter().clone();
+    let strip = crate::bar::strip(s.ui);
     let others = k * (1.0 - zoom.map_or(0.0, |(_, z)| z));
     for (i, card) in s.cards.iter().enumerate() {
         let mut r = card_rect(i);
         let mut alpha = others;
         let mut round = 18.0;
+        let mut ground = alpha;
         if Some(i) == s.current && matches!(s.phase, Phase::Opening(_)) {
             r = lerp_rect(screen, r, k);
             alpha = 1.0;
+            // Between windows the real screen shows until the backdrop is in.
+            ground = k;
             round *= k;
         }
         if let Some((zi, z)) = zoom
@@ -794,6 +924,7 @@ fn draw(ui: &mut egui::Ui, s: &Shown, wall: Option<(egui::TextureId, egui::Vec2)
         {
             r = lerp_rect(r, screen, z);
             alpha = 1.0;
+            ground = 1.0;
             round *= 1.0 - z;
         }
         if let Some((li, l)) = s.lift
@@ -801,6 +932,7 @@ fn draw(ui: &mut egui::Ui, s: &Shown, wall: Option<(egui::TextureId, egui::Vec2)
         {
             r = r.translate(vec2(0.0, sh * l));
             alpha *= (1.0 + l * 1.5).clamp(0.3, 1.0);
+            ground = alpha;
         }
         if let Some((ti, t)) = s.throw
             && ti == i
@@ -808,45 +940,48 @@ fn draw(ui: &mut egui::Ui, s: &Shown, wall: Option<(egui::TextureId, egui::Vec2)
             let q = ease(t.elapsed().as_secs_f32() / THROW);
             r = r.translate(vec2(0.0, sh * s.throw_from - sh * 0.6 * q));
             alpha *= 1.0 - q;
+            ground = alpha;
         }
         if !r.intersects(screen) || alpha <= 0.0 {
             continue;
         }
+        // The whole screen's place, and the part of it without the bar's
+        // strip: that is the card.
+        let whole = r;
+        if !card.fullscreen {
+            let f = whole.height() / s.screen_size.1.max(1.0);
+            r.min.y += strip.0 * f;
+            r.max.y -= strip.1 * f;
+        }
         let fade = Color32::from_white_alpha((255.0 * alpha) as u8);
-        p.rect_filled(r, round, Color32::from_rgba_unmultiplied(28, 28, 34, (255.0 * alpha) as u8));
-        match &s.pics[i] {
-            Some(tex) => {
-                let ts = tex.size_vec2();
-                let ir = if Some(i) == s.current {
-                    // The screen picture: the card is the screen.
-                    r
-                } else {
-                    // A window: where it sits on the screen, scaled to the card.
-                    let (mw, mh) = s.screen_size;
-                    let f = vec2(r.width() / mw.max(1.0), r.height() / mh.max(1.0));
-                    Rect::from_min_size(
-                        r.min + vec2(card.at.0 * f.x, card.at.1 * f.y),
-                        vec2(card.size.0 * f.x, card.size.1 * f.y),
-                    )
-                };
-                egui::Image::new((tex.id(), ts))
-                    .corner_radius(round)
-                    .tint(fade)
-                    .paint_at(ui, ir);
-            }
-            None => {
-                p.text(
-                    r.center(),
-                    egui::Align2::CENTER_CENTER,
-                    &card.class,
-                    FontId::proportional(28.0),
-                    Color32::from_white_alpha((200.0 * alpha) as u8),
-                );
-            }
+        p.rect_filled(r, round, Color32::from_rgba_unmultiplied(28, 28, 34, (255.0 * ground) as u8));
+        // Each window where it sits on the screen, scaled to the card.
+        let (mw, mh) = s.screen_size;
+        let f = vec2(whole.width() / mw.max(1.0), whole.height() / mh.max(1.0));
+        let clip = ui.clip_rect();
+        ui.set_clip_rect(clip.intersect(r));
+        for w in &s.pics[i] {
+            let ir = Rect::from_min_size(whole.min + vec2(w.at.0 * f.x, w.at.1 * f.y), vec2(w.size.0 * f.x, w.size.1 * f.y));
+            egui::Image::new((w.tex.id(), w.tex.size_vec2()))
+                .corner_radius(if s.pics[i].len() > 1 { round * 0.4 } else { round })
+                .tint(fade)
+                .paint_at(ui, ir);
+        }
+        ui.set_clip_rect(clip);
+        if s.pics[i].is_empty() {
+            p.text(
+                r.center(),
+                egui::Align2::CENTER_CENTER,
+                &card.class,
+                FontId::proportional(28.0),
+                Color32::from_white_alpha((200.0 * alpha) as u8),
+            );
         }
         let label = (others * 255.0) as u8;
         if label > 0 && zoom.is_none_or(|(zi, _)| zi != i) {
             let name = if card.title.is_empty() { &card.class } else { &card.title };
+            let icon = icons.get(&card.class).and_then(Option::as_ref);
+            let indent = if icon.is_some() { ICON + 8.0 } else { 0.0 };
             // One line no wider than the card (browsers name windows after
             // the tab, which can be long): cut with "…".
             let mut job = egui::text::LayoutJob::single_section(
@@ -854,13 +989,19 @@ fn draw(ui: &mut egui::Ui, s: &Shown, wall: Option<(egui::TextureId, egui::Vec2)
                 egui::TextFormat::simple(FontId::proportional(15.0), Color32::from_white_alpha(label)),
             );
             job.wrap = egui::text::TextWrapping {
-                max_width: (r.width() - 8.0).max(20.0),
+                max_width: (r.width() - 8.0 - indent).max(20.0),
                 max_rows: 1,
                 break_anywhere: true,
                 overflow_character: Some('…'),
             };
             let galley = p.layout_job(job);
-            p.galley(pos2(r.left() + 4.0, r.top() - 10.0 - galley.size().y), galley, Color32::WHITE);
+            let at = pos2(r.left() + 4.0, r.top() - 10.0 - galley.size().y);
+            if let Some(tex) = icon {
+                let c = pos2(at.x + ICON / 2.0, at.y + galley.size().y / 2.0);
+                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                p.image(tex.id(), Rect::from_center_size(c, vec2(ICON, ICON)), uv, Color32::from_white_alpha(label));
+            }
+            p.galley(at + vec2(indent, 0.0), galley, Color32::WHITE);
             if i == s.sel && matches!(s.phase, Phase::Browsing) && s.throw.is_none() {
                 p.rect_stroke(
                     r.expand(3.0),
@@ -871,9 +1012,18 @@ fn draw(ui: &mut egui::Ui, s: &Shown, wall: Option<(egui::TextureId, egui::Vec2)
             }
         }
     }
+    // The bar stays in its place over the cards; from and to a full-screen
+    // app it comes out of the islands and goes back into them.
+    let fs = |i: Option<usize>| i.and_then(|i| s.cards.get(i)).is_some_and(|c| c.fullscreen);
+    let full = match (s.phase, zoom) {
+        (Phase::Opening(_), _) if fs(s.current) => k,
+        (_, Some((i, z))) if fs(Some(i)) => 1.0 - z,
+        _ => 1.0,
+    };
+    let below = crate::bar::paint_over(ui, s.ui, z, full);
     if k > 0.0 && zoom.is_none() {
         p.text(
-            pos2(sw / 2.0, sh - 14.0),
+            pos2(sw / 2.0, sh - 14.0 - below),
             egui::Align2::CENTER_BOTTOM,
             "A открыть    B назад    Y закрыть    касание: листать, открыть, смахнуть вверх",
             FontId::proportional(13.0),

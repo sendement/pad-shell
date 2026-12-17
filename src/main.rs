@@ -8,6 +8,7 @@ mod edges;
 mod finger;
 mod game;
 mod hypr;
+mod icons;
 mod lenta;
 mod lenta_net;
 mod osk;
@@ -26,12 +27,26 @@ use tokio::sync::mpsc;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,usvg=error")).init();
     if std::env::args().nth(1).as_deref() == Some("probe") {
         return probe();
     }
     if std::env::args().nth(1).as_deref() == Some("demo") {
         return demo().await;
+    }
+    if std::env::args().nth(1).as_deref() == Some("icon") {
+        // The icon found for each window class given, saved (for tests).
+        for class in std::env::args().skip(2) {
+            let t = std::time::Instant::now();
+            let icon = icons::of(&class, 96);
+            println!("{class}: {} in {:?}", if icon.is_some() { "found" } else { "none" }, t.elapsed());
+            if let Some(i) = icon {
+                let px: Vec<u8> = i.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+                let path = std::env::temp_dir().join(format!("icon-{}.png", class.replace('/', "_")));
+                image::save_buffer(&path, &px, i.size[0] as u32, i.size[1] as u32, image::ColorType::Rgba8)?;
+            }
+        }
+        return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("type-test") {
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -649,6 +664,7 @@ async fn demo() -> anyhow::Result<()> {
     let steps = std::env::args().nth(2).unwrap_or_else(|| "open,wait:800,shot:cards,r,wait:400,shot:next,a,wait:600".into());
     let (reply_tx, mut replies) = mpsc::unbounded_channel();
     let ui = switcher::spawn(reply_tx)?;
+    bar::gather_once();
     let mut hypr = hypr::Hypr::new();
     for step in steps.split(',') {
         let (k, v) = step.split_once(':').unwrap_or((step, ""));

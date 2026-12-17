@@ -21,6 +21,13 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
             h.dispatch("hl.dsp.focus({ workspace = 1 })").await
         }
         Action::WsPrev => cycle(h, -1).await,
+        Action::Sleep => {
+            if let Err(e) = crate::off::sleep().await {
+                h.note("Не удалось уснуть").await;
+                return Err(e);
+            }
+            Ok(())
+        }
         Action::MoveNext => h.dispatch("hl.dsp.window.move({ workspace = \"r+1\" })").await,
         Action::MovePrev => h.dispatch("hl.dsp.window.move({ workspace = \"r-1\" })").await,
         Action::Focus(d) => {

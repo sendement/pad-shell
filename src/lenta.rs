@@ -83,6 +83,7 @@ pub async fn serve() -> Result<()> {
     let mut answer = match op {
         "set" if page == "power" => tune::set(&l, id, &req["value"]),
         "press" if page == "power" => tune::press(&l, id),
+        "press" if page == crate::off::PAGE => crate::off::press(&l, id),
         "press" if page == "code" => code_press(&l, id),
         "press" if page == "notes_set" && id == "sample" => notes_sample(&l),
         "set" => match crate::lenta_net::set(&l, page, id, &req["value"]) {
@@ -99,6 +100,7 @@ pub async fn serve() -> Result<()> {
             "bar" => bar_page(&l),
             "notes_set" => notes_page(&l),
             "screen" => screen_page(&l),
+            crate::off::PAGE => crate::off::page(&l),
             "keyboard" => keyboard_page(&l),
             p => match crate::lenta_net::page(&l, p) {
                 Some(a) => a,
@@ -131,6 +133,7 @@ fn nav(l: &Lang) -> Value {
         { "page": "notes_set", "label": l.t("Notifications", "Уведомления"), "icon": "about" },
         { "page": "code", "label": l.t("Gamepad code", "Код для sudo"), "icon": "about" },
         { "page": "system", "label": l.t("System", "Система"), "icon": "about" },
+        { "page": "off", "label": l.t("Power", "Питание"), "icon": "about" },
     ])
 }
 
@@ -250,6 +253,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "notes_game_pos" | "notes_pc_pos" => config::set(id, toml_edit::value(v.as_str().unwrap_or("top"))),
         "notes_game_size" | "notes_pc_size" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0).round() / 100.0)),
         "notes_time" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(5.0).round())),
+        "power_button" => config::set(id, toml_edit::value(v.as_str().unwrap_or("sleep"))),
         "panel_side" => config::set(id, toml_edit::value(v.as_str().unwrap_or("right"))),
         "bar_edge" => config::set(id, toml_edit::value(v.as_str().unwrap_or("top"))),
         "bar_size" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0)),

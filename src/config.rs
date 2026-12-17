@@ -79,6 +79,9 @@ pub struct Config {
     /// "menu" (switcher), "home", "keyboard", "screenshot" or "none".
     pub paddle1: String,
     pub paddle2: String,
+    /// The device's power button: "sleep", "menu" (the panel's section;
+    /// a hold opens it anyway) or "none" (left to the system).
+    pub power_button: String,
     /// The sticks in PC layout: "mouse", "scroll", "finger" or "none".
     pub desk_right: String,
     pub desk_left: String,
@@ -164,6 +167,7 @@ impl Default for Config {
             panel_side: "right".into(),
             paddle1: "desk".into(),
             paddle2: "previous".into(),
+            power_button: "sleep".into(),
             desk_right: "mouse".into(),
             desk_left: "scroll".into(),
             mouse_speed: 1500.0,

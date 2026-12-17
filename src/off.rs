@@ -1,0 +1,350 @@
+//! Sleep, restart and power off: the section of the panel, and the
+//! device's own power button (a press sleeps, a hold opens the section).
+//! All of it is logind's to do; we only ask.
+
+use crate::chord::Action;
+use crate::config::Config;
+use crate::lenta::Lang;
+use crate::lenta_net::{act, run};
+use evdev::{Device, EventSummary, KeyCode};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+
+pub const PAGE: &str = "off";
+const LOGIND: [&str; 3] = ["org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager"];
+
+/// For tests: everything but the deed.
+fn dry() -> bool {
+    std::env::var_os("PAD_SHELL_DRY").is_some()
+}
+
+// ---------------------------------------------------------------- the page
+
+/// Can the machine sleep? Logind's own answers (`CanSuspend`…) take it up to
+/// a second each, so it is not asked: what it forbids it says when told.
+fn sleeps() -> bool {
+    std::fs::read_to_string("/sys/power/state").is_ok_and(|s| s.split_whitespace().any(|w| w == "mem" || w == "freeze"))
+}
+
+/// Programs that asked not to be interrupted: who, why.
+fn blockers() -> Vec<(String, String)> {
+    let [d, p, i] = LOGIND;
+    let v: Value = serde_json::from_str(&run("busctl", &["--system", "--json=short", "call", d, p, i, "ListInhibitors"])).unwrap_or(Value::Null);
+    blocking(&v)
+}
+
+fn blocking(v: &Value) -> Vec<(String, String)> {
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    v["data"][0]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|x| x[3] == "block" && s(&x[0]).split(':').any(|w| w == "sleep" || w == "shutdown"))
+        .map(|x| (s(&x[1]), s(&x[2])))
+        .collect()
+}
+
+pub fn page(l: &Lang) -> Value {
+    let mut items = Vec::new();
+    for (who, why) in blockers() {
+        items.push(json!({ "type": "text", "text": format!("{} {who}: {why}", l.t("Asks to wait:", "Просит подождать")) }));
+    }
+    let mut button = |id: &str, can: bool, label: &str, text: &str, hint: &str| {
+        if can {
+            items.push(json!({ "type": "button", "id": id, "label": label, "text": text, "hint": hint, "danger": id != "sleep" }));
+        }
+    };
+    button("sleep", sleeps(), l.t("Sleep", "Сон"), l.t("Sleep", "Усыпить"),
+        l.t("All stays open; downloads stop", "Всё останется открытым, загрузки встанут"));
+    let lost = l.t("What is not saved in games is lost", "Несохранённое в играх пропадёт");
+    button("reboot", true, l.t("Restart", "Перезагрузка"), l.t("Restart", "Перезагрузить"), lost);
+    button("poweroff", true, l.t("Power off", "Выключение"), l.t("Power off", "Выключить"), lost);
+    button("firmware", Path::new("/sys/firmware/efi").exists(), l.t("Restart into BIOS", "Перезагрузка в BIOS"), l.t("Restart", "Перезагрузить"),
+        l.t("To the device's own settings", "В настройки самого устройства"));
+    items.push(json!({ "type": "header", "text": l.t("The device's power button", "Кнопка питания на корпусе") }));
+    items.push(json!({ "type": "choice", "id": "power_button", "label": l.t("A press", "Нажатие"), "value": Config::load().power_button,
+        "options": [
+            { "value": "sleep", "label": l.t("Sleeps", "Усыпляет") },
+            { "value": "menu", "label": l.t("Opens this", "Открывает раздел") },
+            { "value": "none", "label": l.t("Not ours", "Не трогать") },
+        ],
+        "hint": l.t("A hold opens this section", "Удержание открывает этот раздел") }));
+    json!({ "title": l.t("Power", "Питание"), "items": items })
+}
+
+pub fn press(l: &Lang, id: &str) -> Value {
+    let method = match id {
+        "sleep" => "Suspend",
+        "reboot" | "firmware" => "Reboot",
+        "poweroff" => "PowerOff",
+        _ => return json!({}),
+    };
+    if dry() {
+        eprintln!("dry run: {id}");
+        return json!({ "close": true });
+    }
+    let [d, p, i] = LOGIND;
+    // A password may be asked for, on our window.
+    let call = |m: &str| act("busctl", &["--system", "--timeout=120", "call", d, p, i, m, "b", "true"], 125);
+    let (mut ok, mut e) = if id == "firmware" { call("SetRebootToFirmwareSetup") } else { (true, String::new()) };
+    if ok {
+        (ok, e) = call(method);
+    }
+    if ok { json!({ "close": true }) } else { json!({ "error": format!("{}: {e}", l.t("It did not work", "Не получилось")) }) }
+}
+
+/// For the power button.
+pub async fn sleep() -> anyhow::Result<()> {
+    if dry() {
+        log::info!("dry run: sleep");
+        return Ok(());
+    }
+    let [d, p, i] = LOGIND;
+    let conn = zbus::Connection::system().await?;
+    zbus::Proxy::new(&conn, d, p, i).await?.call_method("Suspend", &(true,)).await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- the button
+
+/// Held this long it is a hold.
+const LONG: Duration = Duration::from_millis(700);
+/// One press comes from several devices (ACPI's only blinks, the key's own
+/// lasts as long as the finger): over when none said more for this long.
+const SETTLE: Duration = Duration::from_millis(150);
+/// The press that woke the machine is not another one.
+const WAKING: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Press {
+    Short,
+    Long,
+}
+
+#[derive(Default)]
+struct Button {
+    down: HashSet<PathBuf>,
+    since: Option<Instant>,
+    up: Option<Instant>,
+    /// Told already, or not to be told.
+    done: bool,
+    blind: Option<Instant>,
+}
+
+impl Button {
+    fn event(&mut self, dev: &Path, down: bool, now: Instant) {
+        if down {
+            if self.since.is_none() {
+                self.since = Some(now);
+                self.done = self.blind.is_some_and(|t| now < t);
+            }
+            self.up = None;
+            self.down.insert(dev.to_owned());
+        } else if self.down.remove(dev) && self.down.is_empty() {
+            self.up = Some(now);
+        }
+    }
+
+    /// When to look again.
+    fn due(&self) -> Option<Instant> {
+        match (self.up, self.since) {
+            (Some(up), _) => Some(up + SETTLE),
+            (None, Some(since)) if !self.done => Some(since + LONG),
+            _ => None,
+        }
+    }
+
+    fn tick(&mut self, now: Instant) -> Option<Press> {
+        if self.due().is_none_or(|t| now < t) {
+            return None;
+        }
+        if self.up.is_none() {
+            self.done = true;
+            return Some(Press::Long);
+        }
+        let told = self.done;
+        (self.since, self.up, self.done) = (None, None, false);
+        (!told).then_some(Press::Short)
+    }
+
+    fn woke(&mut self, now: Instant) {
+        *self = Button { blind: Some(now + WAKING), ..Button::default() };
+    }
+}
+
+/// How long the machine slept since it started.
+fn slept() -> Duration {
+    let at = |clock| {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        unsafe { libc::clock_gettime(clock, &mut t) };
+        Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    };
+    at(libc::CLOCK_BOOTTIME).saturating_sub(at(libc::CLOCK_MONOTONIC))
+}
+
+enum Heard {
+    Key(PathBuf, bool),
+    Gone(PathBuf),
+}
+
+/// Listen to the devices with a power key that are new. Read beside others:
+/// they are keyboards too.
+fn listen(known: &mut HashSet<PathBuf>, tx: &UnboundedSender<Heard>) {
+    let Ok(dir) = std::fs::read_dir("/dev/input") else { return };
+    for path in dir.flatten().map(|e| e.path()) {
+        if known.contains(&path) || !path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("event")) {
+            continue;
+        }
+        let Ok(dev) = Device::open(&path) else { continue };
+        known.insert(path.clone());
+        if !dev.supported_keys().is_some_and(|k| k.contains(KeyCode::KEY_POWER)) || dev.name().is_some_and(|n| n.starts_with("pad-shell")) {
+            continue;
+        }
+        log::debug!("power button: {} ({})", dev.name().unwrap_or("?"), path.display());
+        let Ok(mut stream) = dev.into_event_stream() else { continue };
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            while let Ok(ev) = stream.next_event().await {
+                if let EventSummary::Key(_, KeyCode::KEY_POWER, v @ (0 | 1)) = ev.destructure()
+                    && tx.send(Heard::Key(path.clone(), v == 1)).is_err()
+                {
+                    return;
+                }
+            }
+            let _ = tx.send(Heard::Gone(path));
+        });
+    }
+}
+
+/// While we hold this logind leaves the button to us.
+async fn claim() -> anyhow::Result<zbus::OwnedFd> {
+    let [d, p, i] = LOGIND;
+    let conn = zbus::Connection::system().await?;
+    let r = zbus::Proxy::new(&conn, d, p, i)
+        .await?
+        .call_method("Inhibit", &("handle-power-key", "pad-shell", "The shell handles the power button", "block"))
+        .await?;
+    Ok(r.body().deserialize()?)
+}
+
+/// Watch the power button from now on.
+pub fn spawn(out: UnboundedSender<Action>) {
+    tokio::spawn(async move {
+        let (tx, mut rx) = unbounded_channel();
+        let mut known = HashSet::new();
+        let mut button = Button::default();
+        let mut asleep = slept();
+        let mut ours = None;
+        let mut every = tokio::time::interval(Duration::from_secs(5));
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let due = button.due();
+            let heard = tokio::select! {
+                h = rx.recv() => h,
+                _ = async { tokio::time::sleep_until(due.unwrap_or_else(Instant::now).into()).await }, if due.is_some() => None,
+                _ = every.tick() => {
+                    listen(&mut known, &tx);
+                    let want = Config::load().power_button != "none";
+                    if !want {
+                        ours = None;
+                    } else if ours.is_none() {
+                        ours = Some(claim().await.map_err(|e| log::warn!("power button: {e:#}")).ok());
+                    }
+                    None
+                }
+            };
+            let now = Instant::now();
+            let s = slept();
+            if s > asleep + Duration::from_millis(300) {
+                log::info!("slept for {:.0?}", s - asleep);
+                button.woke(now);
+            }
+            asleep = s;
+            match heard {
+                Some(Heard::Key(dev, down)) => button.event(&dev, down, now),
+                Some(Heard::Gone(dev)) => {
+                    button.event(&dev, false, now);
+                    known.remove(&dev);
+                }
+                None => {}
+            }
+            let Some(p) = button.tick(now) else { continue };
+            let what = match (Config::load().power_button.as_str(), p) {
+                ("none", _) => continue,
+                ("menu", _) | (_, Press::Long) => Action::PowerMenu,
+                _ => Action::Sleep,
+            };
+            log::info!("power button: {p:?}");
+            if out.send(what).is_err() {
+                return;
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn one_press_of_two_devices() {
+        let (t, a, b) = (Instant::now(), Path::new("acpi"), Path::new("gpio"));
+        let mut k = Button::default();
+        // ACPI's blink, then the key itself.
+        k.event(a, true, t);
+        k.event(a, false, t);
+        k.event(b, true, t + ms(5));
+        assert_eq!(k.tick(t + ms(200)), None);
+        k.event(b, false, t + ms(300));
+        assert_eq!(k.tick(t + ms(400)), None);
+        assert_eq!(k.tick(t + ms(451)), Some(Press::Short));
+        assert_eq!((k.tick(t + ms(900)), k.due()), (None, None));
+    }
+
+    #[test]
+    fn a_hold_is_told_once() {
+        let (t, b) = (Instant::now(), Path::new("gpio"));
+        let mut k = Button::default();
+        k.event(b, true, t);
+        assert_eq!(k.tick(t + ms(699)), None);
+        assert_eq!(k.tick(t + ms(701)), Some(Press::Long));
+        assert_eq!(k.due(), None);
+        k.event(b, false, t + ms(1500));
+        assert_eq!(k.tick(t + ms(1700)), None);
+        // And the next is a press again.
+        k.event(b, true, t + ms(2000));
+        k.event(b, false, t + ms(2100));
+        assert_eq!(k.tick(t + ms(2300)), Some(Press::Short));
+    }
+
+    #[test]
+    fn waking_is_not_a_press() {
+        let (t, b) = (Instant::now(), Path::new("gpio"));
+        let mut k = Button::default();
+        k.woke(t);
+        k.event(b, true, t + ms(50));
+        assert_eq!(k.tick(t + ms(1000)), None);
+        k.event(b, false, t + ms(1100));
+        assert_eq!(k.tick(t + ms(1300)), None);
+        k.event(b, true, t + ms(4000));
+        k.event(b, false, t + ms(4100));
+        assert_eq!(k.tick(t + ms(4300)), Some(Press::Short));
+    }
+
+    #[test]
+    fn who_asks_to_wait() {
+        let v = json!({ "data": [[
+            ["sleep", "NetworkManager", "x", "delay", 0, 1],
+            ["handle-power-key", "pad-shell", "y", "block", 1000, 2],
+            ["shutdown:sleep", "pacman", "Updating", "block", 0, 3]
+        ]] });
+        assert_eq!(blocking(&v), vec![("pacman".to_owned(), "Updating".to_owned())]);
+    }
+}

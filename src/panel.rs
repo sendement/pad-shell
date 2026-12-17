@@ -13,7 +13,7 @@
 use crate::bar::{self, PadMode};
 use crate::chord::{Action, Btn};
 use crate::icons::{Pic, Textures};
-use crate::{notes, tray};
+use crate::{notes, off, tray};
 use crate::tune;
 use crate::quick::{Do, Level, Levels, List, Net, News, Quick, Row};
 use crate::osk::Typed;
@@ -54,11 +54,15 @@ pub struct Open {
     pub ui: f32,
     /// At the left edge, not the right.
     pub left: bool,
+    /// Straight to this section (its page).
+    pub at: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
 pub enum Cmd {
     Open(Open),
+    /// To this section, if it is up.
+    At(&'static str),
     Close,
     Input(Btn, bool),
     News(News),
@@ -110,7 +114,7 @@ enum W {
 /// Drawn here; the pages of `settings.rs` come after it: the first of them
 /// (power) at the side too, all in the window.
 const SECTIONS: usize = 1;
-const AT_SIDE: usize = 4;
+const AT_SIDE: usize = 5;
 /// The way to the middle of the screen and back.
 const MORPH: f32 = 0.34;
 const SLIDE: f32 = 0.2;
@@ -450,6 +454,7 @@ impl Panel {
         self.dirty = true;
         match cmd {
             Cmd::Open(o) => self.open(o, qh),
+            Cmd::At(page) => self.go(page),
             Cmd::Close => self.close(None),
             Cmd::Input(b, down) => self.input(b, down),
             Cmd::News(n) => self.news(n),
@@ -587,10 +592,8 @@ impl Panel {
             tried: None,
         });
         // One just came: to it.
-        if notes::fresh()
-            && let Some(i) = self.parts.iter().position(|p| p.page == notes::PAGE)
-        {
-            self.section(SECTIONS + i);
+        if let Some(page) = o.at.or(notes::fresh().then_some(notes::PAGE)) {
+            self.go(page);
         }
         self.quick.send(Do::Open(true));
         // For the window's list of sections, should it be wanted.
@@ -687,6 +690,12 @@ impl Panel {
             },
             Btn::B => self.close(None),
             _ => {}
+        }
+    }
+
+    fn go(&mut self, page: &str) {
+        if let Some(i) = self.parts.iter().position(|p| p.page == page) {
+            self.section(SECTIONS + i);
         }
     }
 
@@ -1292,6 +1301,11 @@ impl Panel {
             if page == "power" {
                 tune::poke();
             }
+            // It goes to sleep or off: nothing more to choose here.
+            if value["close"] == true {
+                self.close(None);
+                return;
+            }
         }
         let words = value["error"].as_str().map(|t| (t, true)).or(value["toast"].as_str().map(|t| (t, false)));
         if let Some((t, bad)) = words {
@@ -1602,8 +1616,10 @@ fn own_page(page: &str) -> bool {
 fn ordered(all: Vec<Part>) -> Vec<Part> {
     let mut rest = all;
     let power = rest.iter().position(|p| p.page == "power").map(|i| rest.remove(i));
+    let last = rest.iter().position(|p| p.page == off::PAGE).map(|i| rest.remove(i));
     let part = |page: &str, label: &str| Part { page: page.into(), label: label.into(), value: String::new() };
     let mut out = vec![power.unwrap_or_else(|| part("power", "Производительность")), part(notes::PAGE, "Уведомления"), part(tray::PAGE, "В фоне")];
+    out.push(last.unwrap_or_else(|| part(off::PAGE, "Питание")));
     // Reached from the notifications themselves.
     out.extend(rest.into_iter().filter(|p| p.page != "notes_set"));
     out
@@ -2429,6 +2445,11 @@ fn part_icon(p: &Painter, c: Pos2, s: f32, col: Color32, page: &str) {
         "quick" => sliders_icon(p, c, s, col),
         "power" => bolt_icon(p, c, s * 1.1, col),
         "main" => windows_icon(p, c, s, col),
+        "off" => {
+            let up = std::f32::consts::FRAC_PI_2 * 3.0;
+            arc(p, c + vec2(0.0, s * 0.04), s * 0.4, up + 0.6, up + std::f32::consts::TAU - 0.6, pen(s, col));
+            p.line_segment([c - vec2(0.0, s * 0.46), c - vec2(0.0, s * 0.02)], pen(s, col));
+        }
         "notes" => bell_icon(p, c, s, col),
         "tray" => tray_icon(p, c, s, col),
         "wifi" => wifi_icon_full(p, c, s, col),

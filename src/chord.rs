@@ -93,6 +93,9 @@ pub enum Action {
     /// The launcher (workspace 1).
     Home,
     QuickSettings,
+    /// The same panel at sleep, restart and power off.
+    PowerMenu,
+    Sleep,
     WsPrev,
     WsNext,
     MovePrev,

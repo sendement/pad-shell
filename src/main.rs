@@ -13,6 +13,7 @@ mod hypr;
 mod icons;
 mod lenta;
 mod notes;
+mod off;
 mod tray;
 mod lenta_net;
 mod machine;
@@ -303,6 +304,9 @@ async fn main() -> anyhow::Result<()> {
     notes::spawn();
     tray::spawn();
 
+    let (off_tx, mut off_rx) = mpsc::unbounded_channel();
+    off::spawn(off_tx);
+
     let mut hypr = hypr::Hypr::new();
     profile::install(&mut hypr).await;
     // Monitors are laid out anew: the sticks' modes must know their sizes.
@@ -339,6 +343,7 @@ async fn main() -> anyhow::Result<()> {
         }
         let deadline = chords.deadline();
         let outs = tokio::select! {
+            Some(a) = off_rx.recv() => vec![Out::Do(a)],
             Some(()) = resized.recv() => {
                 if let Input::Own(pad) = &input
                     && (desk_on || fingers_on)
@@ -607,7 +612,7 @@ async fn main() -> anyhow::Result<()> {
                 Out::Do(Action::Menu) if auth_open => {
                     let _ = auth.send(auth::Cmd::Refuse);
                 }
-                Out::Do(Action::QuickSettings) if auth_open => {}
+                Out::Do(Action::QuickSettings | Action::PowerMenu) if auth_open => {}
                 Out::Do(Action::Osk) if auth_open && !osk_open => {
                     if open_osk(&mut hypr, &osk, false, true).await {
                         osk_open = true;
@@ -621,12 +626,16 @@ async fn main() -> anyhow::Result<()> {
                 Out::Do(Action::QuickSettings) if panel_open => {
                     let _ = panel.send(panel::Cmd::Close);
                 }
+                Out::Do(Action::PowerMenu) if panel_open => {
+                    let _ = panel.send(panel::Cmd::At(off::PAGE));
+                }
                 // The switcher has the screen.
-                Out::Do(Action::QuickSettings) if ui_open => {}
-                Out::Do(Action::QuickSettings) => match actions::finger_setup(&mut hypr).await {
+                Out::Do(Action::QuickSettings | Action::PowerMenu) if ui_open => {}
+                Out::Do(a @ (Action::QuickSettings | Action::PowerMenu)) => match actions::finger_setup(&mut hypr).await {
                     Ok(s) => {
                         let left = config::Config::load().panel_side == "left";
-                        panel_open = panel.send(panel::Cmd::Open(panel::Open { output: s.output, ui: s.ui, left })).is_ok();
+                        let at = (a == Action::PowerMenu).then_some(off::PAGE);
+                        panel_open = panel.send(panel::Cmd::Open(panel::Open { output: s.output, ui: s.ui, left, at })).is_ok();
                         if panel_open {
                             // It would lie over the panel, its buttons taken.
                             if osk_open {
@@ -989,7 +998,7 @@ async fn panel_demo() -> anyhow::Result<()> {
     let left = config::Config::load().panel_side == "left";
     let (ktx, mut typed) = mpsc::unbounded_channel();
     let keys = osk::spawn(ktx)?;
-    p.send(panel::Cmd::Open(panel::Open { output: s.output.clone(), ui: s.ui, left }))?;
+    p.send(panel::Cmd::Open(panel::Open { output: s.output.clone(), ui: s.ui, left, at: None }))?;
     for step in steps.split(',') {
         // The daemon's part between the panel and the keyboard.
         while let Ok(r) = replies.try_recv() {

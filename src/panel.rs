@@ -147,7 +147,10 @@ const SMALL_H: f32 = 60.0;
 const LINE_H: f32 = 52.0;
 /// The window at most, and its list of sections.
 const WINDOW: Vec2 = Vec2::new(1080.0, 720.0);
-const NAV: f32 = 222.0;
+const NAV: f32 = 236.0;
+/// A section in the window's list, with the gap after it.
+const NAV_H: f32 = 44.0;
+const NAV_PAD: f32 = 12.0;
 const LINE_GAP: f32 = 6.0;
 
 const FG: Color32 = Color32::from_rgb(232, 234, 240);
@@ -197,6 +200,13 @@ struct Shown {
     touch: Option<Touch>,
     scroll: f32,
     scroll_to: f32,
+    /// The window's list of sections: where it is, where to, where drawn and
+    /// how tall all of it is; the section last brought in sight, and whether
+    /// the pad was on it.
+    nav: f32,
+    nav_to: f32,
+    nav_view: Option<(Rect, f32)>,
+    nav_at: Option<(usize, bool)>,
     say: Option<(String, bool, Instant)>,
     /// The row worked on.
     busy: Option<String>,
@@ -409,6 +419,7 @@ impl Shown {
             || self.closing.is_some()
             || self.list.is_some_and(|(_, t, _)| t.elapsed().as_secs_f32() < UNFOLD + 0.05)
             || (self.scroll - self.scroll_to).abs() > 0.5
+            || (self.nav - self.nav_to).abs() > 0.5
             || self.busy.is_some()
             || self.win_since.elapsed().as_secs_f32() < MORPH + 0.05
     }
@@ -425,6 +436,8 @@ impl Shown {
         self.win_from = self.morph();
         self.win_since = Instant::now();
         self.win = win;
+        self.nav_view = None;
+        self.nav_at = None;
     }
 
     /// Sliding away takes longer from the middle of the screen.
@@ -606,6 +619,10 @@ impl Panel {
             touch: None,
             scroll: 0.0,
             scroll_to: 0.0,
+            nav: 0.0,
+            nav_to: 0.0,
+            nav_view: None,
+            nav_at: None,
             say: None,
             busy: None,
             last: Instant::now(),
@@ -1492,8 +1509,10 @@ impl Panel {
             s.view = None;
             self.dirty = true;
         }
-        let d = s.scroll_to - s.scroll;
-        s.scroll = if d.abs() < 0.5 { s.scroll_to } else { s.scroll + d * (1.0 - (-dt * 18.0).exp()) };
+        for (at, to) in [(&mut s.scroll, s.scroll_to), (&mut s.nav, s.nav_to)] {
+            let d = to - *at;
+            *at = if d.abs() < 0.5 { to } else { *at + d * (1.0 - (-dt * 18.0).exp()) };
+        }
         if s.say.as_ref().is_some_and(|(_, _, t)| t.elapsed() > Duration::from_secs(5)) {
             s.say = None;
             self.dirty = true;
@@ -1596,6 +1615,7 @@ impl Panel {
     fn touch_move(&mut self, id: i32, x: f32, y: f32) {
         let Some(s) = &mut self.shown else { return };
         let (ui, scroll, view) = (s.ui, s.scroll, s.view);
+        let (nav, nav_view) = (s.nav, s.nav_view);
         let Some(t) = s.touch.as_mut().filter(|t| t.id == id) else { return };
         let at = pos2(x / ui, y / ui);
         t.at = at;
@@ -1622,7 +1642,15 @@ impl Panel {
             }
             t.spent = true;
             t.start = at;
-            t.scroll0 = scroll;
+            t.scroll0 = if nav_view.is_some_and(|v| v.0.contains(at)) { nav } else { scroll };
+        }
+        if t.spent
+            && let Some((view, all)) = nav_view
+            && view.contains(t.start)
+        {
+            s.nav = (t.scroll0 - (at.y - t.start.y)).clamp(0.0, (all - view.height()).max(0.0));
+            s.nav_to = s.nav;
+            return;
         }
         if t.spent
             && let Some((view, all)) = view
@@ -1961,6 +1989,26 @@ fn side(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     }
 }
 
+/// Where the list of sections is to be for this one to be seen, and its
+/// neighbours with it.
+fn in_sight(now: f32, i: usize, h: f32) -> f32 {
+    let top = NAV_PAD + i as f32 * NAV_H;
+    let (least, most) = (top + NAV_H * 2.0 + NAV_PAD - h, top - NAV_H - NAV_PAD);
+    now.max(least).min(most.max(0.0))
+}
+
+/// From the colour at one height to nothing at the other.
+fn shade(p: &Painter, r: Rect, from: f32, to: f32, c: Color32) {
+    let mut m = egui::Mesh::default();
+    for (y, c) in [(from, c), (to, Color32::TRANSPARENT)] {
+        m.colored_vertex(pos2(r.left(), y), c);
+        m.colored_vertex(pos2(r.right(), y), c);
+    }
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(1, 2, 3);
+    p.add(m);
+}
+
 /// The window: sections by name, the chosen one beside them.
 fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     let p = d.p.clone();
@@ -1969,9 +2017,29 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     p.rect_filled(nav, egui::CornerRadius { nw: round, sw: round, ne: 0, se: 0 }, Color32::from_rgb(12, 13, 18));
     let n = SECTIONS + all.parts.len();
     let new = Some(notes::unread()).filter(|n| *n > 0).map(|n| n.to_string()).unwrap_or_default();
-    let step = ((nav.height() - 24.0) / n as f32).min(48.0);
+    let tall = n as f32 * NAV_H - 5.0 + NAV_PAD * 2.0;
+    let on_it = s.pad && matches!(s.focus, W::Section(_));
+    if s.nav_at.is_none_or(|(i, pad)| i != s.section || (on_it && !pad)) {
+        s.nav_to = in_sight(s.nav_to, s.section, nav.height());
+        if s.nav_at.is_none() {
+            s.nav = s.nav_to;
+        }
+    }
+    s.nav_at = Some((s.section, on_it));
+    let most = (tall - nav.height()).max(0.0);
+    s.nav_to = s.nav_to.clamp(0.0, most);
+    s.nav = s.nav.clamp(0.0, most);
+    s.nav_view = Some((nav, tall));
+    let (whole, clip) = (d.p.clone(), d.clip);
+    d.p = whole.with_clip_rect(nav.intersect(whole.clip_rect()));
+    d.clip = nav.intersect(clip);
+    let p = d.p.clone();
     for i in 0..n {
-        let b = Rect::from_min_size(pos2(nav.left() + 12.0, nav.top() + 12.0 + i as f32 * step), vec2(NAV - 24.0, step - 5.0));
+        let top = nav.top() + NAV_PAD + i as f32 * NAV_H - s.nav;
+        let b = Rect::from_min_size(pos2(nav.left() + 12.0, top), vec2(NAV - 24.0, NAV_H - 5.0));
+        if !b.expand(6.0).intersects(nav) {
+            continue;
+        }
         let on = s.section == i;
         if on {
             p.rect_filled(b, 11.0, ACCENT);
@@ -1982,14 +2050,27 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
             Some(x) => (x.page.as_str(), x.label.as_str(), x.value.as_str()),
             None => ("quick", OWN[i], ""),
         };
-        part_icon(&p, pos2(b.left() + 20.0, b.center().y), 19.0, if on { c } else { dim }, page);
-        let x = b.left() + 40.0;
-        let w = line(&p, pos2(x, b.center().y), Align2::LEFT_CENTER, name, 14.0, c, b.right() - x - 8.0).right();
+        part_icon(&p, pos2(b.left() + 21.0, b.center().y), 20.0, if on { c } else { dim }, page);
+        let x = b.left() + 42.0;
+        let w = line(&p, pos2(x, b.center().y), Align2::LEFT_CENTER, name, 14.5, c, b.right() - x - 8.0).right();
         if b.right() - w > 40.0 && !value.is_empty() {
             line(&p, pos2(b.right() - 10.0, b.center().y), Align2::RIGHT_CENTER, value, 11.0, dim, b.right() - w - 20.0);
         }
         d.hit(b, W::Section(i), 11.0);
     }
+    // There is more that way.
+    let inner = nav.shrink2(vec2(8.0, 0.0));
+    for (edge, dir, left) in [(nav.top(), 1.0, s.nav), (nav.bottom(), -1.0, most - s.nav)] {
+        let k = (left / 24.0).clamp(0.0, 1.0);
+        if k > 0.0 {
+            shade(&p, inner, edge, edge + dir * 30.0, Color32::from_rgb(12, 13, 18).gamma_multiply(k));
+            let c = pos2(inner.center().x, edge + dir * 8.0);
+            let tip = [(-6.0, 2.5), (0.0, -2.5), (6.0, 2.5)].map(|(x, y)| c + vec2(x, y * dir));
+            p.add(egui::Shape::line(tip.to_vec(), Stroke::new(1.8, DIM.gamma_multiply(k))));
+        }
+    }
+    (d.p, d.clip) = (whole.clone(), clip);
+    let p = whole;
     let c = Rect::from_min_max(pos2(nav.right(), r.top()), r.max).shrink2(vec2(22.0, 16.0));
     // Title, back, to the side, close.
     let mid = c.top() + 12.0;
@@ -2998,11 +3079,15 @@ impl PointerHandler for Panel {
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
-                    if let Some(s) = &mut self.shown
-                        && let Some((view, all)) = s.view
-                    {
-                        let to = s.scroll_to + vertical.absolute as f32 * 2.0 / s.ui;
-                        s.scroll_to = to.clamp(0.0, (all - view.height()).max(0.0));
+                    let Some(s) = &mut self.shown else { continue };
+                    let by = vertical.absolute as f32 * 2.0 / s.ui;
+                    let at = pos2(x / s.ui, y / s.ui);
+                    let (to, view) = match s.nav_view.filter(|v| v.0.contains(at)) {
+                        Some(v) => (&mut s.nav_to, Some(v)),
+                        None => (&mut s.scroll_to, s.view),
+                    };
+                    if let Some((view, all)) = view {
+                        *to = (*to + by).clamp(0.0, (all - view.height()).max(0.0));
                         self.dirty = true;
                     }
                 }
@@ -3074,3 +3159,21 @@ delegate_compositor!(Panel);
 delegate_output!(Panel);
 delegate_layer!(Panel);
 delegate_registry!(Panel);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn section_in_sight() {
+        // Eleven of them fit.
+        let h = 517.0;
+        let top = |i: usize, at: f32| NAV_PAD + i as f32 * NAV_H - at;
+        assert_eq!((in_sight(0.0, 0, h), in_sight(0.0, 5, h)), (0.0, 0.0));
+        let low = in_sight(0.0, 14, h);
+        assert!(low > 0.0 && top(13, low) >= 0.0 && top(15, low) + NAV_H <= h);
+        // Back up: the one above shows as well.
+        assert!(top(2, in_sight(low, 3, h)) >= 0.0);
+        assert_eq!(in_sight(low, 0, h), 0.0);
+    }
+}

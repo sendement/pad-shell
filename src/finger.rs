@@ -465,6 +465,7 @@ impl Fingers {
             && let (Some(sel), Some(s)) = (m.sel, &self.setup)
             && let Some(action) = self.items.get(sel)
         {
+            crate::sfx::play(crate::sfx::Sound::Activate);
             self.chosen = Some(Chosen { action: action.clone(), output: s.output.clone(), at: (f.x, f.y) });
         }
     }

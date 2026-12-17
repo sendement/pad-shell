@@ -668,6 +668,7 @@ impl Osk {
     fn press(&mut self, key: (usize, usize)) {
         let Some(s) = &mut self.shown else { return };
         let Some((slot, _)) = keys::row(key.0).get(key.1).copied() else { return };
+        crate::sfx::play(crate::sfx::Sound::Key);
         let mods = s.mods();
         let mut out = Vec::new();
         match slot {

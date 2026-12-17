@@ -1,5 +1,6 @@
 //! What each shell action does in Hyprland.
 
+use crate::sfx::{self, Sound};
 use crate::chord::Action;
 use crate::hypr::Hypr;
 use crate::switcher::{Card, Open, Win};
@@ -18,6 +19,7 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
         Action::WsNext => cycle(h, 1).await,
         Action::Home => {
             let _ = h.eval("padshell.ensure_launcher(true)").await;
+            sfx::play(Sound::Tab);
             h.dispatch("hl.dsp.focus({ workspace = 1 })").await
         }
         Action::WsPrev => cycle(h, -1).await,
@@ -49,6 +51,8 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
         }
         Action::ProfileToggle => {
             h.eval("padshell.toggle_profile()").await?;
+            let pc = crate::profile::current() == "pc";
+            sfx::play(if pc { Sound::ToggleOn } else { Sound::ToggleOff });
             let text = match crate::profile::current().as_str() {
                 "pc" => "Профиль ПК",
                 _ => "Игровой профиль",
@@ -56,10 +60,14 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
             h.note(text).await;
             Ok(())
         }
-        Action::Previous => h.dispatch("hl.dsp.focus({ workspace = \"previous\" })").await,
+        Action::Previous => {
+            sfx::play(Sound::Tab);
+            h.dispatch("hl.dsp.focus({ workspace = \"previous\" })").await
+        }
         Action::Screenshot => {
             let out = h.json("activeworkspace").await?["monitor"].as_str().unwrap_or("").to_owned();
             let saved = tokio::task::spawn_blocking(move || screenshot(&out)).await??;
+            sfx::play(Sound::Photo);
             h.note(&format!("Скриншот: {}", saved.display())).await;
             Ok(())
         }
@@ -133,6 +141,7 @@ async fn cycle(h: &mut Hypr, step: i64) -> Result<()> {
     let i = ids.iter().position(|&id| id == cur).unwrap_or(0) as i64;
     let n = ids.len() as i64;
     let next = ids[((i + step).rem_euclid(n)) as usize];
+    sfx::play(Sound::Tab);
     h.dispatch(&format!("hl.dsp.focus({{ workspace = {next} }})"))
         .await
 }

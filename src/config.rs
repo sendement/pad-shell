@@ -82,6 +82,14 @@ pub struct Config {
     /// The device's power button: "sleep", "menu" (the panel's section;
     /// a hold opens it anyway) or "none" (left to the system).
     pub power_button: String,
+    /// The shell's sounds: on, whose ("": as in lenta, "steam", or a pack's
+    /// name), how loud (0..1), and those of the on-screen keyboard and of
+    /// notifications.
+    pub sounds: bool,
+    pub sound_pack: String,
+    pub sound_volume: f32,
+    pub sound_keys: bool,
+    pub sound_notes: bool,
     /// The sticks in PC layout: "mouse", "scroll", "finger" or "none".
     pub desk_right: String,
     pub desk_left: String,
@@ -168,6 +176,11 @@ impl Default for Config {
             paddle1: "desk".into(),
             paddle2: "previous".into(),
             power_button: "sleep".into(),
+            sounds: true,
+            sound_pack: String::new(),
+            sound_volume: 0.5,
+            sound_keys: true,
+            sound_notes: true,
             desk_right: "mouse".into(),
             desk_left: "scroll".into(),
             mouse_speed: 1500.0,

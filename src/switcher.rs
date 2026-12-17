@@ -140,6 +140,16 @@ enum Phase {
     Held(usize),
 }
 
+/// What is on the screen, for its sounds; `end`: going away, and whether
+/// back to where it was.
+#[derive(Clone, Copy)]
+struct Heard {
+    cards: usize,
+    sel: usize,
+    thrown: bool,
+    end: Option<bool>,
+}
+
 struct Shown {
     cards: Vec<Card>,
     screen_size: (f32, f32),
@@ -238,6 +248,7 @@ struct Ui {
     configured: bool,
     frame_pending: bool,
     shown: Option<Shown>,
+    heard: Option<Heard>,
     /// Programs' icons by window class; `None` = being looked for, or none.
     icons: HashMap<String, Option<egui::TextureHandle>>,
     icons_tx: std::sync::mpsc::Sender<(String, Option<egui::ColorImage>)>,
@@ -304,6 +315,7 @@ fn run(
         configured: false,
         frame_pending: false,
         shown: None,
+        heard: None,
         icons: HashMap::new(),
         icons_tx,
         icons_rx,
@@ -327,6 +339,7 @@ fn run(
         event_loop.dispatch(Some(if busy { Duration::from_millis(4) } else { Duration::from_secs(1) }), &mut ui)?;
         if ui.shown.is_some() {
             ui.step(&qh);
+            ui.sounds();
             ui.render(&qh);
         }
         let _ = conn.flush();
@@ -450,6 +463,34 @@ impl Ui {
                 }
             }
         });
+    }
+
+    /// Sound what changed since the last frame.
+    fn sounds(&mut self) {
+        use crate::sfx::{Sound, play};
+        let now = self.shown.as_ref().map(|s| Heard {
+            cards: s.cards.len(),
+            sel: s.sel,
+            thrown: s.throw.is_some(),
+            end: match s.phase {
+                Phase::Zooming(_, _, back) => Some(back),
+                Phase::Held(_) => Some(false),
+                _ => None,
+            },
+        });
+        let was = std::mem::replace(&mut self.heard, now);
+        let what = match (was, now) {
+            (None, Some(_)) => Some(Sound::MenuIn),
+            (Some(a), Some(b)) if a.end.is_none() && b.end.is_some() => Some(if b.end == Some(true) { Sound::MenuOut } else { Sound::Activate }),
+            (Some(a), Some(b)) if b.thrown && !a.thrown => Some(Sound::Hide),
+            // Not when the row closes up by itself.
+            (Some(a), Some(b)) if a.sel != b.sel && a.cards == b.cards => Some(Sound::Navigate),
+            (Some(a), None) if a.end.is_none() => Some(Sound::MenuOut),
+            _ => None,
+        };
+        if let Some(s) = what {
+            play(s);
+        }
     }
 
     /// The thrown card is gone: ask to close its app, close up the row.

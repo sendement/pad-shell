@@ -8,6 +8,7 @@
 //!
 //! Drawn with egui on its own thread and Wayland connection, as the panel.
 
+use crate::sfx::{self, Sound};
 use crate::chord::Btn;
 use crate::osk::Typed;
 use crate::osk::vk::Special;
@@ -330,6 +331,7 @@ impl Window {
             Cmd::Ask(a) if self.shown.is_some() => self.next = Some(a),
             Cmd::Ask(a) => self.open(a, qh),
             Cmd::Wrong(text) => {
+                sfx::play(Sound::Bad);
                 if let Some(s) = &mut self.shown {
                     s.busy = false;
                     s.shapes.wrong();
@@ -339,6 +341,7 @@ impl Window {
                 }
             }
             Cmd::Count(n) => {
+                sfx::play(Sound::Key);
                 if let Some(s) = &mut self.shown {
                     s.busy = false;
                     s.shapes.waits = false;
@@ -412,6 +415,7 @@ impl Window {
         self.layer = Some(layer);
         self.configured = false;
         self.frame_pending = false;
+        sfx::play(Sound::Show);
         self.shown = Some(Shown {
             zoom: ask.ui,
             ui: ask.ui.max(0.1),
@@ -441,6 +445,7 @@ impl Window {
             s.edit.text.zeroize();
             s.edit.at = 0;
             s.closing = Some(Instant::now());
+            sfx::play(Sound::Hide);
             // The pad and the keyboard are free at once.
             let _ = self.reply.send(Reply::Closed);
         }

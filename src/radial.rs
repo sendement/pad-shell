@@ -205,6 +205,7 @@ impl Radial {
                 self.layer = Some(layer);
                 self.size = side;
                 self.shown = Some(s);
+                crate::sfx::play(crate::sfx::Sound::MenuIn);
                 self.dirty = true;
             }
             Cmd::Select(sel) => {
@@ -212,6 +213,9 @@ impl Radial {
                     && s.sel != sel
                 {
                     s.sel = sel;
+                    if sel.is_some() {
+                        crate::sfx::play(crate::sfx::Sound::Navigate);
+                    }
                     self.dirty = true;
                 }
             }

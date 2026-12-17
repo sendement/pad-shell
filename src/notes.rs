@@ -38,6 +38,8 @@ pub struct Note {
     pub read: bool,
     /// From our settings, to see how they look: shown whatever the rules.
     pub sample: bool,
+    /// Its program asked for no sound (it makes its own, most likely).
+    pub quiet: bool,
     /// Not kept once shown.
     transient: bool,
     /// Stays after an action.
@@ -282,6 +284,7 @@ impl Server {
         let same = ["x-canonical-private-synchronous", "x-dunst-stack-tag"].iter().map(|k| text(k)).find(|t| !t.is_empty());
         let urgency = hints.get("urgency").and_then(|v| u8::try_from(v).ok()).unwrap_or(1).min(2);
         let (transient, resident, sample) = (yes("transient"), yes("resident"), yes("x-pad-shell-sample"));
+        let quiet = yes("suppress-sound");
         let path = ["image-path", "image_path"].iter().map(|k| text(k)).find(|t| !t.is_empty()).unwrap_or_default();
         let names: Vec<String> = [&entry, &app_name].into_iter().filter(|n| !n.is_empty()).cloned().collect();
         let (pic, app) = {
@@ -333,6 +336,7 @@ impl Server {
                 at: SystemTime::now(),
                 read: false,
                 sample,
+                quiet,
                 transient,
                 resident,
                 owner,
@@ -516,6 +520,7 @@ mod tests {
             at: SystemTime::UNIX_EPOCH + Duration::from_secs(at),
             read: false,
             sample: false,
+            quiet: false,
             transient: false,
             resident: false,
             owner: String::new(),

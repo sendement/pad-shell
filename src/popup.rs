@@ -447,6 +447,9 @@ impl Popup {
             t.until = until;
             return;
         }
+        if !note.quiet {
+            crate::sfx::play(crate::sfx::Sound::Notice);
+        }
         // Elsewhere now, or of another size.
         if self.surfs[0].is_none() || self.look != look {
             self.drop_surf(0);

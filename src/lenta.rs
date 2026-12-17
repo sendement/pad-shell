@@ -101,6 +101,7 @@ pub async fn serve() -> Result<()> {
             "notes_set" => notes_page(&l),
             "screen" => screen_page(&l),
             crate::off::PAGE => crate::off::page(&l),
+            crate::sfx::PAGE => crate::sfx::page(&l),
             "keyboard" => keyboard_page(&l),
             p => match crate::lenta_net::page(&l, p) {
                 Some(a) => a,
@@ -131,6 +132,7 @@ fn nav(l: &Lang) -> Value {
         { "page": "paddles", "label": l.t("Paddles", "Лепестки"), "icon": "play" },
         { "page": "bar", "label": l.t("Dock bar", "Док-панель"), "icon": "sliders" },
         { "page": "notes_set", "label": l.t("Notifications", "Уведомления"), "icon": "about" },
+        { "page": "sound", "label": l.t("Sounds", "Звуки"), "icon": "settings" },
         { "page": "code", "label": l.t("Gamepad code", "Код для sudo"), "icon": "about" },
         { "page": "system", "label": l.t("System", "Система"), "icon": "about" },
         { "page": "off", "label": l.t("Power", "Питание"), "icon": "about" },
@@ -253,6 +255,9 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "notes_game_pos" | "notes_pc_pos" => config::set(id, toml_edit::value(v.as_str().unwrap_or("top"))),
         "notes_game_size" | "notes_pc_size" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0).round() / 100.0)),
         "notes_time" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(5.0).round())),
+        "sounds" | "sound_keys" | "sound_notes" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))),
+        "sound_pack" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())),
+        "sound_volume" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(50.0).round() / 100.0)),
         "power_button" => config::set(id, toml_edit::value(v.as_str().unwrap_or("sleep"))),
         "panel_side" => config::set(id, toml_edit::value(v.as_str().unwrap_or("right"))),
         "bar_edge" => config::set(id, toml_edit::value(v.as_str().unwrap_or("top"))),
@@ -518,8 +523,8 @@ fn paddles_page(l: &Lang) -> Value {
         json!({ "type": "choice", "id": "desk_left", "label": l.t("Left stick", "Левый стик"), "value": cfg.desk_left, "options": sticks("LB") }),
         json!({ "type": "choice", "id": "desk_right", "label": l.t("Right stick", "Правый стик"), "value": cfg.desk_right, "options": sticks("RB") }),
         json!({ "type": "text", "text": l.t(
-            "The pad as keyboard and mouse, as on the Steam Deck; games get nothing from it meanwhile, Xbox chords still work. Sticks: as set above (a finger's bumper touches instead of its key, its lower trigger does what it does for fingers). RT: left click (hold to drag), LT: right click (unless their stick is a finger), R3: middle click. D-pad: arrows. A: Enter, B: Esc, X: Backspace, Y: Space. LB/RB: back/forward (Alt+←/→). View: Tab, Menu: context menu.",
-            "Геймпад как клавиатура и мышь, как на Steam Deck; игры в это время его не получают, сочетания с Xbox работают. Стики — как выбрано выше (у пальца верхний курок касается вместо своей клавиши, а нижний делает то же, что у пальца: лупа или меню). RT — левый клик (удержание — перетаскивание), LT — правый клик (если их стик не палец), R3 — средний. Крестовина — стрелки. A — Enter, B — Esc, X — Backspace, Y — пробел. LB/RB — назад/вперёд (Alt+←/→). View — Tab, Menu — контекстное меню.") }),
+            "The pad as keyboard and mouse, as on the Steam Deck; games get nothing from it meanwhile, Xbox chords still work. Sticks: as set above (a finger's bumper touches instead of its key, its lower trigger does what it does for fingers). RT: left click (hold to drag), LT: right click (unless their stick is a finger), R3: middle click. D-pad: arrows. A: Enter, B: Esc, X: Backspace, Y: Space. LB/RB: back/forward (Alt + arrows). View: Tab, Menu: context menu.",
+            "Геймпад как клавиатура и мышь, как на Steam Deck; игры в это время его не получают, сочетания с Xbox работают. Стики — как выбрано выше (у пальца верхний курок касается вместо своей клавиши, а нижний делает то же, что у пальца: лупа или меню). RT — левый клик (удержание — перетаскивание), LT — правый клик (если их стик не палец), R3 — средний. Крестовина — стрелки. A — Enter, B — Esc, X — Backspace, Y — пробел. LB/RB — назад/вперёд (Alt + стрелки). View — Tab, Menu — контекстное меню.") }),
     ];
     json!({ "title": l.t("Paddles", "Лепестки"), "items": items })
 }

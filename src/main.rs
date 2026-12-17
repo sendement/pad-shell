@@ -30,6 +30,7 @@ mod settings;
 mod shapes;
 mod radial;
 mod screen;
+mod sfx;
 mod switcher;
 mod tune;
 

@@ -13,6 +13,7 @@
 use crate::bar::{self, PadMode};
 use crate::chord::{Action, Btn};
 use crate::icons::{Pic, Textures};
+use crate::sfx::{self, Sound};
 use crate::{notes, off, tray};
 use crate::tune;
 use crate::quick::{Do, Level, Levels, List, Net, News, Quick, Row};
@@ -222,7 +223,25 @@ struct Shown {
     tried: Option<(String, String, String)>,
 }
 
+/// What the panel looks like, for its sounds.
+#[derive(Clone, PartialEq)]
+struct Look {
+    closing: bool,
+    win: bool,
+    section: usize,
+    deep: usize,
+    open: bool,
+    armed: bool,
+    focus: W,
+}
+
 struct Panel {
+    look: Option<Look>,
+    /// What to sound this time round; something was pressed, or moved, by
+    /// hand.
+    snd: Option<Sound>,
+    pressed: bool,
+    moved: bool,
     registry: RegistryState,
     outputs: OutputState,
     seats: SeatState,
@@ -337,6 +356,10 @@ fn run(
         scale: 1.0,
         configured: false,
         frame_pending: false,
+        look: None,
+        snd: None,
+        pressed: false,
+        moved: false,
         dirty: false,
         shown: None,
         pages,
@@ -369,6 +392,7 @@ fn run(
         };
         event_loop.dispatch(wait, &mut p)?;
         p.step();
+        p.sounds();
         p.render(&qh);
         let _ = conn.flush();
     }
@@ -656,6 +680,7 @@ impl Panel {
                 && let Some((id, _)) = notes::parse(k)
             {
                 notes::act(notes::Do::Drop(id));
+                self.snd = Some(Sound::Hide);
             }
             return;
         }
@@ -716,6 +741,39 @@ impl Panel {
             self.enter();
         }
         self.quick.send(Do::Look(None));
+    }
+
+    /// Sound what changed since the last time, whatever did it: the pad, a
+    /// finger or the mouse.
+    fn sounds(&mut self) {
+        let now = self.shown.as_ref().map(|s| Look {
+            closing: s.closing.is_some(),
+            win: s.win,
+            section: s.section,
+            deep: s.stack.len(),
+            open: s.choice.is_some() || s.open_list().is_some(),
+            armed: s.armed.is_some(),
+            focus: s.focus.clone(),
+        });
+        let (snd, pressed, moved) = (self.snd.take(), std::mem::take(&mut self.pressed), std::mem::take(&mut self.moved));
+        let was = std::mem::replace(&mut self.look, now);
+        let what = match (&was, &self.look) {
+            (None, Some(_)) => Some(Sound::MenuIn),
+            (Some(a), Some(b)) if a.closing || b.closing => (!a.closing).then_some(Sound::MenuOut),
+            (Some(a), None) => (!a.closing).then_some(Sound::MenuOut),
+            (Some(a), Some(b)) => snd.or(match () {
+                _ if a.win != b.win => Some(if b.win { Sound::Show } else { Sound::Hide }),
+                _ if a.deep != b.deep => Some(if b.deep > a.deep { Sound::Into } else { Sound::Out }),
+                _ if a.section != b.section => Some(Sound::Tab),
+                _ if pressed || a.open != b.open || (b.armed && !a.armed) => Some(Sound::Activate),
+                _ if moved && a.focus != b.focus => Some(Sound::Navigate),
+                _ => None,
+            }),
+            _ => None,
+        };
+        if let Some(s) = what {
+            sfx::play(s);
+        }
     }
 
     /// The notifications on the screen till now were seen.
@@ -812,6 +870,15 @@ impl Panel {
 
     fn set_level(&mut self, l: Level, v: f32) {
         let v = v.clamp(if l == Level::Brightness { 0.01 } else { 0.0 }, 1.0);
+        let was = match l {
+            Level::Brightness => self.levels.brightness,
+            Level::Speaker => self.levels.speaker.map(|x| x.0),
+            Level::Mic => self.levels.mic.map(|x| x.0),
+        };
+        // A finger sends every pixel: a step apart is enough to hear.
+        if was.is_some_and(|w| (w * 20.0).round() != (v * 20.0).round()) {
+            self.snd = was.map(|w| if v > w { Sound::Up } else { Sound::Down });
+        }
         match l {
             Level::Brightness => self.levels.brightness = Some(v),
             Level::Speaker => self.levels.speaker = self.levels.speaker.map(|s| (v, s.1)),
@@ -837,10 +904,12 @@ impl Panel {
         let m = *m;
         self.mine(l);
         self.quick.send(Do::Mute(l, m));
+        self.snd = Some(toggled(!m));
     }
 
     /// A, or a tap.
     fn press(&mut self, w: W) {
+        self.pressed = true;
         match w {
             W::Section(n) => match &mut self.shown {
                 // A on the section it is at already: into it.
@@ -852,6 +921,7 @@ impl Panel {
                     self.net.wifi = Some(!on);
                     self.net.wifi_to.clear();
                     self.ours_wifi = Some(Instant::now());
+                    self.snd = Some(toggled(!on));
                     self.quick.send(Do::Wifi(!on));
                 }
             }
@@ -860,6 +930,7 @@ impl Panel {
                     self.net.bluetooth = Some(!on);
                     self.net.bluetooth_to.clear();
                     self.ours_bluetooth = Some(Instant::now());
+                    self.snd = Some(toggled(!on));
                     self.quick.send(Do::Bluetooth(!on));
                 }
             }
@@ -1009,6 +1080,7 @@ impl Panel {
 
     /// An arrow; `again`: held.
     fn steer(&mut self, b: Btn, again: bool) {
+        self.moved = true;
         let Some(s) = &mut self.shown else { return };
         let sign = if b == Btn::Right { 1.0 } else { -1.0 };
         let aside = matches!(b, Btn::Left | Btn::Right);
@@ -1124,6 +1196,15 @@ impl Panel {
 
     fn set_line(&mut self, id: &str, value: Value) {
         let Some(page) = self.page() else { return };
+        let was = self.lines().into_iter().find(|l| l.key == id).map(|l| l.kind);
+        // Those of the sounds themselves are heard once they are in force.
+        self.snd = match (&value, was) {
+            _ if page == sfx::PAGE => None,
+            (Value::Bool(on), _) => Some(toggled(*on)),
+            (v, Some(Kind::Slider { v: was, .. })) => Some(if v.as_f64() > Some(was) { Sound::Up } else { Sound::Down }),
+            _ => Some(Sound::Activate),
+        };
+        self.pressed = false;
         self.set.retain(|x| !(x.0 == page && x.1 == id));
         self.set.push((page.clone(), id.to_owned(), value.clone(), Instant::now()));
         self.pages.ask(Ask::Set { page, id: id.to_owned(), value });
@@ -1300,6 +1381,11 @@ impl Panel {
             s.busy = None;
             if page == "power" {
                 tune::poke();
+            }
+            if value["error"].is_string() {
+                self.snd = Some(Sound::Bad);
+            } else if page == sfx::PAGE {
+                self.snd = Some(Sound::Activate);
             }
             // It goes to sleep or off: nothing more to choose here.
             if value["close"] == true {
@@ -1610,6 +1696,10 @@ fn first(lines: &[Line]) -> String {
 /// Pages made here, not read.
 fn own_page(page: &str) -> bool {
     matches!(page, notes::PAGE | tray::PAGE)
+}
+
+fn toggled(on: bool) -> Sound {
+    if on { Sound::ToggleOn } else { Sound::ToggleOff }
 }
 
 /// The sections after ours: first those at the side too.
@@ -2451,6 +2541,7 @@ fn part_icon(p: &Painter, c: Pos2, s: f32, col: Color32, page: &str) {
             p.line_segment([c - vec2(0.0, s * 0.46), c - vec2(0.0, s * 0.02)], pen(s, col));
         }
         "notes" => bell_icon(p, c, s, col),
+        sfx::PAGE => speaker_icon(p, c, s, col, false),
         "tray" => tray_icon(p, c, s, col),
         "wifi" => wifi_icon_full(p, c, s, col),
         "bluetooth" => bluetooth_icon(p, c, s, col),

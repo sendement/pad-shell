@@ -1,0 +1,276 @@
+//! The settings window's pages. They are the ones lenta shows (`lenta.rs`):
+//! asked the same way, by running ourselves as `lenta-module`, so a setting
+//! is written once and is in both places.
+
+use serde_json::{Value, json};
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::mpsc::{Sender, channel};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ask {
+    Page(String),
+    Set { page: String, id: String, value: Value },
+    Press { page: String, id: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct Answer {
+    pub page: String,
+    /// To a change or a button, not a page just read.
+    pub act: bool,
+    /// Null: there was none.
+    pub value: Value,
+}
+
+pub struct Pages {
+    tx: Sender<Ask>,
+}
+
+impl Pages {
+    pub fn new(tell: impl Fn(Answer) + Send + Sync + 'static) -> std::io::Result<Pages> {
+        let (tx, rx) = channel::<Ask>();
+        let tell = Arc::new(tell);
+        std::thread::Builder::new().name("settings".into()).spawn(move || {
+            while let Ok(first) = rx.recv() {
+                let mut all = vec![first];
+                all.extend(rx.try_iter());
+                for ask in latest(all) {
+                    if slow(&ask) {
+                        let tell = tell.clone();
+                        std::thread::spawn(move || tell(answer(ask)));
+                    } else {
+                        tell(answer(ask));
+                    }
+                }
+            }
+        })?;
+        Ok(Pages { tx })
+    }
+
+    pub fn ask(&self, a: Ask) {
+        let _ = self.tx.send(a);
+    }
+}
+
+/// May take seconds (networks, pairing): the rest does not wait for it.
+fn slow(a: &Ask) -> bool {
+    let net = |p: &str| p == "wifi" || p == "bluetooth" || p.starts_with("net:") || p.starts_with("bt:");
+    match a {
+        Ask::Press { .. } => true,
+        Ask::Page(p) => net(p),
+        Ask::Set { page, .. } => net(page),
+    }
+}
+
+/// Of a slider's many values, and of a page asked again and again, the last.
+fn latest(all: Vec<Ask>) -> Vec<Ask> {
+    let again = |a: &Ask, b: &Ask| match (a, b) {
+        (Ask::Page(a), Ask::Page(b)) => a == b,
+        (Ask::Set { page: p, id: i, .. }, Ask::Set { page, id, .. }) => p == page && i == id,
+        _ => false,
+    };
+    (0..all.len()).filter(|&i| !all[i + 1..].iter().any(|b| again(&all[i], b))).map(|i| all[i].clone()).collect()
+}
+
+fn answer(a: Ask) -> Answer {
+    let (page, act, req) = match a {
+        Ask::Page(p) => (p.clone(), false, json!({ "op": "page", "page": p, "lang": "ru" })),
+        Ask::Set { page, id, value } => {
+            (page.clone(), true, json!({ "op": "set", "page": page, "id": id, "value": value, "lang": "ru" }))
+        }
+        Ask::Press { page, id } => (page.clone(), true, json!({ "op": "press", "page": page, "id": id, "lang": "ru" })),
+    };
+    let value = call(&req).unwrap_or_else(|e| {
+        log::warn!("settings page {page}: {e}");
+        Value::Null
+    });
+    Answer { page, act, value }
+}
+
+fn call(req: &Value) -> std::io::Result<Value> {
+    // Ourselves, even if the file was replaced meanwhile.
+    let mut c = Command::new("/proc/self/exe")
+        .arg("lenta-module")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    if let Some(mut i) = c.stdin.take() {
+        writeln!(i, "{req}")?;
+    }
+    let out = c.wait_with_output()?;
+    serde_json::from_slice(&out.stdout).map_err(std::io::Error::other)
+}
+
+/// A part of the window, from a page's `nav`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    pub page: String,
+    pub label: String,
+    pub value: String,
+}
+
+pub fn parts(nav: &Value) -> Vec<Part> {
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    nav.as_array()
+        .into_iter()
+        .flatten()
+        .map(|n| Part { page: s(&n["page"]), label: s(&n["label"]), value: s(&n["value"]) })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Kind {
+    Header,
+    Text,
+    Info(String),
+    Toggle(bool),
+    Slider { v: f64, min: f64, max: f64, step: f64, unit: String },
+    /// The value's words, and whether its options are shown under it.
+    Choice { value: Value, words: String, options: Vec<(Value, String)>, open: bool },
+    /// One of them, of the choice with this id.
+    Opt { of: String, value: Value, on: bool },
+    /// Text to type; not here yet.
+    Input,
+    Button { text: String, danger: bool },
+    Link { page: String, value: String },
+    Progress(f32),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Line {
+    /// Stays the same when the page is read again.
+    pub key: String,
+    pub label: String,
+    pub hint: String,
+    pub off: bool,
+    pub kind: Kind,
+}
+
+impl Line {
+    /// Can it be chosen?
+    pub fn live(&self) -> bool {
+        !self.off && !matches!(self.kind, Kind::Header | Kind::Text | Kind::Info(_) | Kind::Progress(_))
+    }
+}
+
+/// A page as lines. `set`: values chosen here that it may not know yet;
+/// `open`: the choice whose options are shown.
+pub fn lines(page: &Value, set: &[(String, Value)], open: Option<&str>) -> Vec<Line> {
+    let s = |v: &Value| v.as_str().map(str::to_owned).unwrap_or_else(|| if v.is_null() { String::new() } else { v.to_string() });
+    let mut out = Vec::new();
+    for (n, i) in page["items"].as_array().into_iter().flatten().enumerate() {
+        let id = s(&i["id"]);
+        let v = set.iter().rev().find(|x| x.0 == id).map_or(&i["value"], |x| &x.1);
+        let f = |k: &str, or: f64| i[k].as_f64().unwrap_or(or);
+        let mut key = if id.is_empty() { format!("#{n}") } else { id.clone() };
+        let mut options = Vec::new();
+        let kind = match i["type"].as_str().unwrap_or_default() {
+            "header" => Kind::Header,
+            "text" => Kind::Text,
+            "info" => Kind::Info(s(v)),
+            "toggle" => Kind::Toggle(v.as_bool().unwrap_or_default()),
+            "slider" => Kind::Slider {
+                v: v.as_f64().unwrap_or_default(),
+                min: f("min", 0.0),
+                max: f("max", 100.0),
+                step: f("step", 1.0).max(1e-6),
+                unit: s(&i["unit"]),
+            },
+            "choice" => {
+                options = i["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|o| if o.is_object() { (o["value"].clone(), s(&o["label"])) } else { (o.clone(), s(o)) })
+                    .collect();
+                let words = options.iter().find(|o| o.0 == *v).map_or_else(|| s(v), |o| o.1.clone());
+                Kind::Choice { value: v.clone(), words, options: options.clone(), open: open == Some(id.as_str()) }
+            }
+            "input" | "file" => Kind::Input,
+            "button" => Kind::Button { text: s(&i["text"]), danger: i["danger"] == true },
+            "link" => {
+                key = format!("link:{}", s(&i["page"]));
+                Kind::Link { page: s(&i["page"]), value: s(v) }
+            }
+            "progress" => Kind::Progress(v.as_f64().unwrap_or_default() as f32),
+            _ => continue,
+        };
+        let label = if matches!(kind, Kind::Header | Kind::Text) { s(&i["text"]) } else { s(&i["label"]) };
+        out.push(Line { key, label, hint: s(&i["hint"]), off: i["disabled"] == true, kind });
+        if open == Some(id.as_str()) && !id.is_empty() {
+            out.extend(options.into_iter().map(|(o, label)| Line {
+                key: format!("{id}={}", s(&o)),
+                label,
+                hint: String::new(),
+                off: false,
+                kind: Kind::Opt { of: id.clone(), on: o == *v, value: o },
+            }));
+        }
+    }
+    out
+}
+
+/// The value so many steps on, within the range and on a step.
+pub fn step(v: f64, by: f64, min: f64, max: f64, step: f64) -> f64 {
+    let n = ((v - min) / step).round() + by;
+    let v = (min + n * step).clamp(min, max);
+    (v * 1e6).round() / 1e6
+}
+
+/// "85%", "1.5×".
+pub fn number(v: f64, unit: &str) -> String {
+    let v = (v * 100.0).round() / 100.0;
+    format!("{v}{unit}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page() -> Value {
+        json!({ "items": [
+            { "type": "header", "text": "H" },
+            { "type": "toggle", "id": "on", "label": "On", "value": false },
+            { "type": "choice", "id": "m", "label": "Mode", "value": "b",
+              "options": ["a", { "value": "b", "label": "Bee" }] },
+            { "type": "link", "page": "net:x", "label": "x", "value": "Open" },
+            { "type": "slider", "id": "z", "label": "Z", "value": 5, "min": 0, "max": 10, "disabled": true },
+            { "type": "something new" },
+        ] })
+    }
+
+    #[test]
+    fn lines_of_a_page() {
+        let l = lines(&page(), &[], None);
+        assert_eq!(l.len(), 5);
+        assert_eq!(l.iter().filter(|l| l.live()).map(|l| l.key.as_str()).collect::<Vec<_>>(), ["on", "m", "link:net:x"]);
+        assert!(matches!(&l[2].kind, Kind::Choice { words, open: false, .. } if words == "Bee"));
+    }
+
+    #[test]
+    fn options_under_an_open_choice_and_values_set_here() {
+        let set = [("on".to_owned(), json!(true)), ("m".to_owned(), json!("a"))];
+        let l = lines(&page(), &set, Some("m"));
+        assert_eq!(l[1].kind, Kind::Toggle(true));
+        assert_eq!(l[3].kind, Kind::Opt { of: "m".into(), value: json!("a"), on: true });
+        assert_eq!(l[4].kind, Kind::Opt { of: "m".into(), value: json!("b"), on: false });
+    }
+
+    #[test]
+    fn only_the_last_value_is_sent() {
+        let set = |v: i32| Ask::Set { page: "p".into(), id: "z".into(), value: json!(v) };
+        let all = vec![set(1), Ask::Page("p".into()), set(2), set(3), Ask::Page("p".into())];
+        assert_eq!(latest(all), vec![set(3), Ask::Page("p".into())]);
+    }
+
+    #[test]
+    fn steps_stay_in_range() {
+        assert_eq!(step(100.0, 1.0, 70.0, 200.0, 5.0), 105.0);
+        assert_eq!(step(199.0, 1.0, 70.0, 200.0, 5.0), 200.0);
+        assert_eq!(step(70.0, -1.0, 70.0, 200.0, 5.0), 70.0);
+        assert_eq!(number(0.30000001, "×"), "0.3×");
+    }
+}

@@ -3,6 +3,10 @@
 //! lists, sliders, where the sound goes, the shell's own switches. Power:
 //! what the machine's limits are.
 //!
+//! Menu (or the corner button) takes it to the middle of the screen as a
+//! window: sections by name at the left, and the rest of the settings too
+//! (`settings.rs`).
+//!
 //! Drawn here (egui, its own thread and Wayland connection); what it shows
 //! and does is in `quick.rs`, the shell's actions are done by the daemon.
 
@@ -10,6 +14,7 @@ use crate::bar::{self, PadMode};
 use crate::chord::{Action, Btn};
 use crate::power;
 use crate::quick::{Do, Level, Levels, List, Net, News, Quick, Row};
+use crate::settings::{self, Answer, Ask, Kind, Line, Pages, Part};
 use crate::switcher::{Gl, init_egl};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2, vec2};
 use khronos_egl as egl;
@@ -29,6 +34,8 @@ use smithay_client_toolkit::{
     delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry, delegate_seat,
     delegate_touch, registry_handlers,
 };
+use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use wayland_client::globals::registry_queue_init;
@@ -52,6 +59,7 @@ pub enum Cmd {
     Close,
     Input(Btn, bool),
     News(News),
+    Page(Answer),
 }
 
 #[derive(Debug)]
@@ -74,9 +82,20 @@ enum W {
     /// The switch at the top of an unfolded list.
     Switch(List),
     Row(String),
+    /// Out to the window and back to the side.
+    Expand,
+    /// The window's own: close, back a page, a line of a page ("" when it
+    /// has none to choose), a slider's groove (touch only).
+    Shut,
+    Back,
+    Line(String),
+    Track(String),
 }
 
+/// Drawn here; in the window the pages of `settings.rs` come after them.
 const SECTIONS: usize = 2;
+/// The way to the middle of the screen and back.
+const MORPH: f32 = 0.34;
 const SLIDE: f32 = 0.2;
 const UNFOLD: f32 = 0.22;
 const LONG: Duration = Duration::from_millis(450);
@@ -88,6 +107,9 @@ const OURS_NET: Duration = Duration::from_secs(5);
 /// Touch id the mouse plays.
 const MOUSE: i32 = i32::MIN;
 const TAP: f32 = 12.0;
+const ROUND: f32 = 22.0;
+/// The names of the sections drawn here.
+const OWN: [&str; SECTIONS] = ["Быстрое", "Производительность"];
 
 // Sizes, in points.
 const WIDTH: f32 = 430.0;
@@ -99,6 +121,10 @@ const TILE_H: f32 = 126.0;
 const GAP: f32 = 12.0;
 const ROW_H: f32 = 48.0;
 const LINE_H: f32 = 52.0;
+/// The window at most, and its list of sections.
+const WINDOW: Vec2 = Vec2::new(1080.0, 720.0);
+const NAV: f32 = 222.0;
+const LINE_GAP: f32 = 6.0;
 
 const FG: Color32 = Color32::from_rgb(232, 234, 240);
 const DIM: Color32 = Color32::from_rgb(160, 166, 180);
@@ -119,6 +145,8 @@ struct Touch {
     on: Option<W>,
     /// Moved too far to be a tap, or already did its thing.
     spent: bool,
+    /// Dragging a slider of a page.
+    sliding: bool,
     scroll0: f32,
 }
 
@@ -148,6 +176,25 @@ struct Shown {
     busy: Option<String>,
     tdp: Option<(String, power::Range, Option<power::Limits>)>,
     last: Instant,
+    /// The window, not the sheet; since when, and how far it was then.
+    win: bool,
+    win_since: Instant,
+    win_from: f32,
+    /// Pages opened from the section's own (a network).
+    stack: Vec<String>,
+    /// The choice whose options are shown.
+    choice: Option<String>,
+    /// A button that asks first, pressed once.
+    armed: Option<(String, Instant)>,
+    /// Read the page again then.
+    refresh: Option<Instant>,
+    /// Lines as last drawn: key, top, height, can be chosen.
+    tops: Vec<(String, f32, f32, bool)>,
+    tracks: HashMap<String, Rect>,
+    /// Bring the chosen line in sight at the next drawing.
+    chase: bool,
+    /// Where the mouse is.
+    hover: Option<Pos2>,
 }
 
 struct Panel {
@@ -182,6 +229,12 @@ struct Panel {
     frame_pending: bool,
     dirty: bool,
     shown: Option<Shown>,
+    pages: Pages,
+    parts: Vec<Part>,
+    /// Pages as last read.
+    read: HashMap<String, Value>,
+    /// Set here lately: page, id, value.
+    set: Vec<(String, String, Value, Instant)>,
 }
 
 pub fn spawn(reply: UnboundedSender<Reply>) -> anyhow::Result<channel::Sender<Cmd>> {
@@ -191,8 +244,12 @@ pub fn spawn(reply: UnboundedSender<Reply>) -> anyhow::Result<channel::Sender<Cm
     let quick = Quick::new(move |n| {
         let _ = news.send(Cmd::News(n));
     })?;
+    let answers = tx.clone();
+    let pages = Pages::new(move |a| {
+        let _ = answers.send(Cmd::Page(a));
+    })?;
     std::thread::Builder::new().name("panel".into()).spawn(move || {
-        if let Err(e) = run(rx, reply, quick, &ok_tx) {
+        if let Err(e) = run(rx, reply, quick, pages, &ok_tx) {
             log::error!("panel: {e:#}");
             let _ = ok_tx.send(Err(e));
         }
@@ -205,6 +262,7 @@ fn run(
     rx: channel::Channel<Cmd>,
     reply: UnboundedSender<Reply>,
     quick: Quick,
+    pages: Pages,
     ok: &std::sync::mpsc::Sender<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
     let conn = Connection::connect_to_env()?;
@@ -243,6 +301,10 @@ fn run(
         frame_pending: false,
         dirty: false,
         shown: None,
+        pages,
+        parts: Vec::new(),
+        read: HashMap::new(),
+        set: Vec::new(),
     };
     let mut event_loop = EventLoop::<Panel>::try_new()?;
     WaylandSource::new(conn.clone(), queue)
@@ -281,6 +343,26 @@ impl Shown {
             || self.list.is_some_and(|(_, t, _)| t.elapsed().as_secs_f32() < UNFOLD + 0.05)
             || (self.scroll - self.scroll_to).abs() > 0.5
             || self.busy.is_some()
+            || self.win_since.elapsed().as_secs_f32() < MORPH + 0.05
+    }
+
+    /// How much of a window it is: 0 the sheet, 1 the window.
+    fn morph(&self) -> f32 {
+        let to = if self.win { 1.0 } else { 0.0 };
+        let t = (self.win_since.elapsed().as_secs_f32() / MORPH).clamp(0.0, 1.0);
+        // Slow at both ends: it goes a long way.
+        self.win_from + (to - self.win_from) * t * t * (3.0 - 2.0 * t)
+    }
+
+    fn turn(&mut self, win: bool) {
+        self.win_from = self.morph();
+        self.win_since = Instant::now();
+        self.win = win;
+    }
+
+    /// Sliding away takes longer from the middle of the screen.
+    fn slide(&self) -> f32 {
+        if self.closing.is_some() && self.win_from > 0.0 { MORPH } else { SLIDE }
     }
 
     /// The list that is open (not folding up).
@@ -291,8 +373,9 @@ impl Shown {
     /// Move the focus that way: the nearest thing there, those in line
     /// with it first.
     fn go(&mut self, b: Btn) {
+        let win = self.win;
         let Some(from) = self.hits.iter().find(|h| h.1 == self.focus).map(|h| h.0) else {
-            if let Some(h) = self.hits.iter().find(|h| reachable(&h.1)) {
+            if let Some(h) = self.hits.iter().find(|h| reachable(&h.1, win)) {
                 self.focus = h.1.clone();
             }
             return;
@@ -312,7 +395,7 @@ impl Shown {
         let best = self
             .hits
             .iter()
-            .filter(|h| reachable(&h.1))
+            .filter(|h| reachable(&h.1, win))
             .filter_map(|h| score(&h.0).map(|s| (s, h)))
             .min_by(|a, b| a.0.total_cmp(&b.0));
         if let Some((_, h)) = best {
@@ -321,9 +404,10 @@ impl Shown {
     }
 }
 
-/// Can the pad be on it? (Sections are LB/RB's.)
-fn reachable(w: &W) -> bool {
-    !matches!(w, W::Section(_) | W::Mute(_))
+/// Can the pad walk onto it? (Sections are LB/RB's, and the window's are
+/// walked by `steer`.)
+fn reachable(w: &W, win: bool) -> bool {
+    !matches!(w, W::Section(_) | W::Mute(_) | W::Shut | W::Back | W::Track(_)) && !(win && *w == W::Expand)
 }
 
 impl Panel {
@@ -334,6 +418,7 @@ impl Panel {
             Cmd::Close => self.close(None),
             Cmd::Input(b, down) => self.input(b, down),
             Cmd::News(n) => self.news(n),
+            Cmd::Page(a) => self.answer(a),
         }
     }
 
@@ -426,8 +511,21 @@ impl Panel {
             busy: None,
             tdp: None,
             last: Instant::now(),
+            win: false,
+            win_since: Instant::now() - Duration::from_secs(1),
+            win_from: 0.0,
+            stack: Vec::new(),
+            choice: None,
+            armed: None,
+            refresh: None,
+            tops: Vec::new(),
+            tracks: HashMap::new(),
+            chase: false,
+            hover: None,
         });
         self.quick.send(Do::Open(true));
+        // For the window's list of sections, should it be wanted.
+        self.pages.ask(Ask::Page("main".into()));
     }
 
     /// Slide away, then say so (and what to do after).
@@ -435,6 +533,8 @@ impl Panel {
         if let Some(s) = &mut self.shown
             && s.closing.is_none()
         {
+            // A window goes by the side it came from.
+            s.turn(false);
             s.closing = Some((Instant::now(), then));
             s.held = None;
             s.touch = None;
@@ -476,19 +576,15 @@ impl Panel {
             return;
         }
         s.pad = true;
+        s.hover = None;
         match b {
-            Btn::Up | Btn::Down => {
+            Btn::Up | Btn::Down | Btn::Left | Btn::Right => {
                 s.held = Some((b, Instant::now() + REPEAT_FIRST));
-                s.go(b);
-                self.follow();
+                self.steer(b, false);
             }
-            Btn::Left | Btn::Right => {
-                s.held = Some((b, Instant::now() + REPEAT_FIRST));
-                let step = if b == Btn::Right { 0.05 } else { -0.05 };
-                match s.focus {
-                    W::Slider(l) => self.nudge(l, step),
-                    _ => s.go(b),
-                }
+            Btn::Start => {
+                let win = !s.win;
+                self.window(win);
             }
             Btn::A => s.held = Some((b, Instant::now() + LONG)),
             Btn::Y | Btn::X => {
@@ -496,10 +592,17 @@ impl Panel {
                 self.unfold_or(w);
             }
             Btn::L1 | Btn::R1 => {
-                let n = if b == Btn::R1 { s.section + 1 } else { s.section + SECTIONS - 1 } % SECTIONS;
+                let all = if s.win { SECTIONS + self.parts.len() } else { SECTIONS };
+                let n = if b == Btn::R1 { s.section + 1 } else { s.section + all - 1 } % all;
                 self.section(n);
             }
             Btn::B if s.open_list().is_some() => self.fold(),
+            Btn::B if s.choice.is_some() => self.unchoose(),
+            Btn::B if !s.stack.is_empty() => self.back(),
+            Btn::B if s.win => match s.focus {
+                W::Section(_) => self.window(false),
+                _ => s.focus = W::Section(s.section),
+            },
             Btn::B => self.close(None),
             _ => {}
         }
@@ -512,7 +615,10 @@ impl Panel {
         }
         s.section = n;
         s.list = None;
-        s.focus = W::Wifi;
+        s.focus = if s.win { W::Section(n) } else { W::Wifi };
+        s.stack.clear();
+        self.fresh();
+        let Some(s) = &mut self.shown else { return };
         if n == 1 {
             s.tdp = power::find().map(|t| (t.name().to_owned(), t.range, t.now()));
         }
@@ -607,7 +713,11 @@ impl Panel {
     /// A, or a tap.
     fn press(&mut self, w: W) {
         match w {
-            W::Section(n) => self.section(n),
+            W::Section(n) => match &mut self.shown {
+                // A on the section it is at already: into it.
+                Some(s) if s.win && s.pad && s.section == n => self.enter(),
+                _ => self.section(n),
+            },
             W::Wifi | W::Switch(List::Wifi) => {
                 if let Some(on) = self.net.wifi {
                     self.net.wifi = Some(!on);
@@ -628,6 +738,10 @@ impl Panel {
             W::Output => self.unfold(List::Output),
             W::Switch(List::Output) => self.fold(),
             W::Do(a) => self.close(Some(a)),
+            W::Expand => self.window(!self.shown.as_ref().is_some_and(|s| s.win)),
+            W::Shut => self.close(None),
+            W::Back => self.back(),
+            W::Line(k) | W::Track(k) => self.press_line(&k),
             W::Row(id) => self.row(id),
         }
     }
@@ -642,7 +756,7 @@ impl Panel {
         if list == List::Wifi && row.on {
             s.say = Some(("Уже подключено".into(), false, Instant::now()));
         } else if !row.ready {
-            s.say = Some(("Новая сеть: пароль пока вводится в лаунчере, «Шелл», страница Wi-Fi".into(), false, Instant::now()));
+            s.say = Some(("Новая сеть: пароль пока вводится в лаунчере, раздел «Шелл»".into(), false, Instant::now()));
         } else if !(list == List::Output && row.on) {
             s.busy = Some(id.clone());
             s.say = None;
@@ -661,6 +775,318 @@ impl Panel {
         s.scroll_to = s.scroll_to.min((all - h).max(0.0));
     }
 
+    // ------------------------------------------------ the window
+
+    /// To the middle of the screen, or back to the side.
+    fn window(&mut self, win: bool) {
+        let Some(s) = &mut self.shown else { return };
+        if s.win == win || s.closing.is_some() {
+            return;
+        }
+        s.turn(win);
+        s.held = None;
+        s.hover = None;
+        s.stack.clear();
+        s.choice = None;
+        if win {
+            // From a list of networks to their own section.
+            let page = match s.open_list() {
+                Some(List::Wifi) => Some("wifi"),
+                Some(List::Bluetooth) => Some("bluetooth"),
+                _ => None,
+            };
+            s.list = None;
+            s.focus = W::Section(s.section);
+            if let Some(i) = page.and_then(|p| self.parts.iter().position(|x| x.page == p)) {
+                self.section(SECTIONS + i);
+            }
+        } else {
+            let n = if s.section < SECTIONS { s.section } else { 0 };
+            s.section = n;
+            s.list = None;
+            s.view = None;
+            s.refresh = None;
+            s.focus = W::Wifi;
+        }
+        self.quick.send(Do::Look(None));
+    }
+
+    fn page(&self) -> Option<String> {
+        page_of(self.shown.as_ref()?, &self.parts)
+    }
+
+    fn lines(&self) -> Vec<Line> {
+        let choice = self.shown.as_ref().and_then(|s| s.choice.as_deref());
+        self.page().map(|p| lines_of(&p, &self.read, &self.set, choice)).unwrap_or_default()
+    }
+
+    fn ask_page(&self) {
+        if let Some(p) = self.page() {
+            self.pages.ask(Ask::Page(p));
+        }
+    }
+
+    /// Another page: from its top, and read again.
+    fn fresh(&mut self) {
+        if let Some(s) = &mut self.shown {
+            s.scroll = 0.0;
+            s.scroll_to = 0.0;
+            s.choice = None;
+            s.armed = None;
+            s.refresh = None;
+        }
+        self.ask_page();
+    }
+
+    /// Into the section from the list of them.
+    fn enter(&mut self) {
+        let first = self.lines().into_iter().find(|l| l.live()).map(|l| l.key).unwrap_or_default();
+        let Some(s) = &mut self.shown else { return };
+        s.focus = match s.section {
+            0 => W::Wifi,
+            // Nothing to choose there yet.
+            1 => return,
+            _ => W::Line(first),
+        };
+        s.chase = true;
+    }
+
+    fn back(&mut self) {
+        let Some(s) = &mut self.shown else { return };
+        let Some(was) = s.stack.pop() else { return };
+        s.focus = W::Line(format!("link:{was}"));
+        self.fresh();
+        if let Some(s) = &mut self.shown {
+            s.chase = true;
+        }
+    }
+
+    fn unchoose(&mut self) {
+        if let Some(s) = &mut self.shown
+            && let Some(id) = s.choice.take()
+        {
+            s.focus = W::Line(id);
+            s.chase = true;
+        }
+    }
+
+    /// An arrow; `again`: held.
+    fn steer(&mut self, b: Btn, again: bool) {
+        let Some(s) = &mut self.shown else { return };
+        let sign = if b == Btn::Right { 1.0 } else { -1.0 };
+        let aside = matches!(b, Btn::Left | Btn::Right);
+        match s.focus.clone() {
+            W::Slider(l) if aside => self.nudge(l, sign * if again { 0.02 } else { 0.05 }),
+            W::Section(n) if s.win => match b {
+                Btn::Up | Btn::Down => {
+                    let all = SECTIONS + self.parts.len();
+                    let to = if b == Btn::Down { n + 1 } else { n + all - 1 };
+                    // Held, it stops at the ends.
+                    if !again || (to > 0 && to < all) || (b == Btn::Up && n > 0) {
+                        self.section(to % all);
+                    }
+                }
+                Btn::Right if !again => self.enter(),
+                _ => {}
+            },
+            W::Line(k) => {
+                if aside {
+                    self.adjust(&k, sign as f64, again);
+                } else {
+                    self.walk(&k, b == Btn::Down);
+                }
+            }
+            was => {
+                s.go(b);
+                // Nothing further left: the sections.
+                if s.win && b == Btn::Left && !again && s.focus == was && s.list.is_none() {
+                    s.focus = W::Section(s.section);
+                }
+                self.follow();
+            }
+        }
+    }
+
+    /// Up and down a page; past the last thing to choose it scrolls.
+    fn walk(&mut self, key: &str, down: bool) {
+        let Some(s) = &mut self.shown else { return };
+        let Some((view, all)) = s.view else { return };
+        let h = view.height();
+        let i = s.tops.iter().position(|t| t.0 == key);
+        let next = match (i, down) {
+            (Some(i), true) => s.tops[i + 1..].iter().find(|t| t.3),
+            (Some(i), false) => s.tops[..i].iter().rev().find(|t| t.3),
+            _ => None,
+        };
+        // A long text on the way is read first.
+        let far = |t: &(String, f32, f32, bool)| if down { t.1 - s.scroll_to > h } else { t.1 + t.2 < s.scroll_to };
+        match next.filter(|t| !far(t)) {
+            Some(t) => {
+                s.focus = W::Line(t.0.clone());
+                s.chase = true;
+            }
+            None => {
+                let to = s.scroll_to + if down { 80.0 } else { -80.0 };
+                s.scroll_to = to.clamp(0.0, (all - h).max(0.0));
+            }
+        }
+    }
+
+    /// Left and right on a line.
+    fn adjust(&mut self, key: &str, sign: f64, again: bool) {
+        let Some(l) = self.lines().into_iter().find(|l| l.key == key) else {
+            if sign < 0.0 { self.leave_page() }
+            return;
+        };
+        match l.kind {
+            Kind::Slider { v, min, max, step, .. } => {
+                let to = settings::step(v, sign, min, max, step);
+                if to != v {
+                    self.set_line(key, json!(to));
+                }
+            }
+            Kind::Choice { value, options, open: false, .. } if !again => {
+                let i = options.iter().position(|o| o.0 == value).unwrap_or(0) as i64 + sign as i64;
+                if let Some((v, _)) = usize::try_from(i).ok().and_then(|i| options.get(i)) {
+                    self.set_line(key, v.clone());
+                }
+            }
+            Kind::Choice { .. } | Kind::Opt { .. } => {}
+            _ if sign < 0.0 && !again => self.leave_page(),
+            _ => {}
+        }
+    }
+
+    fn leave_page(&mut self) {
+        if let Some(s) = &mut self.shown
+            && s.stack.is_empty()
+        {
+            s.focus = W::Section(s.section);
+        }
+    }
+
+    fn set_line(&mut self, id: &str, value: Value) {
+        let Some(page) = self.page() else { return };
+        self.set.retain(|x| !(x.0 == page && x.1 == id));
+        self.set.push((page.clone(), id.to_owned(), value.clone(), Instant::now()));
+        self.pages.ask(Ask::Set { page, id: id.to_owned(), value });
+        self.dirty = true;
+    }
+
+    /// A finger on a slider's groove.
+    fn slide_line(&mut self, key: &str, x: f32) {
+        let Some(t) = self.shown.as_ref().and_then(|s| s.tracks.get(key).copied()) else { return };
+        let Some(Kind::Slider { v, min, max, step, .. }) = self.lines().into_iter().find(|l| l.key == key).map(|l| l.kind) else {
+            return;
+        };
+        let to = min + (max - min) * ((x - t.left()) / t.width().max(1.0)).clamp(0.0, 1.0) as f64;
+        let to = settings::step(to, 0.0, min, max, step);
+        if let Some(s) = &mut self.shown {
+            s.focus = W::Line(key.to_owned());
+        }
+        if to != v {
+            self.set_line(key, json!(to));
+        }
+    }
+
+    fn press_line(&mut self, key: &str) {
+        let Some(l) = self.lines().into_iter().find(|l| l.key == key) else { return };
+        let page = self.page().unwrap_or_default();
+        let Some(s) = &mut self.shown else { return };
+        match l.kind {
+            Kind::Toggle(v) => self.set_line(key, json!(!v)),
+            Kind::Choice { open: true, .. } => self.unchoose(),
+            Kind::Choice { options, value, .. } => {
+                s.choice = Some(key.to_owned());
+                let on = options.iter().find(|o| o.0 == value).or(options.first()).map(|o| o.0.clone()).unwrap_or_default();
+                let on = on.as_str().map(str::to_owned).unwrap_or_else(|| on.to_string());
+                s.focus = W::Line(format!("{key}={on}"));
+                s.chase = true;
+            }
+            Kind::Opt { of, value, .. } => {
+                self.unchoose();
+                self.set_line(&of, value);
+            }
+            Kind::Link { page, .. } => {
+                s.stack.push(page);
+                s.focus = W::Line(String::new());
+                self.fresh();
+            }
+            Kind::Button { danger, .. } => {
+                if s.busy.is_some() {
+                    return;
+                }
+                if danger && s.armed.take().is_none_or(|a| a.0 != key) {
+                    s.armed = Some((key.to_owned(), Instant::now()));
+                    return;
+                }
+                s.busy = Some(key.to_owned());
+                s.say = None;
+                self.pages.ask(Ask::Press { page, id: key.to_owned() });
+            }
+            Kind::Input => {
+                s.say = Some(("Ввод текста здесь ещё не готов: пароль пока вводится в лаунчере, раздел «Шелл»".into(), false, Instant::now()));
+            }
+            _ => {}
+        }
+    }
+
+    fn answer(&mut self, a: Answer) {
+        let Answer { page, act, value } = a;
+        let now = Instant::now();
+        let here = self.page().as_deref() == Some(page.as_str());
+        if value["nav"].is_array() {
+            self.parts = settings::parts(&value["nav"]);
+        }
+        // A page read before a value was set does not know it.
+        self.set.retain(|x| x.3.elapsed() < OURS);
+        let Some(s) = &mut self.shown else { return };
+        if act {
+            s.busy = None;
+        }
+        let words = value["error"].as_str().map(|t| (t, true)).or(value["toast"].as_str().map(|t| (t, false)));
+        if let Some((t, bad)) = words {
+            s.say = Some((t.to_owned(), bad, now));
+            if bad {
+                log::warn!("settings {page}: {t}");
+                self.set.retain(|x| x.0 != page);
+            }
+        } else if value.is_null() {
+            s.say = Some(("Не удалось прочитать эту страницу".into(), true, now));
+            self.set.retain(|x| x.0 != page);
+        }
+        if here && let Some(ms) = value["refresh"].as_u64() {
+            s.refresh = Some(now + Duration::from_millis(ms.max(500)));
+        }
+        if value["items"].is_array() {
+            self.read.insert(page, value);
+        } else if act && here {
+            if value["back"] == true && !s.stack.is_empty() {
+                self.back();
+            } else if let Some(to) = value["open"].as_str() {
+                s.stack.push(to.to_owned());
+                s.focus = W::Line(String::new());
+                self.fresh();
+            } else {
+                self.ask_page();
+            }
+        }
+        self.settle();
+    }
+
+    /// The chosen line went away: the first one instead.
+    fn settle(&mut self) {
+        let Some(W::Line(k)) = self.shown.as_ref().map(|s| s.focus.clone()) else { return };
+        let lines = self.lines();
+        if lines.is_empty() || lines.iter().any(|l| l.key == k && l.live()) {
+            return;
+        }
+        let first = lines.into_iter().find(|l| l.live()).map(|l| l.key).unwrap_or_default();
+        if let Some(s) = &mut self.shown {
+            s.focus = W::Line(first);
+        }
+    }
+
     /// Time passing.
     fn step(&mut self) {
         let Some(s) = &mut self.shown else { return };
@@ -670,7 +1096,7 @@ impl Panel {
         if s.moving() {
             self.dirty = true;
         }
-        if s.closing.as_ref().is_some_and(|(t, _)| t.elapsed().as_secs_f32() >= SLIDE) {
+        if s.closing.as_ref().is_some_and(|(t, _)| t.elapsed().as_secs_f32() >= s.slide()) {
             self.gone();
             return;
         }
@@ -691,6 +1117,15 @@ impl Panel {
         {
             s.focus = W::Switch(l);
         }
+        if s.armed.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(4)) {
+            s.armed = None;
+            self.dirty = true;
+        }
+        if s.refresh.is_some_and(|t| now >= t) {
+            s.refresh = None;
+            self.ask_page();
+        }
+        let Some(s) = &mut self.shown else { return };
         if let Some((b, at)) = s.held
             && now >= at
         {
@@ -703,14 +1138,7 @@ impl Panel {
                 return;
             }
             s.held = Some((b, now + REPEAT));
-            match (w, b) {
-                (W::Slider(l), Btn::Left) => self.nudge(l, -0.02),
-                (W::Slider(l), Btn::Right) => self.nudge(l, 0.02),
-                _ => {
-                    s.go(b);
-                    self.follow();
-                }
-            }
+            self.steer(b, true);
             return;
         }
         // A finger held on a tile unfolds it.
@@ -738,7 +1166,8 @@ impl Panel {
         }
         let at = pos2(x / s.ui, y / s.ui);
         let hit = self.hit(at);
-        let outside = !sheet(self.size, s.ui, s.left, 1.0).contains(at);
+        let whole = if s.win { window(self.size, s.ui) } else { sheet(self.size, s.ui, s.left, 1.0) };
+        let outside = !whole.contains(at);
         if outside {
             self.close(None);
             return;
@@ -746,8 +1175,9 @@ impl Panel {
         let Some(s) = &mut self.shown else { return };
         s.pad = false;
         s.held = None;
+        s.hover = None;
         let on = hit.as_ref().map(|h| h.1.clone());
-        s.touch = Some(Touch { id, start: at, at, since: Instant::now(), on, spent: false, scroll0: s.scroll });
+        s.touch = Some(Touch { id, start: at, at, since: Instant::now(), on, spent: false, sliding: false, scroll0: s.scroll });
         self.dirty = true;
         if let Some((r, W::Slider(l))) = hit {
             self.slide_to(r, l, at.x);
@@ -772,7 +1202,20 @@ impl Panel {
             }
             return;
         }
+        if t.sliding {
+            if let Some(W::Track(k)) = t.on.clone() {
+                self.slide_line(&k, at.x);
+            }
+            return;
+        }
         if !t.spent && at.distance(t.start) > TAP {
+            // Along a groove: its value; across it: the page scrolls.
+            let d = at - t.start;
+            if matches!(t.on, Some(W::Track(_))) && d.x.abs() > d.y.abs() {
+                t.sliding = true;
+                t.spent = true;
+                return;
+            }
             t.spent = true;
             t.start = at;
             t.scroll0 = scroll;
@@ -793,8 +1236,9 @@ impl Panel {
         self.dirty = true;
         match t.on {
             Some(W::Slider(_)) | None => {}
+            Some(W::Track(k)) if !t.spent => self.slide_line(&k, t.at.x),
             Some(w) if !t.spent => {
-                if reachable(&w) {
+                if reachable(&w, s.win) {
                     s.focus = w.clone();
                 }
                 self.press(w);
@@ -822,8 +1266,17 @@ impl Panel {
             ..Default::default()
         };
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
-        let (levels, net, size) = (&self.levels, &self.net, self.size);
-        let mut out = self.ctx.run_ui(raw, |ui| draw(ui, s, levels, net, size));
+        let page = page_of(s, &self.parts);
+        let lines = page.as_ref().map(|p| lines_of(p, &self.read, &self.set, s.choice.as_deref()));
+        let all = All {
+            levels: &self.levels,
+            net: &self.net,
+            parts: &self.parts,
+            title: page.and_then(|p| self.read.get(&p)?["title"].as_str().map(str::to_owned)).unwrap_or_default(),
+            lines: lines.unwrap_or_default(),
+        };
+        let size = self.size;
+        let mut out = self.ctx.run_ui(raw, |ui| draw(ui, s, &all, size));
         let prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
         let px = [(w as f64 * self.scale).round() as u32, (h as f64 * self.scale).round() as u32];
         if let Some(p) = &mut self.painter {
@@ -848,6 +1301,22 @@ impl Panel {
         }
         self.dirty = true;
     }
+}
+
+/// The page the window is at, if it is one of `settings.rs`.
+fn page_of(s: &Shown, parts: &[Part]) -> Option<String> {
+    let own = parts.get(s.section.checked_sub(SECTIONS)?)?;
+    Some(s.stack.last().unwrap_or(&own.page).clone())
+}
+
+fn lines_of(
+    page: &str,
+    read: &HashMap<String, Value>,
+    set: &[(String, String, Value, Instant)],
+    choice: Option<&str>,
+) -> Vec<Line> {
+    let set: Vec<(String, Value)> = set.iter().filter(|x| x.0 == page).map(|x| (x.1.clone(), x.2.clone())).collect();
+    read.get(page).map(|v| settings::lines(v, &set, choice)).unwrap_or_default()
 }
 
 fn rows<'a>(l: List, levels: &'a Levels, net: &'a Net) -> &'a [Row] {
@@ -892,6 +1361,7 @@ struct Draw<'a> {
     p: Painter,
     hits: Vec<(Rect, W)>,
     focus: Option<&'a W>,
+    hover: Option<Pos2>,
     clip: Rect,
 }
 
@@ -902,21 +1372,79 @@ impl Draw<'_> {
             self.p.rect_stroke(r.expand(2.0), round + 2.0, Stroke::new(2.5, FOCUS), StrokeKind::Outside);
         }
         let seen = r.intersect(self.clip);
+        if self.hover.is_some_and(|h| seen.contains(h)) && !matches!(w, W::Track(_) | W::Mute(_)) {
+            self.p.rect_filled(r, round, Color32::from_white_alpha(10));
+        }
         if seen.is_positive() {
             self.hits.push((seen, w));
         }
     }
 }
 
-fn draw(ui: &mut egui::Ui, s: &mut Shown, levels: &Levels, net: &Net, size: (u32, u32)) {
+/// The window, when it is one (points).
+fn window(size: (u32, u32), ui: f32) -> Rect {
+    let all = vec2(size.0 as f32 / ui, size.1 as f32 / ui);
+    Rect::from_center_size((all / 2.0).to_pos2(), (all - vec2(40.0, 32.0)).min(WINDOW))
+}
+
+/// What there is to draw.
+struct All<'a> {
+    levels: &'a Levels,
+    net: &'a Net,
+    parts: &'a [Part],
+    title: String,
+    lines: Vec<Line>,
+}
+
+fn draw(ui: &mut egui::Ui, s: &mut Shown, all: &All, size: (u32, u32)) {
     let k = match &s.closing {
-        Some((t, _)) => 1.0 - ease(t.elapsed().as_secs_f32() / SLIDE),
+        Some((t, _)) => 1.0 - ease(t.elapsed().as_secs_f32() / s.slide()),
         None => ease(s.since.elapsed().as_secs_f32() / SLIDE),
     };
-    let r = sheet(size, s.ui, s.left, k);
+    let m = s.morph();
+    let (a, b) = (sheet(size, s.ui, s.left, k), window(size, s.ui));
+    let r = Rect::from_min_max(a.min + (b.min - a.min) * m, a.max + (b.max - a.max) * m);
     let p = ui.painter().clone();
-    p.rect_filled(ui.max_rect(), 0.0, Color32::from_black_alpha((70.0 * k) as u8));
-    p.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(18, 20, 27, 246));
+    p.rect_filled(ui.max_rect(), 0.0, Color32::from_black_alpha((70.0 * k + 60.0 * m) as u8));
+    p.rect_filled(r, ROUND * m, Color32::from_rgba_unmultiplied(18, 20, 27, 246));
+    let focus = s.pad.then(|| s.focus.clone());
+    let mut d = Draw { p: p.with_clip_rect(r), hits: Vec::new(), focus: focus.as_ref(), hover: s.hover, clip: r };
+    // One fades into the other on the way, each laid out as it will stand.
+    if m < 0.5 {
+        d.p.multiply_opacity(1.0 - m * 2.0);
+        let x = if s.left { r.left() } else { r.right() - a.width() };
+        side(&mut d, s, all, Rect::from_min_size(pos2(x, r.top()), a.size()));
+    } else {
+        d.p.multiply_opacity(m * 2.0 - 1.0);
+        big(&mut d, s, all, Rect::from_center_size(r.center(), b.size()));
+    }
+    if m > 0.0 {
+        p.rect_stroke(r, ROUND * m, Stroke::new(1.0, Color32::from_white_alpha((26.0 * m) as u8)), StrokeKind::Inside);
+    }
+    s.hits = std::mem::take(&mut d.hits);
+    // Not while it moves: things are not where they will be.
+    if k < 1.0 || (m > 0.0 && m < 1.0) {
+        s.hits.clear();
+    }
+}
+
+/// What the buttons do, or what there is to say.
+fn foot(p: &Painter, s: &Shown, c: Rect, words: &str) {
+    let at = c.left_bottom();
+    match &s.say {
+        Some((text, bad, _)) => {
+            let g = p.layout(text.clone(), FontId::proportional(12.5), if *bad { BAD } else { FG }, c.width());
+            p.galley(at - vec2(0.0, g.size().y), g, FG);
+        }
+        None => {
+            line(p, at, Align2::LEFT_BOTTOM, words, 12.0, DIM, c.width());
+        }
+    }
+}
+
+/// The sheet at the side.
+fn side(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
+    let p = d.p.clone();
     // Sections along the outer edge.
     let rail = if s.left {
         Rect::from_min_max(r.min, pos2(r.left() + RAIL, r.bottom()))
@@ -924,7 +1452,6 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown, levels: &Levels, net: &Net, size: (u32
         Rect::from_min_max(pos2(r.right() - RAIL, r.top()), r.max)
     };
     p.rect_filled(rail, 0.0, Color32::from_rgb(12, 13, 18));
-    let mut d = Draw { p: p.clone(), hits: Vec::new(), focus: None, clip: r };
     for n in 0..SECTIONS {
         let b = Rect::from_center_size(pos2(rail.center().x, rail.top() + 40.0 + n as f32 * 54.0), vec2(44.0, 44.0));
         let on = s.section == n;
@@ -945,38 +1472,248 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown, levels: &Levels, net: &Net, size: (u32
         Rect::from_min_max(r.min, pos2(rail.left(), r.bottom()))
     }
     .shrink2(vec2(PAD, 14.0));
-    let focus = s.pad.then(|| s.focus.clone());
-    d.focus = focus.as_ref();
-    let title = if s.section == 0 { "Быстрое" } else { "Производительность" };
-    line(&p, c.left_top(), Align2::LEFT_TOP, title, 19.0, FG, c.width());
-    // What the buttons do, or what there is to say.
-    let foot = pos2(c.left(), c.bottom());
-    match &s.say {
-        Some((text, bad, _)) => {
-            let g = p.layout(text.clone(), FontId::proportional(12.5), if *bad { BAD } else { FG }, c.width());
-            p.galley(foot - vec2(0.0, g.size().y), g, FG);
-        }
-        None => {
-            let t = match (s.section, s.open_list()) {
-                (0, Some(List::Output)) => "A выбрать    B свернуть",
-                (0, Some(_)) => "A подключить    B свернуть",
-                (0, None) => "A вкл/выкл    Y раскрыть    B закрыть",
-                _ => "B закрыть",
-            };
-            line(&p, foot, Align2::LEFT_BOTTOM, t, 12.0, DIM, c.width());
-        }
-    }
+    line(&p, c.left_top(), Align2::LEFT_TOP, OWN[s.section.min(1)], 19.0, FG, c.width() - 50.0);
+    let b = Rect::from_center_size(pos2(c.right() - 17.0, c.top() + 11.0), vec2(34.0, 34.0));
+    expand_icon(&p, b.center(), 17.0, DIM, true);
+    d.hit(b, W::Expand, 10.0);
+    let words = match (s.section, s.open_list()) {
+        (0, Some(List::Output)) => "A выбрать    B свернуть",
+        (0, Some(_)) => "A подключить    B свернуть",
+        (0, None) => "A вкл/выкл    Y раскрыть    Menu в окно    B закрыть",
+        _ => "Menu в окно    B закрыть",
+    };
+    foot(&p, s, c, words);
     let body = Rect::from_min_max(pos2(c.left(), c.top() + 38.0), pos2(c.right(), c.bottom() - 40.0));
     if s.section == 0 {
-        quick_section(&mut d, s, levels, net, body);
+        quick_section(d, s, all.levels, all.net, body);
     } else {
         s.view = None;
         power_section(&p, s, body);
     }
-    s.hits = std::mem::take(&mut d.hits);
-    // Not while it slides: things are not where they will be.
-    if k < 1.0 {
-        s.hits.clear();
+}
+
+/// The window: sections by name, the chosen one beside them.
+fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
+    let p = d.p.clone();
+    let nav = Rect::from_min_max(r.min, pos2(r.left() + NAV, r.bottom()));
+    let round = ROUND as u8;
+    p.rect_filled(nav, egui::CornerRadius { nw: round, sw: round, ne: 0, se: 0 }, Color32::from_rgb(12, 13, 18));
+    let n = SECTIONS + all.parts.len();
+    let step = ((nav.height() - 24.0) / n as f32).min(48.0);
+    for i in 0..n {
+        let b = Rect::from_min_size(pos2(nav.left() + 12.0, nav.top() + 12.0 + i as f32 * step), vec2(NAV - 24.0, step - 5.0));
+        let on = s.section == i;
+        if on {
+            p.rect_filled(b, 11.0, ACCENT);
+        }
+        let (c, dim) = if on { (Color32::WHITE, Color32::from_rgb(215, 226, 250)) } else { (FG, DIM) };
+        let (page, name, value) = match i.checked_sub(SECTIONS).map(|i| &all.parts[i]) {
+            Some(x) => (x.page.as_str(), x.label.as_str(), x.value.as_str()),
+            None => (["quick", "power"][i], OWN[i], ""),
+        };
+        part_icon(&p, pos2(b.left() + 20.0, b.center().y), 19.0, if on { c } else { dim }, page);
+        let x = b.left() + 40.0;
+        let w = line(&p, pos2(x, b.center().y), Align2::LEFT_CENTER, name, 14.0, c, b.right() - x - 8.0).right();
+        if b.right() - w > 40.0 && !value.is_empty() {
+            line(&p, pos2(b.right() - 10.0, b.center().y), Align2::RIGHT_CENTER, value, 11.0, dim, b.right() - w - 20.0);
+        }
+        d.hit(b, W::Section(i), 11.0);
+    }
+    let c = Rect::from_min_max(pos2(nav.right(), r.top()), r.max).shrink2(vec2(22.0, 16.0));
+    // Title, back, to the side, close.
+    let mid = c.top() + 12.0;
+    let mut x = c.left();
+    if !s.stack.is_empty() {
+        let b = Rect::from_center_size(pos2(x + 14.0, mid), vec2(34.0, 34.0));
+        p.add(egui::Shape::line([(4.0, -7.0), (-3.0, 0.0), (4.0, 7.0)].map(|(x, y)| b.center() + vec2(x, y)).to_vec(), Stroke::new(2.0, FG)));
+        d.hit(b, W::Back, 10.0);
+        x += 38.0;
+    }
+    let title = match s.section.checked_sub(SECTIONS).and_then(|i| all.parts.get(i)) {
+        None => OWN[s.section.min(1)],
+        Some(x) if s.stack.is_empty() => x.label.as_str(),
+        Some(_) => all.title.as_str(),
+    };
+    line(&p, pos2(x, mid), Align2::LEFT_CENTER, title, 20.0, FG, c.right() - x - 96.0);
+    let b = Rect::from_center_size(pos2(c.right() - 14.0, mid), vec2(34.0, 34.0));
+    for k in [1.0, -1.0] {
+        p.line_segment([b.center() + vec2(-6.0, -6.0 * k), b.center() + vec2(6.0, 6.0 * k)], Stroke::new(1.8, DIM));
+    }
+    d.hit(b, W::Shut, 10.0);
+    let b = b.translate(vec2(-42.0, 0.0));
+    expand_icon(&p, b.center(), 17.0, DIM, false);
+    d.hit(b, W::Expand, 10.0);
+    let words = match &s.focus {
+        W::Section(_) => "A открыть    LB/RB разделы    B или Menu сбоку",
+        W::Line(_) if s.choice.is_some() => "A выбрать    B назад",
+        W::Line(k) => match all.lines.iter().find(|l| l.key == *k).map(|l| &l.kind) {
+            Some(Kind::Slider { .. }) => "◀ ▶ изменить    B к разделам",
+            Some(Kind::Choice { .. }) => "A список    ◀ ▶ изменить    B к разделам",
+            Some(Kind::Toggle(_)) => "A вкл/выкл    B к разделам",
+            Some(_) => "A открыть    B назад",
+            None => "B к разделам",
+        },
+        _ if s.list.is_some() => "A выбрать    B свернуть",
+        _ => "A вкл/выкл    Y раскрыть    B к разделам",
+    };
+    foot(&p, s, c, words);
+    let body = Rect::from_min_max(pos2(c.left(), c.top() + 42.0), pos2(c.right(), c.bottom() - 30.0));
+    match s.section {
+        0 => {
+            let w = body.width().min(560.0);
+            quick_section(d, s, all.levels, all.net, Rect::from_min_size(body.min, vec2(w, body.height())));
+        }
+        1 => {
+            s.view = None;
+            power_section(&p, s, body);
+        }
+        _ => page_section(d, s, &all.lines, body),
+    }
+}
+
+/// A page of settings.
+fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
+    s.tops.clear();
+    s.tracks.clear();
+    let (whole, clip) = (d.p.clone(), d.clip);
+    d.p = whole.with_clip_rect(view.expand2(vec2(6.0, 5.0)).intersect(whole.clip_rect()));
+    d.clip = view;
+    if lines.is_empty() {
+        line(&d.p, view.min + vec2(2.0, 4.0), Align2::LEFT_TOP, "Читаю…", 14.0, DIM, view.width());
+    }
+    let w = view.width() - 10.0;
+    let mut y = 0.0;
+    for l in lines {
+        let fade = if l.off { 0.45 } else { 1.0 };
+        let (fg, dim) = (FG.gamma_multiply(fade), DIM.gamma_multiply(fade));
+        let top = view.top() + y - s.scroll;
+        let text = |t: &str, size: f32, c: Color32, w: f32| d.p.layout(t.to_owned(), FontId::proportional(size), c, w.max(20.0));
+        // Words that stand alone.
+        if matches!(l.kind, Kind::Header | Kind::Text) {
+            let head = l.kind == Kind::Header;
+            let g = if head { text(&l.label, 13.0, Color32::from_rgb(140, 175, 245), w) } else { text(&l.label, 13.0, DIM, w) };
+            let above = if head && y > 0.0 { 10.0 } else { 2.0 };
+            let h = if l.label.is_empty() { 8.0 } else { above + g.size().y + 8.0 };
+            d.p.galley(pos2(view.left() + 4.0, top + above), g, DIM);
+            s.tops.push((l.key.clone(), y, h, false));
+            y += h;
+            continue;
+        }
+        let opt = matches!(l.kind, Kind::Opt { .. });
+        let indent = if opt { 26.0 } else { 0.0 };
+        // How much of the line is the name's.
+        let share = match &l.kind {
+            Kind::Toggle(_) | Kind::Opt { .. } => w - indent - 90.0,
+            Kind::Button { .. } => w - 200.0,
+            Kind::Link { .. } => w * 0.6,
+            Kind::Info(_) => w * 0.36,
+            _ => w * 0.42,
+        };
+        let name = text(&l.label, 14.5, fg, share);
+        let hint = (!l.hint.is_empty()).then(|| text(&l.hint, 11.5, dim, share));
+        let value = match &l.kind {
+            Kind::Info(v) => Some(text(v, 13.5, dim, w * 0.58)),
+            _ => None,
+        };
+        let words = name.size().y + hint.as_ref().map_or(0.0, |h| h.size().y + 3.0);
+        let h = (words.max(value.as_ref().map_or(0.0, |v| v.size().y)) + 20.0).max(if opt { 40.0 } else { 46.0 });
+        let r = Rect::from_min_size(pos2(view.left() + indent, top), vec2(w - indent, h));
+        s.tops.push((l.key.clone(), y, h, l.live()));
+        y += h + LINE_GAP;
+        if !r.intersects(view) {
+            continue;
+        }
+        let on = matches!(l.kind, Kind::Opt { on: true, .. });
+        d.p.rect_filled(r, 12.0, if on { Color32::from_rgb(36, 56, 98) } else { BOX.gamma_multiply(fade) });
+        let x = r.left() + 14.0;
+        let name_h = name.size().y;
+        let ty = r.center().y - words / 2.0;
+        d.p.galley(pos2(x, ty), name, fg);
+        if let Some(g) = hint {
+            d.p.galley(pos2(x, ty + name_h + 3.0), g, dim);
+        }
+        let (right, mid) = (r.right() - 14.0, r.center().y);
+        match &l.kind {
+            Kind::Info(_) => {
+                if let Some(g) = value {
+                    let at = pos2(right - g.size().x, mid - g.size().y / 2.0);
+                    d.p.galley(at, g, dim);
+                }
+            }
+            Kind::Toggle(v) => {
+                let p = d.p.clone();
+                d.p.multiply_opacity(fade);
+                switch(&d.p, pos2(right - 22.0, mid), *v);
+                d.p = p;
+            }
+            Kind::Slider { v, min, max, unit, .. } => {
+                let t = Rect::from_min_max(pos2(x + share + 14.0, mid - 5.0), pos2(right - 76.0, mid + 5.0));
+                let k = if max > min { ((v - min) / (max - min)).clamp(0.0, 1.0) as f32 } else { 0.0 };
+                let at = t.left() + t.width() * k;
+                d.p.rect_filled(t, 5.0, Color32::from_rgb(52, 57, 72).gamma_multiply(fade));
+                d.p.rect_filled(Rect::from_min_max(t.min, pos2(at, t.bottom())), 5.0, ACCENT.gamma_multiply(fade));
+                d.p.circle_filled(pos2(at, mid), 10.0, if l.off { Color32::from_rgb(110, 114, 126) } else { Color32::WHITE });
+                line(&d.p, pos2(right, mid), Align2::RIGHT_CENTER, &settings::number(*v, unit), 12.5, dim, 70.0);
+                s.tracks.insert(l.key.clone(), t);
+            }
+            Kind::Choice { words, open, .. } => {
+                chevron(&d.p, pos2(right - 8.0, mid), if *open { FOCUS } else { dim });
+                line(&d.p, pos2(right - 24.0, mid), Align2::RIGHT_CENTER, words, 13.5, fg, w - share - 70.0);
+            }
+            Kind::Opt { on, .. } => {
+                d.p.circle_stroke(pos2(right - 10.0, mid), 8.0, Stroke::new(1.6, if *on { FOCUS } else { DIM }));
+                if *on {
+                    d.p.circle_filled(pos2(right - 10.0, mid), 4.5, FOCUS);
+                }
+            }
+            Kind::Button { text, danger } => {
+                let busy = s.busy.as_deref() == Some(l.key.as_str());
+                let sure = s.armed.as_ref().is_some_and(|a| a.0 == l.key);
+                let t = if busy { "Подождите…" } else if sure { "Точно? Ещё раз" } else { text.as_str() };
+                let c = if *danger { BAD } else { FG };
+                let b = Rect::from_min_max(pos2(right - 156.0, mid - 15.0), pos2(right, mid + 15.0));
+                d.p.rect_filled(b, 9.0, if sure { Color32::from_rgb(110, 40, 40) } else { Color32::from_rgb(56, 62, 80) });
+                line(&d.p, b.center(), Align2::CENTER_CENTER, t, 13.0, if sure { FG } else { c }, b.width() - 12.0);
+            }
+            Kind::Link { value, .. } => {
+                let at = pos2(right - 6.0, mid);
+                d.p.add(egui::Shape::line(vec![at + vec2(-2.5, -5.0), at + vec2(2.5, 0.0), at + vec2(-2.5, 5.0)], Stroke::new(1.8, dim)));
+                line(&d.p, pos2(right - 20.0, mid), Align2::RIGHT_CENTER, value, 12.5, dim, w - share - 50.0);
+            }
+            Kind::Progress(v) => {
+                let t = Rect::from_min_max(pos2(x + share + 14.0, mid - 4.0), pos2(right, mid + 4.0));
+                d.p.rect_filled(t, 4.0, Color32::from_rgb(52, 57, 72));
+                d.p.rect_filled(Rect::from_min_max(t.min, pos2(t.left() + t.width() * v.clamp(0.0, 1.0), t.bottom())), 4.0, ACCENT);
+            }
+            Kind::Input => pencil_icon(&d.p, pos2(right - 10.0, mid), 18.0, dim),
+            Kind::Header | Kind::Text => {}
+        }
+        if l.live() {
+            d.hit(r, W::Line(l.key.clone()), 12.0);
+            if let Some(t) = s.tracks.get(&l.key) {
+                d.hit(Rect::from_min_max(pos2(t.left() - 12.0, r.top()), pos2(t.right() + 12.0, r.bottom())), W::Track(l.key.clone()), 10.0);
+            }
+        }
+    }
+    d.p = whole;
+    d.clip = clip;
+    s.view = Some((view, y));
+    let most = (y - view.height()).max(0.0);
+    if s.chase {
+        s.chase = false;
+        if let W::Line(k) = &s.focus
+            && let Some((_, top, h, _)) = s.tops.iter().find(|t| t.0 == *k)
+        {
+            // With a bit of what is next to it.
+            let hi = (top - 34.0).max(0.0);
+            s.scroll_to = s.scroll_to.clamp((top + h + 34.0 - view.height()).min(hi), hi);
+        }
+    }
+    s.scroll_to = s.scroll_to.clamp(0.0, most);
+    if most > 0.0 {
+        let h = (view.height() * view.height() / y).max(24.0);
+        let at = view.top() + (view.height() - h) * (s.scroll / most).clamp(0.0, 1.0);
+        d.p.rect_filled(Rect::from_min_size(pos2(view.right() + 4.0, at), vec2(3.0, h)), 1.5, Color32::from_white_alpha(50));
     }
 }
 
@@ -992,12 +1729,14 @@ fn quick_section(d: &mut Draw, s: &mut Shown, levels: &Levels, net: &Net, body: 
     let live = s.list.is_none();
     let top = body.top();
     let half = (body.width() - GAP) / 2.0;
-    let wifi = Rect::from_min_size(body.min, vec2(half, TILE_H));
+    // The window is a little lower than the sheet: the big tiles give way.
+    let tile_h = TILE_H.min(body.height() - 310.0).max(90.0);
+    let wifi = Rect::from_min_size(body.min, vec2(half, tile_h));
     let bt = wifi.translate(vec2(half + GAP, 0.0));
     let kept = d.hits.len();
     tile(d, wifi, W::Wifi, "Wi-Fi", net.wifi, &net.wifi_to, wifi_icon_full);
     tile(d, bt, W::Bluetooth, "Bluetooth", net.bluetooth, &net.bluetooth_to, bluetooth_icon);
-    let mut y = top + TILE_H + 14.0;
+    let mut y = top + tile_h + 14.0;
     for (l, v) in [
         (Level::Brightness, levels.brightness.map(|b| (b, false))),
         (Level::Speaker, levels.speaker),
@@ -1077,7 +1816,7 @@ fn list(d: &mut Draw, s: &mut Shown, l: List, levels: &Levels, net: &Net, r: Rec
         let t = match (l, on) {
             (_, Some(false)) => "Выключено",
             (List::Wifi, _) => "Ищу сети…",
-            (List::Bluetooth, _) => "Нет сопряжённых устройств. Сопрячь новое можно в лаунчере: «Шелл», страница Bluetooth",
+            (List::Bluetooth, _) => "Нет сопряжённых устройств. Сопрячь новое: Menu откроет окно, раздел Bluetooth",
             _ => "Ничего не найдено",
         };
         let g = d.p.layout(t.to_owned(), FontId::proportional(14.0), DIM, view.width() - 20.0);
@@ -1184,6 +1923,54 @@ fn power_section(p: &Painter, s: &Shown, body: Rect) {
 }
 
 // ------------------------------------------------------------ pictures
+
+/// A section of the window, by its page.
+fn part_icon(p: &Painter, c: Pos2, s: f32, col: Color32, page: &str) {
+    match page {
+        "quick" => sliders_icon(p, c, s, col),
+        "power" => bolt_icon(p, c, s * 1.1, col),
+        "main" => windows_icon(p, c, s, col),
+        "wifi" => wifi_icon_full(p, c, s, col),
+        "bluetooth" => bluetooth_icon(p, c, s, col),
+        "keyboard" => {
+            p.rect_stroke(Rect::from_center_size(c, vec2(s, s * 0.66)), s * 0.12, pen(s, col), StrokeKind::Inside);
+            for x in [-0.24, 0.0, 0.24] {
+                p.circle_filled(c + vec2(x * s, -s * 0.1), s * 0.06, col);
+            }
+            p.line_segment([c + vec2(-s * 0.22, s * 0.13), c + vec2(s * 0.22, s * 0.13)], pen(s, col));
+        }
+        "finger" => target_icon(p, c, s, col),
+        "paddles" => {
+            for x in [-1.0, 1.0] {
+                let b = Rect::from_center_size(c + vec2(x * s * 0.22, 0.0), vec2(s * 0.28, s * 0.8));
+                p.rect_stroke(b, s * 0.13, pen(s, col), StrokeKind::Inside);
+            }
+        }
+        "bar" => {
+            p.rect_stroke(Rect::from_center_size(c, vec2(s * 0.94, s * 0.7)), s * 0.1, pen(s, col), StrokeKind::Inside);
+            p.rect_filled(Rect::from_min_size(c - vec2(s * 0.47, s * 0.35), vec2(s * 0.94, s * 0.22)), s * 0.1, col);
+        }
+        _ => {
+            p.circle_stroke(c, s * 0.42, pen(s, col));
+            p.circle_filled(c - vec2(0.0, s * 0.18), s * 0.065, col);
+            p.line_segment([c - vec2(0.0, s * 0.02), c + vec2(0.0, s * 0.2)], pen(s * 1.2, col));
+        }
+    }
+}
+
+/// Two corners, pulled apart (to the window) or together (to the side).
+fn expand_icon(p: &Painter, c: Pos2, s: f32, col: Color32, out: bool) {
+    for k in [1.0, -1.0] {
+        let at = |x: f32, y: f32| c + vec2(x, -y) * s * k;
+        let (tip, a, b) = if out { ((0.45, 0.45), (0.1, 0.45), (0.45, 0.1)) } else { ((0.1, 0.1), (0.1, 0.45), (0.45, 0.1)) };
+        p.add(egui::Shape::line(vec![at(a.0, a.1), at(tip.0, tip.1), at(b.0, b.1)], Stroke::new(1.8, col)));
+    }
+}
+
+fn pencil_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    p.line_segment([c + vec2(-s * 0.3, s * 0.3), c + vec2(s * 0.3, -s * 0.3)], Stroke::new(s * 0.2, col));
+    p.line_segment([c + vec2(-s * 0.4, s * 0.46), c + vec2(s * 0.4, s * 0.46)], pen(s, col));
+}
 
 fn pen(s: f32, c: Color32) -> Stroke {
     Stroke::new((s * 0.09).max(1.2), c)
@@ -1419,7 +2206,28 @@ impl PointerHandler for Panel {
             let (x, y) = (e.position.0 as f32, e.position.1 as f32);
             match e.kind {
                 PointerEventKind::Press { button: BTN_LEFT, .. } => self.touch_down(MOUSE, x, y),
-                PointerEventKind::Motion { .. } => self.touch_move(MOUSE, x, y),
+                PointerEventKind::Motion { .. } => {
+                    if let Some(s) = &mut self.shown {
+                        s.hover = Some(pos2(x / s.ui, y / s.ui));
+                        self.dirty = true;
+                    }
+                    self.touch_move(MOUSE, x, y);
+                }
+                PointerEventKind::Leave { .. } => {
+                    if let Some(s) = &mut self.shown {
+                        s.hover = None;
+                        self.dirty = true;
+                    }
+                }
+                PointerEventKind::Axis { vertical, .. } => {
+                    if let Some(s) = &mut self.shown
+                        && let Some((view, all)) = s.view
+                    {
+                        let to = s.scroll_to + vertical.absolute as f32 * 2.0 / s.ui;
+                        s.scroll_to = to.clamp(0.0, (all - view.height()).max(0.0));
+                        self.dirty = true;
+                    }
+                }
                 PointerEventKind::Release { button: BTN_LEFT, .. } => self.touch_up(MOUSE),
                 _ => {}
             }

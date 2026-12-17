@@ -18,6 +18,7 @@ mod panel;
 mod power;
 mod profile;
 mod quick;
+mod settings;
 mod radial;
 mod switcher;
 
@@ -776,7 +777,7 @@ async fn demo() -> anyhow::Result<()> {
 }
 
 /// `pad-shell panel-demo [steps]`: the control panel without a pad, for
-/// testing. Steps: wait:<ms>, shot:<name>, u, d, l, r, a, b, y, lb, rb
+/// testing. Steps: wait:<ms>, shot:<name>, u, d, l, r, a, b, y, lb, rb, start
 /// (real: `a` on a tile switches it).
 async fn panel_demo() -> anyhow::Result<()> {
     let steps = std::env::args().nth(2).unwrap_or_else(|| "wait:1500,shot:quick,rb,wait:200,shot:power".into());
@@ -807,6 +808,7 @@ async fn panel_demo() -> anyhow::Result<()> {
             "a" => Btn::A,
             "b" => Btn::B,
             "y" => Btn::Y,
+            "start" => Btn::Start,
             "lb" => Btn::L1,
             "rb" => Btn::R1,
             _ => anyhow::bail!("unknown step {step}"),

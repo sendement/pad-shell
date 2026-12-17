@@ -141,7 +141,7 @@ async fn ask(window: &Sender<Cmd>, v: &Value, id: String) -> Result<mpsc::Unboun
             message: if new {
                 "Придумайте код от 6 до 16 нажатий: крестовина, A, B, X, Y, LB, RB, LT и RT. Им можно будет отвечать sudo вместо пароля.".into()
             } else {
-                "Команда sudo ждёт подтверждения".into()
+                text("message", 300).unwrap_or_else(|| "Команда sudo ждёт подтверждения".into())
             },
             who: text("who", 40),
             command: text("command", 400),
@@ -153,16 +153,31 @@ async fn ask(window: &Sender<Cmd>, v: &Value, id: String) -> Result<mpsc::Unboun
     Ok(rx)
 }
 
-/// For the settings: is the service there, is a code set, tries left.
-pub fn status() -> Option<(bool, u64)> {
+/// One question to the service, one answer.
+fn ask_service(q: &Value) -> Option<Value> {
     use std::io::{BufRead, Write};
     let mut s = std::os::unix::net::UnixStream::connect(SOCKET).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-    s.write_all(b"{\"op\":\"status\"}\n").ok()?;
+    s.write_all(format!("{q}\n").as_bytes()).ok()?;
     let mut l = String::new();
     std::io::BufReader::new(s).read_line(&mut l).ok()?;
-    let v: Value = serde_json::from_str(&l).ok()?;
+    serde_json::from_str(&l).ok()
+}
+
+/// For the settings: is the service there, is a code set, tries left.
+pub fn status() -> Option<(bool, u64)> {
+    let v = ask_service(&json!({ "op": "status" }))?;
     Some((v["set"].as_bool()?, v["left"].as_u64()?))
+}
+
+/// The polkit agent: a code may answer what comes next. False: it can't
+/// (no code, no tries left, the service or the window not there).
+pub fn expect(who: Option<&str>, command: Option<&str>, message: &str) -> bool {
+    if !matches!(status(), Some((true, left)) if left > 0) {
+        return false;
+    }
+    let v = ask_service(&json!({ "op": "expect", "who": who, "command": command, "message": message }));
+    v.is_some_and(|v| v["ok"] == true)
 }
 
 #[cfg(test)]

@@ -132,23 +132,38 @@ impl Agent {
         let (who, command) = asker(details);
         let s = crate::actions::finger_setup(&mut Hypr::new()).await?;
         let (tx, mut answers) = mpsc::unbounded_channel();
-        self.window
-            .send(Cmd::Ask(Ask {
-                id: cookie.to_owned(),
-                kind: Kind::Password,
-                output: s.output,
-                ui: s.ui,
-                message: plain(&message, 300),
-                who,
-                command,
-                user: user.clone(),
-                answer: tx,
-            }))
-            .ok()
-            .context("no window")?;
+        let message = plain(&message, 300);
+        // With a gamepad code: it first, in polkit's own conversation (PAM
+        // asks it before the password); the password window only if the
+        // code was put aside.
+        let (w, c) = (who.clone(), command.clone());
+        let msg = message.clone();
+        let code = tokio::task::spawn_blocking(move || crate::code::expect(w.as_deref(), c.as_deref(), &msg)).await.unwrap_or(false);
+        let window = Cmd::Ask(Ask {
+            id: cookie.to_owned(),
+            kind: Kind::Password,
+            output: s.output,
+            ui: s.ui,
+            message,
+            who,
+            command,
+            user: user.clone(),
+            answer: tx,
+        });
+        let mut window = Some(window);
+        if !code {
+            self.window.send(window.take().expect("there")).ok().context("no window")?;
+        }
         for left in (0..TRIES).rev() {
-            let Some(Answer::Password(p)) = answers.recv().await else { return Ok(false) };
-            match check(&user, cookie, p, &self.window, &mut answers).await? {
+            let p = match window.is_some() {
+                // The code goes first, no password yet.
+                true => None,
+                false => match answers.recv().await {
+                    Some(Answer::Password(p)) => Some(p),
+                    _ => return Ok(false),
+                },
+            };
+            match check(&user, cookie, p, &self.window, &mut answers, &mut window).await? {
                 Checked::Right => return Ok(true),
                 Checked::Stopped => return Ok(false),
                 Checked::Wrong(_) if left == 0 => bail!("wrong password {TRIES} times"),
@@ -171,18 +186,21 @@ enum Checked {
 }
 
 /// One try with polkit's helper. Should PAM want more than the password
-/// (a code), the window asks for that too.
+/// (a code), the window asks for that too. No password: the gamepad code
+/// goes first, and `later` is the password window, shown when PAM gets to
+/// the password.
 async fn check(
     user: &str,
     cookie: &str,
-    password: Zeroizing<String>,
+    password: Option<Zeroizing<String>>,
     window: &Sender<Cmd>,
     answers: &mut mpsc::UnboundedReceiver<Answer>,
+    later: &mut Option<Cmd>,
 ) -> Result<Checked> {
     let s = UnixStream::connect(HELPER).await.context(HELPER)?;
     let (r, mut w) = s.into_split();
     w.write_all(format!("{user}\n{cookie}\n").as_bytes()).await?;
-    let mut password = Some(password);
+    let mut password = password;
     let mut said = None;
     let mut lines = BufReader::new(r).lines();
     while let Some(l) = lines.next_line().await? {
@@ -191,7 +209,10 @@ async fn check(
                 let p = match password.take() {
                     Some(p) => p,
                     None => {
-                        let _ = window.send(Cmd::More { label: plain(&text, 60), shown });
+                        let _ = window.send(match later.take() {
+                            Some(w) => w,
+                            None => Cmd::More { label: plain(&text, 60), shown },
+                        });
                         match answers.recv().await {
                             Some(Answer::Password(p)) => p,
                             _ => return Ok(Checked::Stopped),

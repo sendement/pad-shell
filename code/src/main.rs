@@ -65,7 +65,18 @@ enum Ask {
     Screen,
     /// Has the caller a code, and may it be used?
     Status,
-    Check { uid: u32, who: Option<String>, command: Option<String> },
+    /// `polkit`: polkit's helper asks, for the agent in the shell, which
+    /// said so first (`Expect`).
+    Check {
+        uid: u32,
+        who: Option<String>,
+        command: Option<String>,
+        #[serde(default)]
+        polkit: bool,
+    },
+    /// The shell's polkit agent: a check through polkit comes next; who
+    /// asks, for what, and in polkit's words.
+    Expect { who: Option<String>, command: Option<String>, message: Option<String> },
     Enroll { uid: u32 },
     Remove { uid: u32 },
     Unlock { uid: u32 },
@@ -102,17 +113,25 @@ fn ask_ok(a: &Ask) -> Result<()> {
 /// Run by pam_exec, as root, under the sudo that asks.
 fn pam() -> Result<()> {
     let var = |k: &str| std::env::var(k).unwrap_or_default();
-    if var("PAM_TYPE") != "auth" || var("PAM_SERVICE") != "sudo" || !var("PAM_RHOST").is_empty() {
-        bail!("only for sudo");
+    if var("PAM_TYPE") != "auth" || !var("PAM_RHOST").is_empty() {
+        bail!("only for sudo and polkit");
     }
     let uid = talk::uid_of(&var("PAM_USER")).context("no such user")?;
+    // polkit's helper is a service of its own, at no screen: the shell's
+    // agent said it was coming, and the service holds it to that.
+    if var("PAM_SERVICE") == "polkit-1" {
+        return ask_ok(&Ask::Check { uid, who: None, command: None, polkit: true });
+    }
+    if var("PAM_SERVICE") != "sudo" {
+        bail!("only for sudo and polkit");
+    }
     let asker = std::os::unix::process::parent_id();
     if !talk::local(asker, uid) {
         bail!("not at this machine's screen");
     }
     let command = talk::cmdline(asker);
     let who = talk::parent(asker).and_then(talk::comm);
-    ask_ok(&Ask::Check { uid, who, command })
+    ask_ok(&Ask::Check { uid, who, command, polkit: false })
 }
 
 fn manage(what: &str) -> Result<()> {
@@ -132,7 +151,12 @@ struct Service {
     screens: Mutex<HashMap<u32, UnixStream>>,
     /// One at a time: there is one pad.
     busy: Mutex<()>,
+    /// polkit checks the shells said are coming, by user: when, and what.
+    expected: Mutex<HashMap<u32, (Instant, Value)>>,
 }
+
+/// How long an `Expect` holds.
+const EXPECT: Duration = Duration::from_secs(30);
 
 fn serve() -> Result<()> {
     let var = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok());
@@ -140,7 +164,7 @@ fn serve() -> Result<()> {
         bail!("started by pad-shell-code.socket, not by hand");
     }
     let listener = unsafe { UnixListener::from_raw_fd(3) };
-    let s = Arc::new(Service { store: store(), screens: Mutex::default(), busy: Mutex::default() });
+    let s = Arc::new(Service { store: store(), screens: Mutex::default(), busy: Mutex::default(), expected: Mutex::default() });
     loop {
         let (c, _) = listener.accept()?;
         let s = s.clone();
@@ -172,8 +196,26 @@ impl Service {
                 let left = r.as_ref().map_or(0, Record::left);
                 return t.say(&json!({ "set": r.is_some(), "left": left }));
             }
+            Ask::Expect { who, command, message } => {
+                let v = match self.screens.lock().expect("not poisoned").contains_key(&peer) {
+                    true => {
+                        let what = json!({ "who": who, "command": command, "message": message });
+                        self.expected.lock().expect("not poisoned").insert(peer, (Instant::now(), what));
+                        json!({ "ok": true })
+                    }
+                    false => json!({ "error": "no shell of yours to show it" }),
+                };
+                return t.say(&v);
+            }
             _ if !root => Err(anyhow::anyhow!("only for root")),
-            Ask::Check { uid, who, command } => self.check(uid, who, command, &t),
+            Ask::Check { uid, polkit: true, .. } => {
+                let said = self.expected.lock().expect("not poisoned").remove(&uid).filter(|e| e.0.elapsed() < EXPECT);
+                match said {
+                    Some((_, v)) => self.check(uid, v, &t),
+                    None => Err(anyhow::anyhow!("polkit asks, but not for the shell's agent")),
+                }
+            }
+            Ask::Check { uid, who, command, .. } => self.check(uid, json!({ "who": who, "command": command }), &t),
             Ask::Enroll { uid } => self.enroll(uid, &t),
             Ask::Remove { uid } => self.store.remove(uid),
             Ask::Unlock { uid } => self.store.unlock(uid),
@@ -187,13 +229,16 @@ impl Service {
         t.say(&v)
     }
 
-    fn check(&self, uid: u32, who: Option<String>, command: Option<String>, caller: &Talk) -> Result<()> {
+    /// `what`: who asks and for what, for the window.
+    fn check(&self, uid: u32, mut what: Value, caller: &Talk) -> Result<()> {
         let left = self.store.load(uid).context("no code set")?.left();
         if left == 0 {
             bail!("too many wrong codes: the password only");
         }
         let _one = self.busy.try_lock().ok().context("busy")?;
-        let mut e = self.start(uid, json!({ "new": false, "who": who, "command": command, "left": left }), caller)?;
+        what["new"] = json!(false);
+        what["left"] = json!(left);
+        let mut e = self.start(uid, what, caller)?;
         loop {
             let code = e.code()?;
             e.screen.say(&json!({ "check": true }))?;

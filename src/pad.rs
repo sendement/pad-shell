@@ -15,8 +15,8 @@ use evdev::{
     AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, Device, EventSummary, EventType, FFEffect,
     FFEffectCode, InputEvent, InputId, KeyCode, UInputCode, UinputAbsSetup,
 };
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -36,6 +36,8 @@ pub struct Handle {
     held: Arc<AtomicBool>,
     wake: Arc<Notify>,
     fingers: mpsc::UnboundedSender<FingerCmd>,
+    /// The virtual pad's /dev/input/event*, to see who reads it.
+    node: Option<PathBuf>,
 }
 
 pub enum FingerCmd {
@@ -46,6 +48,8 @@ pub enum FingerCmd {
     Click(KeyCode),
     /// PC layout on (on this monitor) or off.
     Desk(Option<finger::Setup>),
+    /// Press Guide on the virtual pad, with A or alone.
+    Guide(bool),
 }
 
 impl Handle {
@@ -76,6 +80,35 @@ impl Handle {
         let _ = self.fingers.send(FingerCmd::Desk(setup));
     }
 
+    /// Press Guide for programs, with A (Steam's side panel) or alone.
+    pub fn press_guide(&self, with_a: bool) {
+        let _ = self.fingers.send(FingerCmd::Guide(with_a));
+    }
+
+    /// Programs listening to our virtual pad now, by name.
+    pub fn listeners(&self) -> Vec<String> {
+        let Some(node) = &self.node else { return Vec::new() };
+        let me = std::process::id().to_string();
+        let mut names: Vec<String> = std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().parse::<u32>().is_ok() && e.file_name().to_string_lossy() != me)
+            .filter(|e| {
+                // Others' processes are closed to us, and not asked about.
+                std::fs::read_dir(e.path().join("fd"))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|f| std::fs::read_link(f.path()).is_ok_and(|l| l == *node))
+            })
+            .filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok().map(|c| c.trim().to_owned()))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
     pub fn click(&self, b: KeyCode) {
         let _ = self.fingers.send(FingerCmd::Click(b));
     }
@@ -97,13 +130,18 @@ pub fn spawn(
     tx: mpsc::Sender<Event>,
     cursor: smithay_client_toolkit::reexports::calloop::channel::Sender<crate::cursor::Cmd>,
 ) -> Result<Handle> {
-    let virt = make_virtual().context("virtual pad (is /dev/uinput writable?)")?;
+    let mut virt = make_virtual().context("virtual pad (is /dev/uinput writable?)")?;
     let fingers = Fingers::new(cursor).context("virtual touch screen")?;
+    let node = virt
+        .enumerate_dev_nodes_blocking()
+        .ok()
+        .and_then(|mut n| n.find_map(|p| p.ok().filter(|p| p.to_string_lossy().contains("/event"))));
     let (ftx, frx) = mpsc::unbounded_channel();
     let handle = Handle {
         held: Arc::new(AtomicBool::new(false)),
         wake: Arc::new(Notify::new()),
         fingers: ftx,
+        node,
     };
     let h = handle.clone();
     tokio::spawn(async move {
@@ -282,6 +320,10 @@ fn find_source() -> Option<Source> {
             continue;
         }
         log::info!("pad: {} ({})", dev.name().unwrap_or("?"), path.display());
+        let qam = path.file_name().map(|n| Path::new("/sys/class/input").join(n).join("device/device/qam_mode"));
+        if qam.and_then(|q| std::fs::read_to_string(q).ok()).is_some_and(|v| v.trim() != "0") {
+            log::warn!("the ASUS buttons pretend to be the Xbox one (qam_mode): packaging/71-pad-shell-ally.rules is not installed");
+        }
         match dev.into_event_stream() {
             Ok(stream) => return Some(Source { stream, path, ranges }),
             Err(e) => log::warn!("{}: {e}", path.display()),
@@ -305,9 +347,9 @@ fn btn_of(k: KeyCode) -> Option<Btn> {
         KeyCode::BTN_START => Btn::Start,
         KeyCode::BTN_SELECT => Btn::Select,
         KeyCode::BTN_MODE => Btn::Guide,
-        // The Ally's right extra button (Armoury Crate). The left one
-        // (Command Center, KEY_F16) is left free.
+        // The Ally's own, right (Armoury Crate) and left (Command Center).
         KeyCode::KEY_PROG1 => Btn::Quick,
+        KeyCode::KEY_F16 => Btn::Center,
         _ => return None,
     })
 }
@@ -446,6 +488,8 @@ async fn run(
     // screen except while Guide is held (chords).
     let fingers_ok = |held: bool, ui: bool, guide: bool| !held || (ui && !guide);
     let mut was_ok = true;
+    // Presses made for programs, each at its time.
+    let mut script: VecDeque<(tokio::time::Instant, KeyCode, bool)> = VecDeque::new();
 
     loop {
         // A radial menu chose something: the shell does it.
@@ -720,6 +764,14 @@ async fn run(
                     }
                 }
                 Some(FingerCmd::Click(b)) => fingers.click_now(b),
+                Some(FingerCmd::Guide(with_a)) if script.is_empty() => {
+                    // As the Ally's driver does it for Steam.
+                    let (g, a) = (KeyCode::BTN_MODE, KeyCode::BTN_SOUTH);
+                    let steps: &[(KeyCode, bool)] = if with_a { &[(g, true), (a, true), (a, false), (g, false)] } else { &[(g, true), (g, false)] };
+                    let now = tokio::time::Instant::now();
+                    script.extend(steps.iter().enumerate().map(|(i, (k, d))| (now + Duration::from_millis(80 * i as u64), *k, *d)));
+                }
+                Some(FingerCmd::Guide(_)) => {}
                 Some(FingerCmd::Ui(open)) => {
                     ui = open;
                     if open && fingers.active() {
@@ -727,6 +779,11 @@ async fn run(
                     }
                 }
             },
+            _ = async { tokio::time::sleep_until(script[0].0).await }, if !script.is_empty() => {
+                if let Some((_, k, down)) = script.pop_front() {
+                    let _ = virt.device_mut().emit(&[InputEvent::new(EventType::KEY.0, k.0, down as i32)]);
+                }
+            }
             _ = async { tokio::time::sleep_until(raise_at.unwrap()).await }, if raise_at.is_some() => {
                 raise_at = None;
                 fingers.raise();

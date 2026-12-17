@@ -1,0 +1,4 @@
+# ROG Ally X: by default the driver turns the ASUS buttons into Steam's
+# shortcuts (the Xbox button, Xbox + A), so the shell cannot tell them from
+# the real Xbox button. 0: they report keys of their own.
+ACTION=="add|change|bind", SUBSYSTEM=="hid", KERNEL=="0003:0B05:1B4C*", DRIVER=="asus_rog_ally", TEST=="qam_mode", ATTR{qam_mode}="0"

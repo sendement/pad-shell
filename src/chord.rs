@@ -22,7 +22,10 @@ pub enum Btn {
     Right,
     Start,
     Select,
+    /// The Ally's right ASUS button (Armoury Crate).
     Quick,
+    /// Its left one (Command Center): nothing by itself.
+    Center,
     Quick2,
     Osk,
     Screenshot,
@@ -107,6 +110,10 @@ pub enum Action {
     Desk,
     /// Back to the workspace before (the app used last).
     Previous,
+    /// The buttons programs do not get while the shell has them, pressed for
+    /// them: Xbox + A (Steam's side panel) and the Xbox button itself.
+    PassQuick,
+    PassGuide,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +141,8 @@ fn chord(b: Btn) -> Option<Action> {
         Btn::L3 => Action::PresetNext,
         Btn::Start => Action::QuickSettings,
         Btn::Select => Action::ProfileToggle,
+        Btn::Quick => Action::PassQuick,
+        Btn::Center => Action::PassGuide,
         _ => return None,
     })
 }
@@ -278,6 +287,17 @@ mod tests {
             c.event(Btn::Guide, false, ms(t, 120)),
             vec![Out::Do(Action::Menu), Out::Release]
         );
+    }
+
+    #[test]
+    fn extra_button_with_guide_is_for_programs() {
+        let mut c = Chords::default();
+        let t = Instant::now();
+        assert_eq!(c.event(Btn::Quick, true, t), vec![Out::Do(Action::QuickSettings)]);
+        c.event(Btn::Guide, true, ms(t, 100));
+        assert_eq!(c.event(Btn::Quick, true, ms(t, 150)), vec![Out::Do(Action::PassQuick)]);
+        assert_eq!(c.event(Btn::Center, true, ms(t, 200)), vec![Out::Do(Action::PassGuide)]);
+        assert_eq!(c.event(Btn::Guide, false, ms(t, 250)), vec![Out::Release]);
     }
 
     #[test]

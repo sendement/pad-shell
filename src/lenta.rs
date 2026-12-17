@@ -229,6 +229,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "finger_style" | "finger_color" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())),
         "desk_left" | "desk_right" => config::set(id, toml_edit::value(v.as_str().unwrap_or("none"))),
         "bar" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))),
+        "panel_side" => config::set(id, toml_edit::value(v.as_str().unwrap_or("right"))),
         "bar_edge" => config::set(id, toml_edit::value(v.as_str().unwrap_or("top"))),
         "bar_size" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0)),
         id if id.starts_with("bar_item_") || id.starts_with("bar_island_") => {
@@ -380,6 +381,13 @@ fn bar_page(l: &Lang) -> Value {
         items.push(json!({ "type": "toggle", "id": format!("bar_island_{id}"), "label": l.t(en, ru),
                            "value": cfg.bar_islands.iter().any(|i| i == id), "disabled": !cfg.bar }));
     }
+    items.push(json!({ "type": "header", "text": l.t("Control panel", "Панель управления") }));
+    items.push(json!({ "type": "choice", "id": "panel_side", "label": l.t("Comes from", "Выезжает"), "value": cfg.panel_side,
+        "hint": l.t("The right ASUS button, Xbox + Menu or a swipe down from the top", "Правая кнопка ASUS, Xbox + Menu или свайп сверху вниз"),
+        "options": [
+            { "value": "right", "label": l.t("The right", "Справа") },
+            { "value": "left", "label": l.t("The left", "Слева") },
+        ] }));
     json!({ "title": l.t("Dock bar", "Док-панель"), "items": items })
 }
 

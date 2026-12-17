@@ -92,6 +92,14 @@ fn tell(data: &Data, mode: PadMode) {
     *NOW.lock().unwrap_or_else(|e| e.into_inner()) = Some((data.clone(), mode));
 }
 
+/// What the pad does, and whether the console profile is on.
+pub fn state() -> (PadMode, bool) {
+    match &*NOW.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some((d, m)) => (*m, d.game_profile),
+        None => (PadMode::Games, true),
+    }
+}
+
 /// Fill in what [`paint_over`] shows with no bar running (for tests).
 pub fn gather_once() {
     tell(&gather(devices()), PadMode::Games);

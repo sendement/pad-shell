@@ -1,0 +1,431 @@
+//! What the control panel shows and does: sound, brightness, Wi-Fi,
+//! Bluetooth. Two threads, so sliders never wait for the network; both
+//! work only while the panel is open.
+
+use crate::lenta::Lang;
+use crate::lenta_net as net;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Brightness,
+    Speaker,
+    Mic,
+}
+
+/// Which list is unfolded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum List {
+    Wifi,
+    Bluetooth,
+    Output,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Row {
+    /// SSID, address or sink name.
+    pub id: String,
+    pub name: String,
+    pub note: String,
+    /// In use now.
+    pub on: bool,
+    /// Wi-Fi signal, percent.
+    pub signal: Option<u8>,
+    /// Can be joined right away (known, or open).
+    pub ready: bool,
+}
+
+/// 0..1 each; `None` = there is none. Sound with "muted".
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Levels {
+    pub brightness: Option<f32>,
+    pub speaker: Option<(f32, bool)>,
+    pub mic: Option<(f32, bool)>,
+    pub outputs: Vec<Row>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Net {
+    /// On or off; `None` = no such thing here (or not known yet).
+    pub wifi: Option<bool>,
+    pub bluetooth: Option<bool>,
+    /// What it is connected to, if anything.
+    pub wifi_to: String,
+    pub bluetooth_to: String,
+    pub networks: Vec<Row>,
+    pub devices: Vec<Row>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Do {
+    /// The panel opened or closed.
+    Open(bool),
+    /// This list is on screen (or none).
+    Look(Option<List>),
+    Set(Level, f32),
+    Mute(Level, bool),
+    Wifi(bool),
+    Bluetooth(bool),
+    /// A row chosen: join, connect or disconnect, play there.
+    Row(List, String),
+}
+
+#[derive(Debug, Clone)]
+pub enum News {
+    Levels(Levels),
+    Net(Net),
+    /// Something to say; `true` = it went wrong.
+    Say(String, bool),
+    /// The row worked on is done with.
+    Done,
+}
+
+#[derive(Clone)]
+pub struct Quick {
+    levels: Sender<Do>,
+    net: Sender<Do>,
+}
+
+impl Quick {
+    /// `tell` gets the news, on the threads' own time.
+    pub fn new(tell: impl Fn(News) + Send + Clone + 'static) -> std::io::Result<Quick> {
+        let (levels, rx) = channel();
+        let t = tell.clone();
+        std::thread::Builder::new().name("quick-levels".into()).spawn(move || levels_loop(rx, t))?;
+        let (net, rx) = channel();
+        std::thread::Builder::new().name("quick-net".into()).spawn(move || net_loop(rx, tell))?;
+        Ok(Quick { levels, net })
+    }
+
+    pub fn send(&self, d: Do) {
+        match d {
+            Do::Open(_) => {
+                let _ = self.levels.send(d.clone());
+                let _ = self.net.send(d);
+            }
+            Do::Set(..) | Do::Mute(..) | Do::Row(List::Output, _) => {
+                let _ = self.levels.send(d);
+            }
+            _ => {
+                let _ = self.net.send(d);
+            }
+        }
+    }
+}
+
+/// Wait for something to do: for ever when the panel is closed, else till
+/// `until`; then take everything that has come. `None` = the end.
+fn batch(rx: &Receiver<Do>, open: bool, wait: Duration) -> Option<Vec<Do>> {
+    let first = if open {
+        match rx.recv_timeout(wait) {
+            Ok(d) => Some(d),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            Err(_) => return None,
+        }
+    } else {
+        Some(rx.recv().ok()?)
+    };
+    let mut all: Vec<Do> = first.into_iter().collect();
+    all.extend(rx.try_iter());
+    Some(all)
+}
+
+// ------------------------------------------------------ sound, brightness
+
+const SPEAKER: &str = "@DEFAULT_AUDIO_SINK@";
+const MIC: &str = "@DEFAULT_AUDIO_SOURCE@";
+
+/// "Volume: 0.45 [MUTED]"
+fn volume(text: &str) -> Option<(f32, bool)> {
+    let v = text.trim().strip_prefix("Volume:")?;
+    Some((v.split_whitespace().next()?.parse().ok()?, v.contains("[MUTED]")))
+}
+
+/// The backlight of a panel that is there: laptops with two graphics cards
+/// also have one that does nothing.
+fn backlight() -> Option<PathBuf> {
+    let mut all: Vec<PathBuf> = std::fs::read_dir("/sys/class/backlight").ok()?.flatten().map(|e| e.path()).collect();
+    all.sort();
+    let live = all.iter().find(|p| std::fs::read_to_string(p.join("device/status")).is_ok_and(|s| s.trim() == "connected"));
+    live.or(all.first()).cloned()
+}
+
+fn number(p: PathBuf) -> Option<f32> {
+    std::fs::read_to_string(p).ok()?.trim().parse().ok()
+}
+
+fn outputs() -> Vec<Row> {
+    let default = net::run("pactl", &["get-default-sink"]);
+    let all: Value = serde_json::from_str(&net::run("pactl", &["-f", "json", "list", "sinks"])).unwrap_or_default();
+    let mut rows: Vec<Row> = all
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            let id = s["name"].as_str()?.to_owned();
+            let name = s["description"].as_str().filter(|d| !d.is_empty()).unwrap_or(&id).to_owned();
+            Some(Row { on: id == default.trim(), id, name, ready: true, ..Default::default() })
+        })
+        .collect();
+    rows.sort_by_key(|r| r.name.clone());
+    rows
+}
+
+fn levels(old: &Levels, with_outputs: bool) -> Levels {
+    Levels {
+        brightness: backlight().and_then(|b| Some(number(b.join("brightness"))? / number(b.join("max_brightness"))?.max(1.0))),
+        speaker: volume(&net::run("wpctl", &["get-volume", SPEAKER])),
+        mic: volume(&net::run("wpctl", &["get-volume", MIC])),
+        outputs: if with_outputs { outputs() } else { old.outputs.clone() },
+    }
+}
+
+fn set_level(l: Level, v: f32) -> (bool, String) {
+    let v = v.clamp(0.0, 1.0);
+    let sound = |what| net::act("wpctl", &["set-volume", what, &format!("{v:.2}")], 3);
+    match l {
+        Level::Speaker => sound(SPEAKER),
+        Level::Mic => sound(MIC),
+        Level::Brightness => {
+            let Some(b) = backlight() else { return (false, "нет подсветки".into()) };
+            let max = number(b.join("max_brightness")).unwrap_or(0.0);
+            // Never quite black: there would be nothing to see it back by.
+            let raw = (max * v.max(0.01)).round().max(1.0) as u32;
+            let name = b.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            net::act(
+                "busctl",
+                &[
+                    "call",
+                    "org.freedesktop.login1",
+                    "/org/freedesktop/login1/session/auto",
+                    "org.freedesktop.login1.Session",
+                    "SetBrightness",
+                    "ssu",
+                    "backlight",
+                    &name,
+                    &raw.to_string(),
+                ],
+                3,
+            )
+        }
+    }
+}
+
+/// Only the last value of each slider matters.
+fn latest(all: Vec<Do>) -> Vec<Do> {
+    let mut out: Vec<Do> = Vec::new();
+    for d in all {
+        if let Do::Set(l, _) = d {
+            out.retain(|o| !matches!(o, Do::Set(m, _) if *m == l));
+        }
+        out.push(d);
+    }
+    out
+}
+
+fn levels_loop(rx: Receiver<Do>, tell: impl Fn(News)) {
+    let mut open = false;
+    let mut now = Levels::default();
+    let mut outputs_at: Option<Instant> = None;
+    while let Some(all) = batch(&rx, open, Duration::from_millis(1000)) {
+        for d in latest(all) {
+            let (ok, msg) = match d {
+                Do::Open(o) => {
+                    open = o;
+                    outputs_at = None;
+                    continue;
+                }
+                Do::Set(l, v) => set_level(l, v),
+                Do::Mute(l, m) => {
+                    let what = if l == Level::Mic { MIC } else { SPEAKER };
+                    net::act("wpctl", &["set-mute", what, if m { "1" } else { "0" }], 3)
+                }
+                Do::Row(List::Output, id) => {
+                    outputs_at = None;
+                    let r = net::act("pactl", &["set-default-sink", &id], 5);
+                    tell(News::Done);
+                    r
+                }
+                _ => continue,
+            };
+            if !ok {
+                tell(News::Say(if msg.is_empty() { "Не получилось".into() } else { msg }, true));
+            }
+        }
+        if open {
+            let with = outputs_at.is_none_or(|t| t.elapsed() > Duration::from_secs(4));
+            if with {
+                outputs_at = Some(Instant::now());
+            }
+            now = levels(&now, with);
+            tell(News::Levels(now.clone()));
+        }
+    }
+}
+
+// ------------------------------------------------------ the network
+
+fn network_rows() -> Vec<Row> {
+    let saved = net::saved_wifi();
+    net::networks()
+        .into_iter()
+        .map(|n| {
+            let known = saved.contains(&n.ssid);
+            let note = match (n.active, known, n.security.is_empty()) {
+                (true, ..) => "Подключено",
+                (_, true, _) => "Сохранена",
+                (_, _, true) => "Открытая",
+                _ => "Новая, с паролем",
+            };
+            Row {
+                id: n.ssid.clone(),
+                name: n.ssid,
+                note: note.into(),
+                on: n.active,
+                signal: Some(n.signal.clamp(0, 100) as u8),
+                ready: known || n.security.is_empty(),
+            }
+        })
+        .collect()
+}
+
+fn device_rows() -> Vec<Row> {
+    let mut rows: Vec<Row> = net::bt_list(Some("Paired"))
+        .into_iter()
+        .map(|(mac, name)| {
+            let info = net::bt_info(&mac);
+            let on = net::get(&info, "Connected") == Some("yes");
+            let mut note = if on { "Подключено" } else { "Не подключено" }.to_owned();
+            if let Some(b) = net::battery(&info) {
+                note += &format!(" · {b}");
+            }
+            Row { name: net::get(&info, "Alias").unwrap_or(&name).to_owned(), id: mac, note, on, signal: None, ready: true }
+        })
+        .collect();
+    rows.sort_by_key(|r| (!r.on, r.name.to_lowercase()));
+    rows
+}
+
+fn gather(old: &Net, look: Option<List>) -> Net {
+    let wifi = net::have("nmcli").then(net::wifi_on);
+    let bluetooth = net::have("bluetoothctl").then(net::bt_powered);
+    let wifi_to = match wifi {
+        Some(true) => net::wifi_dev().filter(|d| d.state == "connected").map(|d| d.conn).unwrap_or_default(),
+        _ => String::new(),
+    };
+    let bluetooth_to = match bluetooth {
+        Some(true) => {
+            let on = net::bt_list(Some("Connected"));
+            match on.len() {
+                0 => String::new(),
+                1 => on[0].1.clone(),
+                n => format!("Устройств: {n}"),
+            }
+        }
+        _ => String::new(),
+    };
+    Net {
+        networks: match (wifi, look) {
+            (Some(true), Some(List::Wifi)) => network_rows(),
+            (Some(true), _) => old.networks.clone(),
+            _ => Vec::new(),
+        },
+        devices: match (bluetooth, look) {
+            (Some(true), Some(List::Bluetooth)) => device_rows(),
+            (Some(true), _) => old.devices.clone(),
+            _ => Vec::new(),
+        },
+        wifi,
+        bluetooth,
+        wifi_to,
+        bluetooth_to,
+    }
+}
+
+/// What an answer of the lenta pages says.
+fn said(v: Option<Value>) -> Option<News> {
+    let v = v?;
+    if let Some(e) = v["error"].as_str() {
+        return Some(News::Say(if e.is_empty() { "Не получилось".into() } else { e.to_owned() }, true));
+    }
+    v["toast"].as_str().map(|t| News::Say(t.to_owned(), false))
+}
+
+fn net_loop(rx: Receiver<Do>, tell: impl Fn(News) + Send + Clone + 'static) {
+    let l = || Lang(true);
+    let mut open = false;
+    let mut look = None;
+    let mut now = Net::default();
+    while let Some(all) = batch(&rx, open, Duration::from_millis(2500)) {
+        for d in all {
+            let news = match d {
+                Do::Open(o) => {
+                    open = o;
+                    look = None;
+                    None
+                }
+                Do::Look(x) => {
+                    look = x;
+                    if x == Some(List::Wifi) {
+                        // Takes seconds: the list fills in as they come.
+                        std::thread::spawn(|| net::act("nmcli", &["dev", "wifi", "rescan"], 15));
+                    }
+                    None
+                }
+                Do::Wifi(on) => said(net::set(&l(), "", "wifi", &json!(on))),
+                Do::Bluetooth(on) => said(net::set(&l(), "", "bt", &json!(on))),
+                Do::Row(list, id) => {
+                    // Joining can take a quarter of a minute: aside.
+                    let connected = now.devices.iter().any(|r| r.id == id && r.on);
+                    let tell = tell.clone();
+                    std::thread::spawn(move || {
+                        let v = match list {
+                            List::Wifi => net::press(&l(), &format!("net:{id}"), "connect"),
+                            _ => net::press(&l(), &format!("bt:{id}"), if connected { "bt_disconnect" } else { "bt_connect" }),
+                        };
+                        if let Some(n) = said(v) {
+                            tell(n);
+                        }
+                        tell(News::Done);
+                    });
+                    None
+                }
+                _ => None,
+            };
+            if let Some(n) = news {
+                tell(n);
+            }
+        }
+        if open {
+            now = gather(&now, look);
+            tell(News::Net(now.clone()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wpctl_volume() {
+        assert_eq!(volume("Volume: 0.45\n"), Some((0.45, false)));
+        assert_eq!(volume("Volume: 1.00 [MUTED]\n"), Some((1.0, true)));
+        assert_eq!(volume(""), None);
+    }
+
+    #[test]
+    fn only_the_last_slider_value_is_set() {
+        let got = latest(vec![
+            Do::Set(Level::Speaker, 0.1),
+            Do::Set(Level::Brightness, 0.5),
+            Do::Set(Level::Speaker, 0.2),
+            Do::Mute(Level::Speaker, true),
+        ]);
+        assert_eq!(got.len(), 3);
+        assert!(matches!(got[1], Do::Set(Level::Speaker, v) if v == 0.2));
+    }
+}

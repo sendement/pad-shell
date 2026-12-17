@@ -1,0 +1,1490 @@
+//! The control panel: a sheet at the side of the screen, sections along
+//! its outer edge. Quick: Wi-Fi and Bluetooth tiles that unfold into
+//! lists, sliders, where the sound goes, the shell's own switches. Power:
+//! what the machine's limits are.
+//!
+//! Drawn here (egui, its own thread and Wayland connection); what it shows
+//! and does is in `quick.rs`, the shell's actions are done by the daemon.
+
+use crate::bar::{self, PadMode};
+use crate::chord::{Action, Btn};
+use crate::power;
+use crate::quick::{Do, Level, Levels, List, Net, News, Quick, Row};
+use crate::switcher::{Gl, init_egl};
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2, vec2};
+use khronos_egl as egl;
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
+use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::reexports::calloop::{EventLoop, channel};
+use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::seat::touch::TouchHandler;
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shell::wlr_layer::{
+    Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure,
+};
+use smithay_client_toolkit::{
+    delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry, delegate_seat,
+    delegate_touch, registry_handlers,
+};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::UnboundedSender;
+use wayland_client::globals::registry_queue_init;
+use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
+use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+
+#[derive(Debug, Clone)]
+pub struct Open {
+    pub output: String,
+    /// The shell's zoom there.
+    pub ui: f32,
+    /// At the left edge, not the right.
+    pub left: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum Cmd {
+    Open(Open),
+    Close,
+    Input(Btn, bool),
+    News(News),
+}
+
+#[derive(Debug)]
+pub enum Reply {
+    /// Gone; something to do after it, if chosen.
+    Closed(Option<Action>),
+}
+
+/// A thing on the panel that can be chosen.
+#[derive(Debug, Clone, PartialEq)]
+enum W {
+    Section(usize),
+    Wifi,
+    Bluetooth,
+    Slider(Level),
+    /// The picture by a slider (touch only): sound on and off.
+    Mute(Level),
+    Output,
+    Do(Action),
+    /// The switch at the top of an unfolded list.
+    Switch(List),
+    Row(String),
+}
+
+const SECTIONS: usize = 2;
+const SLIDE: f32 = 0.2;
+const UNFOLD: f32 = 0.22;
+const LONG: Duration = Duration::from_millis(450);
+const REPEAT_FIRST: Duration = Duration::from_millis(350);
+const REPEAT: Duration = Duration::from_millis(70);
+/// What was set here is believed over the news for this long.
+const OURS: Duration = Duration::from_millis(1500);
+const OURS_NET: Duration = Duration::from_secs(5);
+/// Touch id the mouse plays.
+const MOUSE: i32 = i32::MIN;
+const TAP: f32 = 12.0;
+
+// Sizes, in points.
+const WIDTH: f32 = 430.0;
+/// All of the first section needs this much height: a bigger zoom gives way.
+const HEIGHT: f32 = 548.0;
+const RAIL: f32 = 58.0;
+const PAD: f32 = 16.0;
+const TILE_H: f32 = 126.0;
+const GAP: f32 = 12.0;
+const ROW_H: f32 = 48.0;
+const LINE_H: f32 = 52.0;
+
+const FG: Color32 = Color32::from_rgb(232, 234, 240);
+const DIM: Color32 = Color32::from_rgb(160, 166, 180);
+const BOX: Color32 = Color32::from_rgb(38, 42, 54);
+const ACCENT: Color32 = Color32::from_rgb(70, 120, 220);
+const FOCUS: Color32 = Color32::from_rgb(150, 190, 255);
+const BAD: Color32 = Color32::from_rgb(255, 120, 110);
+
+fn ease(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+struct Touch {
+    id: i32,
+    start: Pos2,
+    at: Pos2,
+    since: Instant,
+    on: Option<W>,
+    /// Moved too far to be a tap, or already did its thing.
+    spent: bool,
+    scroll0: f32,
+}
+
+struct Shown {
+    /// The shell's zoom, and the panel's own: less where it would not fit.
+    zoom: f32,
+    ui: f32,
+    left: bool,
+    section: usize,
+    focus: W,
+    /// The pad was used last: show where it is.
+    pad: bool,
+    since: Instant,
+    closing: Option<(Instant, Option<Action>)>,
+    /// The unfolded list, since when, and whether it is folding up.
+    list: Option<(List, Instant, bool)>,
+    /// What can be chosen, as last drawn.
+    hits: Vec<(Rect, W)>,
+    /// Where rows may be touched, and how tall all of them are.
+    view: Option<(Rect, f32)>,
+    held: Option<(Btn, Instant)>,
+    touch: Option<Touch>,
+    scroll: f32,
+    scroll_to: f32,
+    say: Option<(String, bool, Instant)>,
+    /// The row worked on.
+    busy: Option<String>,
+    tdp: Option<(String, power::Range, Option<power::Limits>)>,
+    last: Instant,
+}
+
+struct Panel {
+    registry: RegistryState,
+    outputs: OutputState,
+    seats: SeatState,
+    touch: Option<wl_touch::WlTouch>,
+    pointer: Option<wl_pointer::WlPointer>,
+    compositor: CompositorState,
+    layer_shell: LayerShell,
+    fractional: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    viewporter: Option<wp_viewporter::WpViewporter>,
+    gl: Gl,
+    painter: Option<egui_glow::Painter>,
+    ctx: egui::Context,
+    reply: UnboundedSender<Reply>,
+    quick: Quick,
+    levels: Levels,
+    net: Net,
+    /// Set here lately: level, and Wi-Fi / Bluetooth.
+    ours: Vec<(Level, Instant)>,
+    ours_wifi: Option<Instant>,
+    ours_bluetooth: Option<Instant>,
+    layer: Option<LayerSurface>,
+    viewport: Option<wp_viewport::WpViewport>,
+    frac: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
+    egl_window: Option<wayland_egl::WlEglSurface>,
+    egl_surface: Option<egl::Surface>,
+    size: (u32, u32),
+    scale: f64,
+    configured: bool,
+    frame_pending: bool,
+    dirty: bool,
+    shown: Option<Shown>,
+}
+
+pub fn spawn(reply: UnboundedSender<Reply>) -> anyhow::Result<channel::Sender<Cmd>> {
+    let (tx, rx) = channel::channel::<Cmd>();
+    let (ok_tx, ok_rx) = std::sync::mpsc::channel();
+    let news = tx.clone();
+    let quick = Quick::new(move |n| {
+        let _ = news.send(Cmd::News(n));
+    })?;
+    std::thread::Builder::new().name("panel".into()).spawn(move || {
+        if let Err(e) = run(rx, reply, quick, &ok_tx) {
+            log::error!("panel: {e:#}");
+            let _ = ok_tx.send(Err(e));
+        }
+    })?;
+    ok_rx.recv()??;
+    Ok(tx)
+}
+
+fn run(
+    rx: channel::Channel<Cmd>,
+    reply: UnboundedSender<Reply>,
+    quick: Quick,
+    ok: &std::sync::mpsc::Sender<anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let conn = Connection::connect_to_env()?;
+    let (globals, queue) = registry_queue_init::<Panel>(&conn)?;
+    let qh = queue.handle();
+    let gl = init_egl(&conn).map_err(anyhow::Error::msg)?;
+    let painter = egui_glow::Painter::new(gl.gl.clone(), "", None, false).ok();
+    let mut p = Panel {
+        registry: RegistryState::new(&globals),
+        outputs: OutputState::new(&globals, &qh),
+        seats: SeatState::new(&globals, &qh),
+        touch: None,
+        pointer: None,
+        compositor: CompositorState::bind(&globals, &qh)?,
+        layer_shell: LayerShell::bind(&globals, &qh)?,
+        fractional: globals.bind(&qh, 1..=1, ()).ok(),
+        viewporter: globals.bind(&qh, 1..=1, ()).ok(),
+        gl,
+        painter,
+        ctx: egui::Context::default(),
+        reply,
+        quick,
+        levels: Levels::default(),
+        net: Net::default(),
+        ours: Vec::new(),
+        ours_wifi: None,
+        ours_bluetooth: None,
+        layer: None,
+        viewport: None,
+        frac: None,
+        egl_window: None,
+        egl_surface: None,
+        size: (0, 0),
+        scale: 1.0,
+        configured: false,
+        frame_pending: false,
+        dirty: false,
+        shown: None,
+    };
+    let mut event_loop = EventLoop::<Panel>::try_new()?;
+    WaylandSource::new(conn.clone(), queue)
+        .insert(event_loop.handle())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let qh2 = qh.clone();
+    event_loop
+        .handle()
+        .insert_source(rx, move |ev, _, p: &mut Panel| {
+            if let channel::Event::Msg(cmd) = ev {
+                p.command(cmd, &qh2);
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let _ = ok.send(Ok(()));
+    loop {
+        let wait = match &p.shown {
+            None => None,
+            Some(s) if s.moving() => Some(Duration::from_millis(4)),
+            // A held button or finger is waited on.
+            Some(s) if s.held.is_some() || s.touch.is_some() => Some(Duration::from_millis(15)),
+            Some(_) => Some(Duration::from_millis(250)),
+        };
+        event_loop.dispatch(wait, &mut p)?;
+        p.step();
+        p.render(&qh);
+        let _ = conn.flush();
+    }
+}
+
+impl Shown {
+    /// Something is in motion: every frame is drawn.
+    fn moving(&self) -> bool {
+        self.since.elapsed().as_secs_f32() < SLIDE + 0.05
+            || self.closing.is_some()
+            || self.list.is_some_and(|(_, t, _)| t.elapsed().as_secs_f32() < UNFOLD + 0.05)
+            || (self.scroll - self.scroll_to).abs() > 0.5
+            || self.busy.is_some()
+    }
+
+    /// The list that is open (not folding up).
+    fn open_list(&self) -> Option<List> {
+        self.list.filter(|l| !l.2).map(|l| l.0)
+    }
+
+    /// Move the focus that way: the nearest thing there, those in line
+    /// with it first.
+    fn go(&mut self, b: Btn) {
+        let Some(from) = self.hits.iter().find(|h| h.1 == self.focus).map(|h| h.0) else {
+            if let Some(h) = self.hits.iter().find(|h| reachable(&h.1)) {
+                self.focus = h.1.clone();
+            }
+            return;
+        };
+        let score = |r: &Rect| {
+            let d = r.center() - from.center();
+            let (along, side, overlap) = match b {
+                Btn::Up => (-d.y, d.x.abs(), r.right() > from.left() && r.left() < from.right()),
+                Btn::Down => (d.y, d.x.abs(), r.right() > from.left() && r.left() < from.right()),
+                Btn::Left => (-d.x, d.y.abs(), r.bottom() > from.top() && r.top() < from.bottom()),
+                _ => (d.x, d.y.abs(), r.bottom() > from.top() && r.top() < from.bottom()),
+            };
+            // Sideways only within the line: no jumping to other rows.
+            let ok = along > 4.0 && (overlap || matches!(b, Btn::Up | Btn::Down));
+            ok.then_some(along + side * if overlap { 0.05 } else { 2.0 })
+        };
+        let best = self
+            .hits
+            .iter()
+            .filter(|h| reachable(&h.1))
+            .filter_map(|h| score(&h.0).map(|s| (s, h)))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, h)) = best {
+            self.focus = h.1.clone();
+        }
+    }
+}
+
+/// Can the pad be on it? (Sections are LB/RB's.)
+fn reachable(w: &W) -> bool {
+    !matches!(w, W::Section(_) | W::Mute(_))
+}
+
+impl Panel {
+    fn command(&mut self, cmd: Cmd, qh: &QueueHandle<Panel>) {
+        self.dirty = true;
+        match cmd {
+            Cmd::Open(o) => self.open(o, qh),
+            Cmd::Close => self.close(None),
+            Cmd::Input(b, down) => self.input(b, down),
+            Cmd::News(n) => self.news(n),
+        }
+    }
+
+    fn news(&mut self, n: News) {
+        match n {
+            News::Levels(mut l) => {
+                self.ours.retain(|(_, t)| t.elapsed() < OURS);
+                for (which, _) in &self.ours {
+                    match which {
+                        Level::Brightness => l.brightness = self.levels.brightness,
+                        Level::Speaker => l.speaker = self.levels.speaker,
+                        Level::Mic => l.mic = self.levels.mic,
+                    }
+                }
+                self.levels = l;
+            }
+            News::Net(mut n) => {
+                if self.ours_wifi.is_some_and(|t| t.elapsed() < OURS_NET) && n.wifi != self.net.wifi {
+                    n.wifi = self.net.wifi;
+                }
+                if self.ours_bluetooth.is_some_and(|t| t.elapsed() < OURS_NET) && n.bluetooth != self.net.bluetooth {
+                    n.bluetooth = self.net.bluetooth;
+                }
+                self.net = n;
+            }
+            News::Say(text, bad) => {
+                if bad {
+                    log::warn!("panel: {text}");
+                    // What we showed ahead of time may not have happened.
+                    self.ours.clear();
+                    self.ours_wifi = None;
+                    self.ours_bluetooth = None;
+                }
+                if let Some(s) = &mut self.shown {
+                    s.say = Some((text, bad, Instant::now()));
+                }
+            }
+            News::Done => {
+                if let Some(s) = &mut self.shown {
+                    s.busy = None;
+                }
+            }
+        }
+    }
+
+    fn open(&mut self, o: Open, qh: &QueueHandle<Panel>) {
+        if self.shown.is_some() {
+            return;
+        }
+        let output = self
+            .outputs
+            .outputs()
+            .find(|w| self.outputs.info(w).and_then(|i| i.name.clone()).as_deref() == Some(o.output.as_str()));
+        let surface = self.compositor.create_surface(qh);
+        let layer = self
+            .layer_shell
+            .create_layer_surface(qh, surface.clone(), Layer::Overlay, Some("pad-shell-panel"), output.as_ref());
+        // The whole monitor but for the bar: a touch beside the sheet
+        // closes it.
+        layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        layer.set_exclusive_zone(0);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        self.frac = self.fractional.as_ref().map(|f| f.get_fractional_scale(&surface, qh, ()));
+        self.viewport = if self.frac.is_some() {
+            self.viewporter.as_ref().map(|v| v.get_viewport(&surface, qh, ()))
+        } else {
+            None
+        };
+        layer.commit();
+        self.layer = Some(layer);
+        self.configured = false;
+        self.frame_pending = false;
+        self.shown = Some(Shown {
+            zoom: o.ui,
+            ui: o.ui.max(0.1),
+            left: o.left,
+            section: 0,
+            focus: W::Wifi,
+            pad: false,
+            since: Instant::now(),
+            closing: None,
+            list: None,
+            hits: Vec::new(),
+            view: None,
+            held: None,
+            touch: None,
+            scroll: 0.0,
+            scroll_to: 0.0,
+            say: None,
+            busy: None,
+            tdp: None,
+            last: Instant::now(),
+        });
+        self.quick.send(Do::Open(true));
+    }
+
+    /// Slide away, then say so (and what to do after).
+    fn close(&mut self, then: Option<Action>) {
+        if let Some(s) = &mut self.shown
+            && s.closing.is_none()
+        {
+            s.closing = Some((Instant::now(), then));
+            s.held = None;
+            s.touch = None;
+            self.quick.send(Do::Open(false));
+        }
+    }
+
+    fn gone(&mut self) {
+        let then = self.shown.take().and_then(|s| s.closing).and_then(|c| c.1);
+        if let Some(surf) = self.egl_surface.take() {
+            let _ = self.gl.egl.destroy_surface(self.gl.display, surf);
+        }
+        self.egl_window = None;
+        if let Some(v) = self.viewport.take() {
+            v.destroy();
+        }
+        if let Some(f) = self.frac.take() {
+            f.destroy();
+        }
+        self.layer = None;
+        self.configured = false;
+        self.size = (0, 0);
+        self.quick.send(Do::Open(false));
+        let _ = self.reply.send(Reply::Closed(then));
+    }
+
+    fn input(&mut self, b: Btn, down: bool) {
+        let Some(s) = &mut self.shown else { return };
+        if s.closing.is_some() {
+            return;
+        }
+        if !down {
+            let was = s.held.take_if(|h| h.0 == b);
+            // A does its thing on release: held, it unfolds (see `step`).
+            if b == Btn::A && was.is_some() {
+                let w = s.focus.clone();
+                self.press(w);
+            }
+            return;
+        }
+        s.pad = true;
+        match b {
+            Btn::Up | Btn::Down => {
+                s.held = Some((b, Instant::now() + REPEAT_FIRST));
+                s.go(b);
+                self.follow();
+            }
+            Btn::Left | Btn::Right => {
+                s.held = Some((b, Instant::now() + REPEAT_FIRST));
+                let step = if b == Btn::Right { 0.05 } else { -0.05 };
+                match s.focus {
+                    W::Slider(l) => self.nudge(l, step),
+                    _ => s.go(b),
+                }
+            }
+            Btn::A => s.held = Some((b, Instant::now() + LONG)),
+            Btn::Y | Btn::X => {
+                let w = s.focus.clone();
+                self.unfold_or(w);
+            }
+            Btn::L1 | Btn::R1 => {
+                let n = if b == Btn::R1 { s.section + 1 } else { s.section + SECTIONS - 1 } % SECTIONS;
+                self.section(n);
+            }
+            Btn::B if s.open_list().is_some() => self.fold(),
+            Btn::B => self.close(None),
+            _ => {}
+        }
+    }
+
+    fn section(&mut self, n: usize) {
+        let Some(s) = &mut self.shown else { return };
+        if s.section == n {
+            return;
+        }
+        s.section = n;
+        s.list = None;
+        s.focus = W::Wifi;
+        if n == 1 {
+            s.tdp = power::find().map(|t| (t.name().to_owned(), t.range, t.now()));
+        }
+        self.quick.send(Do::Look(None));
+    }
+
+    /// Y, or a long press: the list behind a tile, sound off on a slider.
+    fn unfold_or(&mut self, w: W) {
+        match w {
+            W::Wifi => self.unfold(List::Wifi),
+            W::Bluetooth => self.unfold(List::Bluetooth),
+            W::Output => self.unfold(List::Output),
+            W::Slider(l) => self.mute(l),
+            _ => {}
+        }
+    }
+
+    fn unfold(&mut self, l: List) {
+        let Some(s) = &mut self.shown else { return };
+        s.list = Some((l, Instant::now(), false));
+        s.focus = W::Switch(l);
+        s.scroll = 0.0;
+        s.scroll_to = 0.0;
+        // Straight to what is in use, when there is something.
+        if l == List::Output
+            && let Some(r) = self.levels.outputs.iter().find(|r| r.on)
+        {
+            s.focus = W::Row(r.id.clone());
+        }
+        self.quick.send(Do::Look(Some(l)));
+    }
+
+    fn fold(&mut self) {
+        let Some(s) = &mut self.shown else { return };
+        if let Some((l, t, closing)) = &mut s.list
+            && !*closing
+        {
+            s.focus = match l {
+                List::Wifi => W::Wifi,
+                List::Bluetooth => W::Bluetooth,
+                List::Output => W::Output,
+            };
+            *t = Instant::now();
+            *closing = true;
+            self.quick.send(Do::Look(None));
+        }
+    }
+
+    fn nudge(&mut self, l: Level, by: f32) {
+        let now = match l {
+            Level::Brightness => self.levels.brightness,
+            Level::Speaker => self.levels.speaker.map(|v| v.0),
+            Level::Mic => self.levels.mic.map(|v| v.0),
+        };
+        if let Some(v) = now {
+            // Onto the step: 0.43 and up is 0.45.
+            let n = by.abs();
+            let v = if by > 0.0 { ((v / n + 0.01).floor() + 1.0) * n } else { ((v / n - 0.01).ceil() - 1.0) * n };
+            self.set_level(l, v);
+        }
+    }
+
+    fn set_level(&mut self, l: Level, v: f32) {
+        let v = v.clamp(if l == Level::Brightness { 0.01 } else { 0.0 }, 1.0);
+        match l {
+            Level::Brightness => self.levels.brightness = Some(v),
+            Level::Speaker => self.levels.speaker = self.levels.speaker.map(|s| (v, s.1)),
+            Level::Mic => self.levels.mic = self.levels.mic.map(|s| (v, s.1)),
+        }
+        self.mine(l);
+        self.quick.send(Do::Set(l, v));
+    }
+
+    fn mine(&mut self, l: Level) {
+        self.ours.retain(|o| o.0 != l);
+        self.ours.push((l, Instant::now()));
+    }
+
+    fn mute(&mut self, l: Level) {
+        let s = match l {
+            Level::Speaker => &mut self.levels.speaker,
+            Level::Mic => &mut self.levels.mic,
+            Level::Brightness => return,
+        };
+        let Some((_, m)) = s else { return };
+        *m = !*m;
+        let m = *m;
+        self.mine(l);
+        self.quick.send(Do::Mute(l, m));
+    }
+
+    /// A, or a tap.
+    fn press(&mut self, w: W) {
+        match w {
+            W::Section(n) => self.section(n),
+            W::Wifi | W::Switch(List::Wifi) => {
+                if let Some(on) = self.net.wifi {
+                    self.net.wifi = Some(!on);
+                    self.net.wifi_to.clear();
+                    self.ours_wifi = Some(Instant::now());
+                    self.quick.send(Do::Wifi(!on));
+                }
+            }
+            W::Bluetooth | W::Switch(List::Bluetooth) => {
+                if let Some(on) = self.net.bluetooth {
+                    self.net.bluetooth = Some(!on);
+                    self.net.bluetooth_to.clear();
+                    self.ours_bluetooth = Some(Instant::now());
+                    self.quick.send(Do::Bluetooth(!on));
+                }
+            }
+            W::Slider(l) | W::Mute(l) => self.mute(l),
+            W::Output => self.unfold(List::Output),
+            W::Switch(List::Output) => self.fold(),
+            W::Do(a) => self.close(Some(a)),
+            W::Row(id) => self.row(id),
+        }
+    }
+
+    fn row(&mut self, id: String) {
+        let Some(s) = &mut self.shown else { return };
+        let Some(list) = s.open_list() else { return };
+        if s.busy.is_some() {
+            return;
+        }
+        let Some(row) = rows(list, &self.levels, &self.net).iter().find(|r| r.id == id) else { return };
+        if list == List::Wifi && row.on {
+            s.say = Some(("Уже подключено".into(), false, Instant::now()));
+        } else if !row.ready {
+            s.say = Some(("Новая сеть: пароль пока вводится в лаунчере, «Шелл», страница Wi-Fi".into(), false, Instant::now()));
+        } else if !(list == List::Output && row.on) {
+            s.busy = Some(id.clone());
+            s.say = None;
+            self.quick.send(Do::Row(list, id));
+        }
+    }
+
+    /// Keep the chosen row in sight.
+    fn follow(&mut self) {
+        let Some(s) = &mut self.shown else { return };
+        let (Some((view, all)), Some(list)) = (s.view, s.open_list()) else { return };
+        let W::Row(id) = &s.focus else { return };
+        let Some(i) = rows(list, &self.levels, &self.net).iter().position(|r| r.id == *id) else { return };
+        let (top, h) = (i as f32 * ROW_H, view.height());
+        s.scroll_to = s.scroll_to.clamp((top + ROW_H * 1.5 - h).max(0.0), (top - ROW_H * 0.5).max(0.0));
+        s.scroll_to = s.scroll_to.min((all - h).max(0.0));
+    }
+
+    /// Time passing.
+    fn step(&mut self) {
+        let Some(s) = &mut self.shown else { return };
+        let now = Instant::now();
+        let dt = now.duration_since(s.last).as_secs_f32().min(0.05);
+        s.last = now;
+        if s.moving() {
+            self.dirty = true;
+        }
+        if s.closing.as_ref().is_some_and(|(t, _)| t.elapsed().as_secs_f32() >= SLIDE) {
+            self.gone();
+            return;
+        }
+        if s.list.is_some_and(|(_, t, closing)| closing && t.elapsed().as_secs_f32() >= UNFOLD) {
+            s.list = None;
+            s.view = None;
+            self.dirty = true;
+        }
+        let d = s.scroll_to - s.scroll;
+        s.scroll = if d.abs() < 0.5 { s.scroll_to } else { s.scroll + d * (1.0 - (-dt * 18.0).exp()) };
+        if s.say.as_ref().is_some_and(|(_, _, t)| t.elapsed() > Duration::from_secs(5)) {
+            s.say = None;
+            self.dirty = true;
+        }
+        // The chosen row went away (the list is read again now and then).
+        if let (W::Row(id), Some(l)) = (&s.focus, s.open_list())
+            && !rows(l, &self.levels, &self.net).iter().any(|r| r.id == *id)
+        {
+            s.focus = W::Switch(l);
+        }
+        if let Some((b, at)) = s.held
+            && now >= at
+        {
+            self.dirty = true;
+            let w = s.focus.clone();
+            if b == Btn::A {
+                s.held = None;
+                // Nothing behind it: as if pressed.
+                if matches!(w, W::Wifi | W::Bluetooth | W::Output) { self.unfold_or(w) } else { self.press(w) }
+                return;
+            }
+            s.held = Some((b, now + REPEAT));
+            match (w, b) {
+                (W::Slider(l), Btn::Left) => self.nudge(l, -0.02),
+                (W::Slider(l), Btn::Right) => self.nudge(l, 0.02),
+                _ => {
+                    s.go(b);
+                    self.follow();
+                }
+            }
+            return;
+        }
+        // A finger held on a tile unfolds it.
+        if let Some(t) = &mut s.touch
+            && !t.spent
+            && t.since.elapsed() >= LONG
+            && let Some(w) = t.on.clone()
+            && matches!(w, W::Wifi | W::Bluetooth | W::Output)
+        {
+            t.spent = true;
+            self.dirty = true;
+            self.unfold_or(w);
+        }
+    }
+
+    fn hit(&self, at: Pos2) -> Option<(Rect, W)> {
+        // What is drawn later lies on top.
+        self.shown.as_ref()?.hits.iter().rev().find(|h| h.0.contains(at)).cloned()
+    }
+
+    fn touch_down(&mut self, id: i32, x: f32, y: f32) {
+        let Some(s) = &self.shown else { return };
+        if s.closing.is_some() || s.touch.is_some() {
+            return;
+        }
+        let at = pos2(x / s.ui, y / s.ui);
+        let hit = self.hit(at);
+        let outside = !sheet(self.size, s.ui, s.left, 1.0).contains(at);
+        if outside {
+            self.close(None);
+            return;
+        }
+        let Some(s) = &mut self.shown else { return };
+        s.pad = false;
+        s.held = None;
+        let on = hit.as_ref().map(|h| h.1.clone());
+        s.touch = Some(Touch { id, start: at, at, since: Instant::now(), on, spent: false, scroll0: s.scroll });
+        self.dirty = true;
+        if let Some((r, W::Slider(l))) = hit {
+            self.slide_to(r, l, at.x);
+        }
+    }
+
+    fn slide_to(&mut self, r: Rect, l: Level, x: f32) {
+        let t = track(r);
+        self.set_level(l, ((x - t.left()) / t.width()).clamp(0.0, 1.0));
+    }
+
+    fn touch_move(&mut self, id: i32, x: f32, y: f32) {
+        let Some(s) = &mut self.shown else { return };
+        let (ui, scroll, view) = (s.ui, s.scroll, s.view);
+        let Some(t) = s.touch.as_mut().filter(|t| t.id == id) else { return };
+        let at = pos2(x / ui, y / ui);
+        t.at = at;
+        self.dirty = true;
+        if let Some(W::Slider(l)) = t.on {
+            if let Some(r) = s.hits.iter().find(|h| h.1 == W::Slider(l)).map(|h| h.0) {
+                self.slide_to(r, l, at.x);
+            }
+            return;
+        }
+        if !t.spent && at.distance(t.start) > TAP {
+            t.spent = true;
+            t.start = at;
+            t.scroll0 = scroll;
+        }
+        if t.spent
+            && let Some((view, all)) = view
+            && view.contains(t.start)
+        {
+            let to = (t.scroll0 - (at.y - t.start.y)).clamp(0.0, (all - view.height()).max(0.0));
+            s.scroll = to;
+            s.scroll_to = to;
+        }
+    }
+
+    fn touch_up(&mut self, id: i32) {
+        let Some(s) = &mut self.shown else { return };
+        let Some(t) = s.touch.take_if(|t| t.id == id) else { return };
+        self.dirty = true;
+        match t.on {
+            Some(W::Slider(_)) | None => {}
+            Some(w) if !t.spent => {
+                if reachable(&w) {
+                    s.focus = w.clone();
+                }
+                self.press(w);
+            }
+            _ => {}
+        }
+    }
+
+    fn render(&mut self, qh: &QueueHandle<Panel>) {
+        if !self.dirty || !self.configured || self.frame_pending {
+            return;
+        }
+        let Some(surf) = self.egl_surface else { return };
+        let Some(wl) = self.layer.as_ref().map(|l| l.wl_surface().clone()) else { return };
+        let Some(s) = &mut self.shown else { return };
+        if self.gl.egl.make_current(self.gl.display, Some(surf), Some(surf), Some(self.gl.context)).is_err() {
+            return;
+        }
+        self.dirty = false;
+        let (w, h) = self.size;
+        let ppp = self.scale as f32 * s.ui;
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w as f32 / s.ui, h as f32 / s.ui))),
+            max_texture_side: self.painter.as_ref().map(|p| p.max_texture_side()),
+            ..Default::default()
+        };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+        let (levels, net, size) = (&self.levels, &self.net, self.size);
+        let mut out = self.ctx.run_ui(raw, |ui| draw(ui, s, levels, net, size));
+        let prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+        let px = [(w as f64 * self.scale).round() as u32, (h as f64 * self.scale).round() as u32];
+        if let Some(p) = &mut self.painter {
+            egui_glow::painter::clear(&self.gl.gl, px, [0.0, 0.0, 0.0, 0.0]);
+            p.paint_and_update_textures(px, ppp, &prims, &mut out.textures_delta);
+        }
+        wl.frame(qh, wl.clone());
+        self.frame_pending = true;
+        let _ = self.gl.egl.swap_buffers(self.gl.display, surf);
+    }
+
+    fn resize(&mut self) {
+        let (w, h) = self.size;
+        if w == 0 || h == 0 {
+            return;
+        }
+        if let Some(win) = &self.egl_window {
+            win.resize((w as f64 * self.scale).round() as i32, (h as f64 * self.scale).round() as i32, 0, 0);
+        }
+        if let Some(vp) = &self.viewport {
+            vp.set_destination(w as i32, h as i32);
+        }
+        self.dirty = true;
+    }
+}
+
+fn rows<'a>(l: List, levels: &'a Levels, net: &'a Net) -> &'a [Row] {
+    match l {
+        List::Wifi => &net.networks,
+        List::Bluetooth => &net.devices,
+        List::Output => &levels.outputs,
+    }
+}
+
+// ------------------------------------------------------------ drawing
+
+/// The sheet, `k` of the way in (points).
+fn sheet(size: (u32, u32), ui: f32, left: bool, k: f32) -> Rect {
+    let (w, h) = (size.0 as f32 / ui, size.1 as f32 / ui);
+    let sw = WIDTH.min(w * 0.9);
+    let x = if left { -sw * (1.0 - k) } else { w - sw * k };
+    Rect::from_min_size(pos2(x, 0.0), vec2(sw, h))
+}
+
+/// A slider's groove within its line.
+fn track(r: Rect) -> Rect {
+    Rect::from_min_max(pos2(r.left() + 46.0, r.center().y - 5.0), pos2(r.right() - 54.0, r.center().y + 5.0))
+}
+
+/// One line, cut with "…".
+fn line(p: &Painter, at: Pos2, align: Align2, text: &str, size: f32, c: Color32, width: f32) -> Rect {
+    let mut job = egui::text::LayoutJob::single_section(text.to_owned(), egui::TextFormat::simple(FontId::proportional(size), c));
+    job.wrap = egui::text::TextWrapping {
+        max_width: width.max(10.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let g = p.layout_job(job);
+    let r = align.anchor_size(at, g.size());
+    p.galley(r.min, g, c);
+    r
+}
+
+struct Draw<'a> {
+    p: Painter,
+    hits: Vec<(Rect, W)>,
+    focus: Option<&'a W>,
+    clip: Rect,
+}
+
+impl Draw<'_> {
+    /// Something to choose, with its ring when the pad is on it.
+    fn hit(&mut self, r: Rect, w: W, round: f32) {
+        if self.focus == Some(&w) {
+            self.p.rect_stroke(r.expand(2.0), round + 2.0, Stroke::new(2.5, FOCUS), StrokeKind::Outside);
+        }
+        let seen = r.intersect(self.clip);
+        if seen.is_positive() {
+            self.hits.push((seen, w));
+        }
+    }
+}
+
+fn draw(ui: &mut egui::Ui, s: &mut Shown, levels: &Levels, net: &Net, size: (u32, u32)) {
+    let k = match &s.closing {
+        Some((t, _)) => 1.0 - ease(t.elapsed().as_secs_f32() / SLIDE),
+        None => ease(s.since.elapsed().as_secs_f32() / SLIDE),
+    };
+    let r = sheet(size, s.ui, s.left, k);
+    let p = ui.painter().clone();
+    p.rect_filled(ui.max_rect(), 0.0, Color32::from_black_alpha((70.0 * k) as u8));
+    p.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(18, 20, 27, 246));
+    // Sections along the outer edge.
+    let rail = if s.left {
+        Rect::from_min_max(r.min, pos2(r.left() + RAIL, r.bottom()))
+    } else {
+        Rect::from_min_max(pos2(r.right() - RAIL, r.top()), r.max)
+    };
+    p.rect_filled(rail, 0.0, Color32::from_rgb(12, 13, 18));
+    let mut d = Draw { p: p.clone(), hits: Vec::new(), focus: None, clip: r };
+    for n in 0..SECTIONS {
+        let b = Rect::from_center_size(pos2(rail.center().x, rail.top() + 40.0 + n as f32 * 54.0), vec2(44.0, 44.0));
+        let on = s.section == n;
+        if on {
+            p.rect_filled(b, 12.0, ACCENT);
+        }
+        let c = if on { Color32::WHITE } else { DIM };
+        match n {
+            0 => sliders_icon(&p, b.center(), 22.0, c),
+            _ => bolt_icon(&p, b.center(), 24.0, c),
+        }
+        d.hit(b, W::Section(n), 12.0);
+    }
+    line(&p, pos2(rail.center().x, rail.bottom() - 12.0), Align2::CENTER_BOTTOM, "LB / RB", 10.0, DIM, RAIL);
+    let c = if s.left {
+        Rect::from_min_max(pos2(rail.right(), r.top()), r.max)
+    } else {
+        Rect::from_min_max(r.min, pos2(rail.left(), r.bottom()))
+    }
+    .shrink2(vec2(PAD, 14.0));
+    let focus = s.pad.then(|| s.focus.clone());
+    d.focus = focus.as_ref();
+    let title = if s.section == 0 { "Быстрое" } else { "Производительность" };
+    line(&p, c.left_top(), Align2::LEFT_TOP, title, 19.0, FG, c.width());
+    // What the buttons do, or what there is to say.
+    let foot = pos2(c.left(), c.bottom());
+    match &s.say {
+        Some((text, bad, _)) => {
+            let g = p.layout(text.clone(), FontId::proportional(12.5), if *bad { BAD } else { FG }, c.width());
+            p.galley(foot - vec2(0.0, g.size().y), g, FG);
+        }
+        None => {
+            let t = match (s.section, s.open_list()) {
+                (0, Some(List::Output)) => "A выбрать    B свернуть",
+                (0, Some(_)) => "A подключить    B свернуть",
+                (0, None) => "A вкл/выкл    Y раскрыть    B закрыть",
+                _ => "B закрыть",
+            };
+            line(&p, foot, Align2::LEFT_BOTTOM, t, 12.0, DIM, c.width());
+        }
+    }
+    let body = Rect::from_min_max(pos2(c.left(), c.top() + 38.0), pos2(c.right(), c.bottom() - 40.0));
+    if s.section == 0 {
+        quick_section(&mut d, s, levels, net, body);
+    } else {
+        s.view = None;
+        power_section(&p, s, body);
+    }
+    s.hits = std::mem::take(&mut d.hits);
+    // Not while it slides: things are not where they will be.
+    if k < 1.0 {
+        s.hits.clear();
+    }
+}
+
+fn quick_section(d: &mut Draw, s: &mut Shown, levels: &Levels, net: &Net, body: Rect) {
+    let t = s.list.map(|(_, t, closing)| {
+        let e = ease(t.elapsed().as_secs_f32() / UNFOLD);
+        if closing { 1.0 - e } else { e }
+    });
+    let unfold = t.unwrap_or(0.0);
+    // Everything else fades as a list takes the place.
+    let base = d.p.clone();
+    d.p.multiply_opacity(1.0 - unfold);
+    let live = s.list.is_none();
+    let top = body.top();
+    let half = (body.width() - GAP) / 2.0;
+    let wifi = Rect::from_min_size(body.min, vec2(half, TILE_H));
+    let bt = wifi.translate(vec2(half + GAP, 0.0));
+    let kept = d.hits.len();
+    tile(d, wifi, W::Wifi, "Wi-Fi", net.wifi, &net.wifi_to, wifi_icon_full);
+    tile(d, bt, W::Bluetooth, "Bluetooth", net.bluetooth, &net.bluetooth_to, bluetooth_icon);
+    let mut y = top + TILE_H + 14.0;
+    for (l, v) in [
+        (Level::Brightness, levels.brightness.map(|b| (b, false))),
+        (Level::Speaker, levels.speaker),
+        (Level::Mic, levels.mic),
+    ] {
+        let Some((v, muted)) = v else { continue };
+        let r = Rect::from_min_size(pos2(body.left(), y), vec2(body.width(), LINE_H - 8.0));
+        slider(d, r, l, v, muted);
+        y += LINE_H;
+    }
+    let out = Rect::from_min_size(pos2(body.left(), y), vec2(body.width(), LINE_H - 6.0));
+    if !levels.outputs.is_empty() {
+        d.p.rect_filled(out, 12.0, BOX);
+        headphones_icon(&d.p, pos2(out.left() + 24.0, out.center().y), 18.0, DIM);
+        let name = levels.outputs.iter().find(|r| r.on).map_or("Выбрать выход", |r| r.name.as_str());
+        line(&d.p, pos2(out.left() + 46.0, out.center().y), Align2::LEFT_CENTER, name, 14.0, FG, out.width() - 80.0);
+        chevron(&d.p, pos2(out.right() - 20.0, out.center().y), DIM);
+        d.hit(out, W::Output, 12.0);
+        y += LINE_H + 6.0;
+    }
+    let (mode, console) = bar::state();
+    let small: [(Action, &str, bool, fn(&Painter, Pos2, f32, Color32)); 4] = [
+        (Action::PointerMode, "Стики", mode == PadMode::Sticks, target_icon),
+        (Action::Desk, "Режим ПК", mode == PadMode::Desk, mouse_icon),
+        (Action::ProfileToggle, if console { "Консоль" } else { "ПК" }, false, if console { screen_icon } else { windows_icon }),
+        (Action::Screenshot, "Снимок", false, camera_icon),
+    ];
+    let w = (body.width() - GAP * 3.0) / 4.0;
+    for (i, (a, name, on, icon)) in small.into_iter().enumerate() {
+        let r = Rect::from_min_size(pos2(body.left() + i as f32 * (w + GAP), y), vec2(w, 74.0));
+        d.p.rect_filled(r, 14.0, if on { ACCENT } else { BOX });
+        icon(&d.p, pos2(r.center().x, r.top() + 27.0), 22.0, if on { Color32::WHITE } else { FG });
+        line(&d.p, pos2(r.center().x, r.bottom() - 9.0), Align2::CENTER_BOTTOM, name, 11.5, if on { Color32::WHITE } else { DIM }, w - 6.0);
+        d.hit(r, W::Do(a), 14.0);
+    }
+    d.p = base;
+    if !live {
+        d.hits.truncate(kept);
+    }
+    if let Some((l, _, _)) = s.list {
+        let from = match l {
+            List::Wifi => wifi,
+            List::Bluetooth => bt,
+            List::Output => out,
+        };
+        let lerp = |a: Pos2, b: Pos2| a + (b - a) * unfold;
+        let r = Rect::from_min_max(lerp(from.min, body.min), lerp(from.max, body.max));
+        list(d, s, l, levels, net, r, unfold);
+    } else {
+        s.view = None;
+    }
+}
+
+/// A list unfolded out of its tile: an outlined box.
+fn list(d: &mut Draw, s: &mut Shown, l: List, levels: &Levels, net: &Net, r: Rect, k: f32) {
+    let whole = d.p.clone();
+    d.p.rect_filled(r, 18.0, Color32::from_rgb(24, 27, 36));
+    d.p.rect_stroke(r, 18.0, Stroke::new(1.5, ACCENT), StrokeKind::Inside);
+    let clip = r.shrink(2.0);
+    d.p = whole.with_clip_rect(clip);
+    d.p.multiply_opacity(k);
+    let (name, on) = match l {
+        List::Wifi => ("Wi-Fi", net.wifi),
+        List::Bluetooth => ("Bluetooth", net.bluetooth),
+        List::Output => ("Куда выводить звук", None),
+    };
+    let head = Rect::from_min_size(r.min + vec2(8.0, 8.0), vec2(r.width() - 16.0, 44.0));
+    line(&d.p, pos2(head.left() + 10.0, head.center().y), Align2::LEFT_CENTER, name, 16.0, FG, head.width() - 80.0);
+    if let Some(on) = on {
+        switch(&d.p, pos2(head.right() - 32.0, head.center().y), on);
+        d.hit(head, W::Switch(l), 12.0);
+    }
+    let view = Rect::from_min_max(pos2(r.left() + 8.0, head.bottom() + 6.0), pos2(r.right() - 8.0, r.bottom() - 8.0));
+    let rows = rows(l, levels, net);
+    s.view = Some((view, rows.len() as f32 * ROW_H));
+    if rows.is_empty() {
+        let t = match (l, on) {
+            (_, Some(false)) => "Выключено",
+            (List::Wifi, _) => "Ищу сети…",
+            (List::Bluetooth, _) => "Нет сопряжённых устройств. Сопрячь новое можно в лаунчере: «Шелл», страница Bluetooth",
+            _ => "Ничего не найдено",
+        };
+        let g = d.p.layout(t.to_owned(), FontId::proportional(14.0), DIM, view.width() - 20.0);
+        d.p.galley(view.min + vec2(10.0, 8.0), g, DIM);
+    }
+    let (p, outer) = (d.p.clone(), d.clip);
+    d.p = p.with_clip_rect(view.expand2(vec2(5.0, 4.0)).intersect(clip));
+    d.clip = view;
+    for (i, row) in rows.iter().enumerate() {
+        let rr = Rect::from_min_size(pos2(view.left(), view.top() + i as f32 * ROW_H - s.scroll), vec2(view.width(), ROW_H - 6.0));
+        if !rr.intersects(view) {
+            continue;
+        }
+        d.p.rect_filled(rr, 10.0, if row.on { Color32::from_rgb(36, 56, 98) } else { BOX });
+        let mid = rr.center().y;
+        let x = rr.left() + 22.0;
+        match l {
+            List::Wifi => wifi_icon(&d.p, pos2(x, mid), 18.0, FG, row.signal.unwrap_or(0)),
+            List::Bluetooth => bluetooth_icon(&d.p, pos2(x, mid), 18.0, if row.on { FG } else { DIM }),
+            List::Output => speaker_icon(&d.p, pos2(x, mid), 18.0, if row.on { FG } else { DIM }, false),
+        }
+        let busy = s.busy.as_deref() == Some(row.id.as_str());
+        let note = if busy { "Подождите…" } else { row.note.as_str() };
+        let used = if note.is_empty() {
+            0.0
+        } else {
+            let c = if row.on || busy { FG } else { DIM };
+            line(&d.p, pos2(rr.right() - 12.0, mid), Align2::RIGHT_CENTER, note, 11.5, c, 150.0).width() + 12.0
+        };
+        line(&d.p, pos2(rr.left() + 42.0, mid), Align2::LEFT_CENTER, &row.name, 14.0, FG, rr.width() - 60.0 - used);
+        d.hit(rr, W::Row(row.id.clone()), 10.0);
+    }
+    d.clip = outer;
+    d.p = whole;
+    if k < 1.0 {
+        d.hits.retain(|h| matches!(h.1, W::Section(_)));
+    }
+}
+
+fn tile(d: &mut Draw, r: Rect, w: W, name: &str, on: Option<bool>, to: &str, icon: fn(&Painter, Pos2, f32, Color32)) {
+    let lit = on == Some(true);
+    let (fill, fg, dim) = if lit { (ACCENT, Color32::WHITE, Color32::from_rgb(215, 226, 250)) } else { (BOX, FG, DIM) };
+    d.p.rect_filled(r, 18.0, fill);
+    icon(&d.p, r.min + vec2(32.0, 34.0), 28.0, if on.is_some() { fg } else { DIM });
+    chevron(&d.p, pos2(r.right() - 20.0, r.top() + 22.0), dim);
+    let x = r.left() + 14.0;
+    line(&d.p, pos2(x, r.bottom() - 32.0), Align2::LEFT_BOTTOM, name, 16.0, fg, r.width() - 28.0);
+    let note = match on {
+        None => "Недоступен",
+        Some(false) => "Выключен",
+        Some(true) if to.is_empty() => "Включён",
+        Some(true) => to,
+    };
+    line(&d.p, pos2(x, r.bottom() - 13.0), Align2::LEFT_BOTTOM, note, 12.0, dim, r.width() - 28.0);
+    d.hit(r, w, 18.0);
+}
+
+fn slider(d: &mut Draw, r: Rect, l: Level, v: f32, muted: bool) {
+    let t = track(r);
+    let at = pos2(r.left() + 20.0, r.center().y);
+    let c = if muted { BAD } else { FG };
+    match l {
+        Level::Brightness => sun_icon(&d.p, at, 20.0, c),
+        Level::Speaker => speaker_icon(&d.p, at, 20.0, c, muted),
+        Level::Mic => mic_icon(&d.p, at, 20.0, c, muted),
+    }
+    d.p.rect_filled(t, 5.0, Color32::from_rgb(52, 57, 72));
+    let x = t.left() + t.width() * v.clamp(0.0, 1.0);
+    let fill = if muted { Color32::from_rgb(92, 97, 112) } else { ACCENT };
+    d.p.rect_filled(Rect::from_min_max(t.min, pos2(x, t.bottom())), 5.0, fill);
+    d.p.circle_filled(pos2(x, t.center().y), 10.0, if muted { DIM } else { Color32::WHITE });
+    let words = if muted { "выкл".to_owned() } else { format!("{:.0} %", v * 100.0) };
+    line(&d.p, pos2(r.right() - 4.0, r.center().y), Align2::RIGHT_CENTER, &words, 12.5, if muted { BAD } else { DIM }, 46.0);
+    d.hit(r, W::Slider(l), 12.0);
+    if l != Level::Brightness {
+        d.hit(Rect::from_center_size(at, vec2(40.0, r.height())), W::Mute(l), 10.0);
+    }
+}
+
+/// Only what there is, for now: changing it needs the root service.
+fn power_section(p: &Painter, s: &Shown, body: Rect) {
+    let mut y = body.top();
+    let mut row = |name: &str, value: String| {
+        let r = Rect::from_min_size(pos2(body.left(), y), vec2(body.width(), 44.0));
+        p.rect_filled(r, 12.0, BOX);
+        line(p, pos2(r.left() + 14.0, r.center().y), Align2::LEFT_CENTER, name, 14.0, DIM, r.width() * 0.6);
+        line(p, pos2(r.right() - 14.0, r.center().y), Align2::RIGHT_CENTER, &value, 14.0, FG, r.width() * 0.5);
+        y += 50.0;
+    };
+    let text = match &s.tdp {
+        Some((way, range, now)) => {
+            if let Some(n) = now {
+                row("TDP", format!("{} Вт", n.sustained));
+                row("Пик, минуты / мгновения", format!("{} / {} Вт", n.slow, n.fast));
+            }
+            row("Можно выбрать TDP", format!("{}–{} Вт", range.min.sustained, range.max.sustained));
+            row("Через что", if way == "ryzenadj" { way.clone() } else { "драйвер устройства".into() });
+            "Профили и ползунки появятся здесь, когда будет служба, которой можно менять эти значения."
+        }
+        None => "На этом устройстве не нашлось способа менять TDP.",
+    };
+    let g = p.layout(text.to_owned(), FontId::proportional(13.0), DIM, body.width());
+    p.galley(pos2(body.left(), y + 8.0), g, DIM);
+}
+
+// ------------------------------------------------------------ pictures
+
+fn pen(s: f32, c: Color32) -> Stroke {
+    Stroke::new((s * 0.09).max(1.2), c)
+}
+
+fn arc(p: &Painter, c: Pos2, r: f32, a0: f32, a1: f32, st: Stroke) {
+    let pts = (0..=14).map(|i| c + Vec2::angled(a0 + (a1 - a0) * i as f32 / 14.0) * r).collect();
+    p.add(egui::Shape::line(pts, st));
+}
+
+fn wifi_icon(p: &Painter, c: Pos2, s: f32, col: Color32, signal: u8) {
+    use std::f32::consts::FRAC_PI_4;
+    let base = c + vec2(0.0, s * 0.36);
+    p.circle_filled(base, s * 0.09, col);
+    for (i, r) in [0.32, 0.58, 0.84].into_iter().enumerate() {
+        let lit = signal as usize > [15, 45, 70][i];
+        let col = if lit { col } else { col.gamma_multiply(0.3) };
+        arc(p, base, s * r, -3.0 * FRAC_PI_4, -FRAC_PI_4, Stroke::new((s * 0.11).max(1.3), col));
+    }
+}
+
+fn wifi_icon_full(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    wifi_icon(p, c, s, col, 100);
+}
+
+fn bluetooth_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    let (w, h) = (s * 0.26, s * 0.46);
+    let pts = [(-w, -h * 0.5), (w, h * 0.5), (0.0, h), (0.0, -h), (w, -h * 0.5), (-w, h * 0.5)];
+    p.add(egui::Shape::line(pts.iter().map(|&(x, y)| c + vec2(x, y)).collect(), pen(s, col)));
+}
+
+fn sun_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    p.circle_stroke(c, s * 0.2, pen(s, col));
+    for i in 0..8 {
+        let d = Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4);
+        p.line_segment([c + d * s * 0.34, c + d * s * 0.48], pen(s, col));
+    }
+}
+
+fn crossed(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    p.line_segment([c + vec2(-s, -s) * 0.42, c + vec2(s, s) * 0.42], pen(s * 1.2, col));
+}
+
+fn speaker_icon(p: &Painter, c: Pos2, s: f32, col: Color32, muted: bool) {
+    let x = c.x - s * 0.12;
+    p.rect_filled(Rect::from_min_max(pos2(x - s * 0.32, c.y - s * 0.15), pos2(x - s * 0.1, c.y + s * 0.15)), 1.0, col);
+    let cone = [(-0.16, -0.15), (0.12, -0.38), (0.12, 0.38), (-0.16, 0.15)];
+    p.add(egui::Shape::convex_polygon(cone.iter().map(|&(a, b)| pos2(x + a * s, c.y + b * s)).collect(), col, Stroke::NONE));
+    if muted {
+        crossed(p, c, s, col);
+    } else {
+        arc(p, pos2(x + s * 0.12, c.y), s * 0.2, -0.9, 0.9, pen(s, col));
+        arc(p, pos2(x + s * 0.12, c.y), s * 0.38, -0.9, 0.9, pen(s, col));
+    }
+}
+
+fn mic_icon(p: &Painter, c: Pos2, s: f32, col: Color32, muted: bool) {
+    p.rect_filled(Rect::from_center_size(c - vec2(0.0, s * 0.14), vec2(s * 0.28, s * 0.56)), s * 0.14, col);
+    arc(p, c - vec2(0.0, s * 0.06), s * 0.3, 0.0, std::f32::consts::PI, pen(s, col));
+    p.line_segment([c + vec2(0.0, s * 0.24), c + vec2(0.0, s * 0.46)], pen(s, col));
+    if muted {
+        crossed(p, c, s, col);
+    }
+}
+
+fn headphones_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    arc(p, c + vec2(0.0, s * 0.1), s * 0.42, -std::f32::consts::PI, 0.0, pen(s, col));
+    for x in [-0.42, 0.42] {
+        p.rect_filled(Rect::from_center_size(c + vec2(x * s, s * 0.24), vec2(s * 0.2, s * 0.34)), s * 0.06, col);
+    }
+}
+
+fn chevron(p: &Painter, c: Pos2, col: Color32) {
+    p.add(egui::Shape::line(vec![c + vec2(-5.0, -2.5), c + vec2(0.0, 2.5), c + vec2(5.0, -2.5)], Stroke::new(1.8, col)));
+}
+
+fn switch(p: &Painter, c: Pos2, on: bool) {
+    let r = Rect::from_center_size(c, vec2(44.0, 24.0));
+    p.rect_filled(r, 12.0, if on { ACCENT } else { Color32::from_rgb(62, 67, 82) });
+    p.circle_filled(c + vec2(if on { 10.0 } else { -10.0 }, 0.0), 9.0, Color32::WHITE);
+}
+
+fn sliders_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    for (i, x) in [0.18, -0.2, 0.06].into_iter().enumerate() {
+        let y = c.y + (i as f32 - 1.0) * s * 0.34;
+        p.line_segment([pos2(c.x - s * 0.45, y), pos2(c.x + s * 0.45, y)], pen(s, col));
+        p.circle_filled(pos2(c.x + x * s, y), s * 0.13, col);
+    }
+}
+
+fn bolt_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    for pts in [[(0.12, -0.48), (-0.28, 0.08), (0.04, 0.08)], [(-0.12, 0.48), (0.28, -0.08), (-0.04, -0.08)]] {
+        p.add(egui::Shape::convex_polygon(pts.iter().map(|&(x, y)| c + vec2(x, y) * s).collect(), col, Stroke::NONE));
+    }
+}
+
+fn target_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    p.circle_stroke(c, s * 0.4, pen(s, col));
+    p.circle_filled(c, s * 0.15, col);
+}
+
+fn mouse_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    p.rect_stroke(Rect::from_center_size(c, vec2(s * 0.56, s * 0.86)), s * 0.28, pen(s, col), StrokeKind::Inside);
+    p.line_segment([c - vec2(0.0, s * 0.26), c - vec2(0.0, s * 0.06)], pen(s, col));
+}
+
+fn screen_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    p.rect_stroke(Rect::from_center_size(c - vec2(0.0, s * 0.06), vec2(s * 0.92, s * 0.6)), s * 0.1, pen(s, col), StrokeKind::Inside);
+    p.line_segment([c + vec2(-s * 0.2, s * 0.42), c + vec2(s * 0.2, s * 0.42)], pen(s, col));
+}
+
+fn windows_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    for (x, y) in [(-0.22, -0.2), (0.22, -0.2), (-0.22, 0.2), (0.22, 0.2)] {
+        p.rect_filled(Rect::from_center_size(c + vec2(x, y) * s, vec2(s * 0.36, s * 0.32)), s * 0.06, col);
+    }
+}
+
+fn camera_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    p.rect_filled(Rect::from_center_size(c - vec2(0.0, s * 0.3), vec2(s * 0.3, s * 0.14)), s * 0.04, col);
+    p.rect_stroke(Rect::from_center_size(c + vec2(0.0, s * 0.04), vec2(s * 0.92, s * 0.62)), s * 0.12, pen(s, col), StrokeKind::Inside);
+    p.circle_stroke(c + vec2(0.0, s * 0.04), s * 0.16, pen(s, col));
+}
+
+// ------------------------------------------------------------ Wayland
+
+impl CompositorHandler for Panel {
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, factor: i32) {
+        if self.viewport.is_none() {
+            self.scale = factor as f64;
+            surface.set_buffer_scale(factor);
+            self.resize();
+        }
+    }
+    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        self.frame_pending = false;
+    }
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+}
+
+impl OutputHandler for Panel {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.outputs
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl LayerShellHandler for Panel {
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
+        if self.shown.is_some() {
+            self.gone();
+        }
+    }
+
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface, cfg: LayerSurfaceConfigure, _: u32) {
+        if self.layer.as_ref() != Some(layer) {
+            return;
+        }
+        self.size = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
+        if let Some(s) = &mut self.shown {
+            s.ui = s.zoom.min(self.size.1 as f32 / HEIGHT).max(0.1);
+        }
+        if self.egl_window.is_none() {
+            let pw = (self.size.0 as f64 * self.scale).round() as i32;
+            let ph = (self.size.1 as f64 * self.scale).round() as i32;
+            let Ok(win) = wayland_egl::WlEglSurface::new(layer.wl_surface().id(), pw, ph) else { return };
+            let surf = unsafe {
+                self.gl.egl.create_window_surface(self.gl.display, self.gl.config, win.ptr() as egl::NativeWindowType, None)
+            };
+            let Ok(surf) = surf else { return };
+            self.egl_window = Some(win);
+            self.egl_surface = Some(surf);
+            let _ = self.gl.egl.make_current(self.gl.display, Some(surf), Some(surf), Some(self.gl.context));
+            let _ = self.gl.egl.swap_interval(self.gl.display, 0);
+            if let Some(vp) = &self.viewport {
+                vp.set_destination(self.size.0 as i32, self.size.1 as i32);
+            } else {
+                layer.wl_surface().set_buffer_scale(self.scale.round() as i32);
+            }
+            // It slides in from now, not from when it was asked for.
+            if let Some(s) = &mut self.shown {
+                s.since = Instant::now();
+            }
+        } else {
+            self.resize();
+        }
+        self.configured = true;
+        self.dirty = true;
+    }
+}
+
+impl TouchHandler for Panel {
+    fn down(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: u32,
+        _: u32,
+        surface: wl_surface::WlSurface,
+        id: i32,
+        p: (f64, f64),
+    ) {
+        if self.layer.as_ref().is_some_and(|l| *l.wl_surface() == surface) {
+            self.touch_down(id, p.0 as f32, p.1 as f32);
+        }
+    }
+    fn up(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, _: u32, id: i32) {
+        self.touch_up(id);
+    }
+    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, id: i32, p: (f64, f64)) {
+        self.touch_move(id, p.0 as f32, p.1 as f32);
+    }
+    fn shape(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64, _: f64) {}
+    fn orientation(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64) {}
+    fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
+        if let Some(s) = &mut self.shown {
+            s.touch = None;
+        }
+    }
+}
+
+impl PointerHandler for Panel {
+    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        const BTN_LEFT: u32 = 0x110;
+        for e in events {
+            if self.layer.as_ref().is_none_or(|l| *l.wl_surface() != e.surface) {
+                continue;
+            }
+            let (x, y) = (e.position.0 as f32, e.position.1 as f32);
+            match e.kind {
+                PointerEventKind::Press { button: BTN_LEFT, .. } => self.touch_down(MOUSE, x, y),
+                PointerEventKind::Motion { .. } => self.touch_move(MOUSE, x, y),
+                PointerEventKind::Release { button: BTN_LEFT, .. } => self.touch_up(MOUSE),
+                _ => {}
+            }
+        }
+    }
+}
+
+impl SeatHandler for Panel {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seats
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
+        if cap == Capability::Touch && self.touch.is_none() {
+            self.touch = self.seats.get_touch(qh, &seat).ok();
+        }
+        if cap == Capability::Pointer && self.pointer.is_none() {
+            self.pointer = self.seats.get_pointer(qh, &seat).ok();
+        }
+    }
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
+        if cap == Capability::Touch
+            && let Some(t) = self.touch.take()
+        {
+            t.release();
+        }
+        if cap == Capability::Pointer
+            && let Some(p) = self.pointer.take()
+        {
+            p.release();
+        }
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl ProvidesRegistryState for Panel {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Panel {
+    fn event(
+        p: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        ev: wp_fractional_scale_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = ev {
+            p.scale = scale as f64 / 120.0;
+            p.resize();
+        }
+    }
+}
+
+delegate_noop!(Panel: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+delegate_noop!(Panel: ignore wp_viewporter::WpViewporter);
+delegate_noop!(Panel: ignore wp_viewport::WpViewport);
+delegate_seat!(Panel);
+delegate_touch!(Panel);
+delegate_pointer!(Panel);
+delegate_compositor!(Panel);
+delegate_output!(Panel);
+delegate_layer!(Panel);
+delegate_registry!(Panel);

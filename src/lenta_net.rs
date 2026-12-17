@@ -17,14 +17,25 @@ fn exec(cmd: &str, args: &[&str], secs: u64) -> (bool, String, String) {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env("LC_ALL", "C")
+        .env("LC_ALL", "C.UTF-8")
         .spawn();
     let Ok(mut child) = child else { return (false, String::new(), format!("{cmd}: not found")) };
+    // Read as it comes: a full pipe would stop the command.
+    fn reader(p: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let mut s = Vec::new();
+            if let Some(mut p) = p {
+                let _ = p.read_to_end(&mut s);
+            }
+            String::from_utf8_lossy(&s).into_owned()
+        })
+    }
+    let (o, e) = (reader(child.stdout.take()), reader(child.stderr.take()));
     let end = Instant::now() + Duration::from_secs(secs);
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
-            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(30)),
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -32,31 +43,24 @@ fn exec(cmd: &str, args: &[&str], secs: u64) -> (bool, String, String) {
             }
         }
     };
-    let mut out = String::new();
-    let mut err = String::new();
-    if let Some(mut o) = child.stdout.take() {
-        let _ = o.read_to_string(&mut out);
-    }
-    if let Some(mut e) = child.stderr.take() {
-        let _ = e.read_to_string(&mut err);
-    }
+    let (out, err) = (o.join().unwrap_or_default(), e.join().unwrap_or_default());
     let Some(status) = status else { return (false, out, "no answer in time".into()) };
     let msg = if err.trim().is_empty() { &out } else { &err };
     let last = msg.trim().lines().last().unwrap_or_default().to_owned();
     (status.success(), out, last)
 }
 
-fn run(cmd: &str, args: &[&str]) -> String {
+pub fn run(cmd: &str, args: &[&str]) -> String {
     let (ok, out, _) = exec(cmd, args, 8);
     if ok { out } else { String::new() }
 }
 
-fn act(cmd: &str, args: &[&str], secs: u64) -> (bool, String) {
+pub fn act(cmd: &str, args: &[&str], secs: u64) -> (bool, String) {
     let (ok, _, msg) = exec(cmd, args, secs);
     (ok, msg)
 }
 
-fn have(cmd: &str) -> bool {
+pub fn have(cmd: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(cmd).is_file()))
 }
@@ -82,24 +86,24 @@ fn fields(line: &str) -> Vec<String> {
 
 // ---------------------------------------------------------------- Wi-Fi
 
-fn wifi_on() -> bool {
+pub fn wifi_on() -> bool {
     run("nmcli", &["-t", "radio", "wifi"]).trim() == "enabled"
 }
 
-struct Dev {
-    dev: String,
-    state: String,
-    conn: String,
+pub struct Dev {
+    pub dev: String,
+    pub state: String,
+    pub conn: String,
 }
 
-fn wifi_dev() -> Option<Dev> {
+pub fn wifi_dev() -> Option<Dev> {
     run("nmcli", &["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev"]).lines().find_map(|l| {
         let f = fields(l);
         (f.len() >= 4 && f[1] == "wifi").then(|| Dev { dev: f[0].clone(), state: f[2].clone(), conn: f[3].clone() })
     })
 }
 
-fn saved_wifi() -> Vec<String> {
+pub fn saved_wifi() -> Vec<String> {
     run("nmcli", &["-t", "-f", "NAME,TYPE", "con", "show"])
         .lines()
         .filter_map(|l| {
@@ -110,16 +114,16 @@ fn saved_wifi() -> Vec<String> {
 }
 
 #[derive(Clone)]
-struct Net {
-    active: bool,
-    ssid: String,
-    signal: i64,
-    security: String,
-    chan: String,
-    freq: String,
+pub struct Net {
+    pub active: bool,
+    pub ssid: String,
+    pub signal: i64,
+    pub security: String,
+    pub chan: String,
+    pub freq: String,
 }
 
-fn networks() -> Vec<Net> {
+pub fn networks() -> Vec<Net> {
     let mut nets: Vec<Net> = Vec::new();
     let out = run("nmcli", &["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY,CHAN,FREQ", "dev", "wifi", "list", "--rescan", "no"]);
     for l in out.lines() {
@@ -257,7 +261,7 @@ fn bt(args: &[&str]) -> String {
     run("bluetoothctl", args)
 }
 
-fn bt_powered() -> bool {
+pub fn bt_powered() -> bool {
     bt(&["show"]).contains("Powered: yes")
 }
 
@@ -265,7 +269,7 @@ fn bt_blocked() -> bool {
     run("rfkill", &["list", "bluetooth"]).lines().any(|l| l.trim() == "Soft blocked: yes" || l.trim() == "Hard blocked: yes")
 }
 
-fn bt_list(kind: Option<&str>) -> Vec<(String, String)> {
+pub fn bt_list(kind: Option<&str>) -> Vec<(String, String)> {
     let mut args = vec!["devices"];
     args.extend(kind);
     bt(&args)
@@ -280,18 +284,18 @@ fn bt_list(kind: Option<&str>) -> Vec<(String, String)> {
         .collect()
 }
 
-fn bt_info(mac: &str) -> Vec<(String, String)> {
+pub fn bt_info(mac: &str) -> Vec<(String, String)> {
     bt(&["info", mac])
         .lines()
         .filter_map(|l| l.trim().split_once(": ").map(|(k, v)| (k.to_owned(), v.to_owned())))
         .collect()
 }
 
-fn get<'a>(info: &'a [(String, String)], k: &str) -> Option<&'a str> {
+pub fn get<'a>(info: &'a [(String, String)], k: &str) -> Option<&'a str> {
     info.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str())
 }
 
-fn battery(info: &[(String, String)]) -> Option<String> {
+pub fn battery(info: &[(String, String)]) -> Option<String> {
     // "0x50 (80)"
     let b = get(info, "Battery Percentage")?;
     Some(format!("{}%", b.rsplit('(').next()?.trim_end_matches(')')))

@@ -14,7 +14,10 @@ mod lenta_net;
 mod osk;
 mod pad;
 mod plumber;
+mod panel;
+mod power;
 mod profile;
+mod quick;
 mod radial;
 mod switcher;
 
@@ -33,6 +36,12 @@ async fn main() -> anyhow::Result<()> {
     }
     if std::env::args().nth(1).as_deref() == Some("demo") {
         return demo().await;
+    }
+    if std::env::args().nth(1).as_deref() == Some("panel-demo") {
+        return panel_demo().await;
+    }
+    if std::env::args().nth(1).as_deref() == Some("tdp") {
+        return power::command(std::env::args().nth(2).as_deref());
     }
     if std::env::args().nth(1).as_deref() == Some("icon") {
         // The icon found for each window class given, saved (for tests).
@@ -227,6 +236,11 @@ async fn main() -> anyhow::Result<()> {
     // The on-screen keyboard is up: buttons go to it, the pad stays ours.
     let mut osk_open = false;
 
+    let (panel_tx, mut panel_replies) = mpsc::unbounded_channel();
+    let panel = panel::spawn(panel_tx)?;
+    // The control panel is up: buttons go to it, the pad stays ours.
+    let mut panel_open = false;
+
     let mut hypr = hypr::Hypr::new();
     profile::install(&mut hypr).await;
     let mut chords = Chords::default();
@@ -275,6 +289,9 @@ async fn main() -> anyhow::Result<()> {
                 } else if ui_open && b != Btn::Guide && !chords.guide_held() {
                     let _ = ui.send(Cmd::Input(b, pressed));
                     continue;
+                } else if panel_open && !matches!(b, Btn::Guide | Btn::Quick) && !chords.guide_held() {
+                    let _ = panel.send(panel::Cmd::Input(b, pressed));
+                    continue;
                 } else if osk_open && b != Btn::Guide && !chords.guide_held() {
                     let _ = osk.send(osk::Cmd::Input(b, pressed));
                     continue;
@@ -310,7 +327,7 @@ async fn main() -> anyhow::Result<()> {
                             let _ = hypr.eval("hl.config({ animations = { enabled = true } })").await;
                         }
                         ui_open = false;
-                        if osk_open {
+                        if osk_open || panel_open {
                             input.hold();
                         } else {
                             input.ui(false);
@@ -325,7 +342,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                     Reply::Cancelled => {
                         ui_open = false;
-                        if osk_open {
+                        if osk_open || panel_open {
                             input.hold();
                         } else {
                             input.ui(false);
@@ -340,13 +357,13 @@ async fn main() -> anyhow::Result<()> {
                 match r {
                     osk::Reply::Closed => {
                         osk_open = false;
-                        if !ui_open {
+                        if !ui_open && !panel_open {
                             input.ui(false);
                             input.pass().await;
                         }
                     }
                     osk::Reply::Field => {
-                        if !osk_open && !ui_open && auto_osk(&mut hypr).await && open_osk(&mut hypr, &osk, true).await {
+                        if !osk_open && !ui_open && !panel_open && auto_osk(&mut hypr).await && open_osk(&mut hypr, &osk, true).await {
                             osk_open = true;
                             input.hold();
                             input.ui(true);
@@ -354,6 +371,18 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
                 continue;
+            }
+            r = panel_replies.recv() => {
+                let Some(panel::Reply::Closed(then)) = r else { break };
+                panel_open = false;
+                if !ui_open && !osk_open {
+                    input.ui(false);
+                    input.pass().await;
+                }
+                let Some(a) = then else { continue };
+                // Its last frame leaves the screen first (screenshots).
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                vec![Out::Do(a)]
             }
             c = radial_rx.recv() => {
                 let Some(c) = c else { continue };
@@ -373,7 +402,11 @@ async fn main() -> anyhow::Result<()> {
                     && armed.is_none_or(|(a, t)| a != g || t.elapsed() > ARMED)
                 {
                     armed = Some((g, Instant::now()));
-                    hypr.note("Повторите жест, чтобы выйти из игры").await;
+                    hypr.note(match g {
+                        edges::Gesture::QuickSettings => "Повторите жест, чтобы открыть панель",
+                        _ => "Повторите жест, чтобы выйти из игры",
+                    })
+                    .await;
                     continue;
                 }
                 armed = None;
@@ -395,10 +428,33 @@ async fn main() -> anyhow::Result<()> {
         for o in outs {
             match o {
                 // The switcher keeps the pad till it closes.
-                Out::Release if ui_open || osk_open => {}
+                Out::Release if ui_open || osk_open || panel_open => {}
                 Out::Release => input.pass().await,
                 Out::Do(Action::Menu) if ui_open => {
                     let _ = ui.send(Cmd::Cancel);
+                }
+                Out::Do(Action::QuickSettings) if panel_open => {
+                    let _ = panel.send(panel::Cmd::Close);
+                }
+                // The switcher has the screen.
+                Out::Do(Action::QuickSettings) if ui_open => {}
+                Out::Do(Action::QuickSettings) => match actions::finger_setup(&mut hypr).await {
+                    Ok(s) => {
+                        let left = config::Config::load().panel_side == "left";
+                        panel_open = panel.send(panel::Cmd::Open(panel::Open { output: s.output, ui: s.ui, left })).is_ok();
+                        if panel_open {
+                            input.hold();
+                            input.ui(true);
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("control panel: {e:#}");
+                        input.pass().await;
+                    }
+                },
+                // Xbox with the panel up puts it away.
+                Out::Do(Action::Menu) if panel_open => {
+                    let _ = panel.send(panel::Cmd::Close);
                 }
                 Out::Do(Action::Menu) => match actions::switcher_cards(&mut hypr).await {
                     Ok(open) => {
@@ -442,6 +498,23 @@ async fn main() -> anyhow::Result<()> {
                             }
                             Err(e) => log::warn!("fingers: {e:#}"),
                         }
+                    }
+                }
+                Out::Do(a @ (Action::PassQuick | Action::PassGuide)) => {
+                    let Input::Own(pad) = &input else { continue };
+                    // The launcher reads the pad too, but has no use for these,
+                    // and in front it would take the A for its own.
+                    let mut who = pad.listeners();
+                    who.retain(|n| n != "lenta");
+                    let class = hypr.json("activewindow").await.ok().and_then(|w| w["class"].as_str().map(str::to_lowercase));
+                    let launcher = class.is_some_and(|c| c.ends_with("lenta"));
+                    log::info!("{a:?} for {who:?}{}", if launcher { ", launcher in front" } else { "" });
+                    if who.is_empty() {
+                        hypr.note("Эту кнопку сейчас некому передать: геймпад не слушает ни одна программа").await;
+                    } else if launcher && a == Action::PassQuick {
+                        hypr.note("Поверх лаунчера кнопка не передаётся: перейдите в нужную программу").await;
+                    } else {
+                        pad.press_guide(a == Action::PassQuick);
                     }
                 }
                 Out::Do(Action::Desk) => {
@@ -698,6 +771,53 @@ async fn demo() -> anyhow::Result<()> {
             "y" => press(Btn::Y),
             _ => anyhow::bail!("unknown step {step}"),
         }
+    }
+    Ok(())
+}
+
+/// `pad-shell panel-demo [steps]`: the control panel without a pad, for
+/// testing. Steps: wait:<ms>, shot:<name>, u, d, l, r, a, b, y, lb, rb
+/// (real: `a` on a tile switches it).
+async fn panel_demo() -> anyhow::Result<()> {
+    let steps = std::env::args().nth(2).unwrap_or_else(|| "wait:1500,shot:quick,rb,wait:200,shot:power".into());
+    let (tx, mut replies) = mpsc::unbounded_channel();
+    let p = panel::spawn(tx)?;
+    bar::gather_once();
+    let mut hypr = hypr::Hypr::new();
+    let s = actions::finger_setup(&mut hypr).await?;
+    let left = config::Config::load().panel_side == "left";
+    p.send(panel::Cmd::Open(panel::Open { output: s.output.clone(), ui: s.ui, left }))?;
+    for step in steps.split(',') {
+        let (k, v) = step.split_once(':').unwrap_or((step, ""));
+        let b = match k {
+            "wait" => {
+                tokio::time::sleep(Duration::from_millis(v.parse()?)).await;
+                continue;
+            }
+            "shot" => {
+                let path = format!("{}/.cache/pad-shell/panel-{v}.png", std::env::var("HOME")?);
+                capture::save_png(&capture::Capture::connect()?.output(&s.output)?, std::path::Path::new(&path))?;
+                println!("shot {path}");
+                continue;
+            }
+            "u" => Btn::Up,
+            "d" => Btn::Down,
+            "l" => Btn::Left,
+            "r" => Btn::Right,
+            "a" => Btn::A,
+            "b" => Btn::B,
+            "y" => Btn::Y,
+            "lb" => Btn::L1,
+            "rb" => Btn::R1,
+            _ => anyhow::bail!("unknown step {step}"),
+        };
+        p.send(panel::Cmd::Input(b, true))?;
+        p.send(panel::Cmd::Input(b, false))?;
+        // A frame, for where things are now.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    while let Ok(r) = replies.try_recv() {
+        println!("reply {r:?}");
     }
     Ok(())
 }

@@ -206,7 +206,7 @@ P.subs = {
 if P.finger_rule then P.finger_rule:set_enabled(false) end
 P.finger_rule = hl.layer_rule({
     name = "pad-shell-fingers",
-    match = { namespace = "pad-shell-((finger|lens|radial)[0-9]+|switcher)" },
+    match = { namespace = "pad-shell-((finger|lens|radial)[0-9]+|switcher|panel)" },
     no_anim = true,
 })
 

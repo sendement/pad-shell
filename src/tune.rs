@@ -172,6 +172,7 @@ fn plan(c: &Choice, s: &State) -> Option<Plan> {
                 gpu: s.gpu.map(|(_, _, hi)| hi),
                 charge: None,
                 fans: None,
+                revive: None,
             },
         });
     }
@@ -197,6 +198,7 @@ fn plan(c: &Choice, s: &State) -> Option<Plan> {
             gpu: s.gpu.map(|(_, lo, hi)| own.gpu.unwrap_or(hi).clamp(lo, hi)),
             charge: None,
             fans: None,
+            revive: None,
         },
     })
 }
@@ -228,6 +230,7 @@ fn missing(want: &Change, s: &State) -> Change {
         gpu: want.gpu.filter(|w| s.gpu.map(|g| g.0) != Some(*w)),
         charge: want.charge.filter(|w| s.charge != Some(*w)),
         fans: None,
+        revive: None,
     }
 }
 

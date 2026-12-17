@@ -284,6 +284,8 @@ struct Source {
     path: PathBuf,
     /// Its axes' ranges, to turn values into the virtual pad's.
     ranges: HashMap<u16, (i32, i32)>,
+    /// The USB controller it hangs off (PCI address), should it die.
+    usb: Option<String>,
 }
 
 /// The hidden pad has been reported.
@@ -333,11 +335,40 @@ fn find_source() -> Option<Source> {
             log::warn!("the ASUS buttons pretend to be the Xbox one (qam_mode): packaging/71-pad-shell-ally.rules is not installed");
         }
         match dev.into_event_stream() {
-            Ok(stream) => return Some(Source { stream, path, ranges }),
+            Ok(stream) => {
+                let usb = usb_controller(&path);
+                return Some(Source { stream, path, ranges, usb });
+            }
             Err(e) => log::warn!("{}: {e}", path.display()),
         }
     }
     None
+}
+
+/// The PCI address of the USB controller under an input device.
+fn usb_controller(event: &Path) -> Option<String> {
+    let real = std::fs::canonicalize(Path::new("/sys/class/input").join(event.file_name()?).join("device")).ok()?;
+    let parts: Vec<String> = real.iter().map(|c| c.to_string_lossy().into_owned()).collect();
+    let at = parts.iter().position(|p| p.starts_with("usb") && p[3..].parse::<u32>().is_ok())?;
+    parts.get(at.checked_sub(1)?).cloned()
+}
+
+/// The pad went with its USB controller: after a while still gone and the
+/// controller empty, the root helper starts it again. Once per loss.
+fn revive_later(usb: Option<String>) {
+    let Some(usb) = usb else { return };
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5));
+        let dead = crate::machine::usb_empty(Path::new("/"), &usb) == Some(true);
+        if !dead || !crate::tune::helper() {
+            return;
+        }
+        log::warn!("the pad's USB controller {usb} died: starting it again");
+        let c = crate::machine::Change { revive: Some(usb.clone()), ..Default::default() };
+        if let Err(e) = crate::tune::ask(&c) {
+            log::warn!("USB controller {usb}: {e:#}");
+        }
+    });
 }
 
 fn btn_of(k: KeyCode) -> Option<Btn> {
@@ -529,6 +560,7 @@ async fn run(
                     Err(e) => {
                         let s = src.take().unwrap();
                         log::warn!("pad {} gone: {e}", s.path.display());
+                        revive_later(s.usb.clone());
                         // The real effects went with it; the uploaded data stays.
                         for (_, (_, real)) in effects.iter_mut() {
                             *real = None;

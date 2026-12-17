@@ -31,6 +31,34 @@ pub struct Change {
     /// Fan curves; one with no points gives that fan back to the firmware.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fans: Option<Vec<FanCurve>>,
+    /// A USB controller that died (on waking, with the pad on it): its PCI
+    /// address. Unbound and bound again, and only if nothing is on it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revive: Option<String>,
+}
+
+/// A PCI address as the kernel writes it: 0000:66:00.0.
+fn pci_address(a: &str) -> bool {
+    let b = a.as_bytes();
+    let hex = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_hexdigit);
+    b.len() == 12 && hex(0..4) && b[4] == b':' && hex(5..7) && b[7] == b':' && hex(8..10) && b[10] == b'.' && (b'0'..=b'7').contains(&b[11])
+}
+
+/// A USB controller (xhci) with no device on any of its buses: dead, or
+/// empty. `None`: no such controller.
+pub fn usb_empty(root: &Path, addr: &str) -> Option<bool> {
+    if !pci_address(addr) {
+        return None;
+    }
+    let dev = root.join("sys/bus/pci/devices").join(addr);
+    let driver = std::fs::read_link(dev.join("driver")).ok()?;
+    if driver.file_name()? != "xhci_hcd" {
+        return None;
+    }
+    let buses: Vec<PathBuf> = dirs(dev.clone()).into_iter().filter(|d| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with("usb"))).collect();
+    // Devices on a bus are "1-4", "1-4.2": a dash in the name.
+    let on = |bus: &PathBuf| dirs(bus.clone()).iter().any(|d| d.file_name().is_some_and(|n| n.to_string_lossy().contains('-') && !n.to_string_lossy().contains(':')));
+    Some(!buses.iter().any(on))
 }
 
 /// A fan's curve: its number (as the kernel counts, from 1) and points
@@ -279,6 +307,13 @@ fn check(root: &Path, c: &Change) -> Result<()> {
     for f in c.fans.iter().flatten() {
         check_fan(root, f)?;
     }
+    if let Some(a) = &c.revive {
+        match usb_empty(root, a) {
+            None => bail!("{a}: not a USB controller"),
+            Some(false) => bail!("{a}: devices are on it, it is alive"),
+            Some(true) => {}
+        }
+    }
     Ok(())
 }
 
@@ -335,6 +370,13 @@ pub fn apply(root: &Path, c: &Change) -> Result<()> {
     for f in c.fans.iter().flatten() {
         note(apply_fan(root, f));
     }
+    if let Some(a) = &c.revive {
+        let d = root.join("sys/bus/pci/drivers/xhci_hcd");
+        note(write(&d.join("unbind"), a).and_then(|()| {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            write(&d.join("bind"), a)
+        }));
+    }
     if bad.is_empty() { Ok(()) } else { bail!("{}", bad.join("; ")) }
 }
 
@@ -377,6 +419,32 @@ mod tests {
             "OD_SCLK:\n0:        600Mhz\n1:       2900Mhz\nOD_RANGE:\nSCLK:     600Mhz       2900Mhz\n",
         );
         f
+    }
+
+    #[test]
+    fn only_a_dead_usb_controller() {
+        let root = std::env::temp_dir().join(format!("pad-shell-usb-{}", std::process::id()));
+        let drv = root.join("sys/bus/pci/drivers");
+        let dev = |a: &str| root.join("sys/bus/pci/devices").join(a);
+        for (a, d) in [("0000:66:00.0", "xhci_hcd"), ("0000:64:00.0", "amdgpu")] {
+            std::fs::create_dir_all(dev(a).join("usb1/1-0:1.0")).unwrap();
+            std::fs::create_dir_all(drv.join(d)).unwrap();
+            std::os::unix::fs::symlink(drv.join(d), dev(a).join("driver")).unwrap();
+        }
+        for f in ["unbind", "bind"] {
+            std::fs::write(drv.join("xhci_hcd").join(f), "").unwrap();
+        }
+        let revive = |a: &str| Change { revive: Some(a.into()), ..Change::default() };
+        assert_eq!(usb_empty(&root, "0000:66:00.0"), Some(true));
+        for bad in ["0000:64:00.0", "0000:99:00.0", "../../x", "0000:66:00.0\n"] {
+            assert!(apply(&root, &revive(bad)).is_err(), "{bad}");
+        }
+        std::fs::create_dir_all(dev("0000:66:00.0").join("usb1/1-4")).unwrap();
+        assert!(apply(&root, &revive("0000:66:00.0")).is_err());
+        std::fs::remove_dir(dev("0000:66:00.0").join("usb1/1-4")).unwrap();
+        apply(&root, &revive("0000:66:00.0")).unwrap();
+        assert_eq!(std::fs::read_to_string(drv.join("xhci_hcd/bind")).unwrap(), "0000:66:00.0");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

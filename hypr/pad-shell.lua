@@ -83,6 +83,40 @@ local function own_workspace(w, focus)
     if focus then hl.dispatch(hl.dsp.focus({ workspace = id })) end
 end
 
+-- A dialog bigger than the screen (they grow with the scale) has buttons out
+-- of reach; an X11 one gets no clicks beyond the screen's edge at all. Into
+-- the room there is. Those as big as the screen are games: left alone.
+local function fit(w)
+    local m = w.monitor
+    if not m or not w.floating or not w.mapped or (w.fullscreen or 0) ~= 0 then return end
+    local mw, mh = m.width / m.scale, m.height / m.scale
+    if (m.transform or 0) % 2 == 1 then mw, mh = mh, mw end
+    if w.size.x <= mw + 1 and w.size.y <= mh + 1 then return end
+    local r = m.reserved
+    local left, top = m.x + r.left, m.y + r.top
+    local room_w, room_h = mw - r.left - r.right, mh - r.top - r.bottom
+    local ww, wh = math.min(w.size.x, room_w), math.min(w.size.y, room_h)
+    local x = math.max(left, math.min(w.at.x, left + room_w - ww))
+    local y = math.max(top, math.min(w.at.y, top + room_h - wh))
+    local function px(v) return math.floor(v) end
+    hl.dispatch(hl.dsp.window.resize({ x = px(ww), y = px(wh), window = sel(w) }))
+    hl.dispatch(hl.dsp.window.move({ x = px(x), y = px(y), window = sel(w) }))
+end
+
+-- Now and a little later: some open small and grow once their page is there.
+local function fit_soon(w)
+    if not w or not w.floating then return end
+    local address = w.address
+    fit(w)
+    for _, ms in ipairs({ 400, 2000 }) do
+        hl.timer(function()
+            for _, o in ipairs(hl.get_windows()) do
+                if o.address == address then fit(o) end
+            end
+        end, { timeout = ms, type = "oneshot" })
+    end
+end
+
 local function on_open(w)
     if P.profile ~= "game" or not w then return end
     if is_launcher(w) then
@@ -198,6 +232,8 @@ end
 for _, s in ipairs(P.subs or {}) do s:remove() end
 P.subs = {
     hl.on("window.open", on_open),
+    hl.on("window.open", fit_soon),
+    hl.on("window.active", fit_soon),
     hl.on("window.close", on_close),
 }
 

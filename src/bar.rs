@@ -1,7 +1,9 @@
 //! The dock bar: clock, battery, TDP, Bluetooth gear and the pad's mode
 //! along an edge of each monitor. Big in the game profile, small in the PC
 //! one; windows keep clear of it. Over full-screen windows only "islands"
-//! show: the items chosen for that, each on its own, not clickable.
+//! show: the items chosen for that, each on its own, not clickable. One
+//! flows into the other, and so do its sizes: a monitor has one surface,
+//! big enough for all of that, and the bar moves within it.
 //!
 //! Two threads: one gathers (sysfs, UPower, Hyprland's events), one draws
 //! (egui on layer-shell surfaces).
@@ -28,6 +30,7 @@ use smithay_client_toolkit::{
     delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry, delegate_seat, delegate_touch,
     registry_handlers,
 };
+use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
@@ -136,20 +139,11 @@ pub fn paint_over(ui: &mut egui::Ui, ui_scale: f32, z: f32, full: f32) -> f32 {
         return 0.0;
     }
     let screen = ui.max_rect();
-    let clock = clock();
-    let look = Look { ui: ui_scale * data.size / z, big: data.game_profile };
     let bar = height(&data, ui_scale);
-    for (kind, a) in [(Kind::Islands, 1.0 - full), (Kind::Bar, full)] {
-        if a <= 0.0 {
-            continue;
-        }
-        let h = island_or_bar(bar, kind) as f32 / z;
-        let top = if data.bottom { screen.bottom() - h } else { screen.top() };
-        ui.scope(|ui| {
-            ui.multiply_opacity(a);
-            draw(ui, kind, &data, mode, &clock, look, (screen.width(), h), top, &mut Vec::new());
-        });
-    }
+    let lk = Look { ui: ui_scale * data.size / z, big: if data.game_profile { 1.0 } else { 0.0 } };
+    let edge = if data.bottom { screen.bottom() } else { screen.top() };
+    let how = How { full, show: 1.0, seen: None };
+    draw(ui.painter(), &data, mode, &clock(), lk, screen.width(), edge, &how, &mut Vec::new());
     if data.bottom { bar as f32 / z * full } else { 0.0 }
 }
 
@@ -287,10 +281,44 @@ fn gather(devices: Vec<Device>) -> Data {
     }
 }
 
+/// Calls `f` whenever a file in one of the folders was written, while it
+/// says so.
+fn watch(dirs: impl Iterator<Item = std::path::PathBuf>, f: impl Fn() -> bool) -> std::io::Result<()> {
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut news = unsafe { std::fs::File::from_raw_fd(fd) };
+    for d in dirs {
+        std::fs::create_dir_all(&d)?;
+        let path = std::ffi::CString::new(d.as_os_str().as_bytes())?;
+        if unsafe { libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    let mut buf = [0u8; 4096];
+    while news.read(&mut buf)? > 0 && f() {}
+    Ok(())
+}
+
 /// Gathers now and then, and at once when Hyprland's windows change.
 fn gather_loop(tx: channel::Sender<Cmd>) {
     // Hyprland's events only wake us; what they mean is asked for again.
     let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
+    // So do the settings and the profile, when their files change.
+    let files = wake_tx.clone();
+    std::thread::Builder::new()
+        .name("bar-files".into())
+        .spawn(move || {
+            let dirs = [crate::config::path().parent().map(std::path::Path::to_owned), Some(crate::profile::state_dir())];
+            if let Err(e) = watch(dirs.into_iter().flatten(), || files.send(()).is_ok()) {
+                log::warn!("dock: watching the settings: {e}");
+            }
+        })
+        .ok();
     std::thread::Builder::new()
         .name("bar-events".into())
         .spawn(move || {
@@ -340,15 +368,51 @@ fn gather_loop(tx: channel::Sender<Cmd>) {
 
 // ------------------------------------------------------------ drawing
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Kind {
-    Bar,
-    Islands,
+/// How long a change takes, s.
+const FLOW: f32 = 0.28;
+
+/// A number on its way to another.
+#[derive(Clone, Copy, Debug)]
+struct Flow {
+    from: f32,
+    to: f32,
+    since: Instant,
+}
+
+impl Flow {
+    fn at(v: f32) -> Flow {
+        Flow { from: v, to: v, since: Instant::now() }
+    }
+
+    fn after(&self, t: f32) -> f32 {
+        let t = (t / FLOW).clamp(0.0, 1.0);
+        self.from + (self.to - self.from) * t * t * (3.0 - 2.0 * t)
+    }
+
+    fn now(&self) -> f32 {
+        self.after(self.since.elapsed().as_secs_f32())
+    }
+
+    /// Turns on the way without a jump.
+    fn go(&mut self, to: f32) {
+        if self.to != to {
+            *self = Flow { from: self.now(), to, since: Instant::now() };
+        }
+    }
+
+    fn moving(&self) -> bool {
+        self.from != self.to && self.since.elapsed().as_secs_f32() < FLOW
+    }
+}
+
+/// How much of an item is there, and its width when it last had one.
+struct Seen {
+    k: Flow,
+    width: f32,
 }
 
 struct Surf {
     output: String,
-    kind: Kind,
     ui: f32,
     /// On the bottom edge.
     bottom: bool,
@@ -361,6 +425,27 @@ struct Surf {
     dirty: bool,
     /// What can be pointed at, as last drawn.
     hits: Vec<(Which, Rect)>,
+    /// 1 the bar, 0 islands.
+    full: Flow,
+    /// 1 the game profile's size, 0 the PC one's.
+    big: Flow,
+    /// The size from the settings.
+    zoom: Flow,
+    /// 0: gone beyond the edge.
+    show: Flow,
+    seen: HashMap<String, Seen>,
+    /// A full-screen window is in front.
+    covered: bool,
+    /// Above such windows now.
+    over: bool,
+    zone: u32,
+    tall: u32,
+}
+
+impl Surf {
+    fn moving(&self) -> bool {
+        [&self.full, &self.big, &self.zoom, &self.show].iter().any(|f| f.moving()) || self.seen.values().any(|s| s.k.moving())
+    }
 }
 
 struct Bar {
@@ -377,6 +462,8 @@ struct Bar {
     painter: Option<egui_glow::Painter>,
     ctx: egui::Context,
     surfs: Vec<Surf>,
+    /// Something was in motion at the last frame: one more is due.
+    flowing: bool,
     data: Data,
     mode: PadMode,
     /// The minute shown, to redraw the clock when it turns.
@@ -402,6 +489,7 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
         painter,
         ctx: egui::Context::default(),
         surfs: Vec::new(),
+        flowing: false,
         data: Data::default(),
         mode: PadMode::Games,
         minute: -1,
@@ -434,7 +522,9 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let _ = ok.send(Ok(()));
     loop {
-        event_loop.dispatch(Some(Duration::from_secs(1)), &mut b)?;
+        let wait = if b.flowing { Duration::from_millis(4) } else { Duration::from_secs(1) };
+        event_loop.dispatch(Some(wait), &mut b)?;
+        b.step(&qh);
         let m = now_minute();
         if m != b.minute {
             b.minute = m;
@@ -461,9 +551,16 @@ fn clock() -> String {
 
 /// Bar height, logical px, on a monitor of this zoom.
 fn height(d: &Data, ui: f32) -> u32 {
-    let base = if d.game_profile { 26.0 } else { 17.0 };
-    (base * ui * d.size).round() as u32
+    tall(if d.game_profile { 1.0 } else { 0.0 }, ui * d.size).round() as u32
 }
+
+/// The same on the way between the profiles.
+fn tall(big: f32, ui: f32) -> f32 {
+    (17.0 + 9.0 * big) * ui
+}
+
+/// Islands lie a little lower than the bar, off the edge.
+const OFF: f32 = 0.125;
 
 impl Bar {
     fn dirty_all(&mut self) {
@@ -472,88 +569,133 @@ impl Bar {
         }
     }
 
-    /// Make or drop surfaces so each monitor has what it should.
+    /// Tell each monitor's bar what it is to become; make those missing.
     fn layout(&mut self, qh: &QueueHandle<Bar>) {
-        let mut want: Vec<(String, Kind, f32)> = Vec::new();
-        if self.data.on {
-            for m in &self.data.monitors {
-                // Over a full-screen window: islands only. The bar is still
-                // there but empty (see `render`): its place stays taken, or
-                // windows elsewhere would be resized there and back.
-                want.push((m.name.clone(), Kind::Bar, m.ui));
-                if m.fullscreen && !self.data.islands.is_empty() {
-                    want.push((m.name.clone(), Kind::Islands, m.ui));
-                }
+        let d = &self.data;
+        // Of another zoom, or its monitor is gone: nothing to flow from.
+        let keep = |s: &Surf| d.monitors.iter().any(|m| m.name == s.output && (m.ui - s.ui).abs() < 0.001);
+        let gl = &self.gl;
+        self.surfs.retain_mut(|s| keep(s) || drop_egl(gl, s));
+        for s in &mut self.surfs {
+            let m = d.monitors.iter().find(|m| m.name == s.output).expect("kept");
+            // To the other edge: out here first, then in there (see `step`).
+            let stays = d.on && s.bottom == d.bottom;
+            s.show.go(if stays { 1.0 } else { 0.0 });
+            s.big.go(if d.game_profile { 1.0 } else { 0.0 });
+            s.zoom.go(d.size);
+            s.covered = m.fullscreen;
+            s.full.go(if m.fullscreen { 0.0 } else { 1.0 });
+            // Above full-screen windows before there is one: the compositor
+            // hides what is under it at once, and the bar would blink. With
+            // nothing to show there it goes under afterwards (see `step`), or
+            // the window could not have the screen to itself.
+            if !m.fullscreen || islands(d) {
+                s.raise(true);
+            }
+            // Windows move to their new place by themselves, in their own
+            // time: told once, not at every step.
+            let zone = if stays { height(d, m.ui) } else { 0 };
+            let tall = room(m.ui, s.zoom.now().max(d.size));
+            if zone != s.zone || tall > s.tall {
+                s.zone = zone;
+                s.tall = s.tall.max(tall);
+                s.layer.set_exclusive_zone(zone as i32);
+                s.layer.set_size(0, s.tall);
+                s.layer.commit();
             }
         }
-        let bottom = self.data.bottom;
-        // Gone, or now of another size or edge: made again.
-        let heights: Vec<u32> = want.iter().map(|w| height(&self.data, w.2)).collect();
-        let keep: Vec<bool> = self
-            .surfs
-            .iter()
-            .map(|s| {
-                want.iter().zip(&heights).any(|(w, h)| {
-                    w.0 == s.output && w.1 == s.kind && (w.2 - s.ui).abs() < 0.001 && s.size.1 == island_or_bar(*h, s.kind)
-                }) && s.bottom == bottom
-            })
-            .collect();
-        let mut i = 0;
-        self.surfs.retain_mut(|s| {
-            let k = keep[i];
-            i += 1;
-            if !k && let Some(surf) = s.egl_surface.take() {
-                let _ = self.gl.egl.destroy_surface(self.gl.display, surf);
-            }
-            k
-        });
-        for (w, h) in want.iter().zip(heights) {
-            if self.surfs.iter().any(|s| s.output == w.0 && s.kind == w.1) {
+        if !d.on {
+            return;
+        }
+        for m in &self.data.monitors {
+            if self.surfs.iter().any(|s| s.output == m.name) {
                 continue;
             }
             let out = self
                 .outputs
                 .outputs()
-                .find(|o| self.outputs.info(o).and_then(|i| i.name.clone()).as_deref() == Some(w.0.as_str()));
+                .find(|o| self.outputs.info(o).and_then(|i| i.name.clone()).as_deref() == Some(m.name.as_str()));
             let Some(out) = out else { continue };
             let surface = self.compositor.create_surface(qh);
             if let Ok(region) = smithay_client_toolkit::compositor::Region::new(&self.compositor) {
                 surface.set_input_region(Some(region.wl_region()));
             }
-            let (layer_kind, name) = match w.1 {
-                Kind::Bar => (Layer::Top, "pad-shell-bar"),
-                Kind::Islands => (Layer::Overlay, "pad-shell-islands"),
-            };
-            let layer = self.layer_shell.create_layer_surface(qh, surface, layer_kind, Some(name.to_owned()), Some(&out));
-            let edge = if bottom { Anchor::BOTTOM } else { Anchor::TOP };
+            let over = !m.fullscreen || islands(&self.data);
+            let kind = if over { Layer::Overlay } else { Layer::Top };
+            let layer = self.layer_shell.create_layer_surface(qh, surface, kind, Some("pad-shell-bar".to_owned()), Some(&out));
+            let edge = if self.data.bottom { Anchor::BOTTOM } else { Anchor::TOP };
             layer.set_anchor(edge | Anchor::LEFT | Anchor::RIGHT);
-            let hh = island_or_bar(h, w.1);
-            layer.set_size(0, hh);
-            // The bar keeps windows clear of it; islands lie over them.
-            layer.set_exclusive_zone(if w.1 == Kind::Bar { hh as i32 } else { -1 });
+            let (zone, tall) = (height(&self.data, m.ui), room(m.ui, self.data.size));
+            layer.set_size(0, tall);
+            // Windows keep clear of the bar, also while it is islands: its
+            // place stays taken, or they would be resized there and back.
+            layer.set_exclusive_zone(zone as i32);
             layer.set_keyboard_interactivity(KeyboardInteractivity::None);
             layer.commit();
+            let mut show = Flow::at(0.0);
+            show.go(1.0);
             self.surfs.push(Surf {
-                output: w.0.clone(),
-                kind: w.1,
-                ui: w.2,
-                bottom,
+                output: m.name.clone(),
+                ui: m.ui,
+                bottom: self.data.bottom,
                 layer,
                 egl_window: None,
                 egl_surface: None,
-                size: (0, hh),
+                size: (0, tall),
                 configured: false,
                 frame_pending: false,
                 dirty: true,
                 hits: Vec::new(),
+                full: Flow::at(if m.fullscreen { 0.0 } else { 1.0 }),
+                big: Flow::at(if self.data.game_profile { 1.0 } else { 0.0 }),
+                zoom: Flow::at(self.data.size),
+                show,
+                seen: HashMap::new(),
+                covered: m.fullscreen,
+                over,
+                zone,
+                tall,
             });
+        }
+    }
+
+    /// What is in motion, and what is to be done once it is there.
+    fn step(&mut self, qh: &QueueHandle<Bar>) {
+        let was = self.flowing;
+        self.flowing = self.surfs.iter().any(Surf::moving);
+        if self.flowing || was {
+            self.dirty_all();
+        }
+        let mut gone = false;
+        for s in self.surfs.iter_mut().filter(|s| !s.moving()) {
+            gone |= s.show.to == 0.0;
+            let mut changed = false;
+            let over = !s.covered || islands(&self.data);
+            if s.over != over {
+                s.raise(over);
+                changed = true;
+            }
+            let tall = room(s.ui, s.zoom.to);
+            if s.tall != tall && s.show.to > 0.0 {
+                s.tall = tall;
+                s.layer.set_size(0, tall);
+                changed = true;
+            }
+            if changed {
+                s.layer.commit();
+            }
+        }
+        if gone {
+            let gl = &self.gl;
+            self.surfs.retain_mut(|s| s.show.to > 0.0 || s.moving() || drop_egl(gl, s));
+            // On the other edge now, if that was why.
+            self.layout(qh);
         }
     }
 
     fn render(&mut self, qh: &QueueHandle<Bar>) {
         let clock = clock();
-        for i in 0..self.surfs.len() {
-            let s = &self.surfs[i];
+        for s in &mut self.surfs {
             if !s.dirty || !s.configured || s.frame_pending {
                 continue;
             }
@@ -567,31 +709,41 @@ impl Bar {
                 max_texture_side: self.painter.as_ref().map(|p| p.max_texture_side()),
                 ..Default::default()
             };
-            let look = Look { ui: s.ui * self.data.size, big: self.data.game_profile };
-            let (kind, data, mode) = (s.kind, &self.data, self.mode);
-            let empty = kind == Kind::Bar && data.monitors.iter().any(|m| m.name == s.output && m.fullscreen);
+            let lk = Look { ui: s.ui * s.zoom.now(), big: s.big.now() };
+            let (data, mode) = (&self.data, self.mode);
             let mut hits = Vec::new();
+            let (edge, full, show) = (if s.bottom { h as f32 } else { 0.0 }, s.full.now(), s.show.now());
+            let seen = &mut s.seen;
+            let first = seen.is_empty();
             let mut out = self.ctx.run_ui(raw, |ui| {
                 hits.clear();
-                if !empty {
-                    draw(ui, kind, data, mode, &clock, look, (w as f32, h as f32), 0.0, &mut hits)
+                let p = ui.painter();
+                // Items come and go by widths of their own.
+                for (id, ..) in ITEMS {
+                    let iw = item(p, id, data, mode, &clock, lk, 0.0, 0.0, true);
+                    let here = iw > 0.0 && there(data, id);
+                    let x = seen.entry((*id).to_owned()).or_insert_with(|| Seen { k: Flow::at(if first && here { 1.0 } else { 0.0 }), width: iw });
+                    x.k.go(if here { 1.0 } else { 0.0 });
+                    if iw > 0.0 {
+                        x.width = iw;
+                    }
                 }
+                let how = How { full, show, seen: Some(seen) };
+                draw(p, data, mode, &clock, lk, w as f32, edge, &how, &mut hits)
             });
+            self.flowing |= s.seen.values().any(|s| s.k.moving());
             let prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
             if let Some(p) = &mut self.painter {
                 egui_glow::painter::clear(&self.gl.gl, [w, h], [0.0, 0.0, 0.0, 0.0]);
                 p.paint_and_update_textures([w, h], 1.0, &prims, &mut out.textures_delta);
             }
-            let s = &mut self.surfs[i];
             s.dirty = false;
             let wl = s.layer.wl_surface().clone();
-            // Islands lie over games: nothing there takes a touch.
-            if kind == Kind::Bar
-                && s.hits != hits
+            if s.hits != hits
                 && let Ok(region) = smithay_client_toolkit::compositor::Region::new(&self.compositor)
             {
                 for (_, r) in &hits {
-                    region.add(r.left() as i32, 0, r.width().ceil() as i32, h as i32);
+                    region.add(r.left() as i32, r.top() as i32, r.width().ceil() as i32, r.height().ceil() as i32);
                 }
                 wl.set_input_region(Some(region.wl_region()));
                 log::debug!("dock: {hits:?}");
@@ -604,18 +756,56 @@ impl Bar {
     }
 }
 
-/// Islands are a little lower than the bar and sit off the edge.
-fn island_or_bar(h: u32, kind: Kind) -> u32 {
-    match kind {
-        Kind::Bar => h,
-        Kind::Islands => (h as f32 * 1.25).round() as u32,
+impl Surf {
+    /// Above full-screen windows, or under them.
+    fn raise(&mut self, over: bool) {
+        if self.over != over {
+            self.over = over;
+            self.layer.set_layer(if over { Layer::Overlay } else { Layer::Top });
+            self.layer.commit();
+        }
     }
+}
+
+/// For `retain_mut`: false, it goes.
+fn drop_egl(gl: &Gl, s: &mut Surf) -> bool {
+    if let Some(e) = s.egl_surface.take() {
+        let _ = gl.egl.destroy_surface(gl.display, e);
+    }
+    false
+}
+
+/// Is there anything to show over full-screen windows?
+fn islands(d: &Data) -> bool {
+    d.islands.iter().any(|i| i != "tray")
+}
+
+/// Is this item to be seen at all now? The tray is for the mouse: in the
+/// game profile the panel has it.
+fn there(d: &Data, id: &str) -> bool {
+    id != "tray" || !d.game_profile
+}
+
+/// How tall a surface must be for all that happens on it.
+fn room(ui: f32, size: f32) -> u32 {
+    (tall(1.0, ui * size) * (1.0 + 2.0 * OFF)).ceil() as u32
 }
 
 #[derive(Clone, Copy)]
 struct Look {
     ui: f32,
-    big: bool,
+    /// 1 the game profile's, 0 the PC one's.
+    big: f32,
+}
+
+/// What state the bar is in.
+struct How<'a> {
+    /// 1 the bar, 0 islands.
+    full: f32,
+    /// 0 beyond the edge.
+    show: f32,
+    /// Items coming and going; `None`: each as it is.
+    seen: Option<&'a HashMap<String, Seen>>,
 }
 
 const FG: Color32 = Color32::from_rgb(232, 234, 240);
@@ -623,7 +813,7 @@ const DIM: Color32 = Color32::from_rgb(160, 166, 180);
 
 /// One item drawn from `x` (left edge) at mid-height `y`; its width.
 fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: Look, x: f32, y: f32, measure: bool) -> f32 {
-    let fs = if lk.big { 15.0 } else { 11.0 } * lk.ui;
+    let fs = (11.0 + 4.0 * lk.big) * lk.ui;
     let icon = fs * 1.05;
     let gap = fs * 0.35;
     let font = FontId::proportional(fs);
@@ -652,9 +842,8 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
             text(&format!("{w} Вт"), x, FG)
         }
         "tray" => {
-            // In the game profile the panel has them.
             let (n, alert) = tray::count();
-            if n == 0 || d.game_profile {
+            if n == 0 {
                 return 0.0;
             }
             if !measure {
@@ -704,83 +893,85 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
     }
 }
 
-/// `w` × `h` with its top edge at `top`.
+/// `w` wide, at the screen's edge `edge`.
 #[allow(clippy::too_many_arguments)]
-fn draw(ui: &mut egui::Ui, kind: Kind, d: &Data, mode: PadMode, clock: &str, lk: Look, (w, h): (f32, f32), top: f32, hits: &mut Vec<(Which, Rect)>) {
-    let p = ui.painter();
-    let shown: Vec<&str> = match kind {
-        Kind::Bar => d.items.iter().map(String::as_str).collect(),
-        // The tray is for the mouse.
-        Kind::Islands => d.islands.iter().map(String::as_str).filter(|i| *i != "tray").collect(),
-    };
-    let has = |id: &str| shown.contains(&id) && item(p, id, d, mode, clock, lk, 0.0, 0.0, true) > 0.0;
-    let pad = 10.0 * lk.ui;
-    let gap = 14.0 * lk.ui;
+fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f32, edge: f32, how: &How, hits: &mut Vec<(Which, Rect)>) {
+    let h = tall(lk.big, lk.ui);
+    // Into the screen from the edge.
+    let into = if d.bottom { -1.0 } else { 1.0 };
+    let out = (1.0 - how.show) * h * 1.3;
+    let bar_out = out + (1.0 - how.full) * h;
+    let bar_mid = edge + into * (h / 2.0 - bar_out);
+    let isl_mid = edge + into * (h * (0.5 + OFF) - out);
+    let (pad, gap) = (10.0 * lk.ui, 14.0 * lk.ui);
+    let on_bar = |id: &str| d.items.iter().any(|i| i == id);
+    let on_isl = |id: &str| id != "tray" && d.islands.iter().any(|i| i == id);
+    // How much of it is there, and its width.
+    let seen: Vec<(&str, f32, f32)> = ITEMS
+        .iter()
+        .map(|(id, ..)| match how.seen.and_then(|s| s.get(*id)) {
+            Some(s) => (*id, s.k.now(), s.width),
+            None => {
+                let iw = item(p, id, d, mode, clock, lk, 0.0, 0.0, true);
+                (*id, if iw > 0.0 && there(d, id) { 1.0 } else { 0.0 }, iw)
+            }
+        })
+        .collect();
+    let of = |id: &str| seen.iter().find(|s| s.0 == id).map_or((0.0, 0.0), |s| (s.1, s.2));
     // Where items go: the pad's mode left, the clock in the middle, the
-    // rest right.
-    let left: Vec<&str> = ["mode"].into_iter().filter(|i| has(i)).collect();
-    let mid: Vec<&str> = ["clock"].into_iter().filter(|i| has(i)).collect();
-    let right: Vec<&str> = ["tray", "notes", "devices", "tdp", "battery"].into_iter().filter(|i| has(i)).collect();
-    let width = |id: &str| item(p, id, d, mode, clock, lk, 0.0, 0.0, true);
-    match kind {
-        Kind::Bar => {
-            p.rect_filled(Rect::from_min_size(pos2(0.0, top), vec2(w, h)), 0.0, Color32::from_rgba_unmultiplied(14, 16, 22, 225));
-            let y = top + h / 2.0;
-            let mut x = pad;
-            for id in &left {
-                x += item(p, id, d, mode, clock, lk, x, y, false) + gap;
-            }
-            for id in &mid {
-                let iw = width(id);
-                item(p, id, d, mode, clock, lk, (w - iw) / 2.0, y, false);
-            }
-            let total: f32 = right.iter().map(|id| width(id)).sum::<f32>() + gap * right.len().saturating_sub(1) as f32;
-            let mut x = w - pad - total;
-            for id in &right {
-                let iw = item(p, id, d, mode, clock, lk, x, y, false);
-                let which = match *id {
-                    "tray" => Some(Which::Tray),
-                    "notes" => Some(Which::Notes),
-                    _ => None,
-                };
-                if let Some(which) = which {
-                    hits.push((which, Rect::from_min_max(pos2(x - gap / 2.0, top), pos2(x + iw + gap / 2.0, top + h))));
-                }
-                x += iw + gap;
-            }
+    // rest right. Left edges, with so much at the sides and between.
+    let place = |has: &dyn Fn(&str) -> bool, side: f32, between: f32| -> HashMap<&str, f32> {
+        let mut at = HashMap::new();
+        if has("mode") {
+            at.insert("mode", side);
         }
-        Kind::Islands => {
-            // Each item a pill of its own, off the edge.
-            let ph = h * 0.8;
-            let off = (h - ph) / 2.0;
-            let y = top + if d.bottom { h - off - ph / 2.0 } else { off + ph / 2.0 };
-            let pill = |x: f32, iw: f32| {
-                let r = Rect::from_min_size(pos2(x - ph * 0.45, y - ph / 2.0), vec2(iw + ph * 0.9, ph));
-                p.rect_filled(r, ph / 2.0, Color32::from_rgba_unmultiplied(10, 12, 18, 190));
-                p.rect_stroke(r, ph / 2.0, Stroke::new(1.0, Color32::from_white_alpha(28)), egui::StrokeKind::Inside);
-            };
-            let edge = pad + ph * 0.45;
-            let mut x = edge;
-            for id in &left {
-                let iw = width(id);
-                pill(x, iw);
-                item(p, id, d, mode, clock, lk, x, y, false);
-                x += iw + ph + gap * 0.5;
-            }
-            for id in &mid {
-                let iw = width(id);
-                let x = (w - iw) / 2.0;
-                pill(x, iw);
-                item(p, id, d, mode, clock, lk, x, y, false);
-            }
-            let mut x = w - edge;
-            for id in right.iter().rev() {
-                let iw = width(id);
-                x -= iw;
-                pill(x, iw);
-                item(p, id, d, mode, clock, lk, x, y, false);
-                x -= ph + gap * 0.5;
-            }
+        if has("clock") {
+            at.insert("clock", (w - of("clock").1) / 2.0);
+        }
+        let mut x = w - side;
+        for id in ["battery", "tdp", "devices", "notes", "tray"].into_iter().filter(|i| has(i)) {
+            let (k, iw) = of(id);
+            x -= iw * k;
+            at.insert(id, x);
+            x -= between * k;
+        }
+        at
+    };
+    let bar = place(&on_bar, pad, gap);
+    let isl = place(&on_isl, pad + h * 0.45, h + gap * 0.5);
+    if how.full > 0.0 {
+        let r = Rect::from_center_size(pos2(w / 2.0, bar_mid), vec2(w, h));
+        p.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(14, 16, 22, 225).gamma_multiply(how.full));
+    }
+    for (id, k, iw) in &seen {
+        let (a, x, y) = match (bar.get(id), isl.get(id)) {
+            (Some(b), Some(i)) => (*k, i + (b - i) * how.full, isl_mid + (bar_mid + into * (bar_out - out) - isl_mid) * how.full),
+            (Some(b), None) => (k * how.full, *b, bar_mid),
+            (None, Some(i)) => (k * (1.0 - how.full), *i, isl_mid),
+            (None, None) => continue,
+        };
+        if a <= 0.0 {
+            continue;
+        }
+        let mut p = p.clone();
+        p.multiply_opacity(a);
+        if isl.contains_key(id) && how.full < 1.0 {
+            // A pill of its own, off the edge.
+            let mut p = p.clone();
+            p.multiply_opacity(1.0 - how.full);
+            let r = Rect::from_min_size(pos2(x - h * 0.45, y - h / 2.0), vec2(iw + h * 0.9, h));
+            p.rect_filled(r, h / 2.0, Color32::from_rgba_unmultiplied(10, 12, 18, 190));
+            p.rect_stroke(r, h / 2.0, Stroke::new(1.0, Color32::from_white_alpha(28)), egui::StrokeKind::Inside);
+        }
+        item(&p, id, d, mode, clock, lk, x, y, false);
+        // Islands lie over games: nothing there takes a touch.
+        let which = match *id {
+            "tray" => Which::Tray,
+            "notes" => Which::Notes,
+            _ => continue,
+        };
+        if how.full >= 1.0 && how.show >= 1.0 && *k >= 1.0 {
+            hits.push((which, Rect::from_center_size(pos2(x + iw / 2.0, y), vec2(iw + gap, h))));
         }
     }
 }
@@ -897,6 +1088,10 @@ impl LayerShellHandler for Bar {
                 let _ = self.gl.egl.swap_interval(self.gl.display, 0);
             }
         }
+        // It comes in from now, not from when it was asked for.
+        if !s.configured {
+            s.show.since = Instant::now();
+        }
         s.configured = true;
         s.dirty = true;
     }
@@ -999,6 +1194,28 @@ delegate_pointer!(Bar);
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_turns_without_a_jump() {
+        let mut f = Flow { from: 0.0, to: 1.0, since: Instant::now() - Duration::from_secs_f32(FLOW / 2.0) };
+        let half = f.now();
+        assert!((0.4..0.65).contains(&half));
+        f.go(0.0);
+        assert!((f.after(0.0) - half).abs() < 0.1);
+        assert_eq!(f.after(FLOW), 0.0);
+        assert!(!Flow::at(1.0).moving());
+    }
+
+    #[test]
+    fn the_surface_has_room_for_both() {
+        let mut d = Data { game_profile: true, size: 1.2, ..Default::default() };
+        let game = height(&d, 2.0);
+        d.game_profile = false;
+        assert!(height(&d, 2.0) < game);
+        assert!(room(2.0, 1.2) as f32 >= game as f32 * (1.0 + OFF));
+    }
+
     #[test]
     fn upower_gear() {
         let text = "Device: /org/freedesktop/UPower/devices/battery_BAT0

@@ -117,7 +117,25 @@ async fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("shot") {
         let s = actions::finger_setup(&mut hypr::Hypr::new()).await?;
         let path = std::env::args().nth(2).unwrap_or_else(|| "shot.png".into());
-        return capture::save_png(&capture::Capture::connect()?.output(&s.output)?, std::path::Path::new(&path));
+        let mut c = capture::Capture::connect()?;
+        // `shot <file> <n> <rows>`: so many pictures one after another, the
+        // top rows of each, one under another: a motion to look at.
+        let num = |i| std::env::args().nth(i).and_then(|n| n.parse::<u32>().ok());
+        let (Some(n), Some(rows)) = (num(3), num(4)) else {
+            return capture::save_png(&c.output(&s.output)?, std::path::Path::new(&path));
+        };
+        let mut all = capture::Rgba { w: 0, h: 0, data: Vec::new() };
+        let t = Instant::now();
+        for i in 0..n {
+            let one = c.output(&s.output)?;
+            let rows = rows.min(one.h);
+            all.w = one.w;
+            all.h += rows;
+            all.data.extend_from_slice(&one.data[..(one.w * rows * 4) as usize]);
+            println!("{i}: {} ms", t.elapsed().as_millis());
+            tokio::time::sleep(Duration::from_millis(16)).await;
+        }
+        return capture::save_png(&all, std::path::Path::new(&path));
     }
     if std::env::args().nth(1).as_deref() == Some("screenshot") {
         let mut hypr = hypr::Hypr::new();

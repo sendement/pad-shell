@@ -206,8 +206,17 @@ P.subs = {
 if P.finger_rule then P.finger_rule:set_enabled(false) end
 P.finger_rule = hl.layer_rule({
     name = "pad-shell-fingers",
-    match = { namespace = "pad-shell-((finger|lens|radial)[0-9]+|switcher|panel)" },
+    match = { namespace = "pad-shell-((finger|lens|radial)[0-9]+|switcher|panel|bar|note|list)" },
     no_anim = true,
+})
+
+-- The dock shares a layer with them and stays under them all, also after it
+-- was moved there anew.
+if P.bar_rule then P.bar_rule:set_enabled(false) end
+P.bar_rule = hl.layer_rule({
+    name = "pad-shell-dock",
+    match = { namespace = "pad-shell-bar" },
+    order = 10,
 })
 
 P.profile = P.profile or read_profile()

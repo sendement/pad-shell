@@ -38,12 +38,17 @@ pub async fn install(h: &mut Hypr) {
     }
 }
 
-/// "game" or "pc", as the module saved it.
-pub fn current() -> String {
+/// Where the module saves it.
+pub fn state_dir() -> PathBuf {
     let state = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"));
-    std::fs::read_to_string(state.join("pad-shell/profile"))
+    state.join("pad-shell")
+}
+
+/// "game" or "pc", as the module saved it.
+pub fn current() -> String {
+    std::fs::read_to_string(state_dir().join("profile"))
         .map(|s| s.trim().to_owned())
         .unwrap_or_else(|_| "game".into())
 }

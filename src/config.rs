@@ -58,6 +58,9 @@ pub struct Config {
     pub bar: bool,
     pub bar_edge: String,
     pub bar_size: f32,
+    /// The power on it: "limit" (what the chip may take), "draw" (what it
+    /// takes now) or "both".
+    pub bar_tdp: String,
     pub bar_items: Vec<String>,
     pub bar_islands: Vec<String>,
     /// Which new notifications come up for a moment: "all", "important" or
@@ -162,6 +165,7 @@ impl Default for Config {
             bar: true,
             bar_edge: "top".into(),
             bar_size: 1.0,
+            bar_tdp: "limit".into(),
             bar_items: ["mode", "clock", "tray", "notes", "devices", "tdp", "battery"].map(String::from).to_vec(),
             bar_islands: ["clock", "battery"].map(String::from).to_vec(),
             notes_toast: "all".into(),

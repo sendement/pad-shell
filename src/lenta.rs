@@ -261,6 +261,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "power_button" => config::set(id, toml_edit::value(v.as_str().unwrap_or("sleep"))),
         "panel_side" => config::set(id, toml_edit::value(v.as_str().unwrap_or("right"))),
         "bar_edge" => config::set(id, toml_edit::value(v.as_str().unwrap_or("top"))),
+        "bar_tdp" => config::set(id, toml_edit::value(v.as_str().unwrap_or("limit"))),
         "bar_size" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0)),
         id if id.starts_with("bar_item_") || id.starts_with("bar_island_") => {
             let (key, what) = match id.strip_prefix("bar_item_") {
@@ -477,6 +478,15 @@ fn bar_page(l: &Lang) -> Value {
     for (id, en, ru) in bar::ITEMS {
         items.push(json!({ "type": "toggle", "id": format!("bar_item_{id}"), "label": l.t(en, ru),
                            "value": cfg.bar_items.iter().any(|i| i == id), "disabled": !cfg.bar }));
+        if *id == "tdp" {
+            items.push(json!({ "type": "choice", "id": "bar_tdp", "label": l.t("TDP shows", "TDP показывает"), "value": cfg.bar_tdp, "disabled": !cfg.bar,
+                "hint": l.t("The chip's watts; the screen and the rest are on top", "Ватты процессора с графикой, без экрана и остального"),
+                "options": [
+                    { "value": "limit", "label": l.t("The limit", "Лимит") },
+                    { "value": "draw", "label": l.t("What it takes now", "Потребление") },
+                    { "value": "both", "label": l.t("Both: taken / limit", "Потребление / лимит") },
+                ] }));
+        }
     }
     items.push(json!({ "type": "header", "text": l.t("Over full-screen apps and games", "Поверх полноэкранных приложений и игр") }));
     items.push(json!({ "type": "text", "text": l.t(

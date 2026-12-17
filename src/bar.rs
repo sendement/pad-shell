@@ -91,6 +91,8 @@ pub struct Data {
     pub battery: Option<(u8, bool)>,
     /// The sustained power limit, W.
     pub tdp: Option<u32>,
+    /// What the chip takes now, W (asked for only when shown).
+    pub draw: Option<u32>,
     pub devices: Vec<Device>,
     pub game_profile: bool,
     pub monitors: Vec<Mon>,
@@ -201,6 +203,32 @@ fn tdp() -> Option<u32> {
     None
 }
 
+/// What the chip (CPU and graphics in one) takes, as its graphics driver
+/// says. A graphics card of its own is not it: that one has a limit to set.
+fn drawn() -> Option<u32> {
+    static AT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let watts = |p: &str| ["power1_average", "power1_input"].iter().find_map(|f| read(&format!("{p}/{f}"))?.parse::<u64>().ok());
+    let at = match AT.get() {
+        Some(p) => p.clone(),
+        None => {
+            let found = std::fs::read_dir("/sys/class/hwmon").ok()?.flatten().map(|e| e.path().to_string_lossy().into_owned()).find(|p| {
+                read(&format!("{p}/name")).as_deref() == Some("amdgpu") && read(&format!("{p}/power1_cap")).is_none() && watts(p).is_some()
+            })?;
+            AT.get_or_init(|| found).clone()
+        }
+    };
+    Some(((watts(&at)? + 500_000) / 1_000_000) as u32)
+}
+
+/// "7 W", "7 / 17 W", "17 W": whatever is known of those asked for.
+fn watts(tdp: Option<u32>, draw: Option<u32>) -> Option<String> {
+    match (draw, tdp) {
+        (Some(d), Some(t)) => Some(format!("{d} / {t} Вт")),
+        (Some(w), None) | (None, Some(w)) => Some(format!("{w} Вт")),
+        (None, None) => None,
+    }
+}
+
 /// Battery-powered gear UPower knows (Bluetooth headsets, pads, mice…).
 fn devices() -> Vec<Device> {
     let Ok(out) = std::process::Command::new("upower").arg("-d").output() else { return Vec::new() };
@@ -269,9 +297,11 @@ fn monitors(cfg: &Config) -> Vec<Mon> {
 
 fn gather(devices: Vec<Device>) -> Data {
     let cfg = Config::load();
+    let draw = if cfg.bar_tdp == "limit" { None } else { drawn() };
     Data {
         battery: battery(),
-        tdp: tdp(),
+        tdp: tdp().filter(|_| cfg.bar_tdp != "draw" || draw.is_none()),
+        draw,
         devices,
         game_profile: crate::profile::current() != "pc",
         monitors: monitors(&cfg),
@@ -896,8 +926,13 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
             icon * 1.3 + gap + text(words, x + icon * 1.3 + gap, col)
         }
         "tdp" => {
-            let Some(w) = d.tdp else { return 0.0 };
-            text(&format!("{w} Вт"), x, FG)
+            let Some(t) = watts(d.tdp, d.draw) else { return 0.0 };
+            // Room for two digits, or its neighbours would jump about.
+            let room = match d.draw {
+                Some(w) if w < 10 => text_w("0"),
+                _ => 0.0,
+            };
+            room + text(&t, x + room, FG)
         }
         "tray" => {
             let (n, alert) = tray::count();
@@ -1273,6 +1308,14 @@ delegate_pointer!(Bar);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_words() {
+        assert_eq!(watts(Some(17), None).as_deref(), Some("17 Вт"));
+        assert_eq!(watts(None, Some(7)).as_deref(), Some("7 Вт"));
+        assert_eq!(watts(Some(17), Some(7)).as_deref(), Some("7 / 17 Вт"));
+        assert_eq!(watts(None, None), None);
+    }
 
     #[test]
     fn a_change_turns_without_a_jump() {

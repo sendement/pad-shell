@@ -1,4 +1,5 @@
 mod actions;
+mod auth;
 mod bar;
 mod capture;
 mod chord;
@@ -16,10 +17,12 @@ mod osk;
 mod pad;
 mod plumber;
 mod panel;
+mod polkit;
 mod power;
 mod profile;
 mod quick;
 mod settings;
+mod shapes;
 mod radial;
 mod switcher;
 mod tune;
@@ -42,6 +45,9 @@ async fn main() -> anyhow::Result<()> {
     }
     if std::env::args().nth(1).as_deref() == Some("panel-demo") {
         return panel_demo().await;
+    }
+    if std::env::args().nth(1).as_deref() == Some("auth-demo") {
+        return auth_demo().await;
     }
     if std::env::args().nth(1).as_deref() == Some("tdp") {
         return power::command(std::env::args().nth(2).as_deref());
@@ -243,8 +249,16 @@ async fn main() -> anyhow::Result<()> {
     let panel = panel::spawn(panel_tx)?;
     // The control panel is up: buttons go to it, the pad stays ours.
     let mut panel_open = false;
-    // The keyboard is up for the panel's own field.
-    let mut typing = false;
+    // The keyboard is up for a field of the shell's own.
+    let mut typing: Option<Field> = None;
+
+    let (auth_tx, mut auth_replies) = mpsc::unbounded_channel();
+    let auth = auth::spawn(auth_tx)?;
+    polkit::spawn(auth.clone());
+    // The password window is up: over all the rest, buttons go to it.
+    let mut auth_open = false;
+    // It wants the keyboard, once it is free.
+    let mut auth_types = false;
 
     tune::spawn();
 
@@ -293,18 +307,23 @@ async fn main() -> anyhow::Result<()> {
                     let what = if b == Btn::Paddle1 { cfg.paddle1 } else { cfg.paddle2 };
                     let Some(a) = paddle_action(&what) else { continue };
                     vec![Out::Do(a)]
-                } else if ui_open && b != Btn::Guide && !chords.guide_held() {
+                } else if auth_open && typing != Some(Field::Password) && b != Btn::Guide && !chords.guide_held() {
+                    let _ = auth.send(if b == Btn::R3 && pressed { auth::Cmd::Peek } else { auth::Cmd::Input(b, pressed) });
+                    continue;
+                } else if ui_open && !auth_open && b != Btn::Guide && !chords.guide_held() {
                     let _ = ui.send(Cmd::Input(b, pressed));
                     continue;
-                } else if typing && b == Btn::R3 && !chords.guide_held() {
-                    if pressed {
+                } else if typing.is_some() && b == Btn::R3 && !chords.guide_held() {
+                    if pressed && typing == Some(Field::Password) {
+                        let _ = auth.send(auth::Cmd::Peek);
+                    } else if pressed {
                         let _ = panel.send(panel::Cmd::Peek);
                     }
                     continue;
-                } else if panel_open && !typing && !matches!(b, Btn::Guide | Btn::Quick) && !chords.guide_held() {
+                } else if panel_open && typing.is_none() && !matches!(b, Btn::Guide | Btn::Quick) && !chords.guide_held() {
                     let _ = panel.send(panel::Cmd::Input(b, pressed));
                     continue;
-                } else if osk_open && b != Btn::Guide && !(typing && b == Btn::Quick) && !chords.guide_held() {
+                } else if osk_open && b != Btn::Guide && !(typing.is_some() && b == Btn::Quick) && !chords.guide_held() {
                     let _ = osk.send(osk::Cmd::Input(b, pressed));
                     continue;
                 } else {
@@ -339,7 +358,7 @@ async fn main() -> anyhow::Result<()> {
                             let _ = hypr.eval("hl.config({ animations = { enabled = true } })").await;
                         }
                         ui_open = false;
-                        if osk_open || panel_open {
+                        if osk_open || panel_open || auth_open {
                             input.hold();
                         } else {
                             input.ui(false);
@@ -354,7 +373,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                     Reply::Cancelled => {
                         ui_open = false;
-                        if osk_open || panel_open {
+                        if osk_open || panel_open || auth_open {
                             input.hold();
                         } else {
                             input.ui(false);
@@ -368,20 +387,28 @@ async fn main() -> anyhow::Result<()> {
                 let Some(r) = r else { break };
                 match r {
                     osk::Reply::Typed(t) => {
-                        let _ = panel.send(panel::Cmd::Typed(t));
+                        let _ = match typing {
+                            Some(Field::Panel) => panel.send(panel::Cmd::Typed(t)).is_ok(),
+                            Some(Field::Password) => auth.send(auth::Cmd::Typed(t)).is_ok(),
+                            None => false,
+                        };
                     }
                     osk::Reply::Closed => {
                         osk_open = false;
-                        if std::mem::take(&mut typing) {
+                        if typing.take() == Some(Field::Panel) {
                             let _ = panel.send(panel::Cmd::Untype);
                         }
-                        if !ui_open && !panel_open {
+                        if auth_open && std::mem::take(&mut auth_types) && open_osk(&mut hypr, &osk, false, true).await {
+                            osk_open = true;
+                            typing = Some(Field::Password);
+                        }
+                        if !ui_open && !panel_open && !auth_open {
                             input.ui(false);
                             input.pass().await;
                         }
                     }
                     osk::Reply::Field => {
-                        if !osk_open && !ui_open && !panel_open && auto_osk(&mut hypr).await && open_osk(&mut hypr, &osk, true, false).await {
+                        if !osk_open && !ui_open && !panel_open && !auth_open && auto_osk(&mut hypr).await && open_osk(&mut hypr, &osk, true, false).await {
                             osk_open = true;
                             input.hold();
                             input.ui(true);
@@ -394,15 +421,16 @@ async fn main() -> anyhow::Result<()> {
                 let then = match r {
                     None => break,
                     Some(panel::Reply::Keyboard(true)) => {
-                        typing = panel_open && !osk_open && open_osk(&mut hypr, &osk, false, true).await;
-                        osk_open |= typing;
-                        if !typing {
+                        if panel_open && !osk_open && !auth_open && open_osk(&mut hypr, &osk, false, true).await {
+                            typing = Some(Field::Panel);
+                            osk_open = true;
+                        } else {
                             let _ = panel.send(panel::Cmd::Untype);
                         }
                         continue;
                     }
                     Some(panel::Reply::Keyboard(false)) => {
-                        if typing {
+                        if typing == Some(Field::Panel) {
                             let _ = osk.send(osk::Cmd::Close);
                         }
                         continue;
@@ -410,10 +438,10 @@ async fn main() -> anyhow::Result<()> {
                     Some(panel::Reply::Closed(then)) => then,
                 };
                 panel_open = false;
-                if typing {
+                if typing == Some(Field::Panel) {
                     let _ = osk.send(osk::Cmd::Close);
                 }
-                if !ui_open && !osk_open {
+                if !ui_open && !osk_open && !auth_open {
                     input.ui(false);
                     input.pass().await;
                 }
@@ -421,6 +449,54 @@ async fn main() -> anyhow::Result<()> {
                 // Its last frame leaves the screen first (screenshots).
                 tokio::time::sleep(Duration::from_millis(60)).await;
                 vec![Out::Do(a)]
+            }
+            r = auth_replies.recv() => {
+                match r {
+                    None => break,
+                    Some(auth::Reply::Opened) => {
+                        auth_open = true;
+                        input.hold();
+                        input.ui(true);
+                        // All else of ours makes way.
+                        if ui_open {
+                            let _ = ui.send(Cmd::Cancel);
+                        }
+                        if panel_open {
+                            let _ = panel.send(panel::Cmd::Close);
+                        }
+                        if osk_open {
+                            auth_types = true;
+                            let _ = osk.send(osk::Cmd::Close);
+                        } else if open_osk(&mut hypr, &osk, false, true).await {
+                            osk_open = true;
+                            typing = Some(Field::Password);
+                        }
+                    }
+                    Some(auth::Reply::Keyboard(true)) => {
+                        if auth_open && !osk_open && open_osk(&mut hypr, &osk, false, true).await {
+                            osk_open = true;
+                            typing = Some(Field::Password);
+                        }
+                    }
+                    Some(auth::Reply::Keyboard(false)) => {
+                        auth_types = false;
+                        if typing == Some(Field::Password) {
+                            let _ = osk.send(osk::Cmd::Close);
+                        }
+                    }
+                    Some(auth::Reply::Closed) => {
+                        auth_open = false;
+                        auth_types = false;
+                        if typing == Some(Field::Password) {
+                            let _ = osk.send(osk::Cmd::Close);
+                        }
+                        if !ui_open && !osk_open && !panel_open {
+                            input.ui(false);
+                            input.pass().await;
+                        }
+                    }
+                }
+                continue;
             }
             c = radial_rx.recv() => {
                 let Some(c) = c else { continue };
@@ -433,7 +509,7 @@ async fn main() -> anyhow::Result<()> {
             g = gestures.recv() => {
                 let Some(g) = g else { continue };
                 log::debug!("swipe {g:?}");
-                if ui_open {
+                if ui_open || auth_open {
                     continue;
                 }
                 if actions::guarded(&mut hypr).await
@@ -466,7 +542,18 @@ async fn main() -> anyhow::Result<()> {
         for o in outs {
             match o {
                 // The switcher keeps the pad till it closes.
-                Out::Release if ui_open || osk_open || panel_open => {}
+                Out::Release if ui_open || osk_open || panel_open || auth_open => {}
+                // A password is asked: no screens of ours over it, Xbox says no.
+                Out::Do(Action::Menu) if auth_open => {
+                    let _ = auth.send(auth::Cmd::Refuse);
+                }
+                Out::Do(Action::QuickSettings) if auth_open => {}
+                Out::Do(Action::Osk) if auth_open && !osk_open => {
+                    if open_osk(&mut hypr, &osk, false, true).await {
+                        osk_open = true;
+                        typing = Some(Field::Password);
+                    }
+                }
                 Out::Release => input.pass().await,
                 Out::Do(Action::Menu) if ui_open => {
                     let _ = ui.send(Cmd::Cancel);
@@ -601,6 +688,13 @@ async fn main() -> anyhow::Result<()> {
     input.release().await;
     log::info!("bye");
     Ok(())
+}
+
+/// Whose field the shell's keyboard types into.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Field {
+    Panel,
+    Password,
 }
 
 /// Where the pad comes from.
@@ -899,6 +993,110 @@ async fn panel_demo() -> anyhow::Result<()> {
     }
     while let Ok(r) = replies.try_recv() {
         println!("reply {r:?}");
+    }
+    Ok(())
+}
+
+/// `pad-shell auth-demo [steps]`: the password window without polkit, for
+/// testing; "верно"/"right" is the password. Steps: wait:<ms>, shot:<name>,
+/// type:<text>, peek, a, b, x, rt; k-<button>: to the keyboard.
+async fn auth_demo() -> anyhow::Result<()> {
+    let steps = std::env::args().nth(2).unwrap_or_else(|| "wait:600,type:abcdef,wait:400,shot:auth,b,wait:400".into());
+    let (tx, mut replies) = mpsc::unbounded_channel();
+    let w = auth::spawn(tx)?;
+    let s = actions::finger_setup(&mut hypr::Hypr::new()).await?;
+    let (ktx, mut typed) = mpsc::unbounded_channel();
+    let keys = osk::spawn(ktx)?;
+    let (atx, mut answers) = mpsc::unbounded_channel();
+    w.send(auth::Cmd::Ask(auth::Ask {
+        id: "demo".into(),
+        output: s.output.clone(),
+        ui: s.ui,
+        message: "Чтобы запустить «/usr/bin/pacman» от имени суперпользователя, подтвердите, что это вы".into(),
+        who: Some("polka".into()),
+        command: Some("/usr/bin/pacman -U --noconfirm /home/user/.cache/polka/some-package-1.0-1-x86_64.pkg.tar.zst".into()),
+        user: "sendem".into(),
+        answer: atx,
+    }))?;
+    let mut up = false;
+    for step in steps.split(',') {
+        let (k, v) = step.split_once(':').unwrap_or((step, ""));
+        let (to_keys, k) = match k.strip_prefix("k-") {
+            Some(k) => (true, k),
+            None => (false, k),
+        };
+        let until = Instant::now() + Duration::from_millis(if k == "wait" { v.parse()? } else { 40 });
+        match k {
+            "wait" => {}
+            "type" => {
+                for c in v.chars() {
+                    w.send(auth::Cmd::Typed(osk::Typed::Text(c.into(), 0)))?;
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                }
+            }
+            "peek" => w.send(auth::Cmd::Peek)?,
+            "shot" => {
+                let path = format!("{}/.cache/pad-shell/auth-{v}.png", std::env::var("HOME")?);
+                capture::save_png(&capture::Capture::connect()?.output(&s.output)?, std::path::Path::new(&path))?;
+                println!("shot {path}");
+            }
+            _ => {
+                let b = match k {
+                    "u" => Btn::Up,
+                    "d" => Btn::Down,
+                    "l" => Btn::Left,
+                    "r" => Btn::Right,
+                    "a" => Btn::A,
+                    "b" => Btn::B,
+                    "x" => Btn::X,
+                    "rt" => Btn::R2,
+                    _ => anyhow::bail!("unknown step {step}"),
+                };
+                for down in [true, false] {
+                    if to_keys {
+                        keys.send(osk::Cmd::Input(b, down))?;
+                    } else {
+                        w.send(auth::Cmd::Input(b, down))?;
+                    }
+                }
+            }
+        }
+        // The daemon's part, and polkit's, meanwhile.
+        loop {
+            tokio::select! {
+                Some(r) = replies.recv() => {
+                    println!("window: {r:?}");
+                    let want = matches!(r, auth::Reply::Opened | auth::Reply::Keyboard(true));
+                    if want && !up {
+                        keys.send(osk::Cmd::Open(osk::Place { output: s.output.clone(), screen: s.screen, auto: false, own: true }))?;
+                        up = true;
+                    } else if !want {
+                        keys.send(osk::Cmd::Close)?;
+                    }
+                }
+                Some(r) = typed.recv() => match r {
+                    osk::Reply::Typed(t) => w.send(auth::Cmd::Typed(t))?,
+                    osk::Reply::Closed => up = false,
+                    osk::Reply::Field => {}
+                },
+                Some(a) = answers.recv() => {
+                    println!("answer: {a:?}");
+                    if let auth::Answer::Password(p) = a {
+                        let right = matches!(p.as_str(), "right" | "верно");
+                        let w = w.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(900)).await;
+                            let _ = w.send(if right {
+                                auth::Cmd::Done
+                            } else {
+                                auth::Cmd::Wrong("Неверный пароль. Осталось попыток: 2".into())
+                            });
+                        });
+                    }
+                }
+                _ = tokio::time::sleep_until(until.into()) => break,
+            }
+        }
     }
     Ok(())
 }

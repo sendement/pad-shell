@@ -39,6 +39,14 @@ pub struct Setup {
     pub ui: f32,
 }
 
+impl Setup {
+    /// Speeds are set for a screen 1920 wide; on others it takes as long to
+    /// cross one, whatever its scale.
+    fn pace(&self) -> f32 {
+        (self.screen.0.max(self.screen.1) / 1920.0).clamp(0.4, 4.0)
+    }
+}
+
 /// What a stick does.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -276,9 +284,9 @@ impl Fingers {
         let first = self.seen.is_none();
         self.seen = mtime.or(Some(SystemTime::UNIX_EPOCH));
         let cfg = Config::load();
-        self.speed = cfg.finger_speed.clamp(100.0, 10000.0);
+        self.speed = cfg.finger_speed.clamp(100.0, 10000.0) * s.pace();
         self.curve = cfg.finger_curve.clamp(0.5, 4.0);
-        self.mouse_speed = cfg.mouse_speed.clamp(100.0, 10000.0);
+        self.mouse_speed = cfg.mouse_speed.clamp(100.0, 10000.0) * s.pace();
         self.scroll_speed = cfg.scroll_speed.clamp(1.0, 200.0);
         let (right, left) = cfg.stick_modes();
         let (right, left) = (Mode::parse(&right), Mode::parse(&left));

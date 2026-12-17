@@ -19,6 +19,10 @@ pub struct Config {
     /// size: a handheld held close gets bigger text than a desk monitor)
     /// or a number (1 = as Hyprland lays it out).
     pub ui_scale: toml::Value,
+    /// Hyprland's scale of each monitor (by its description) in the game
+    /// and PC profiles. One that is not here: what suits it.
+    pub scale_game: std::collections::BTreeMap<String, f64>,
+    pub scale_pc: std::collections::BTreeMap<String, f64>,
     /// On top of "auto": bigger (1.2) or smaller (0.9).
     pub ui_zoom: f32,
     /// Stick modes (Xbox + R3): "none", "finger", "mouse" or "scroll" for
@@ -127,6 +131,8 @@ impl Default for Config {
             pad_devices: ["xbox-elite", "mouse", "keyboard"].map(String::from).to_vec(),
             input: "evdev".into(),
             ui_scale: toml::Value::String("auto".into()),
+            scale_game: Default::default(),
+            scale_pc: Default::default(),
             ui_zoom: 1.0,
             stick_right: None,
             stick_left: None,
@@ -299,6 +305,20 @@ impl Config {
         let z = ppi / target_ppi(diag) / hypr_scale.max(0.1) * self.ui_zoom as f64;
         ((z * 20.0).round() / 20.0).clamp(1.0, 4.0) as f32
     }
+}
+
+/// A monitor's scale in a profile; `None`: by itself again.
+pub fn set_scale(pc: bool, id: &str, scale: Option<f64>) -> anyhow::Result<()> {
+    let cfg = Config::load();
+    let mut map = if pc { cfg.scale_pc } else { cfg.scale_game };
+    match scale {
+        Some(s) => map.insert(id.to_owned(), (s * 10000.0).round() / 10000.0),
+        None => map.remove(id),
+    };
+    // On one line: a table of its own at the end would take in the keys
+    // added after it.
+    let table: toml_edit::InlineTable = map.iter().map(|(k, v)| (k.as_str(), toml_edit::Value::from(*v))).collect();
+    set(if pc { "scale_pc" } else { "scale_game" }, toml_edit::value(table))
 }
 
 #[cfg(test)]

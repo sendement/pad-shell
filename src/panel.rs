@@ -2453,6 +2453,11 @@ fn part_icon(p: &Painter, c: Pos2, s: f32, col: Color32, page: &str) {
                 p.rect_stroke(b, s * 0.13, pen(s, col), StrokeKind::Inside);
             }
         }
+        "screen" => {
+            p.rect_stroke(Rect::from_center_size(c - vec2(0.0, s * 0.1), vec2(s * 0.94, s * 0.64)), s * 0.1, pen(s, col), StrokeKind::Inside);
+            p.line_segment([c + vec2(0.0, s * 0.22), c + vec2(0.0, s * 0.42)], pen(s, col));
+            p.line_segment([c + vec2(-s * 0.22, s * 0.42), c + vec2(s * 0.22, s * 0.42)], pen(s, col));
+        }
         "bar" => {
             p.rect_stroke(Rect::from_center_size(c, vec2(s * 0.94, s * 0.7)), s * 0.1, pen(s, col), StrokeKind::Inside);
             p.rect_filled(Rect::from_min_size(c - vec2(s * 0.47, s * 0.35), vec2(s * 0.94, s * 0.22)), s * 0.1, col);

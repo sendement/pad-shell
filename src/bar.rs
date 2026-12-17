@@ -283,9 +283,18 @@ fn gather(devices: Vec<Device>) -> Data {
     }
 }
 
+static NUDGE: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();
+
+/// Look at the monitors again now: one has another scale.
+pub fn nudge() {
+    if let Some(n) = NUDGE.get() {
+        let _ = n.send(());
+    }
+}
+
 /// Calls `f` whenever a file in one of the folders was written, while it
 /// says so.
-fn watch(dirs: impl Iterator<Item = std::path::PathBuf>, f: impl Fn() -> bool) -> std::io::Result<()> {
+pub fn watch(dirs: impl Iterator<Item = std::path::PathBuf>, f: impl Fn() -> bool) -> std::io::Result<()> {
     use std::io::Read;
     use std::os::fd::FromRawFd;
     use std::os::unix::ffi::OsStrExt;
@@ -310,6 +319,7 @@ fn watch(dirs: impl Iterator<Item = std::path::PathBuf>, f: impl Fn() -> bool) -
 fn gather_loop(tx: channel::Sender<Cmd>) {
     // Hyprland's events only wake us; what they mean is asked for again.
     let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
+    let _ = NUDGE.set(wake_tx.clone());
     // So do the settings and the profile, when their files change.
     let files = wake_tx.clone();
     std::thread::Builder::new()
@@ -602,12 +612,18 @@ impl Bar {
     /// Tell each monitor's bar what it is to become; make those missing.
     fn layout(&mut self, qh: &QueueHandle<Bar>) {
         let d = &self.data;
-        // Of another zoom, or its monitor is gone: nothing to flow from.
-        let keep = |s: &Surf| d.monitors.iter().any(|m| m.name == s.output && (m.ui - s.ui).abs() < 0.001);
+        let keep = |s: &Surf| d.monitors.iter().any(|m| m.name == s.output);
         let gl = &self.gl;
         self.surfs.retain_mut(|s| keep(s) || drop_egl(gl, s));
         for s in &mut self.surfs {
             let m = d.monitors.iter().find(|m| m.name == s.output).expect("kept");
+            // The monitor's scale changed: ours makes up for it, so on the
+            // glass it stays as it was.
+            if (m.ui - s.ui).abs() > 0.001 {
+                s.ui = m.ui;
+                s.zoom = Flow::at(d.size);
+                s.dirty = true;
+            }
             // To the other edge: out here first, then in there (see `step`).
             let stays = d.on && s.bottom == d.bottom;
             s.show.go(if stays { 1.0 } else { 0.0 });

@@ -28,6 +28,7 @@ mod quick;
 mod settings;
 mod shapes;
 mod radial;
+mod screen;
 mod switcher;
 mod tune;
 
@@ -304,6 +305,9 @@ async fn main() -> anyhow::Result<()> {
 
     let mut hypr = hypr::Hypr::new();
     profile::install(&mut hypr).await;
+    // Monitors are laid out anew: the sticks' modes must know their sizes.
+    let (resized_tx, mut resized) = mpsc::unbounded_channel();
+    screen::spawn(resized_tx);
     let mut chords = Chords::default();
     // The switcher is up: buttons go to it, the pad stays ours.
     let mut ui_open = false;
@@ -335,6 +339,19 @@ async fn main() -> anyhow::Result<()> {
         }
         let deadline = chords.deadline();
         let outs = tokio::select! {
+            Some(()) = resized.recv() => {
+                if let Input::Own(pad) = &input
+                    && (desk_on || fingers_on)
+                    && let Ok(s) = actions::finger_setup(&mut hypr).await
+                {
+                    if desk_on {
+                        pad.desk(Some(s));
+                    } else {
+                        pad.fingers(Some(s));
+                    }
+                }
+                continue;
+            }
             ev = rx.recv() => {
                 let Some((b, pressed)) = ev else { break };
                 // Never what is typed: steps over the keyboard tell the keys.

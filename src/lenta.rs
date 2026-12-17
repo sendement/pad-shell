@@ -98,6 +98,7 @@ pub async fn serve() -> Result<()> {
             "paddles" => paddles_page(&l),
             "bar" => bar_page(&l),
             "notes_set" => notes_page(&l),
+            "screen" => screen_page(&l),
             "keyboard" => keyboard_page(&l),
             p => match crate::lenta_net::page(&l, p) {
                 Some(a) => a,
@@ -120,6 +121,7 @@ fn nav(l: &Lang) -> Value {
     json!([
         { "page": "main", "label": l.t("Interface", "Интерфейс"), "icon": "sliders" },
         { "page": "power", "label": l.t("Performance", "Производительность"), "icon": "sliders", "value": tune::nav_value(l) },
+        { "page": "screen", "label": l.t("Screen", "Экран"), "icon": "sliders" },
         { "page": "wifi", "label": "Wi-Fi", "icon": "wifi", "value": wifi },
         { "page": "bluetooth", "label": "Bluetooth", "icon": "bluetooth", "value": bt },
         { "page": "keyboard", "label": l.t("Keyboard", "Клавиатура"), "icon": "settings" },
@@ -239,6 +241,10 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "finger_style" | "finger_color" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())),
         "desk_left" | "desk_right" => config::set(id, toml_edit::value(v.as_str().unwrap_or("none"))),
         "bar" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))),
+        id if id.starts_with("scale_game:") || id.starts_with("scale_pc:") => {
+            let (key, mon) = id.split_once(':').unwrap_or_default();
+            config::set_scale(key == "scale_pc", mon, v.as_str().and_then(|s| s.parse().ok()))
+        }
         "notes_toast" | "notes_full" => config::set(id, toml_edit::value(v.as_str().unwrap_or("all"))),
         "notes_stack" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))),
         "notes_game_pos" | "notes_pc_pos" => config::set(id, toml_edit::value(v.as_str().unwrap_or("top"))),
@@ -367,6 +373,30 @@ fn keyboard_page(l: &Lang) -> Value {
         }));
     }
     json!({ "title": l.t("Keyboard", "Клавиатура"), "items": items })
+}
+
+fn screen_page(l: &Lang) -> Value {
+    let cfg = Config::load();
+    let pct = |s: f64| format!("{} %", (s * 100.0).round());
+    let mut items = vec![json!({ "type": "text", "text": l.t(
+        "How big programs are on each screen. The shell and lenta keep their own size.",
+        "Какими крупными будут программы на каждом экране. У шелла и Lenta размер свой.") })];
+    for m in crate::screen::monitors() {
+        let name = if m.built_in() { l.t("Built-in screen", "Встроенный экран").to_owned() } else { m.id.clone() };
+        items.push(json!({ "type": "header", "text": name }));
+        let size = m.diag().map(|d| format!(", {d:.0} {}", l.t("in", "дюйм."))).unwrap_or_default();
+        items.push(json!({ "type": "info", "label": m.name, "value": format!("{}×{}{size}, {:.0} {}", m.px.0, m.px.1, m.hz, l.t("Hz", "Гц")) }));
+        for (key, pc, label) in [("scale_game", false, l.t("In the game profile", "В игровом профиле")), ("scale_pc", true, l.t("In the PC profile", "В профиле ПК"))] {
+            let mut options = vec![json!({ "value": "auto", "label": format!("{} ({})", l.t("Auto", "Авто"), pct(m.auto())) })];
+            options.extend(m.choices().into_iter().map(|s| json!({ "value": format!("{s:.4}"), "label": pct(s) })));
+            let value = m.chosen(&cfg, pc).map_or("auto".into(), |_| format!("{:.4}", m.wanted(&cfg, pc)));
+            items.push(json!({ "type": "choice", "id": format!("{key}:{}", m.id), "label": label, "value": value, "options": options }));
+        }
+    }
+    items.push(json!({ "type": "text", "text": l.t(
+        "Steam and other X11 programs learn the scale when they start: restart them after a change.",
+        "Steam и другие программы X11 узнают масштаб при запуске: после смены их надо перезапустить.") }));
+    json!({ "title": l.t("Screen", "Экран"), "items": items })
 }
 
 fn notes_page(l: &Lang) -> Value {

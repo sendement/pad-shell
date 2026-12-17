@@ -2129,6 +2129,12 @@ fn part_icon(p: &Painter, c: Pos2, s: f32, col: Color32, page: &str) {
             p.line_segment([c + vec2(-s * 0.22, s * 0.13), c + vec2(s * 0.22, s * 0.13)], pen(s, col));
         }
         "finger" => target_icon(p, c, s, col),
+        "code" => {
+            // Four buttons.
+            for (x, y) in [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
+                p.circle_stroke(c + vec2(x, y) * s * 0.29, s * 0.14, pen(s, col));
+            }
+        }
         "paddles" => {
             for x in [-1.0, 1.0] {
                 let b = Rect::from_center_size(c + vec2(x * s * 0.22, 0.0), vec2(s * 0.28, s * 0.8));

@@ -1,0 +1,18 @@
+[package]
+name = "pad-shell-code"
+version = "0.1.0"
+edition = "2024"
+description = "A code pressed on the gamepad instead of the sudo password; runs as root"
+
+[features]
+# For trying it as an ordinary user, with a made-up pad. Never installed.
+try = []
+
+[dependencies]
+anyhow = "1.0.105"
+argon2 = { version = "0.5", features = ["std"] }
+evdev = "0.13.2"
+libc = "0.2.191"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+zeroize = "1"

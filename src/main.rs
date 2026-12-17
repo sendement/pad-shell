@@ -3,6 +3,7 @@ mod auth;
 mod bar;
 mod capture;
 mod chord;
+mod code;
 mod config;
 mod cursor;
 mod edges;
@@ -48,6 +49,9 @@ async fn main() -> anyhow::Result<()> {
     }
     if std::env::args().nth(1).as_deref() == Some("auth-demo") {
         return auth_demo().await;
+    }
+    if std::env::args().nth(1).as_deref() == Some("code-demo") {
+        return code_demo().await;
     }
     if std::env::args().nth(1).as_deref() == Some("tdp") {
         return power::command(std::env::args().nth(2).as_deref());
@@ -257,6 +261,10 @@ async fn main() -> anyhow::Result<()> {
     polkit::spawn(auth.clone());
     // The password window is up: over all the rest, buttons go to it.
     let mut auth_open = false;
+    if let Input::Own(pad) = &input {
+        let pad = pad.clone();
+        tokio::spawn(code::serve(auth.clone(), move |away| pad.lend(away), code::SOCKET.into(), 0));
+    }
     // It wants the keyboard, once it is free.
     let mut auth_types = false;
 
@@ -456,7 +464,7 @@ async fn main() -> anyhow::Result<()> {
             r = auth_replies.recv() => {
                 match r {
                     None => break,
-                    Some(auth::Reply::Opened) => {
+                    Some(auth::Reply::Opened { types }) => {
                         auth_open = true;
                         input.hold();
                         input.ui(true);
@@ -468,9 +476,9 @@ async fn main() -> anyhow::Result<()> {
                             let _ = panel.send(panel::Cmd::Close);
                         }
                         if osk_open {
-                            auth_types = true;
+                            auth_types = types;
                             let _ = osk.send(osk::Cmd::Close);
-                        } else if open_osk(&mut hypr, &osk, false, true).await {
+                        } else if types && open_osk(&mut hypr, &osk, false, true).await {
                             osk_open = true;
                             typing = Some(Field::Password);
                         }
@@ -1013,6 +1021,7 @@ async fn auth_demo() -> anyhow::Result<()> {
     let (atx, mut answers) = mpsc::unbounded_channel();
     w.send(auth::Cmd::Ask(auth::Ask {
         id: "demo".into(),
+        kind: auth::Kind::Password,
         output: s.output.clone(),
         ui: s.ui,
         message: "Чтобы запустить «/usr/bin/pacman» от имени суперпользователя, подтвердите, что это вы".into(),
@@ -1069,7 +1078,7 @@ async fn auth_demo() -> anyhow::Result<()> {
             tokio::select! {
                 Some(r) = replies.recv() => {
                     println!("window: {r:?}");
-                    let want = matches!(r, auth::Reply::Opened | auth::Reply::Keyboard(true));
+                    let want = matches!(r, auth::Reply::Opened { .. } | auth::Reply::Keyboard(true));
                     if want && !up {
                         keys.send(osk::Cmd::Open(osk::Place { output: s.output.clone(), screen: s.screen, auto: false, own: true }))?;
                         up = true;
@@ -1099,6 +1108,82 @@ async fn auth_demo() -> anyhow::Result<()> {
                 }
                 _ = tokio::time::sleep_until(until.into()) => break,
             }
+        }
+    }
+    Ok(())
+}
+
+/// `pad-shell code-demo <socket> [steps]`: the gamepad code's window with a
+/// trial service (pad-shell-code built with `try`) and a made-up pad, which
+/// only such a service believes. Steps: p:<buttons of U D L R A B X Y
+/// [ ] { } (bumpers, triggers), m v g (Menu, View, Guide)>, wait:<ms>,
+/// seen:<ms> (till a window comes), gone:<ms>, shot:<name>.
+async fn code_demo() -> anyhow::Result<()> {
+    use evdev::{AbsInfo, AbsoluteAxisCode as Abs, AttributeSet, EventType, InputEvent, KeyCode as K, UinputAbsSetup};
+    let socket = std::env::args().nth(2).unwrap_or_default();
+    let steps = std::env::args().nth(3).unwrap_or_default();
+    let mut keys = AttributeSet::<K>::new();
+    for k in [K::BTN_SOUTH, K::BTN_EAST, K::BTN_NORTH, K::BTN_WEST, K::BTN_TL, K::BTN_TR, K::BTN_SELECT, K::BTN_START, K::BTN_MODE] {
+        keys.insert(k);
+    }
+    let mut pad = evdev::uinput::VirtualDevice::builder()?.name("pad-shell trial pad").with_keys(&keys)?;
+    for (a, lo, hi) in [(Abs::ABS_HAT0X, -1, 1), (Abs::ABS_HAT0Y, -1, 1), (Abs::ABS_Z, 0, 1023), (Abs::ABS_RZ, 0, 1023)] {
+        pad = pad.with_absolute_axis(&UinputAbsSetup::new(a, AbsInfo::new(0, lo, hi, 0, 0, 0)))?;
+    }
+    let mut pad = pad.build()?;
+    let s = actions::finger_setup(&mut hypr::Hypr::new()).await?;
+    let (tx, mut replies) = mpsc::unbounded_channel();
+    let w = auth::spawn(tx)?;
+    let lend = |away| println!("pad {}", if away { "lent" } else { "back" });
+    tokio::spawn(code::serve(w, lend, socket.into(), unsafe { libc::geteuid() }));
+    for step in steps.split(',') {
+        let (k, v) = step.split_once(':').unwrap_or((step, ""));
+        match k {
+            "wait" => tokio::time::sleep(Duration::from_millis(v.parse()?)).await,
+            "seen" | "gone" => {
+                let want = k == "seen";
+                let t = tokio::time::timeout(Duration::from_millis(v.parse()?), async {
+                    while let Some(r) = replies.recv().await {
+                        if matches!(r, auth::Reply::Opened { .. }) == want {
+                            break;
+                        }
+                    }
+                });
+                println!("{k}: {}", if t.await.is_ok() { "yes" } else { "NO" });
+            }
+            "shot" => {
+                let path = format!("{}/.cache/pad-shell/code-{v}.png", std::env::var("HOME")?);
+                capture::save_png(&capture::Capture::connect()?.output(&s.output)?, std::path::Path::new(&path))?;
+            }
+            "p" => {
+                for c in v.chars() {
+                    let key = |k: K| (EventType::KEY.0, k.0, 1);
+                    let abs = |a: Abs, v| (EventType::ABSOLUTE.0, a.0, v);
+                    let (t, code, v) = match c {
+                        'U' => abs(Abs::ABS_HAT0Y, -1),
+                        'D' => abs(Abs::ABS_HAT0Y, 1),
+                        'L' => abs(Abs::ABS_HAT0X, -1),
+                        'R' => abs(Abs::ABS_HAT0X, 1),
+                        '{' => abs(Abs::ABS_Z, 1023),
+                        '}' => abs(Abs::ABS_RZ, 1023),
+                        'A' => key(K::BTN_SOUTH),
+                        'B' => key(K::BTN_EAST),
+                        'X' => key(K::BTN_NORTH),
+                        'Y' => key(K::BTN_WEST),
+                        '[' => key(K::BTN_TL),
+                        ']' => key(K::BTN_TR),
+                        'm' => key(K::BTN_START),
+                        'v' => key(K::BTN_SELECT),
+                        'g' => key(K::BTN_MODE),
+                        c => anyhow::bail!("no button {c}"),
+                    };
+                    for v in [v, 0] {
+                        pad.emit(&[InputEvent::new(t, code, v)])?;
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                    }
+                }
+            }
+            _ => anyhow::bail!("unknown step {step}"),
         }
     }
     Ok(())

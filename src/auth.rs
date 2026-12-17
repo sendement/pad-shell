@@ -1,4 +1,5 @@
-//! The window that asks for a password, over everything. Who asks and what
+//! The window that asks for a password, or for the gamepad code
+//! (`code.rs`), over everything. Who asks and what
 //! for is told by `polkit.rs`; what is typed shows as shapes
 //! (`shapes.rs`) and is handed back, never kept.
 //!
@@ -41,10 +42,18 @@ use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_ma
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use zeroize::{Zeroize, Zeroizing};
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
+    Password,
+    /// Pressed on the pad, read by the root service; `new`: to be set.
+    Code { new: bool },
+}
+
 #[derive(Debug, Clone)]
 pub struct Ask {
     /// For `Cmd::Drop`.
     pub id: String,
+    pub kind: Kind,
     pub output: String,
     /// The shell's zoom there.
     pub ui: f32,
@@ -61,11 +70,17 @@ pub struct Ask {
 pub enum Answer {
     Password(Zeroizing<String>),
     No,
+    /// On the screen now (a code's window only).
+    Shown,
 }
 
 impl std::fmt::Debug for Answer {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str(if matches!(self, Answer::No) { "No" } else { "Password" })
+        f.write_str(match self {
+            Answer::No => "No",
+            Answer::Shown => "Shown",
+            Answer::Password(_) => "Password",
+        })
     }
 }
 
@@ -74,7 +89,12 @@ pub enum Cmd {
     Ask(Ask),
     /// It was not right: why, and again.
     Wrong(String),
-    /// One more thing is wanted (a code); `shown`: no secret.
+    /// So many buttons of the code.
+    Count(usize),
+    /// The code is being checked.
+    Checking,
+    /// One more thing is wanted (a code); `shown`: no secret. An empty
+    /// label: the window's first one.
     More { label: String, shown: bool },
     /// Over, whatever came of it.
     Done,
@@ -89,8 +109,8 @@ pub enum Cmd {
 
 #[derive(Debug)]
 pub enum Reply {
-    /// Shown: the pad is ours, and the keyboard wanted.
-    Opened,
+    /// Shown: the pad is ours; does it want the keyboard?
+    Opened { types: bool },
     /// The keyboard is wanted, or no more (a real one is used).
     Keyboard(bool),
     Closed,
@@ -175,8 +195,12 @@ fn field(label: String, secret: bool) -> Edit {
     Edit::new(String::new(), "password", &label, String::with_capacity(LONGEST * 4 + 8), secret)
 }
 
-fn label(user: &str) -> String {
-    format!("Пароль {user}")
+fn label(a: &Ask) -> String {
+    match a.kind {
+        Kind::Password => format!("Пароль {}", a.user),
+        Kind::Code { new: false } => "Код с геймпада".into(),
+        Kind::Code { new: true } => "Новый код".into(),
+    }
 }
 
 struct Window {
@@ -299,6 +323,10 @@ fn run(
 impl Window {
     fn command(&mut self, cmd: Cmd, qh: &QueueHandle<Window>) {
         match cmd {
+            // A code does not wait: the password is there instead of it.
+            Cmd::Ask(a) if a.kind != Kind::Password && (self.next.is_some() || self.shown.as_ref().is_some_and(|s| s.closing.is_none())) => {
+                let _ = a.answer.send(Answer::No);
+            }
             Cmd::Ask(a) if self.shown.is_some() => self.next = Some(a),
             Cmd::Ask(a) => self.open(a, qh),
             Cmd::Wrong(text) => {
@@ -306,13 +334,30 @@ impl Window {
                     s.busy = false;
                     s.shapes.wrong();
                     s.say = Some(text);
-                    let l = label(&s.ask.user);
+                    let l = label(&s.ask);
                     s.clear(l, true);
                 }
             }
-            Cmd::More { label, shown } => {
+            Cmd::Count(n) => {
                 if let Some(s) = &mut self.shown {
                     s.busy = false;
+                    s.shapes.waits = false;
+                    s.say = None;
+                    s.shapes.follow(n, n);
+                    s.edit.at = n;
+                }
+            }
+            Cmd::Checking => {
+                if let Some(s) = &mut self.shown {
+                    s.busy = true;
+                    s.shapes.waits = true;
+                }
+            }
+            Cmd::More { label: l, shown } => {
+                if let Some(s) = &mut self.shown {
+                    s.busy = false;
+                    s.say = None;
+                    let label = if l.is_empty() { label(&s.ask) } else { l };
                     s.shapes = Shapes::default();
                     s.clear(label, !shown);
                 }
@@ -327,6 +372,8 @@ impl Window {
                 }
             }
             Cmd::Refuse => self.press(W::No),
+            // Read by the service, all of them.
+            Cmd::Input(..) if self.shown.as_ref().is_some_and(|s| s.ask.kind != Kind::Password) => {}
             Cmd::Input(b, true) => match b {
                 Btn::A => self.press(W::Field),
                 Btn::B => self.press(W::No),
@@ -370,16 +417,21 @@ impl Window {
             ui: ask.ui.max(0.1),
             since: Instant::now(),
             closing: None,
-            edit: field(label(&ask.user), true),
+            edit: field(label(&ask), true),
             shapes: Shapes::default(),
-            busy: false,
+            // Till the service has the pad.
+            busy: ask.kind != Kind::Password,
             say: None,
             hits: Vec::new(),
             touch: None,
             hover: None,
             ask,
         });
-        let _ = self.reply.send(Reply::Opened);
+        let types = self.shown.as_ref().is_some_and(|s| s.ask.kind == Kind::Password);
+        let _ = self.reply.send(Reply::Opened { types });
+        if let Some(s) = self.shown.as_ref().filter(|_| !types) {
+            let _ = s.ask.answer.send(Answer::Shown);
+        }
     }
 
     fn close(&mut self) {
@@ -424,8 +476,8 @@ impl Window {
                 let _ = s.ask.answer.send(Answer::No);
                 self.close();
             }
-            // Being checked.
-            _ if s.busy => {}
+            // Being checked, or pressed on the pad.
+            _ if s.busy || s.ask.kind != Kind::Password => {}
             W::Field => {
                 let _ = self.reply.send(Reply::Keyboard(true));
             }
@@ -446,7 +498,7 @@ impl Window {
 
     fn typed(&mut self, t: Typed) {
         let Some(s) = &mut self.shown else { return };
-        if s.busy || s.closing.is_some() {
+        if s.busy || s.closing.is_some() || s.ask.kind != Kind::Password {
             return;
         }
         if matches!(&t, Typed::Text(t, 0) if s.edit.text.len() + t.len() > LONGEST) {
@@ -584,7 +636,9 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     let w = WIDE.min(screen.width() - 24.0);
     let inner = w - PAD * 2.0;
     // What is said, then how high it all is.
-    let title = "Нужны права администратора";
+    let code = s.ask.kind != Kind::Password;
+    let new = s.ask.kind == Kind::Code { new: true };
+    let title = if new { "Код с геймпада для sudo" } else { "Нужны права администратора" };
     let message = text(&p, &s.ask.message, FontId::proportional(15.0), fade(FG), inner, 3);
     let who = s.ask.who.as_ref().map(|n| text(&p, &format!("Просит программа: {n}"), FontId::proportional(13.0), fade(DIM), inner, 1));
     let command = s.ask.command.as_ref().map(|c| text(&p, c, FontId::monospace(13.0), fade(FG), inner - 24.0, 2));
@@ -593,7 +647,7 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     h += command.as_ref().map_or(0.0, |g| g.size().y + 16.0 + 10.0);
     h += 22.0 + 58.0 + 26.0 + 46.0 + PAD;
     // High up: the keyboard takes the lower part.
-    let top = screen.top() + ((screen.height() - h) * 0.12).clamp(8.0, 70.0) + (1.0 - here) * -26.0;
+    let top = screen.top() + if code { (screen.height() - h) * 0.4 } else { ((screen.height() - h) * 0.12).clamp(8.0, 70.0) } + (1.0 - here) * -26.0;
     let card = Rect::from_min_size(pos2(screen.center().x - w / 2.0, top), vec2(w, h));
     p.rect_filled(card.translate(vec2(0.0, 6.0)).expand(5.0), ROUND + 5.0, fade(Color32::from_black_alpha(90)));
     p.rect_filled(card, ROUND, fade(CARD));
@@ -622,6 +676,7 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     // What went wrong is over the strip: the keyboard may hide what is under.
     let (words, c) = match (&s.say, s.busy) {
         (Some(t), _) => (t.as_str(), BAD),
+        (None, true) if code && !s.shapes.waits => ("Секунду…", Color32::from_rgb(140, 175, 245)),
         (None, true) => ("Проверяю…", Color32::from_rgb(140, 175, 245)),
         (None, false) => (s.edit.label.as_str(), Color32::from_rgb(140, 175, 245)),
     };
@@ -634,7 +689,7 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     p.rect_filled(r, 14.0, fade(BOX));
     p.rect_stroke(r, 14.0, Stroke::new(2.0, fade(if wrong { BAD } else { ACCENT })), StrokeKind::Inside);
     s.hits.push((r, W::Field));
-    let q = Rect::from_min_max(r.min + vec2(16.0, 8.0), r.max - vec2(if s.edit.secret { 62.0 } else { 16.0 }, 8.0));
+    let q = Rect::from_min_max(r.min + vec2(16.0, 8.0), r.max - vec2(if s.edit.secret && !code { 62.0 } else { 16.0 }, 8.0));
     let caret = if s.edit.secret && !s.edit.peek {
         // The text has been handed over: the row ends where it ended.
         let mut p = p.clone();
@@ -652,18 +707,27 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     if !s.busy && s.closing.is_none() && s.since.elapsed().as_millis() % 1000 < 620 {
         p.rect_filled(Rect::from_center_size(pos2(caret + 1.0, q.center().y), vec2(2.0, 28.0)), 1.0, fade(FOCUS));
     }
-    if s.edit.secret {
+    if s.edit.secret && !code {
         let b = Rect::from_center_size(pos2(r.right() - 33.0, r.center().y), vec2(46.0, 46.0));
         eye_icon(&p, b.center(), 24.0, fade(if s.edit.peek { FOCUS } else { DIM }), !s.edit.peek);
         s.hits.push((b, W::Peek));
     }
     y += 58.0;
-    let words = "A клавиатура    R3 показать    X стереть";
+    let words = match s.ask.kind {
+        Kind::Password => "A клавиатура    R3 показать    X стереть",
+        Kind::Code { new: false } => "Menu готово    View стереть    Xbox обычный пароль",
+        Kind::Code { new: true } => "Menu готово    View стереть    Xbox отмена",
+    };
     line(&p, pos2(x + 2.0, y + 6.0), Align2::LEFT_TOP, words, 12.5, fade(DIM), inner);
     y += 26.0;
 
-    for (i, (b, words, w)) in [("B", "Отказать", W::No), ("RT", "Разрешить", W::Yes)].into_iter().enumerate() {
-        let one = (inner - 12.0) / 2.0;
+    let buttons: &[(&str, &str, W)] = match s.ask.kind {
+        Kind::Password => &[("B", "Отказать", W::No), ("RT", "Разрешить", W::Yes)],
+        Kind::Code { new: false } => &[("Xbox", "Ввести обычный пароль", W::No)],
+        Kind::Code { new: true } => &[("Xbox", "Отмена", W::No)],
+    };
+    for (i, &(b, words, w)) in buttons.iter().enumerate() {
+        let one = (inner + 12.0) / buttons.len() as f32 - 12.0;
         let r = Rect::from_min_size(pos2(x + i as f32 * (one + 12.0), y), vec2(one, 46.0));
         let off = w == W::Yes && s.busy;
         let mut fill = if w == W::Yes { ACCENT } else { BOX };

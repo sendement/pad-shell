@@ -50,6 +50,9 @@ pub enum FingerCmd {
     Desk(Option<finger::Setup>),
     /// Press Guide on the virtual pad, with A or alone.
     Guide(bool),
+    /// Let go of the real pad for a while (the code's service reads it),
+    /// or take it back.
+    Lend(bool),
 }
 
 impl Handle {
@@ -83,6 +86,11 @@ impl Handle {
     /// Press Guide for programs, with A (Steam's side panel) or alone.
     pub fn press_guide(&self, with_a: bool) {
         let _ = self.fingers.send(FingerCmd::Guide(with_a));
+    }
+
+    /// Let another have the real pad, or take it back.
+    pub fn lend(&self, away: bool) {
+        let _ = self.fingers.send(FingerCmd::Lend(away));
     }
 
     /// Programs listening to our virtual pad now, by name.
@@ -465,6 +473,9 @@ async fn run(
     // Rumble effects games uploaded: their id here, the real effect there.
     let mut effects: HashMap<i16, (evdev::FFEffectData, Option<FFEffect>)> = HashMap::new();
     let mut was_held = false;
+    // Lent to the code's service, and taken back but not in hand yet.
+    let mut lent = false;
+    let mut regrab = false;
     let mut rescan = tokio::time::interval(Duration::from_secs(2));
     // PC layout: its keyboard, its monitor (on), the fingers asked for
     // apart from it, and its keys held now.
@@ -526,6 +537,10 @@ async fn run(
                         continue;
                     }
                 };
+                // Not ours to hear now.
+                if lent {
+                    continue;
+                }
                 let held = h.held.load(Ordering::SeqCst);
                 match ev.destructure() {
                     EventSummary::Key(_, k, v) if v != 2 => {
@@ -772,6 +787,29 @@ async fn run(
                     script.extend(steps.iter().enumerate().map(|(i, (k, d))| (now + Duration::from_millis(80 * i as u64), *k, *d)));
                 }
                 Some(FingerCmd::Guide(_)) => {}
+                Some(FingerCmd::Lend(away)) => {
+                    if away == lent {
+                        continue;
+                    }
+                    lent = away;
+                    regrab = false;
+                    if away {
+                        out.rest(virt.device_mut());
+                        fingers.lift_all();
+                        if let Some(s) = src.as_mut()
+                            && let Err(e) = s.stream.device_mut().ungrab()
+                        {
+                            log::warn!("pad: lending it: {e}");
+                        }
+                    } else {
+                        // Whatever was held when it went is long let go.
+                        (stick, hat, trig, guide_down) = (StickDirs::default(), (0, 0), [false; 2], false);
+                        regrab = src.as_mut().is_some_and(|s| s.stream.device_mut().grab().is_err());
+                        if regrab {
+                            log::warn!("pad: not given back yet");
+                        }
+                    }
+                }
                 Some(FingerCmd::Ui(open)) => {
                     ui = open;
                     if open && fingers.active() {
@@ -816,8 +854,11 @@ async fn run(
                     }
                 }
             }
-            _ = rescan.tick(), if src.is_none() || paddles.is_none() => {
-                if src.is_none() {
+            _ = rescan.tick(), if src.is_none() || paddles.is_none() || regrab => {
+                if regrab {
+                    regrab = src.as_mut().is_some_and(|s| s.stream.device_mut().grab().is_err());
+                }
+                if src.is_none() && !lent {
                     src = find_source();
                 }
                 if paddles.is_none() {

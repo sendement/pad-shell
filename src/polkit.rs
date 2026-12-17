@@ -7,7 +7,7 @@
 //! refusing never counts as a wrong try (pam_faillock locks the account
 //! after a few).
 
-use crate::auth::{Answer, Ask, Cmd};
+use crate::auth::{Answer, Ask, Cmd, Kind};
 use crate::hypr::Hypr;
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
@@ -135,6 +135,7 @@ impl Agent {
         self.window
             .send(Cmd::Ask(Ask {
                 id: cookie.to_owned(),
+                kind: Kind::Password,
                 output: s.output,
                 ui: s.ui,
                 message: plain(&message, 300),
@@ -269,7 +270,7 @@ fn unescape(s: &str) -> String {
 
 /// Text others wrote, safe to show: one line, nothing that hides or turns
 /// the words around, not too long.
-fn plain(s: &str, most: usize) -> String {
+pub fn plain(s: &str, most: usize) -> String {
     let odd = |c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
     let mut t: String = s.chars().map(|c| if c == '\n' || c == '\t' { ' ' } else if odd(c) { '\u{fffd}' } else { c }).collect();
     if t.chars().count() > most {
@@ -309,6 +310,8 @@ fn asker(details: &HashMap<String, String>) -> (Option<String>, Option<String>) 
         pid = pid.and_then(parent);
         name = pid.and_then(comm);
     }
+    // Started for the user by systemd: that says nothing.
+    let name = name.filter(|n| n != "systemd");
     (name.map(|n| plain(&n, 40)), command.map(|c| plain(&c, 400)))
 }
 

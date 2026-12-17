@@ -1,0 +1,10 @@
+[Unit]
+Description=pad-shell gamepad code
+
+[Socket]
+ListenStream=/run/pad-shell-code.sock
+SocketMode=0660
+SocketGroup=wheel
+
+[Install]
+WantedBy=sockets.target

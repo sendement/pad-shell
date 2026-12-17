@@ -1,0 +1,35 @@
+[Unit]
+Description=pad-shell gamepad code
+
+[Service]
+ExecStart=/usr/local/lib/pad-shell/pad-shell-code serve
+StateDirectory=pad-shell-code
+StateDirectoryMode=0700
+# It reads the pads and its own folder, and needs nothing else.
+DevicePolicy=closed
+DeviceAllow=char-input rw
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+LimitCORE=0
+MemorySwapMax=0
+TasksMax=32
+UMask=0077

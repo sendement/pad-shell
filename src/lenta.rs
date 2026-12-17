@@ -83,6 +83,7 @@ pub async fn serve() -> Result<()> {
     let mut answer = match op {
         "set" if page == "power" => tune::set(&l, id, &req["value"]),
         "press" if page == "power" => tune::press(&l, id),
+        "press" if page == "code" => code_press(&l, id),
         "set" => match crate::lenta_net::set(&l, page, id, &req["value"]) {
             Some(a) => a,
             None => set(&mut h, &l, id, &req["value"]).await,
@@ -91,6 +92,7 @@ pub async fn serve() -> Result<()> {
         _ => match page {
             "power" => tune::page(&l),
             "system" => system_page(&mut h, &l).await,
+            "code" => code_page(&l),
             "finger" => finger_page(&l),
             "paddles" => paddles_page(&l),
             "bar" => bar_page(&l),
@@ -122,6 +124,7 @@ fn nav(l: &Lang) -> Value {
         { "page": "finger", "label": l.t("Sticks", "Стики"), "icon": "play" },
         { "page": "paddles", "label": l.t("Paddles", "Лепестки"), "icon": "play" },
         { "page": "bar", "label": l.t("Dock bar", "Док-панель"), "icon": "sliders" },
+        { "page": "code", "label": l.t("Gamepad code", "Код для sudo"), "icon": "about" },
         { "page": "system", "label": l.t("System", "Система"), "icon": "about" },
     ])
 }
@@ -657,6 +660,42 @@ fn pads(l: &Lang) -> String {
     } else {
         format!("{real} ({})", l.t("no virtual pad", "нет виртуального пада"))
     }
+}
+
+/// The gamepad code for sudo. Changing it asks for the password.
+fn code_page(l: &Lang) -> Value {
+    let mut items = vec![json!({ "type": "text", "text": l.t(
+        "A code pressed on the gamepad can answer sudo instead of the password. The password stays: without a gamepad, over ssh, or after 5 wrong codes.",
+        "Код, нажатый на геймпаде, может отвечать sudo вместо пароля. Сам пароль остаётся: без геймпада, по ssh и после 5 неверных кодов.") })];
+    let button = |id: &str, label: &str, hint: &str, text: &str| json!({ "type": "button", "id": id, "label": label, "hint": hint, "text": text });
+    let ask = l.t("The password will be asked", "Спросит обычный пароль");
+    match crate::code::status() {
+        None => items.push(json!({ "type": "text", "text": l.t("The code service isn't installed.", "Служба кода не установлена.") })),
+        Some((false, _)) => items.push(button("enroll", l.t("Set a code", "Задать код"), ask, l.t("Set", "Задать"))),
+        Some((true, left)) => {
+            let now = if left == 0 {
+                l.t("Off: too many wrong ones", "Отключён: слишком много неверных").to_owned()
+            } else {
+                format!("{}: {left}", l.t("Works, tries left", "Работает, осталось попыток"))
+            };
+            items.push(json!({ "type": "info", "label": l.t("Code", "Код"), "value": now }));
+            if left < 5 {
+                items.push(button("unlock", l.t("Allow the tries again", "Вернуть все попытки"), ask, l.t("Allow", "Вернуть")));
+            }
+            items.push(button("enroll", l.t("Another code", "Другой код"), ask, l.t("Change", "Сменить")));
+            items.push(button("remove", l.t("Password only", "Только пароль"), ask, l.t("Remove the code", "Убрать код")));
+        }
+    }
+    json!({ "title": l.t("Gamepad code", "Код для sudo"), "items": items, "refresh": 2000 })
+}
+
+fn code_press(l: &Lang, id: &str) -> Value {
+    if !matches!(id, "enroll" | "remove" | "unlock") {
+        return json!({});
+    }
+    // On its own: this process ends with the answer.
+    let (ok, e) = crate::lenta_net::act("systemd-run", &["--user", "--collect", "--quiet", "pkexec", crate::code::PROGRAM, id], 5);
+    if ok { json!({}) } else { json!({ "error": format!("{}: {e}", l.t("Not started", "Не запустилось")) }) }
 }
 
 async fn system_page(h: &mut Hypr, l: &Lang) -> Value {

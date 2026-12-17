@@ -297,7 +297,10 @@ async fn main() -> anyhow::Result<()> {
         let outs = tokio::select! {
             ev = rx.recv() => {
                 let Some((b, pressed)) = ev else { break };
-                log::debug!("{b:?} {}", if pressed { "down" } else { "up" });
+                // Never what is typed: steps over the keyboard tell the keys.
+                if !osk_open && !auth_open {
+                    log::debug!("{b:?} {}", if pressed { "down" } else { "up" });
+                }
                 // Back paddles: their own actions, anywhere.
                 if matches!(b, Btn::Paddle1 | Btn::Paddle2) {
                     if !pressed {

@@ -92,6 +92,16 @@ fn boost_file(root: &Path) -> PathBuf {
     root.join("sys/devices/system/cpu/cpufreq/boost")
 }
 
+/// Some kernels have one for each core besides; the power profiles use those.
+fn core_boosts(root: &Path) -> Vec<PathBuf> {
+    policies(root).into_iter().map(|d| d.join("boost")).filter(|f| f.exists()).collect()
+}
+
+/// Off for all at once: then no core's own can be changed.
+pub fn boost_locked(root: &Path) -> bool {
+    read(boost_file(root)).as_deref() == Some("0") && !core_boosts(root).is_empty()
+}
+
 fn policies(root: &Path) -> Vec<PathBuf> {
     let all = dirs(root.join("sys/devices/system/cpu/cpufreq"));
     all.into_iter().filter(|d| d.join("scaling_max_freq").exists()).collect()
@@ -143,7 +153,7 @@ pub fn state(root: &Path) -> State {
         range: t.as_ref().map(|t| t.range),
         tdp: t.as_ref().and_then(|t| t.now()),
         usual: t.as_ref().and_then(|t| t.usual()),
-        boost: read(boost_file(root)).map(|b| b == "1"),
+        boost: read(boost_file(root)).map(|b| b == "1" && core_boosts(root).iter().all(|f| read(f).as_deref() == Some("1"))),
         cpu,
         gpu: gpu(root).map(|g| (g.1, g.2, g.3)),
         charge: charge_file(root).and_then(|f| read(f)?.parse().ok()),
@@ -195,7 +205,18 @@ pub fn apply(root: &Path, c: &Change) -> Result<()> {
         note(power::find_at(root).context("gone").and_then(|t| t.set(l)));
     }
     if let Some(b) = c.boost {
-        note(write(&boost_file(root), if b { "1" } else { "0" }));
+        let v = if b { "1" } else { "0" };
+        let cores = core_boosts(root);
+        // Off for all at once, power-profiles-daemon could not change its
+        // profile any more: core by core where that can be.
+        if b || cores.is_empty() {
+            note(write(&boost_file(root), v));
+        }
+        for f in cores {
+            if read(&f).as_deref() != Some(v) {
+                note(write(&f, v));
+            }
+        }
     }
     if let Some(pct) = c.cpu {
         // After boost: it moves the highest frequency.
@@ -288,6 +309,21 @@ mod tests {
         assert_eq!(f.text(&format!("{GPU}/power_dpm_force_performance_level")), "auto\n");
         apply(&f.0, &Change { gpu: Some(1800), ..Change::default() }).unwrap();
         assert_eq!(f.text(&format!("{GPU}/power_dpm_force_performance_level")), "manual");
+    }
+
+    #[test]
+    fn boost_of_each_core() {
+        let f = ally("cores");
+        let core = "sys/devices/system/cpu/cpufreq/policy3/boost";
+        f.file(core, "0\n");
+        assert_eq!(state(&f.0).boost, Some(false));
+        apply(&f.0, &Change { boost: Some(true), ..Change::default() }).unwrap();
+        assert_eq!((f.text(core).as_str(), state(&f.0).boost), ("1", Some(true)));
+        apply(&f.0, &Change { boost: Some(false), ..Change::default() }).unwrap();
+        assert_eq!((f.text(core).as_str(), state(&f.0).boost), ("0", Some(false)));
+        assert!(!boost_locked(&f.0));
+        f.file("sys/devices/system/cpu/cpufreq/boost", "0\n");
+        assert!(boost_locked(&f.0));
     }
 
     #[test]

@@ -170,7 +170,8 @@ fn plan(c: &Choice, s: &State) -> Option<Plan> {
         },
         all: Change {
             tdp,
-            boost: s.boost.map(|_| own.boost.unwrap_or(true)),
+            // The quiet one's base has its own way with it: off.
+            boost: s.boost.filter(|_| c.profile != "quiet").map(|_| own.boost.unwrap_or(true)),
             cpu: s.cpu.map(|_| own.cpu.unwrap_or(100).clamp(machine::CPU.0, machine::CPU.1)),
             gpu: s.gpu.map(|(_, lo, hi)| own.gpu.unwrap_or(hi).clamp(lo, hi)),
             charge: None,
@@ -239,6 +240,10 @@ fn base() -> Option<String> {
 
 fn apply(p: &Plan, charge: Option<u32>) -> Result<()> {
     if base().is_some_and(|b| b != p.base) {
+        // Someone switched boost off for all cores: the change would fail.
+        if machine::boost_locked(Path::new("/")) && helper() {
+            ask(&Change { boost: Some(true), ..Change::default() })?;
+        }
         let (ok, e) =
             crate::lenta_net::act("busctl", &["--system", "set-property", PPD[0], PPD[1], PPD[2], "ActiveProfile", "s", p.base], 5);
         if !ok {
@@ -626,6 +631,8 @@ mod tests {
         assert_eq!(st.usual.profile, "own");
         let p = plan(&st.usual, &s).unwrap();
         assert_eq!((p.all.tdp.unwrap().sustained, p.all.boost), (13, Some(false)));
+        let quiet = Choice { profile: "quiet".into(), ..Choice::default() };
+        assert_eq!(plan(&quiet, &s).unwrap().all.boost, None);
         change(&mut st, &s, None, "fast", &json!(50)).unwrap();
         assert_eq!(plan(&st.usual, &s).unwrap().all.tdp.unwrap().fast, 50);
         // Its own again once the sustained one is moved.

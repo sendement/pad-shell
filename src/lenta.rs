@@ -102,6 +102,7 @@ pub async fn serve() -> Result<()> {
             "screen" => screen_page(&l),
             crate::off::PAGE => crate::off::page(&l),
             crate::saver::PAGE => crate::saver::page(&l),
+            crate::fans::PAGE => crate::fans::page(&l),
             crate::lights::PAGE => crate::lights::page(&l),
             crate::sfx::PAGE => crate::sfx::page(&l),
             "keyboard" => keyboard_page(&l),
@@ -140,6 +141,12 @@ fn nav(l: &Lang) -> Value {
         { "page": "system", "label": l.t("System", "Система"), "icon": "about" },
         { "page": "off", "label": l.t("Power", "Питание"), "icon": "about" },
     ]);
+    if crate::fans::here()
+        && let Some(a) = all.as_array_mut()
+    {
+        let at = a.iter().position(|p| p["page"] == "saver").map_or(0, |i| i + 1);
+        a.insert(at, json!({ "page": crate::fans::PAGE, "label": l.t("Cooling", "Охлаждение"), "icon": "settings", "value": crate::fans::nav_value(l) }));
+    }
     if crate::lights::find().is_some()
         && let Some(a) = all.as_array_mut()
     {
@@ -266,6 +273,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "notes_game_size" | "notes_pc_size" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0).round() / 100.0)),
         "notes_time" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(5.0).round())),
         "saver" => crate::saver::set(v.as_bool() == Some(true)).map_err(Into::into),
+        id if id.starts_with("fan_") => crate::fans::set(id, v, l),
         "saver_below" => config::set(id, toml_edit::value(v.as_i64().unwrap_or(0))),
         "saver_level" | "lights_level" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(25.0).round() / 100.0)),
         "saver_tdp" | "saver_light" | "saver_hz" | "saver_lights" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))),

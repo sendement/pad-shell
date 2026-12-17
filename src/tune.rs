@@ -171,6 +171,7 @@ fn plan(c: &Choice, s: &State) -> Option<Plan> {
                 cpu: s.cpu.map(|_| 100),
                 gpu: s.gpu.map(|(_, _, hi)| hi),
                 charge: None,
+                fans: None,
             },
         });
     }
@@ -195,6 +196,7 @@ fn plan(c: &Choice, s: &State) -> Option<Plan> {
             cpu: s.cpu.map(|_| own.cpu.unwrap_or(100).clamp(machine::CPU.0, machine::CPU.1)),
             gpu: s.gpu.map(|(_, lo, hi)| own.gpu.unwrap_or(hi).clamp(lo, hi)),
             charge: None,
+            fans: None,
         },
     })
 }
@@ -225,17 +227,18 @@ fn missing(want: &Change, s: &State) -> Change {
         cpu: want.cpu.filter(|w| s.cpu.is_none_or(|c| c.abs_diff(*w) > 1)),
         gpu: want.gpu.filter(|w| s.gpu.map(|g| g.0) != Some(*w)),
         charge: want.charge.filter(|w| s.charge != Some(*w)),
+        fans: None,
     }
 }
 
 // ------------------------------------------------------------ doing it
 
-fn helper() -> bool {
+pub(crate) fn helper() -> bool {
     Path::new(SOCKET).exists()
 }
 
 /// Ask the root helper.
-fn ask(c: &Change) -> Result<()> {
+pub(crate) fn ask(c: &Change) -> Result<()> {
     let mut s = std::os::unix::net::UnixStream::connect(SOCKET).context(SOCKET)?;
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
     s.set_write_timeout(Some(Duration::from_secs(2)))?;

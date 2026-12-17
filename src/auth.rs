@@ -167,6 +167,11 @@ struct Shown {
 }
 
 impl Shown {
+    /// Anything in the field.
+    fn typed(&self) -> bool {
+        self.edit.at > 0 || !self.edit.text.is_empty()
+    }
+
     /// 0 to 1 as it comes, back as it goes.
     fn here(&self) -> f32 {
         match self.closing {
@@ -379,6 +384,9 @@ impl Window {
             Cmd::Input(..) if self.shown.as_ref().is_some_and(|s| s.ask.kind != Kind::Password) => {}
             Cmd::Input(b, true) => match b {
                 Btn::A => self.press(W::Field),
+                // Something typed: B takes the last of it away, as on a
+                // keyboard; only an empty field is refused by it.
+                Btn::B if self.shown.as_ref().is_some_and(Shown::typed) => self.typed(Typed::Key(Special::BackSpace, 0)),
                 Btn::B => self.press(W::No),
                 Btn::R2 | Btn::Start => self.press(W::Yes),
                 Btn::X => self.typed(Typed::Key(Special::BackSpace, 0)),
@@ -719,7 +727,7 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     }
     y += 58.0;
     let words = match s.ask.kind {
-        Kind::Password => "A клавиатура    R3 показать    X стереть",
+        Kind::Password => "A клавиатура    R3 показать    B или X стереть",
         Kind::Code { new: false } => "Menu готово    View стереть    Xbox обычный пароль",
         Kind::Code { new: true } => "Menu готово    View стереть    Xbox отмена",
     };
@@ -732,6 +740,8 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
         Kind::Code { new: true } => &[("Xbox", "Отмена", W::No)],
     };
     for (i, &(b, words, w)) in buttons.iter().enumerate() {
+        // B erases while there is something typed.
+        let b = if b == "B" && s.typed() { "" } else { b };
         let one = (inner + 12.0) / buttons.len() as f32 - 12.0;
         let r = Rect::from_min_size(pos2(x + i as f32 * (one + 12.0), y), vec2(one, 46.0));
         let off = w == W::Yes && s.busy;

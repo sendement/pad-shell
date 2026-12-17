@@ -7,6 +7,7 @@ mod code;
 mod config;
 mod cursor;
 mod edges;
+mod fans;
 mod finger;
 mod game;
 mod hypr;
@@ -302,6 +303,7 @@ async fn main() -> anyhow::Result<()> {
 
     tune::spawn();
     saver::spawn();
+    fans::spawn();
     if let Err(e) = popup::spawn() {
         log::warn!("popups: {e:#}");
     }

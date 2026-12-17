@@ -226,8 +226,15 @@ struct Shown {
     /// Lines as last drawn: key, top, height, can be chosen.
     tops: Vec<(String, f32, f32, bool)>,
     tracks: HashMap<String, Rect>,
+    /// Which of the tracks are graphs.
+    curves: std::collections::HashSet<String>,
     /// Bring the chosen line in sight at the next drawing.
     chase: bool,
+    /// On a graph: the point chosen, whether the pad moves it, and the one
+    /// a finger holds.
+    point: usize,
+    grab: bool,
+    drag: Option<usize>,
     /// Where the mouse is.
     hover: Option<Pos2>,
     edit: Option<Edit>,
@@ -635,7 +642,11 @@ impl Panel {
             refresh: None,
             tops: Vec::new(),
             tracks: HashMap::new(),
+            curves: Default::default(),
             chase: false,
+            point: 0,
+            grab: false,
+            drag: None,
             hover: None,
             edit: None,
             tried: None,
@@ -730,6 +741,10 @@ impl Panel {
                 let all = (SECTIONS + self.parts.len()).min(if s.win { usize::MAX } else { AT_SIDE });
                 let n = if b == Btn::R1 { s.section + 1 } else { s.section + all - 1 } % all;
                 self.section(n);
+            }
+            Btn::B if s.grab && matches!(&s.focus, W::Line(k) if s.curves.contains(k)) => {
+                s.grab = false;
+                self.snd = Some(Sound::Out);
             }
             Btn::B if s.open_list().is_some() => self.fold(),
             Btn::B if s.choice.is_some() => self.unchoose(),
@@ -1069,6 +1084,11 @@ impl Panel {
         page_of(self.shown.as_ref()?, &self.parts)
     }
 
+    /// The graph of this key, if it is one.
+    fn curve(&self, key: &str) -> Option<Kind> {
+        self.lines().into_iter().find(|l| l.key == key).map(|l| l.kind).filter(|k| matches!(k, Kind::Curve { .. }))
+    }
+
     fn lines(&self) -> Vec<Line> {
         let choice = self.shown.as_ref().and_then(|s| s.choice.as_deref());
         self.page().map(|p| lines_of(&p, &self.read, &self.set, choice)).unwrap_or_default()
@@ -1127,6 +1147,10 @@ impl Panel {
     /// An arrow; `again`: held.
     fn steer(&mut self, b: Btn, again: bool) {
         self.moved = true;
+        let graph = match self.shown.as_ref().map(|s| &s.focus) {
+            Some(W::Line(k)) => self.curve(k),
+            _ => None,
+        };
         let Some(s) = &mut self.shown else { return };
         let sign = if b == Btn::Right { 1.0 } else { -1.0 };
         let aside = matches!(b, Btn::Left | Btn::Right);
@@ -1144,6 +1168,31 @@ impl Panel {
                 Btn::Right if !again => self.enter(),
                 _ => {}
             },
+            W::Line(k) if graph.is_some() => {
+                let Some(Kind::Curve { points, lo, hi, .. }) = graph else { return };
+                let i = s.point.min(points.len().saturating_sub(1));
+                s.point = i;
+                if s.grab {
+                    let Some(&[t, v]) = points.get(i) else { return };
+                    let p = match b {
+                        Btn::Left | Btn::Right => [t + sign as f64, v],
+                        _ => [t, v + if b == Btn::Up { 1.0 } else { -1.0 } * if again { 2.0 } else { 5.0 }],
+                    };
+                    self.snd = Some(if matches!(b, Btn::Right | Btn::Up) { Sound::Up } else { Sound::Down });
+                    self.move_point(&k, &points, i, p, lo, hi);
+                } else if aside {
+                    match (b == Btn::Right, i) {
+                        (false, 0) if !again => self.leave_page(),
+                        (false, 0) => {}
+                        (false, _) => s.point = i - 1,
+                        (true, _) if i + 1 < points.len() => s.point = i + 1,
+                        _ => {}
+                    }
+                    self.moved = true;
+                } else {
+                    self.walk(&k, b == Btn::Down);
+                }
+            }
             W::Line(k) => {
                 if aside {
                     self.adjust(&k, sign as f64, again);
@@ -1247,6 +1296,7 @@ impl Panel {
         self.snd = match (&value, was) {
             _ if page == sfx::PAGE => None,
             (Value::Bool(on), _) => Some(toggled(*on)),
+            (_, Some(Kind::Curve { .. })) => None,
             (v, Some(Kind::Slider { v: was, .. })) => Some(if v.as_f64() > Some(was) { Sound::Up } else { Sound::Down }),
             _ => Some(Sound::Activate),
         };
@@ -1257,10 +1307,34 @@ impl Panel {
         self.dirty = true;
     }
 
-    /// A finger on a slider's groove.
-    fn slide_line(&mut self, key: &str, x: f32) {
+    /// A finger on a slider's groove, or on a graph: `moved` drags, else
+    /// only the nearest point is chosen.
+    fn slide_line(&mut self, key: &str, at: Pos2, moved: bool) {
+        let x = at.x;
         let Some(t) = self.shown.as_ref().and_then(|s| s.tracks.get(key).copied()) else { return };
-        let Some(Kind::Slider { v, min, max, step, .. }) = self.lines().into_iter().find(|l| l.key == key).map(|l| l.kind) else {
+        let kind = self.lines().into_iter().find(|l| l.key == key).map(|l| l.kind);
+        if let Some(Kind::Curve { points, lo, hi, .. }) = kind {
+            let Some(s) = &mut self.shown else { return };
+            let to = |p: &[f64; 2]| graph_at(t, lo, hi, *p);
+            let i = match s.drag {
+                Some(i) => i,
+                None => {
+                    let near = points.iter().enumerate().min_by(|a, b| to(a.1).distance(at).total_cmp(&to(b.1).distance(at)));
+                    let Some((i, _)) = near else { return };
+                    s.drag = Some(i);
+                    i
+                }
+            };
+            s.focus = W::Line(key.to_owned());
+            s.point = i;
+            if moved {
+                let k = ((at.x - t.left()) / t.width().max(1.0), (t.bottom() - at.y) / t.height().max(1.0));
+                let p = [lo[0] + (hi[0] - lo[0]) * k.0.clamp(0.0, 1.0) as f64, lo[1] + (hi[1] - lo[1]) * k.1.clamp(0.0, 1.0) as f64];
+                self.move_point(key, &points, i, p.map(f64::round), lo, hi);
+            }
+            return;
+        }
+        let Some(Kind::Slider { v, min, max, step, .. }) = kind else {
             return;
         };
         let to = min + (max - min) * ((x - t.left()) / t.width().max(1.0)).clamp(0.0, 1.0) as f64;
@@ -1270,6 +1344,17 @@ impl Panel {
         }
         if to != v {
             self.set_line(key, json!(to));
+        }
+    }
+
+    /// Point `i` of a graph to `p`; those beside it give way.
+    fn move_point(&mut self, key: &str, points: &[[f64; 2]], i: usize, p: [f64; 2], lo: [f64; 2], hi: [f64; 2]) {
+        let to = push_point(points, i, p, lo, hi);
+        if to.as_slice() != points {
+            let v: Vec<[i64; 2]> = to.iter().map(|p| [p[0] as i64, p[1] as i64]).collect();
+            let snd = self.snd.take();
+            self.set_line(key, json!(v));
+            self.snd = snd;
         }
     }
 
@@ -1284,6 +1369,10 @@ impl Panel {
                 }
             }
             Kind::Toggle(v) => self.set_line(key, json!(!v)),
+            Kind::Curve { .. } => {
+                s.grab = !s.grab;
+                self.snd = Some(if s.grab { Sound::Activate } else { Sound::Out });
+            }
             Kind::Choice { open: true, .. } => self.unchoose(),
             Kind::Choice { options, value, .. } => {
                 s.choice = Some(key.to_owned());
@@ -1628,14 +1717,14 @@ impl Panel {
         }
         if t.sliding {
             if let Some(W::Track(k)) = t.on.clone() {
-                self.slide_line(&k, at.x);
+                self.slide_line(&k, at, true);
             }
             return;
         }
         if !t.spent && at.distance(t.start) > TAP {
             // Along a groove: its value; across it: the page scrolls.
             let d = at - t.start;
-            if matches!(t.on, Some(W::Track(_))) && d.x.abs() > d.y.abs() {
+            if matches!(&t.on, Some(W::Track(k)) if d.x.abs() > d.y.abs() || s.curves.contains(k)) {
                 t.sliding = true;
                 t.spent = true;
                 return;
@@ -1665,10 +1754,11 @@ impl Panel {
     fn touch_up(&mut self, id: i32) {
         let Some(s) = &mut self.shown else { return };
         let Some(t) = s.touch.take_if(|t| t.id == id) else { return };
+        s.drag = None;
         self.dirty = true;
         match t.on {
             Some(W::Slider(_)) | None => {}
-            Some(W::Track(k)) if !t.spent => self.slide_line(&k, t.at.x),
+            Some(W::Track(k)) if !t.spent => self.slide_line(&k, t.at, false),
             // Swiped aside: away with it.
             Some(W::Line(k)) if t.spent && (t.at.x - t.from.x).abs() > 90.0 && (t.at.x - t.from.x).abs() > 2.0 * (t.at.y - t.from.y).abs() => {
                 if let Some((id, None)) = notes::parse(&k) {
@@ -1989,6 +2079,110 @@ fn side(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     }
 }
 
+/// A value pair's place on a graph.
+fn graph_at(g: Rect, lo: [f64; 2], hi: [f64; 2], p: [f64; 2]) -> Pos2 {
+    let k = |i: usize| ((p[i] - lo[i]) / (hi[i] - lo[i]).max(1e-6)).clamp(0.0, 1.0) as f32;
+    pos2(g.left() + g.width() * k(0), g.bottom() - g.height() * k(1))
+}
+
+/// Point `i` put at `p` (within the bounds); the others give way so the
+/// line never goes down.
+fn push_point(points: &[[f64; 2]], i: usize, p: [f64; 2], lo: [f64; 2], hi: [f64; 2]) -> Vec<[f64; 2]> {
+    let mut v = points.to_vec();
+    let Some(c) = v.get_mut(i) else { return v };
+    *c = [p[0].clamp(lo[0], hi[0]), p[1].clamp(lo[1], hi[1])];
+    let c = *c;
+    for q in &mut v[i + 1..] {
+        *q = [q[0].max(c[0]), q[1].max(c[1])];
+    }
+    for q in &mut v[..i] {
+        *q = [q[0].min(c[0]), q[1].min(c[1])];
+    }
+    v
+}
+
+/// A graph line: its name, the grid, the curve, now, the points.
+#[allow(clippy::too_many_arguments)]
+fn curve(p: &Painter, r: Rect, g: Rect, l: &Line, (points, lo, hi, unit, now): (&[[f64; 2]], [f64; 2], [f64; 2], &[String; 2], Option<f64>), chosen: Option<usize>, grab: bool, fade: f32) {
+    let (fg, dim) = (FG.gamma_multiply(fade), DIM.gamma_multiply(fade));
+    p.rect_filled(r, 12.0, BOX.gamma_multiply(fade));
+    line(p, pos2(r.left() + 14.0, r.top() + 20.0), Align2::LEFT_CENTER, &l.label, 14.5, fg, r.width() * 0.5);
+    let at = |v: [f64; 2]| graph_at(g, lo, hi, v);
+    let num = |v: f64, u: &str| format!("{v:.0} {u}");
+    // The chosen point's values, else what the line says.
+    let top = match chosen.and_then(|i| points.get(i)) {
+        Some(c) => format!("{}:  {}", num(c[0], &unit[0]), num(c[1], &unit[1])),
+        None => l.hint.clone(),
+    };
+    line(p, pos2(r.right() - 16.0, r.top() + 20.0), Align2::RIGHT_CENTER, &top, 12.5, if chosen.is_some() { fg } else { dim }, r.width() * 0.48);
+    let faint = Stroke::new(1.0, Color32::from_white_alpha(14));
+    for k in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        let y = g.bottom() - g.height() * k;
+        p.hline(g.left()..=g.right(), y, faint);
+        if k == 0.0 || k == 0.5 || k == 1.0 {
+            let v = lo[1] + (hi[1] - lo[1]) * k as f64;
+            line(p, pos2(g.left() - 8.0, y), Align2::RIGHT_CENTER, &num(v, &unit[1]), 10.5, dim, 40.0);
+        }
+    }
+    let mut t = (lo[0] / 10.0).ceil() * 10.0;
+    while t <= hi[0] {
+        let x = at([t, lo[1]]).x;
+        p.vline(x, g.top()..=g.bottom(), faint);
+        line(p, pos2(x, g.bottom() + 12.0), Align2::CENTER_CENTER, &format!("{t:.0}"), 10.5, dim, 30.0);
+        t += 10.0;
+    }
+    line(p, pos2(g.right(), g.bottom() + 12.0), Align2::RIGHT_CENTER, "", 10.5, dim, 30.0);
+    if points.is_empty() {
+        return;
+    }
+    // Flat before the first point and after the last.
+    let mut path = vec![at([lo[0], points[0][1]])];
+    path.extend(points.iter().map(|v| at(*v)));
+    path.push(at([hi[0], points[points.len() - 1][1]]));
+    let mut m = egui::Mesh::default();
+    let fill = ACCENT.gamma_multiply(0.22 * fade);
+    for (n, q) in path.iter().enumerate() {
+        m.colored_vertex(*q, fill);
+        m.colored_vertex(pos2(q.x, g.bottom()), ACCENT.gamma_multiply(0.04 * fade));
+        if n > 0 {
+            let b = (n as u32) * 2;
+            m.add_triangle(b - 2, b - 1, b);
+            m.add_triangle(b - 1, b, b + 1);
+        }
+    }
+    p.add(m);
+    p.add(egui::Shape::line(path, Stroke::new(2.5, ACCENT.gamma_multiply(fade))));
+    if let Some(t) = now.filter(|t| (lo[0]..=hi[0]).contains(t)) {
+        let x = at([t, lo[1]]).x;
+        let mut y = g.top();
+        while y < g.bottom() {
+            p.vline(x, y..=(y + 4.0).min(g.bottom()), Stroke::new(1.2, BAD.gamma_multiply(0.8 * fade)));
+            y += 8.0;
+        }
+        let v = {
+            let k = points.partition_point(|q| q[0] < t);
+            match (k.checked_sub(1).and_then(|i| points.get(i)), points.get(k)) {
+                (Some(a), Some(b)) if b[0] > a[0] => a[1] + (b[1] - a[1]) * (t - a[0]) / (b[0] - a[0]),
+                (Some(a), _) => a[1],
+                (None, Some(b)) => b[1],
+                _ => 0.0,
+            }
+        };
+        p.circle_filled(at([t, v]), 4.5, BAD.gamma_multiply(fade));
+        line(p, pos2(x, g.top() - 9.0), Align2::CENTER_CENTER, &num(t, &unit[0]), 10.5, BAD.gamma_multiply(fade), 60.0);
+    }
+    for (i, v) in points.iter().enumerate() {
+        let c = at(*v);
+        if chosen == Some(i) {
+            p.circle_filled(c, 10.0, if grab { FOCUS } else { Color32::WHITE });
+            p.circle_stroke(c, 13.0, Stroke::new(2.0, FOCUS));
+        } else {
+            p.circle_filled(c, 6.5, Color32::WHITE.gamma_multiply(fade));
+            p.circle_stroke(c, 6.5, Stroke::new(2.0, ACCENT.gamma_multiply(fade)));
+        }
+    }
+}
+
 /// Where the list of sections is to be for this one to be seen, and its
 /// neighbours with it.
 fn in_sight(now: f32, i: usize, h: f32) -> f32 {
@@ -2105,6 +2299,8 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
             Some(Kind::Slider { .. }) => "◀ ▶ изменить    B к разделам",
             Some(Kind::Choice { .. }) => "A список    ◀ ▶ изменить    B к разделам",
             Some(Kind::Toggle(_)) => "A вкл/выкл    B к разделам",
+            Some(Kind::Curve { .. }) if s.grab => "◀ ▶ температура    вверх, вниз: скорость    A или B отпустить",
+            Some(Kind::Curve { .. }) => "◀ ▶ точка    A взять её    B к разделам",
             Some(_) => "A открыть    B назад",
             None => "B к разделам",
         },
@@ -2245,6 +2441,7 @@ fn field(d: &mut Draw, e: &Edit, body: Rect) {
 fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
     s.tops.clear();
     s.tracks.clear();
+    s.curves.clear();
     let (whole, clip) = (d.p.clone(), d.clip);
     d.p = whole.with_clip_rect(view.expand2(vec2(6.0, 5.0)).intersect(whole.clip_rect()));
     d.clip = view;
@@ -2303,6 +2500,25 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
             let h = card(d, l, pos2(view.left(), top), w, view);
             s.tops.push((l.key.clone(), y, h, true));
             y += h + LINE_GAP;
+            continue;
+        }
+        if let Kind::Curve { points, lo, hi, unit, now } = &l.kind {
+            let h = 250.0;
+            let r = Rect::from_min_size(pos2(view.left(), top), vec2(w, h));
+            s.tops.push((l.key.clone(), y, h, l.live()));
+            y += h + LINE_GAP;
+            let here = d.focus == Some(&W::Line(l.key.clone()));
+            let g = Rect::from_min_max(pos2(r.left() + 46.0, r.top() + 48.0), pos2(r.right() - 18.0, r.bottom() - 30.0));
+            s.tracks.insert(l.key.clone(), g);
+            s.curves.insert(l.key.clone());
+            if r.intersects(view) {
+                let chosen = here.then(|| s.point.min(points.len().saturating_sub(1)));
+                curve(&d.p, r, g, l, (points, *lo, *hi, unit, *now), chosen, here && s.grab, fade);
+            }
+            if l.live() {
+                d.hit(r, W::Line(l.key.clone()), 12.0);
+                d.hit(g.expand(14.0), W::Track(l.key.clone()), 10.0);
+            }
             continue;
         }
         if let Kind::Act { depth, mark, more } = &l.kind {
@@ -2426,7 +2642,7 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
                 line(&d.p, pos2(right - 30.0, mid), Align2::RIGHT_CENTER, t, 13.0, dim, w - share - 60.0);
             }
             // Drawn above.
-            Kind::Header | Kind::Text | Kind::Tiles { .. } | Kind::Note { .. } | Kind::Item { .. } | Kind::Act { .. } | Kind::Rule => {}
+            Kind::Header | Kind::Text | Kind::Tiles { .. } | Kind::Note { .. } | Kind::Item { .. } | Kind::Act { .. } | Kind::Rule | Kind::Curve { .. } => {}
         }
         if l.live() {
             d.hit(r, W::Line(l.key.clone()), 12.0);
@@ -2676,6 +2892,7 @@ fn part_icon(p: &Painter, c: Pos2, s: f32, col: Color32, page: &str) {
         }
         "notes" => bell_icon(p, c, s, col),
         crate::saver::PAGE => leaf_icon(p, c, s, col),
+        crate::fans::PAGE => fan_icon(p, c, s, col),
         crate::lights::PAGE => ring_icon(p, c, s, col),
         sfx::PAGE => speaker_icon(p, c, s, col, false),
         "tray" => tray_icon(p, c, s, col),
@@ -2910,6 +3127,27 @@ fn switch(p: &Painter, c: Pos2, on: bool) {
     let r = Rect::from_center_size(c, vec2(44.0, 24.0));
     p.rect_filled(r, 12.0, if on { ACCENT } else { Color32::from_rgb(62, 67, 82) });
     p.circle_filled(c + vec2(if on { 10.0 } else { -10.0 }, 0.0), 9.0, Color32::WHITE);
+}
+
+/// Three blades round a hub.
+fn fan_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    p.circle_stroke(c, s * 0.46, pen(s, col));
+    for i in 0..3 {
+        let a = i as f32 * std::f32::consts::TAU / 3.0;
+        let dir = |a: f32| vec2(a.cos(), a.sin());
+        let blade: Vec<Pos2> = (0..=8)
+            .map(|k| {
+                let t = k as f32 / 8.0;
+                c + dir(a + t * 1.1) * s * (0.1 + 0.28 * t)
+            })
+            .chain((0..=8).rev().map(|k| {
+                let t = k as f32 / 8.0;
+                c + dir(a + 0.5 + t * 0.6) * s * (0.1 + 0.28 * t)
+            }))
+            .collect();
+        p.add(egui::Shape::convex_polygon(blade, col, Stroke::NONE));
+    }
+    p.circle_filled(c, s * 0.08, col);
 }
 
 fn sliders_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
@@ -3163,6 +3401,17 @@ delegate_registry!(Panel);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn points_give_way() {
+        let (lo, hi) = ([30.0, 0.0], [100.0, 100.0]);
+        let c = [[40.0, 0.0], [60.0, 40.0], [80.0, 100.0]];
+        assert_eq!(push_point(&c, 1, [85.0, 20.0], lo, hi), [[40.0, 0.0], [85.0, 20.0], [85.0, 100.0]]);
+        assert_eq!(push_point(&c, 1, [20.0, 120.0], lo, hi), [[30.0, 0.0], [30.0, 100.0], [80.0, 100.0]]);
+        assert_eq!(push_point(&c, 5, [0.0, 0.0], lo, hi), c);
+        let g = Rect::from_min_max(pos2(0.0, 0.0), pos2(70.0, 100.0));
+        assert_eq!(graph_at(g, lo, hi, [65.0, 25.0]), pos2(35.0, 75.0));
+    }
 
     #[test]
     fn section_in_sight() {

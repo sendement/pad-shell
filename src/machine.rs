@@ -28,6 +28,94 @@ pub struct Change {
     /// Charge the battery up to, %.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub charge: Option<u32>,
+    /// Fan curves; one with no points gives that fan back to the firmware.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fans: Option<Vec<FanCurve>>,
+}
+
+/// A fan's curve: its number (as the kernel counts, from 1) and points
+/// "at this many °C, this much of its speed (%)".
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FanCurve {
+    pub fan: u8,
+    pub points: Vec<[u8; 2]>,
+}
+
+/// Points a curve has in the hardware (ASUS: 8).
+pub const FAN_POINTS: usize = 8;
+/// The hottest point may not have the fan slower than this, %.
+pub const FAN_HOT_LEAST: u8 = 20;
+pub const FAN_TEMPS: (u8, u8) = (20, 105);
+
+/// The firmware's own fan curves (asus-wmi), each fan's files.
+pub fn fan_curves(root: &Path) -> Option<PathBuf> {
+    dirs(root.join("sys/class/hwmon")).into_iter().find(|d| read(d.join("name")).as_deref() == Some("asus_custom_fan_curve"))
+}
+
+/// The fans that have a curve: 1, 2, …
+pub fn curve_fans(dir: &Path) -> Vec<u8> {
+    (1..=3).filter(|n| dir.join(format!("pwm{n}_auto_point1_temp")).exists()).collect()
+}
+
+/// A curve as the hardware has it: always eight points, the last one
+/// repeated; speed out of 255.
+pub fn hw_points(points: &[[u8; 2]]) -> Vec<[u8; 2]> {
+    let last = points.last().copied().unwrap_or([FAN_TEMPS.1, 100]);
+    (0..FAN_POINTS)
+        .map(|i| {
+            let [t, p] = points.get(i).copied().unwrap_or(last);
+            [t, ((p.min(100) as u32 * 255 + 50) / 100) as u8]
+        })
+        .collect()
+}
+
+/// What the hardware has: on (a curve of ours), and its points.
+pub fn fan_now(dir: &Path, fan: u8) -> (bool, Vec<[u8; 2]>) {
+    let n = |k: String| read(dir.join(k)).and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
+    let on = read(dir.join(format!("pwm{fan}_enable"))).as_deref() == Some("1");
+    let points = (1..=FAN_POINTS).map(|i| [n(format!("pwm{fan}_auto_point{i}_temp")), n(format!("pwm{fan}_auto_point{i}_pwm"))]).collect();
+    (on, points)
+}
+
+fn check_fan(root: &Path, c: &FanCurve) -> Result<()> {
+    let dir = fan_curves(root).context("no fan curves here")?;
+    if !curve_fans(&dir).contains(&c.fan) {
+        bail!("no fan {} here", c.fan);
+    }
+    if c.points.is_empty() {
+        return Ok(());
+    }
+    if !(2..=FAN_POINTS).contains(&c.points.len()) {
+        bail!("a curve has 2 to {FAN_POINTS} points");
+    }
+    for w in c.points.windows(2) {
+        if w[1][0] < w[0][0] || w[1][1] < w[0][1] {
+            bail!("a curve may not go down: {:?}", c.points);
+        }
+    }
+    let (lo, hi) = FAN_TEMPS;
+    if c.points.iter().any(|p| !(lo..=hi).contains(&p[0]) || p[1] > 100) {
+        bail!("points are at {lo}..{hi} °C and 0..100 %");
+    }
+    if c.points.last().is_some_and(|p| p[1] < FAN_HOT_LEAST) {
+        bail!("the fan would hardly turn when hot: at least {FAN_HOT_LEAST} % at the last point");
+    }
+    Ok(())
+}
+
+fn apply_fan(root: &Path, c: &FanCurve) -> Result<()> {
+    let dir = fan_curves(root).context("gone")?;
+    let f = |k: &str| dir.join(format!("pwm{}_{k}", c.fan));
+    if c.points.is_empty() {
+        return write(&f("enable"), "2");
+    }
+    for (i, [t, p]) in hw_points(&c.points).into_iter().enumerate() {
+        write(&f(&format!("auto_point{}_temp", i + 1)), &t.to_string())?;
+        write(&f(&format!("auto_point{}_pwm", i + 1)), &p.to_string())?;
+    }
+    // Written points leave it off till it is turned on, and checked.
+    write(&f("enable"), "1")
 }
 
 impl Change {
@@ -188,6 +276,9 @@ fn check(root: &Path, c: &Change) -> Result<()> {
         within("charge", p, CHARGE)?;
         charge_file(root).context("no charge limit here")?;
     }
+    for f in c.fans.iter().flatten() {
+        check_fan(root, f)?;
+    }
     Ok(())
 }
 
@@ -241,6 +332,9 @@ pub fn apply(root: &Path, c: &Change) -> Result<()> {
     if let (Some(p), Some(f)) = (c.charge, charge_file(root)) {
         note(write(&f, &p.to_string()));
     }
+    for f in c.fans.iter().flatten() {
+        note(apply_fan(root, f));
+    }
     if bad.is_empty() { Ok(()) } else { bail!("{}", bad.join("; ")) }
 }
 
@@ -283,6 +377,40 @@ mod tests {
             "OD_SCLK:\n0:        600Mhz\n1:       2900Mhz\nOD_RANGE:\nSCLK:     600Mhz       2900Mhz\n",
         );
         f
+    }
+
+    #[test]
+    fn fan_curves_checked_and_written() {
+        let root = std::env::temp_dir().join(format!("pad-shell-fans-{}", std::process::id()));
+        let d = root.join("sys/class/hwmon/hwmon8");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("name"), "asus_custom_fan_curve\n").unwrap();
+        for f in 1..=2 {
+            std::fs::write(d.join(format!("pwm{f}_enable")), "2").unwrap();
+            for i in 1..=8 {
+                for k in ["temp", "pwm"] {
+                    std::fs::write(d.join(format!("pwm{f}_auto_point{i}_{k}")), "0").unwrap();
+                }
+            }
+        }
+        assert_eq!(curve_fans(&d), [1, 2]);
+        let curve = |fan, points: &[[u8; 2]]| Change { fans: Some(vec![FanCurve { fan, points: points.to_vec() }]), ..Change::default() };
+        let good = [[40, 0], [60, 30], [80, 100]];
+        for bad in [curve(3, &good), curve(1, &[[40, 50], [60, 30]]), curve(1, &[[60, 0], [40, 30]]), curve(1, &[[40, 0], [90, 10]]),
+            curve(1, &[[40, 0]]), curve(1, &[[10, 0], [90, 50]]), curve(1, &[[40, 0], [90, 150]])] {
+            assert!(apply(&root, &bad).is_err(), "{bad:?}");
+        }
+        apply(&root, &curve(1, &good)).unwrap();
+        let (on, pts) = fan_now(&d, 1);
+        assert!(on);
+        assert_eq!(pts, [[40, 0], [60, 77], [80, 255], [80, 255], [80, 255], [80, 255], [80, 255], [80, 255]]);
+        assert_eq!(pts, hw_points(&good));
+        assert!(!fan_now(&d, 2).0);
+        apply(&root, &curve(1, &[])).unwrap();
+        assert!(!fan_now(&d, 1).0);
+        // The old helper said no to it.
+        assert!(serde_json::from_str::<Change>(r#"{"fanz":[]}"#).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

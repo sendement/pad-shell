@@ -143,6 +143,9 @@ pub enum Kind {
     Button { text: String, danger: bool },
     Link { page: String, value: String },
     Progress(f32),
+    /// Points on a graph, the bounds of both axes, their units, and a mark
+    /// where things are now (on the first axis).
+    Curve { points: Vec<[f64; 2]>, lo: [f64; 2], hi: [f64; 2], unit: [String; 2], now: Option<f64> },
     /// A notification: the label is its title, the hint its text; `more`:
     /// how many buttons are behind Y.
     Note { pic: Option<Pic>, when: String, fresh: bool, urgent: bool, more: usize, open: bool },
@@ -240,6 +243,16 @@ pub fn lines(page: &Value, set: &[(String, Value)], open: Option<&str>) -> Vec<L
                 Kind::Link { page: s(&i["page"]), value: s(v) }
             }
             "progress" => Kind::Progress(v.as_f64().unwrap_or_default() as f32),
+            "curve" => {
+                let pair = |x: &Value, or: [f64; 2]| [x[0].as_f64().unwrap_or(or[0]), x[1].as_f64().unwrap_or(or[1])];
+                Kind::Curve {
+                    points: v.as_array().into_iter().flatten().map(|p| pair(p, [0.0, 0.0])).collect(),
+                    lo: pair(&i["min"], [0.0, 0.0]),
+                    hi: pair(&i["max"], [100.0, 100.0]),
+                    unit: [s(&i["unit"][0]), s(&i["unit"][1])],
+                    now: i["now"].as_f64(),
+                }
+            }
             _ => continue,
         };
         let label = if matches!(kind, Kind::Header | Kind::Text) { s(&i["text"]) } else { s(&i["label"]) };

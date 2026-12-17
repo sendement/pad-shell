@@ -53,8 +53,14 @@ fn suits(stem: &str, wm_class: Option<&str>, class: &str) -> u8 {
     }
 }
 
-/// The icon a class's .desktop file names.
-fn named(class: &str, dirs: &[PathBuf]) -> Option<String> {
+/// The program's name for this window class, from its .desktop file.
+pub fn name_of(class: &str) -> Option<String> {
+    let dirs = data_dirs();
+    named(class, &dirs, "Name[ru]").or_else(|| named(class, &dirs, "Name"))
+}
+
+/// What a class's .desktop file says under this key.
+fn named(class: &str, dirs: &[PathBuf], key: &str) -> Option<String> {
     let mut best: (u8, Option<String>) = (0, None);
     for d in dirs {
         let Ok(rd) = std::fs::read_dir(d.join("applications")) else { continue };
@@ -67,7 +73,7 @@ fn named(class: &str, dirs: &[PathBuf]) -> Option<String> {
             let stem = p.file_stem().unwrap_or_default().to_string_lossy();
             let fit = suits(&stem, ini(&text, "Desktop Entry", "StartupWMClass"), class);
             if fit > best.0
-                && let Some(icon) = ini(&text, "Desktop Entry", "Icon").filter(|i| !i.is_empty())
+                && let Some(icon) = ini(&text, "Desktop Entry", key).filter(|i| !i.is_empty())
             {
                 best = (fit, Some(icon.to_owned()));
             }
@@ -190,7 +196,7 @@ pub fn of(class: &str, px: u32) -> Option<egui::ColorImage> {
         return None;
     }
     let dirs = data_dirs();
-    let mut names: Vec<String> = named(class, &dirs).into_iter().collect();
+    let mut names: Vec<String> = named(class, &dirs, "Icon").into_iter().collect();
     // Steam's games: there is an icon even without a shortcut.
     if let Some(id) = class.strip_prefix("steam_app_") {
         names.push(format!("steam_icon_{id}"));

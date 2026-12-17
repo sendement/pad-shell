@@ -133,6 +133,8 @@ pub enum Kind {
     Slider { v: f64, min: f64, max: f64, step: f64, unit: String },
     /// The value's words, and whether its options are shown under it.
     Choice { value: Value, words: String, options: Vec<(Value, String)>, open: bool },
+    /// A choice as a row of tiles: value, name, a word under it.
+    Tiles { value: String, options: Vec<(String, String, String)> },
     /// One of them, of the choice with this id.
     Opt { of: String, value: Value, on: bool },
     /// Text to type; dots instead of it.
@@ -156,6 +158,30 @@ impl Line {
     /// Can it be chosen?
     pub fn live(&self) -> bool {
         !self.off && !matches!(self.kind, Kind::Header | Kind::Text | Kind::Info(_) | Kind::Progress(_))
+    }
+
+    /// Is this key in it? (Its own, or one of its tiles'.)
+    pub fn has(&self, key: &str) -> bool {
+        match &self.kind {
+            Kind::Tiles { options, .. } => self.tile(key).is_some_and(|v| options.iter().any(|o| o.0 == v)),
+            _ => self.key == key,
+        }
+    }
+
+    /// The tile's value in a key ("profile=fast").
+    pub fn tile<'a>(&self, key: &'a str) -> Option<&'a str> {
+        matches!(self.kind, Kind::Tiles { .. }).then(|| key.strip_prefix(self.key.as_str())?.strip_prefix('=')).flatten()
+    }
+
+    /// Where the pad lands on it: of tiles, the one in use.
+    pub fn stop(&self) -> String {
+        match &self.kind {
+            Kind::Tiles { value, options } => {
+                let v = options.iter().find(|o| o.0 == *value).or(options.first()).map_or("", |o| o.0.as_str());
+                format!("{}={v}", self.key)
+            }
+            _ => self.key.clone(),
+        }
     }
 }
 
@@ -181,6 +207,10 @@ pub fn lines(page: &Value, set: &[(String, Value)], open: Option<&str>) -> Vec<L
                 max: f("max", 100.0),
                 step: f("step", 1.0).max(1e-6),
                 unit: s(&i["unit"]),
+            },
+            "choice" if i["look"] == "tiles" => Kind::Tiles {
+                value: s(v),
+                options: i["options"].as_array().into_iter().flatten().map(|o| (s(&o["value"]), s(&o["label"]), s(&o["note"]))).collect(),
             },
             "choice" => {
                 options = i["options"]
@@ -338,6 +368,16 @@ mod tests {
         assert_eq!(l[1].kind, Kind::Toggle(true));
         assert_eq!(l[3].kind, Kind::Opt { of: "m".into(), value: json!("a"), on: true });
         assert_eq!(l[4].kind, Kind::Opt { of: "m".into(), value: json!("b"), on: false });
+    }
+
+    #[test]
+    fn tiles() {
+        let p = json!({ "items": [{ "type": "choice", "look": "tiles", "id": "p", "value": "b",
+                                    "options": [{ "value": "a", "label": "A", "note": "1 W" }, { "value": "b", "label": "B" }] }] });
+        let l = &lines(&p, &[], None)[0];
+        assert_eq!(l.stop(), "p=b");
+        assert!(l.has("p=a") && !l.has("p=c") && !l.has("p"));
+        assert_eq!(lines(&p, &[("p".into(), json!("a"))], None)[0].stop(), "p=a");
     }
 
     #[test]

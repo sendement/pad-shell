@@ -1,0 +1,10 @@
+[Unit]
+Description=pad-shell power settings
+
+[Socket]
+ListenStream=/run/pad-shell-power.sock
+SocketMode=0660
+SocketGroup=wheel
+
+[Install]
+WantedBy=sockets.target

@@ -5,7 +5,7 @@
 //! The shell puts the module in lenta's modules folder on start.
 
 use crate::config::{self, Config};
-use crate::{bar, radial};
+use crate::{bar, radial, tune};
 use crate::hypr::Hypr;
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -81,12 +81,15 @@ pub async fn serve() -> Result<()> {
     let id = req["id"].as_str().unwrap_or_default();
     let op = req["op"].as_str().unwrap_or("page");
     let mut answer = match op {
+        "set" if page == "power" => tune::set(&l, id, &req["value"]),
+        "press" if page == "power" => tune::press(&l, id),
         "set" => match crate::lenta_net::set(&l, page, id, &req["value"]) {
             Some(a) => a,
             None => set(&mut h, &l, id, &req["value"]).await,
         },
         "press" => crate::lenta_net::press(&l, page, id).unwrap_or_else(|| json!({})),
         _ => match page {
+            "power" => tune::page(&l),
             "system" => system_page(&mut h, &l).await,
             "finger" => finger_page(&l),
             "paddles" => paddles_page(&l),
@@ -112,6 +115,7 @@ fn nav(l: &Lang) -> Value {
     let (wifi, bt) = crate::lenta_net::nav_values(l);
     json!([
         { "page": "main", "label": l.t("Interface", "Интерфейс"), "icon": "sliders" },
+        { "page": "power", "label": l.t("Performance", "Производительность"), "icon": "sliders", "value": tune::nav_value(l) },
         { "page": "wifi", "label": "Wi-Fi", "icon": "wifi", "value": wifi },
         { "page": "bluetooth", "label": "Bluetooth", "icon": "bluetooth", "value": bt },
         { "page": "keyboard", "label": l.t("Keyboard", "Клавиатура"), "icon": "settings" },

@@ -10,11 +10,13 @@
 //! Nothing here starts by itself: see `pad-shell tdp`.
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Watts: held for long, for a while (minutes), for moments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Limits {
     pub sustained: u32,
     pub slow: u32,
@@ -84,10 +86,13 @@ fn three(f: impl Fn(&str) -> Option<u32>) -> Option<Limits> {
 
 /// The way this machine has, the best first.
 pub fn find() -> Option<Tdp> {
-    let adj = std::env::var_os("PATH")
-        .and_then(|p| std::env::split_paths(&p).map(|d| d.join("ryzenadj")).find(|f| f.is_file()))
-        .or_else(|| Some(PathBuf::from("/usr/bin/ryzenadj")).filter(|f| f.is_file()));
-    find_in(Path::new("/"), adj)
+    find_at(Path::new("/"))
+}
+
+/// The same with the system's files under `root`. `ryzenadj` is taken only
+/// from where packages put it: the helper runs it as root.
+pub fn find_at(root: &Path) -> Option<Tdp> {
+    find_in(root, Some(root.join("usr/bin/ryzenadj")).filter(|f| f.is_file()))
 }
 
 fn find_in(root: &Path, ryzenadj: Option<PathBuf>) -> Option<Tdp> {
@@ -213,6 +218,15 @@ impl Tdp {
         }
     }
 
+    /// What the maker sets by itself (it may differ plugged in and not).
+    pub fn usual(&self) -> Option<Limits> {
+        match &self.way {
+            Way::Firmware(d) => three(|a| number(d.join(a).join("default_value"))),
+            Way::Deck(_) => Some(self.range.max),
+            Way::RyzenAdj(_) => None,
+        }
+    }
+
     /// Set them (root). Nothing outside the range is ever written.
     pub fn set(&self, l: Limits) -> Result<()> {
         if !self.range.allows(&l) {
@@ -265,18 +279,18 @@ pub fn command(watts: Option<&str>) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    struct Fake(PathBuf);
+    pub struct Fake(pub PathBuf);
 
     impl Fake {
-        fn new(name: &str) -> Self {
+        pub fn new(name: &str) -> Self {
             let d = std::env::temp_dir().join(format!("pad-shell-power-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&d);
             Fake(d)
         }
-        fn file(&self, path: &str, text: &str) {
+        pub fn file(&self, path: &str, text: &str) {
             let p = self.0.join(path);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, text).unwrap();
@@ -284,7 +298,7 @@ mod tests {
         fn cpu(&self, name: &str) {
             self.file("proc/cpuinfo", &format!("vendor_id\t: AuthenticAMD\nmodel name\t: {name}\n"));
         }
-        fn text(&self, path: &str) -> String {
+        pub fn text(&self, path: &str) -> String {
             std::fs::read_to_string(self.0.join(path)).unwrap()
         }
     }
@@ -297,7 +311,7 @@ mod tests {
 
     const ASUS: &str = "sys/class/firmware-attributes/asus-armoury/attributes";
 
-    fn asus(f: &Fake) {
+    pub fn asus(f: &Fake) {
         for (a, lo, hi, now) in [("ppt_pl1_spl", 7, 35, 17), ("ppt_pl2_sppt", 14, 45, 21), ("ppt_pl3_fppt", 19, 55, 26)] {
             f.file(&format!("{ASUS}/{a}/min_value"), &lo.to_string());
             f.file(&format!("{ASUS}/{a}/max_value"), &hi.to_string());

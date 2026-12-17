@@ -12,7 +12,7 @@
 
 use crate::bar::{self, PadMode};
 use crate::chord::{Action, Btn};
-use crate::power;
+use crate::tune;
 use crate::quick::{Do, Level, Levels, List, Net, News, Quick, Row};
 use crate::osk::Typed;
 use crate::settings::{self, Answer, Ask, Did, Edit, Kind, Line, Pages, Part};
@@ -103,8 +103,10 @@ enum W {
     Peek,
 }
 
-/// Drawn here; in the window the pages of `settings.rs` come after them.
-const SECTIONS: usize = 2;
+/// Drawn here; the pages of `settings.rs` come after it: the first of them
+/// (power) at the side too, all in the window.
+const SECTIONS: usize = 1;
+const AT_SIDE: usize = 2;
 /// The way to the middle of the screen and back.
 const MORPH: f32 = 0.34;
 const SLIDE: f32 = 0.2;
@@ -120,7 +122,7 @@ const MOUSE: i32 = i32::MIN;
 const TAP: f32 = 12.0;
 const ROUND: f32 = 22.0;
 /// The names of the sections drawn here.
-const OWN: [&str; SECTIONS] = ["Быстрое", "Производительность"];
+const OWN: [&str; SECTIONS] = ["Быстрое"];
 
 // Sizes, in points.
 const WIDTH: f32 = 430.0;
@@ -185,7 +187,6 @@ struct Shown {
     say: Option<(String, bool, Instant)>,
     /// The row worked on.
     busy: Option<String>,
-    tdp: Option<(String, power::Range, Option<power::Limits>)>,
     last: Instant,
     /// The window, not the sheet; since when, and how far it was then.
     win: bool,
@@ -545,7 +546,6 @@ impl Panel {
             scroll_to: 0.0,
             say: None,
             busy: None,
-            tdp: None,
             last: Instant::now(),
             win: false,
             win_since: Instant::now() - Duration::from_secs(1),
@@ -631,7 +631,7 @@ impl Panel {
                 self.unfold_or(w);
             }
             Btn::L1 | Btn::R1 => {
-                let all = if s.win { SECTIONS + self.parts.len() } else { SECTIONS };
+                let all = (SECTIONS + self.parts.len()).min(if s.win { usize::MAX } else { AT_SIDE });
                 let n = if b == Btn::R1 { s.section + 1 } else { s.section + all - 1 } % all;
                 self.section(n);
             }
@@ -655,11 +655,11 @@ impl Panel {
         s.section = n;
         s.list = None;
         s.focus = if s.win { W::Section(n) } else { W::Wifi };
+        let side = !s.win;
         s.stack.clear();
         self.fresh();
-        let Some(s) = &mut self.shown else { return };
-        if n == 1 {
-            s.tdp = power::find().map(|t| (t.name().to_owned(), t.range, t.now()));
+        if side {
+            self.enter();
         }
         self.quick.send(Do::Look(None));
     }
@@ -841,16 +841,19 @@ impl Panel {
             };
             s.list = None;
             s.focus = W::Section(s.section);
+            self.fresh();
             if let Some(i) = page.and_then(|p| self.parts.iter().position(|x| x.page == p)) {
                 self.section(SECTIONS + i);
             }
         } else {
-            let n = if s.section < SECTIONS { s.section } else { 0 };
-            s.section = n;
+            if s.section >= AT_SIDE {
+                s.section = 0;
+            }
             s.list = None;
             s.view = None;
             s.refresh = None;
-            s.focus = W::Wifi;
+            self.fresh();
+            self.enter();
         }
         self.quick.send(Do::Look(None));
     }
@@ -884,12 +887,10 @@ impl Panel {
 
     /// Into the section from the list of them.
     fn enter(&mut self) {
-        let first = self.lines().into_iter().find(|l| l.live()).map(|l| l.key).unwrap_or_default();
+        let first = self.lines().into_iter().find(|l| l.live()).map(|l| l.stop()).unwrap_or_default();
         let Some(s) = &mut self.shown else { return };
         s.focus = match s.section {
             0 => W::Wifi,
-            // Nothing to choose there yet.
-            1 => return,
             _ => W::Line(first),
         };
         s.chase = true;
@@ -953,20 +954,23 @@ impl Panel {
 
     /// Up and down a page; past the last thing to choose it scrolls.
     fn walk(&mut self, key: &str, down: bool) {
+        let lines = self.lines();
         let Some(s) = &mut self.shown else { return };
         let Some((view, all)) = s.view else { return };
         let h = view.height();
         let i = s.tops.iter().position(|t| t.0 == key);
         let next = match (i, down) {
-            (Some(i), true) => s.tops[i + 1..].iter().find(|t| t.3),
-            (Some(i), false) => s.tops[..i].iter().rev().find(|t| t.3),
+            // Not onto a tile beside it.
+            (Some(i), true) => s.tops[i + 1..].iter().find(|t| t.3 && t.1 != s.tops[i].1),
+            (Some(i), false) => s.tops[..i].iter().rev().find(|t| t.3 && t.1 != s.tops[i].1),
             _ => None,
         };
         // A long text on the way is read first.
         let far = |t: &(String, f32, f32, bool)| if down { t.1 - s.scroll_to > h } else { t.1 + t.2 < s.scroll_to };
         match next.filter(|t| !far(t)) {
             Some(t) => {
-                s.focus = W::Line(t.0.clone());
+                let to = lines.iter().find(|l| l.has(&t.0)).map_or_else(|| t.0.clone(), |l| l.stop());
+                s.focus = W::Line(to);
                 s.chase = true;
             }
             None => {
@@ -978,7 +982,7 @@ impl Panel {
 
     /// Left and right on a line.
     fn adjust(&mut self, key: &str, sign: f64, again: bool) {
-        let Some(l) = self.lines().into_iter().find(|l| l.key == key) else {
+        let Some(l) = self.lines().into_iter().find(|l| l.has(key)) else {
             if sign < 0.0 { self.leave_page() }
             return;
         };
@@ -995,6 +999,18 @@ impl Panel {
                     self.set_line(key, v.clone());
                 }
             }
+            Kind::Tiles { ref options, .. } => {
+                let i = l.tile(key).and_then(|v| options.iter().position(|o| o.0 == v)).unwrap_or(0) as i64 + sign as i64;
+                match usize::try_from(i).ok().and_then(|i| options.get(i)) {
+                    Some(o) => {
+                        if let Some(s) = &mut self.shown {
+                            s.focus = W::Line(format!("{}={}", l.key, o.0));
+                        }
+                    }
+                    None if i < 0 && !again => self.leave_page(),
+                    None => {}
+                }
+            }
             Kind::Choice { .. } | Kind::Opt { .. } => {}
             _ if sign < 0.0 && !again => self.leave_page(),
             _ => {}
@@ -1004,6 +1020,7 @@ impl Panel {
     fn leave_page(&mut self) {
         if let Some(s) = &mut self.shown
             && s.stack.is_empty()
+            && s.win
         {
             s.focus = W::Section(s.section);
         }
@@ -1034,10 +1051,15 @@ impl Panel {
     }
 
     fn press_line(&mut self, key: &str) {
-        let Some(l) = self.lines().into_iter().find(|l| l.key == key) else { return };
+        let Some(l) = self.lines().into_iter().find(|l| l.has(key)) else { return };
         let page = self.page().unwrap_or_default();
         let Some(s) = &mut self.shown else { return };
         match l.kind {
+            Kind::Tiles { .. } => {
+                if let Some(v) = l.tile(key) {
+                    self.set_line(&l.key, json!(v));
+                }
+            }
             Kind::Toggle(v) => self.set_line(key, json!(!v)),
             Kind::Choice { open: true, .. } => self.unchoose(),
             Kind::Choice { options, value, .. } => {
@@ -1142,12 +1164,17 @@ impl Panel {
         let here = self.page().as_deref() == Some(page.as_str());
         if value["nav"].is_array() {
             self.parts = settings::parts(&value["nav"]);
+            // At the side it has the second place.
+            self.parts.sort_by_key(|p| p.page != "power");
         }
         // A page read before a value was set does not know it.
         self.set.retain(|x| x.3.elapsed() < OURS);
         let Some(s) = &mut self.shown else { return };
         if act {
             s.busy = None;
+            if page == "power" {
+                tune::poke();
+            }
         }
         let words = value["error"].as_str().map(|t| (t, true)).or(value["toast"].as_str().map(|t| (t, false)));
         if let Some((t, bad)) = words {
@@ -1186,10 +1213,10 @@ impl Panel {
     fn settle(&mut self) {
         let Some(W::Line(k)) = self.shown.as_ref().map(|s| s.focus.clone()) else { return };
         let lines = self.lines();
-        if lines.is_empty() || lines.iter().any(|l| l.key == k && l.live()) {
+        if lines.is_empty() || lines.iter().any(|l| l.has(&k) && l.live()) {
             return;
         }
-        let first = lines.into_iter().find(|l| l.live()).map(|l| l.key).unwrap_or_default();
+        let first = lines.into_iter().find(|l| l.live()).map(|l| l.stop()).unwrap_or_default();
         if let Some(s) = &mut self.shown {
             s.focus = W::Line(first);
         }
@@ -1570,7 +1597,7 @@ fn side(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
         Rect::from_min_max(pos2(r.right() - RAIL, r.top()), r.max)
     };
     p.rect_filled(rail, 0.0, Color32::from_rgb(12, 13, 18));
-    for n in 0..SECTIONS {
+    for n in 0..AT_SIDE {
         let b = Rect::from_center_size(pos2(rail.center().x, rail.top() + 40.0 + n as f32 * 54.0), vec2(44.0, 44.0));
         let on = s.section == n;
         if on {
@@ -1590,7 +1617,8 @@ fn side(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
         Rect::from_min_max(r.min, pos2(rail.left(), r.bottom()))
     }
     .shrink2(vec2(PAD, 14.0));
-    line(&p, c.left_top(), Align2::LEFT_TOP, OWN[s.section.min(1)], 19.0, FG, c.width() - 50.0);
+    let title = if s.section == 0 { OWN[0] } else { all.title.as_str() };
+    line(&p, c.left_top(), Align2::LEFT_TOP, title, 19.0, FG, c.width() - 50.0);
     let b = Rect::from_center_size(pos2(c.right() - 17.0, c.top() + 11.0), vec2(34.0, 34.0));
     expand_icon(&p, b.center(), 17.0, DIM, true);
     d.hit(b, W::Expand, 10.0);
@@ -1598,15 +1626,15 @@ fn side(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
         (0, Some(List::Output)) => "A выбрать    B свернуть",
         (0, Some(_)) => "A подключить    B свернуть",
         (0, None) => "A вкл/выкл    Y раскрыть    Menu в окно    B закрыть",
-        _ => "Menu в окно    B закрыть",
+        _ => "A выбрать    ◀ ▶ изменить    Menu в окно    B закрыть",
     };
     foot(&p, s, c, words);
     let body = Rect::from_min_max(pos2(c.left(), c.top() + 38.0), pos2(c.right(), c.bottom() - 40.0));
     if s.section == 0 {
         quick_section(d, s, all.levels, all.net, body);
     } else {
-        s.view = None;
-        power_section(&p, s, body);
+        // Room for the bar of the page's length.
+        page_section(d, s, &all.lines, body.with_max_x(body.right() + 6.0));
     }
 }
 
@@ -1627,7 +1655,7 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
         let (c, dim) = if on { (Color32::WHITE, Color32::from_rgb(215, 226, 250)) } else { (FG, DIM) };
         let (page, name, value) = match i.checked_sub(SECTIONS).map(|i| &all.parts[i]) {
             Some(x) => (x.page.as_str(), x.label.as_str(), x.value.as_str()),
-            None => (["quick", "power"][i], OWN[i], ""),
+            None => ("quick", OWN[i], ""),
         };
         part_icon(&p, pos2(b.left() + 20.0, b.center().y), 19.0, if on { c } else { dim }, page);
         let x = b.left() + 40.0;
@@ -1648,7 +1676,7 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
         x += 38.0;
     }
     let title = match s.section.checked_sub(SECTIONS).and_then(|i| all.parts.get(i)) {
-        None => OWN[s.section.min(1)],
+        None => OWN[0],
         Some(x) if s.stack.is_empty() => x.label.as_str(),
         Some(_) => all.title.as_str(),
     };
@@ -1664,7 +1692,8 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     let words = match &s.focus {
         W::Section(_) => "A открыть    LB/RB разделы    B или Menu сбоку",
         W::Line(_) if s.choice.is_some() => "A выбрать    B назад",
-        W::Line(k) => match all.lines.iter().find(|l| l.key == *k).map(|l| &l.kind) {
+        W::Line(k) => match all.lines.iter().find(|l| l.has(k)).map(|l| &l.kind) {
+            Some(Kind::Tiles { .. }) => "◀ ▶ выбор    A включить    B к разделам",
             Some(Kind::Slider { .. }) => "◀ ▶ изменить    B к разделам",
             Some(Kind::Choice { .. }) => "A список    ◀ ▶ изменить    B к разделам",
             Some(Kind::Toggle(_)) => "A вкл/выкл    B к разделам",
@@ -1680,10 +1709,6 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
         0 => {
             let w = body.width().min(560.0);
             quick_section(d, s, all.levels, all.net, Rect::from_min_size(body.min, vec2(w, body.height())));
-        }
-        1 => {
-            s.view = None;
-            power_section(&p, s, body);
         }
         _ => page_section(d, s, &all.lines, body),
     }
@@ -1750,14 +1775,42 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
             y += h;
             continue;
         }
+        if let Kind::Tiles { value, options } = &l.kind {
+            let h = 78.0;
+            let gap = 8.0;
+            let one = ((w - gap * (options.len() as f32 - 1.0)) / options.len().max(1) as f32).min(170.0);
+            for (i, (v, name, note)) in options.iter().enumerate() {
+                let r = Rect::from_min_size(pos2(view.left() + i as f32 * (one + gap), top), vec2(one, h));
+                let key = format!("{}={v}", l.key);
+                s.tops.push((key.clone(), y, h, l.live()));
+                if !r.intersects(view) {
+                    continue;
+                }
+                let on = v == value;
+                let (fg, dim) = if on { (Color32::WHITE, Color32::from_rgb(215, 226, 250)) } else { (fg, dim) };
+                d.p.rect_filled(r, 14.0, if on { ACCENT } else { BOX.gamma_multiply(fade) });
+                profile_icon(&d.p, pos2(r.center().x, r.top() + 22.0), 20.0, fg, v);
+                line(&d.p, pos2(r.center().x, r.top() + 46.0), Align2::CENTER_CENTER, name, 12.5, fg, one - 8.0);
+                line(&d.p, pos2(r.center().x, r.top() + 63.0), Align2::CENTER_CENTER, note, 11.0, dim, one - 8.0);
+                if l.live() {
+                    d.hit(r, W::Line(key), 14.0);
+                }
+            }
+            y += h + LINE_GAP + 2.0;
+            continue;
+        }
         let opt = matches!(l.kind, Kind::Opt { .. });
         let indent = if opt { 26.0 } else { 0.0 };
+        // At the side a slider has a line of its own under its name.
+        let narrow = w < 440.0;
+        let under = if narrow && matches!(l.kind, Kind::Slider { .. }) { 26.0 } else { 0.0 };
         // How much of the line is the name's.
         let share = match &l.kind {
             Kind::Toggle(_) | Kind::Opt { .. } => w - indent - 90.0,
             Kind::Button { .. } => w - 200.0,
             Kind::Link { .. } => w * 0.6,
             Kind::Info(_) => w * 0.36,
+            Kind::Slider { .. } if narrow => w - 110.0,
             _ => w * 0.42,
         };
         let name = text(&l.label, 14.5, fg, share);
@@ -1767,7 +1820,7 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
             _ => None,
         };
         let words = name.size().y + hint.as_ref().map_or(0.0, |h| h.size().y + 3.0);
-        let h = (words.max(value.as_ref().map_or(0.0, |v| v.size().y)) + 20.0).max(if opt { 40.0 } else { 46.0 });
+        let h = (words.max(value.as_ref().map_or(0.0, |v| v.size().y)) + 20.0).max(if opt { 40.0 } else { 46.0 }) + under;
         let r = Rect::from_min_size(pos2(view.left() + indent, top), vec2(w - indent, h));
         s.tops.push((l.key.clone(), y, h, l.live()));
         y += h + LINE_GAP;
@@ -1778,7 +1831,7 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
         d.p.rect_filled(r, 12.0, if on { Color32::from_rgb(36, 56, 98) } else { BOX.gamma_multiply(fade) });
         let x = r.left() + 14.0;
         let name_h = name.size().y;
-        let ty = r.center().y - words / 2.0;
+        let ty = r.center().y - (words + under) / 2.0;
         d.p.galley(pos2(x, ty), name, fg);
         if let Some(g) = hint {
             d.p.galley(pos2(x, ty + name_h + 3.0), g, dim);
@@ -1798,13 +1851,18 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
                 d.p = p;
             }
             Kind::Slider { v, min, max, unit, .. } => {
-                let t = Rect::from_min_max(pos2(x + share + 14.0, mid - 5.0), pos2(right - 76.0, mid + 5.0));
+                let t = if narrow {
+                    Rect::from_min_max(pos2(x + 4.0, r.bottom() - 24.0), pos2(right - 4.0, r.bottom() - 14.0))
+                } else {
+                    Rect::from_min_max(pos2(x + share + 14.0, mid - 5.0), pos2(right - 76.0, mid + 5.0))
+                };
                 let k = if max > min { ((v - min) / (max - min)).clamp(0.0, 1.0) as f32 } else { 0.0 };
                 let at = t.left() + t.width() * k;
                 d.p.rect_filled(t, 5.0, Color32::from_rgb(52, 57, 72).gamma_multiply(fade));
                 d.p.rect_filled(Rect::from_min_max(t.min, pos2(at, t.bottom())), 5.0, ACCENT.gamma_multiply(fade));
-                d.p.circle_filled(pos2(at, mid), 10.0, if l.off { Color32::from_rgb(110, 114, 126) } else { Color32::WHITE });
-                line(&d.p, pos2(right, mid), Align2::RIGHT_CENTER, &settings::number(*v, unit), 12.5, dim, 70.0);
+                d.p.circle_filled(pos2(at, t.center().y), 10.0, if l.off { Color32::from_rgb(110, 114, 126) } else { Color32::WHITE });
+                let y = if narrow { ty + name_h / 2.0 } else { mid };
+                line(&d.p, pos2(right, y), Align2::RIGHT_CENTER, &settings::number(*v, unit), 12.5, dim, 70.0);
                 s.tracks.insert(l.key.clone(), t);
             }
             Kind::Choice { words, open, .. } => {
@@ -1842,12 +1900,13 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
                 let t = if busy { "Подождите…" } else if *secret { "" } else { value.as_str() };
                 line(&d.p, pos2(right - 30.0, mid), Align2::RIGHT_CENTER, t, 13.0, dim, w - share - 60.0);
             }
-            Kind::Header | Kind::Text => {}
+            Kind::Header | Kind::Text | Kind::Tiles { .. } => {}
         }
         if l.live() {
             d.hit(r, W::Line(l.key.clone()), 12.0);
             if let Some(t) = s.tracks.get(&l.key) {
-                d.hit(Rect::from_min_max(pos2(t.left() - 12.0, r.top()), pos2(t.right() + 12.0, r.bottom())), W::Track(l.key.clone()), 10.0);
+                let top = if narrow { t.top() - 12.0 } else { r.top() };
+                d.hit(Rect::from_min_max(pos2(t.left() - 12.0, top), pos2(t.right() + 12.0, r.bottom())), W::Track(l.key.clone()), 10.0);
             }
         }
     }
@@ -2052,32 +2111,6 @@ fn slider(d: &mut Draw, r: Rect, l: Level, v: f32, muted: bool) {
     }
 }
 
-/// Only what there is, for now: changing it needs the root service.
-fn power_section(p: &Painter, s: &Shown, body: Rect) {
-    let mut y = body.top();
-    let mut row = |name: &str, value: String| {
-        let r = Rect::from_min_size(pos2(body.left(), y), vec2(body.width(), 44.0));
-        p.rect_filled(r, 12.0, BOX);
-        line(p, pos2(r.left() + 14.0, r.center().y), Align2::LEFT_CENTER, name, 14.0, DIM, r.width() * 0.6);
-        line(p, pos2(r.right() - 14.0, r.center().y), Align2::RIGHT_CENTER, &value, 14.0, FG, r.width() * 0.5);
-        y += 50.0;
-    };
-    let text = match &s.tdp {
-        Some((way, range, now)) => {
-            if let Some(n) = now {
-                row("TDP", format!("{} Вт", n.sustained));
-                row("Пик, минуты / мгновения", format!("{} / {} Вт", n.slow, n.fast));
-            }
-            row("Можно выбрать TDP", format!("{}–{} Вт", range.min.sustained, range.max.sustained));
-            row("Через что", if way == "ryzenadj" { way.clone() } else { "драйвер устройства".into() });
-            "Профили и ползунки появятся здесь, когда будет служба, которой можно менять эти значения."
-        }
-        None => "На этом устройстве не нашлось способа менять TDP.",
-    };
-    let g = p.layout(text.to_owned(), FontId::proportional(13.0), DIM, body.width());
-    p.galley(pos2(body.left(), y + 8.0), g, DIM);
-}
-
 // ------------------------------------------------------------ pictures
 
 /// A section of the window, by its page.
@@ -2111,6 +2144,32 @@ fn part_icon(p: &Painter, c: Pos2, s: f32, col: Color32, page: &str) {
             p.circle_filled(c - vec2(0.0, s * 0.18), s * 0.065, col);
             p.line_segment([c - vec2(0.0, s * 0.02), c + vec2(0.0, s * 0.2)], pen(s * 1.2, col));
         }
+    }
+}
+
+/// A power profile's: a moon, scales, a bolt, sliders.
+fn profile_icon(p: &Painter, c: Pos2, s: f32, col: Color32, id: &str) {
+    match id {
+        "quiet" => {
+            // The moon: an arc, and a flatter one back.
+            let (r, k) = (s * 0.44, 0.9_f32);
+            let mut pts: Vec<Pos2> = (0..=20).map(|i| c + Vec2::angled(k + (std::f32::consts::TAU - 2.0 * k) * i as f32 / 20.0) * r).collect();
+            let (a, b) = (pts[20], pts[0]);
+            let m = a + (b - a) / 2.0 - vec2(r * 0.62, 0.0);
+            pts.extend((1..12).map(|i| {
+                let t = i as f32 / 12.0;
+                let q = |a: Pos2, b: Pos2| a + (b - a) * t;
+                q(q(a, m), q(m, b))
+            }));
+            p.add(egui::Shape::closed_line(pts, pen(s, col)));
+        }
+        "balanced" => {
+            arc(p, c + vec2(0.0, s * 0.16), s * 0.44, -std::f32::consts::PI, 0.0, pen(s, col));
+            p.line_segment([c + vec2(0.0, s * 0.16), c + vec2(0.0, -s * 0.12)], pen(s * 1.2, col));
+            p.circle_filled(c + vec2(0.0, s * 0.16), s * 0.09, col);
+        }
+        "fast" => bolt_icon(p, c, s * 1.05, col),
+        _ => sliders_icon(p, c, s, col),
     }
 }
 

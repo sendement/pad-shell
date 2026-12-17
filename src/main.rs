@@ -11,6 +11,7 @@ mod hypr;
 mod icons;
 mod lenta;
 mod lenta_net;
+mod machine;
 mod osk;
 mod pad;
 mod plumber;
@@ -21,6 +22,7 @@ mod quick;
 mod settings;
 mod radial;
 mod switcher;
+mod tune;
 
 use chord::{Action, Btn, Chords, Out};
 use plumber::{Mode, Plumber};
@@ -243,6 +245,8 @@ async fn main() -> anyhow::Result<()> {
     let mut panel_open = false;
     // The keyboard is up for the panel's own field.
     let mut typing = false;
+
+    tune::spawn();
 
     let mut hypr = hypr::Hypr::new();
     profile::install(&mut hypr).await;

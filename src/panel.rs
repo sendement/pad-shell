@@ -2687,7 +2687,14 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
         _ if s.list.is_some() => "A выбрать    B свернуть",
         _ => "A вкл/выкл    Y раскрыть    B к разделам",
     };
-    foot(&p, s, c, words);
+    // B goes a page back first, and to what was found while searching.
+    let back = match () {
+        _ if !s.stack.is_empty() => "B назад",
+        _ if !s.query.is_empty() && !s.found.is_empty() => "B к найденному",
+        _ => "B к разделам",
+    };
+    let words = words.replace("B к разделам", back);
+    foot(&p, s, c, &words);
     let body = Rect::from_min_max(pos2(c.left(), c.top() + 42.0), pos2(c.right(), c.bottom() - 30.0));
     match s.section {
         0 => {

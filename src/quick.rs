@@ -180,20 +180,7 @@ fn number(p: PathBuf) -> Option<f32> {
 }
 
 fn outputs() -> Vec<Row> {
-    let default = net::run("pactl", &["get-default-sink"]);
-    let all: Value = serde_json::from_str(&net::run("pactl", &["-f", "json", "list", "sinks"])).unwrap_or_default();
-    let mut rows: Vec<Row> = all
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|s| {
-            let id = s["name"].as_str()?.to_owned();
-            let name = s["description"].as_str().filter(|d| !d.is_empty()).unwrap_or(&id).to_owned();
-            Some(Row { on: id == default.trim(), id, name, ready: true, ..Default::default() })
-        })
-        .collect();
-    rows.sort_by_key(|r| r.name.clone());
-    rows
+    crate::outs::rows()
 }
 
 pub fn brightness() -> Option<f32> {

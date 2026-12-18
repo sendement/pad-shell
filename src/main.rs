@@ -27,6 +27,7 @@ mod popup;
 mod polkit;
 mod power;
 mod profile;
+mod outs;
 mod quick;
 mod settings;
 mod shapes;
@@ -304,6 +305,7 @@ async fn main() -> anyhow::Result<()> {
     tune::spawn();
     saver::spawn();
     fans::spawn();
+    outs::spawn();
     if let Err(e) = popup::spawn() {
         log::warn!("popups: {e:#}");
     }

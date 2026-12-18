@@ -365,7 +365,7 @@ fn window(
         _viewporter: viewporter,
         gl,
         painter,
-        ctx: egui::Context::default(),
+        ctx: crate::osk::fonted(),
         layer,
         viewport,
         _frac: frac,

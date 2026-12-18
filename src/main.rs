@@ -316,7 +316,8 @@ async fn main() -> anyhow::Result<()> {
     // The on-screen keyboard is up: buttons go to it, the pad stays ours.
     let mut osk_open = false;
 
-    let start = start::spawn()?;
+    let (start_tx, mut start_replies) = mpsc::unbounded_channel();
+    let start = start::spawn(start_tx)?;
 
     let (panel_tx, mut panel_replies) = mpsc::unbounded_channel();
     let panel = panel::spawn(panel_tx)?;
@@ -652,13 +653,20 @@ async fn main() -> anyhow::Result<()> {
                         let _ = match typing {
                             Some(Field::Panel) => panel.send(panel::Cmd::Typed(t)).is_ok(),
                             Some(Field::Password) => auth.send(auth::Cmd::Typed(t)).is_ok(),
+                            Some(Field::Start) => start.send(start::Cmd::Typed(t)).is_ok(),
                             None => false,
                         };
                     }
                     osk::Reply::Closed => {
                         osk_open = false;
-                        if typing.take() == Some(Field::Panel) {
-                            let _ = panel.send(panel::Cmd::Untype);
+                        match typing.take() {
+                            Some(Field::Panel) => {
+                                let _ = panel.send(panel::Cmd::Untype);
+                            }
+                            Some(Field::Start) => {
+                                let _ = start.send(start::Cmd::Untype);
+                            }
+                            _ => {}
                         }
                         if auth_open && std::mem::take(&mut auth_types) && open_osk(&mut hypr, &osk, false, true).await {
                             osk_open = true;
@@ -674,6 +682,27 @@ async fn main() -> anyhow::Result<()> {
                             osk_open = true;
                             input.hold();
                             input.ui(true);
+                        }
+                    }
+                }
+                continue;
+            }
+            r = start_replies.recv() => {
+                match r {
+                    None => break,
+                    Some(start::Reply::Keyboard(true)) => {
+                        if !osk_open && !auth_open && !panel_open && open_osk(&mut hypr, &osk, false, true).await {
+                            typing = Some(Field::Start);
+                            osk_open = true;
+                            input.hold();
+                            input.ui(true);
+                        } else {
+                            let _ = start.send(start::Cmd::Untype);
+                        }
+                    }
+                    Some(start::Reply::Keyboard(false)) => {
+                        if typing == Some(Field::Start) {
+                            let _ = osk.send(osk::Cmd::Close);
                         }
                     }
                 }
@@ -1079,6 +1108,8 @@ async fn lock_screen(
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Field {
     Panel,
+    /// The apps menu's search.
+    Start,
     Password,
 }
 

@@ -387,7 +387,7 @@ fn run(
         viewporter: globals.bind(&qh, 1..=1, ()).ok(),
         gl,
         painter,
-        ctx: egui::Context::default(),
+        ctx: crate::osk::fonted(),
         reply,
         layer: None,
         viewport: None,

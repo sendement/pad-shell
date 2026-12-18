@@ -566,29 +566,61 @@ fn run(
     }
 }
 
-/// System fonts for what egui's own lack: Korean, Japanese, Hindi, and
-/// the symbols on the special keys.
+/// System fonts for what egui's own lack: other scripts (Korean,
+/// Japanese, Chinese, Hindi, Arabic…), the symbols on the special keys, and
+/// the "fancy" letters names are written in (𝓝𝓪𝓶𝓮, Ⓝⓐⓜⓔ, ᴺᵃᵐᵉ). Read once,
+/// shared by every window.
+/// A context of the shell's, with those fonts.
+pub(crate) fn fonted() -> egui::Context {
+    let ctx = egui::Context::default();
+    fonts(&ctx);
+    ctx
+}
+
 pub(crate) fn fonts(ctx: &egui::Context) {
+    static FOUND: std::sync::OnceLock<Vec<(String, &'static [u8], u32)>> = std::sync::OnceLock::new();
+    let found = FOUND.get_or_init(|| {
+        let mut out: Vec<(String, &'static [u8], u32)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (name, pattern) in [
+            ("symbols", ":charset=232b 21e7 23ce"),
+            ("noto", "Noto Sans"),
+            ("dejavu", "DejaVu Sans"),
+            ("math", ":charset=1d4d0 1d538"),
+            ("ko", ":lang=ko"),
+            ("ja", ":lang=ja"),
+            ("zh", ":lang=zh-cn"),
+            ("hi", ":lang=hi"),
+            ("ar", ":lang=ar"),
+            ("th", ":lang=th"),
+            ("he", ":lang=he"),
+            ("boxed", ":charset=24b6"),
+        ] {
+            let Ok(out_) = std::process::Command::new("fc-match").args(["-f", "%{file}\n%{index}", pattern]).output() else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&out_.stdout);
+            let mut lines = text.lines();
+            let (Some(file), index) = (lines.next(), lines.next().and_then(|i| i.parse().ok()).unwrap_or(0)) else {
+                continue;
+            };
+            // Outlines only (no bitmap fonts), each file once.
+            let outline = [".ttf", ".otf", ".ttc", ".otc"].iter().any(|x| file.to_ascii_lowercase().ends_with(x));
+            if !outline || !seen.insert((file.to_owned(), index)) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(file) else { continue };
+            out.push((name.to_owned(), Vec::leak(bytes), index));
+        }
+        out
+    });
     let mut defs = egui::FontDefinitions::default();
-    for (name, pattern) in [
-        ("symbols", ":charset=232b 21e7 23ce"),
-        ("ko", ":lang=ko"),
-        ("ja", ":lang=ja"),
-        ("hi", ":lang=hi"),
-    ] {
-        let Ok(out) = std::process::Command::new("fc-match").args(["-f", "%{file}\n%{index}", pattern]).output() else {
-            continue;
-        };
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut lines = text.lines();
-        let (Some(file), index) = (lines.next(), lines.next().and_then(|i| i.parse().ok()).unwrap_or(0)) else {
-            continue;
-        };
-        let Ok(bytes) = std::fs::read(file) else { continue };
-        let mut data = egui::FontData::from_owned(bytes);
-        data.index = index;
-        defs.font_data.insert(name.into(), data.into());
-        defs.families.entry(egui::FontFamily::Proportional).or_default().push(name.into());
+    for (name, bytes, index) in found {
+        let mut data = egui::FontData::from_static(bytes);
+        data.index = *index;
+        defs.font_data.insert(name.clone(), data.into());
+        defs.families.entry(egui::FontFamily::Proportional).or_default().push(name.clone());
+        defs.families.entry(egui::FontFamily::Monospace).or_default().push(name.clone());
     }
     ctx.set_fonts(defs);
 }

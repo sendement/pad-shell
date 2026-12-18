@@ -277,7 +277,7 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
     let gl = init_egl(&conn).map_err(anyhow::Error::msg)?;
     let brush = || Brush {
         painter: egui_glow::Painter::new(gl.gl.clone(), "", None, false).ok(),
-        ctx: egui::Context::default(),
+        ctx: crate::osk::fonted(),
         pics: Textures::default(),
     };
     let brushes = [brush(), brush()];

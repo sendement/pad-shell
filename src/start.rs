@@ -54,15 +54,25 @@ pub enum Cmd {
     /// Open on this monitor, or close if open.
     Toggle(Open),
     Close,
+    /// From the shell's keyboard, up for the field.
+    Typed(crate::osk::Typed),
+    /// That keyboard went.
+    Untype,
     /// The programs read (and again with their pictures).
     Loaded(Vec<App>),
 }
 
-pub fn spawn() -> anyhow::Result<channel::Sender<Cmd>> {
+#[derive(Debug)]
+pub enum Reply {
+    /// The shell's keyboard wanted for the field, or no more.
+    Keyboard(bool),
+}
+
+pub fn spawn(to: tokio::sync::mpsc::UnboundedSender<Reply>) -> anyhow::Result<channel::Sender<Cmd>> {
     let (tx, rx) = channel::channel::<Cmd>();
     let me = tx.clone();
     std::thread::Builder::new().name("start".into()).spawn(move || {
-        if let Err(e) = run(rx, me) {
+        if let Err(e) = run(rx, me, to) {
             log::error!("apps menu: {e:#}");
         }
     })?;
@@ -88,6 +98,9 @@ enum Key {
     Kind(usize),
     Power,
     Place(usize),
+    /// The search field, and the keyboard's button in it.
+    Field,
+    Keys,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -129,6 +142,11 @@ struct Shown {
     /// Where the list scrolls.
     list: Rect,
     press: Option<Key>,
+    /// Where the field is; the shell's keyboard up for it.
+    field_at: Rect,
+    keys: bool,
+    /// The last press was a finger's (the keyboard comes up by itself).
+    touched: bool,
     /// A finger (or the held button) dragging, and the list's run after it.
     drag: Option<Drag>,
     fling: f32,
@@ -186,11 +204,12 @@ struct Start {
     apps: Vec<App>,
     read_at: Option<Instant>,
     me: channel::Sender<Cmd>,
+    to: tokio::sync::mpsc::UnboundedSender<Reply>,
     mods: Modifiers,
     dirty: bool,
 }
 
-fn run(rx: channel::Channel<Cmd>, me: channel::Sender<Cmd>) -> anyhow::Result<()> {
+fn run(rx: channel::Channel<Cmd>, me: channel::Sender<Cmd>, to: tokio::sync::mpsc::UnboundedSender<Reply>) -> anyhow::Result<()> {
     let conn = Connection::connect_to_env()?;
     let (globals, queue) = registry_queue_init::<Start>(&conn)?;
     let qh = queue.handle();
@@ -208,13 +227,14 @@ fn run(rx: channel::Channel<Cmd>, me: channel::Sender<Cmd>) -> anyhow::Result<()
         viewporter: globals.bind(&qh, 1..=1, ()).ok(),
         painter: egui_glow::Painter::new(gl.gl.clone(), "", None, false).ok(),
         gl,
-        ctx: egui::Context::default(),
+        ctx: crate::osk::fonted(),
         pics: Textures::default(),
         surf: None,
         shown: None,
         apps: Vec::new(),
         read_at: None,
         me,
+        to,
         mods: Modifiers::default(),
         dirty: false,
     };
@@ -245,6 +265,12 @@ impl Start {
             Cmd::Toggle(_) if self.shown.as_ref().is_some_and(|s| s.closing.is_none()) => self.close(),
             Cmd::Toggle(o) => self.open(o, qh),
             Cmd::Close => self.close(),
+            Cmd::Typed(t) => self.typed(t),
+            Cmd::Untype => {
+                if let Some(s) = &mut self.shown {
+                    s.keys = false;
+                }
+            }
             Cmd::Loaded(a) => self.apps = a,
         }
     }
@@ -292,6 +318,9 @@ impl Start {
             body: Rect::NOTHING,
             list: Rect::NOTHING,
             press: None,
+            field_at: Rect::NOTHING,
+            keys: false,
+            touched: false,
             drag: None,
             fling: 0.0,
             stepped: Instant::now(),
@@ -305,6 +334,9 @@ impl Start {
         {
             s.closing = Some(Instant::now());
             crate::sfx::play(crate::sfx::Sound::MenuOut);
+            if std::mem::take(&mut s.keys) {
+                let _ = self.to.send(Reply::Keyboard(false));
+            }
             // The keyboard back to the windows at once.
             if let Some(f) = &self.surf {
                 f.layer.set_keyboard_interactivity(KeyboardInteractivity::None);
@@ -374,6 +406,17 @@ impl Start {
                 crate::actions::ask(crate::chord::Action::PowerMenu);
                 self.close();
             }
+            Key::Field => {
+                // A finger or the pad: no keyboard at hand, most likely.
+                if !s.keys && (s.touched || crate::pad::used_ago() < Duration::from_secs(20)) {
+                    s.keys = true;
+                    let _ = self.to.send(Reply::Keyboard(true));
+                }
+            }
+            Key::Keys => {
+                s.keys = !s.keys;
+                let _ = self.to.send(Reply::Keyboard(s.keys));
+            }
             Key::Place(i) => {
                 let path = place(i);
                 let cmd = format!("gio open '{}'", path.to_string_lossy().replace('\'', "'\\''"));
@@ -386,9 +429,50 @@ impl Start {
         self.dirty = true;
     }
 
+    /// From the shell's keyboard.
+    fn typed(&mut self, t: crate::osk::Typed) {
+        use crate::osk::{Typed, vk::Special};
+        let Some(s) = &mut self.shown else { return };
+        if s.closing.is_some() {
+            return;
+        }
+        self.dirty = true;
+        match t {
+            Typed::Text(t, 0) => {
+                s.query.extend(t.chars().filter(|c| !c.is_control()));
+                s.focus = None;
+                s.scroll = 0.0;
+            }
+            Typed::Text(..) => {}
+            Typed::Key(Special::BackSpace, _) => {
+                s.query.pop();
+                s.focus = None;
+                s.scroll = 0.0;
+            }
+            Typed::Key(Special::Return, _) => {
+                if let Some(k) = s.focus.clone().filter(|k| !matches!(k, Key::Field | Key::Keys)).or_else(|| first_found(s, &self.apps)) {
+                    self.choose(k);
+                }
+            }
+            Typed::Key(Special::Escape, _) => self.close(),
+            Typed::Key(k, _) => {
+                let dir = match k {
+                    Special::Up => (0.0, -1.0),
+                    Special::Down => (0.0, 1.0),
+                    Special::Left => (-1.0, 0.0),
+                    Special::Right => (1.0, 0.0),
+                    _ => (0.0, 0.0),
+                };
+                walk(s, dir, (k == Special::Tab).then_some(false), &self.apps);
+                s.chase = true;
+            }
+        }
+    }
+
     /// A real keyboard's.
     fn key(&mut self, e: &KeyEvent) {
         let Some(s) = &mut self.shown else { return };
+        s.touched = false;
         if s.closing.is_some() {
             return;
         }
@@ -765,7 +849,8 @@ fn back(p: &Painter, r: Rect, round: f32) {
 }
 
 /// The field that finds: what is typed, or the words in it.
-fn field(p: &Painter, r: Rect, s: &Shown, words: &str, light: bool) {
+fn field(p: &Painter, r: Rect, s: &mut Shown, words: &str, light: bool) {
+    s.field_at = r;
     let fill = if light { Color32::WHITE } else { Color32::from_white_alpha(16) };
     p.rect_filled(r, r.height() / 2.0, fill);
     let line = if light { Color32::from_rgb(170, 178, 196) } else { LIGHT.gamma_multiply(0.7) };
@@ -781,6 +866,31 @@ fn field(p: &Painter, r: Rect, s: &Shown, words: &str, light: bool) {
         let t = p.text(pos2(x, r.center().y), Align2::LEFT_CENTER, &s.query, FontId::proportional(size), fg);
         p.rect_filled(Rect::from_center_size(pos2(t.right() + 2.0, r.center().y), vec2(1.5, size * 1.2)), 0.0, LIGHT);
     }
+    // The keyboard's button, lit while it is up.
+    let k = keys_at(r);
+    if s.keys {
+        p.rect_filled(k, k.height() / 2.0, ACCENT.gamma_multiply(0.6));
+    }
+    keyboard_icon(p, k.center(), k.height() * 0.62, if s.keys { Color32::WHITE } else { dim });
+}
+
+/// The keyboard's button at the field's end.
+fn keys_at(field: Rect) -> Rect {
+    let h = field.height();
+    Rect::from_center_size(pos2(field.right() - h * 0.75, field.center().y), vec2(h * 1.1, h * 0.8))
+}
+
+fn keyboard_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    let body = Rect::from_center_size(c, vec2(s * 1.5, s));
+    p.rect_stroke(body, s * 0.15, Stroke::new((s * 0.09).max(1.0), col), StrokeKind::Inside);
+    let k = s * 0.14;
+    for row in 0..2 {
+        for i in 0..4 {
+            let at = pos2(body.left() + s * (0.3 + 0.3 * i as f32), body.top() + s * (0.3 + 0.22 * row as f32));
+            p.rect_filled(Rect::from_center_size(at, vec2(k, k)), 0.0, col);
+        }
+    }
+    p.rect_filled(Rect::from_center_size(pos2(c.x, body.top() + s * 0.74), vec2(s * 0.7, k)), 0.0, col);
 }
 
 /// A list of lines that scrolls inside `r`: programs, or a heading.
@@ -868,7 +978,11 @@ fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], screen: R
     let k = 1.0 - (1.0 - k).powi(3);
     let mut p = p.clone();
     p.multiply_opacity(k);
-    let rise = (1.0 - k) * 24.0 * if s.bottom { 1.0 } else { -1.0 };
+    // The shell's keyboard takes the lower half: the menu keeps above it.
+    let whole = screen;
+    let screen = if s.keys { Rect::from_min_max(screen.min, pos2(screen.right(), screen.top() + screen.height() * 0.47)) } else { screen };
+    let low = s.bottom && !s.keys;
+    let rise = (1.0 - k) * 24.0 * if low { 1.0 } else { -1.0 };
     let mut pen = Pen { p: p.clone(), pics, hits: Vec::new(), focus: s.focus.clone(), hover: s.hover.clone(), light: false };
     // Nothing chosen yet while typing: the best found shows as Enter's.
     if pen.focus.is_none() && pen.hover.is_none() {
@@ -878,7 +992,7 @@ fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], screen: R
     let m = crate::theme::get().margin.max(8.0);
     let at_edge = |w: f32, h: f32, x: f32| {
         let h = h.min(screen.height() - m * 2.0);
-        let y = if s.bottom { screen.bottom() - m - h } else { screen.top() + m };
+        let y = if low { screen.bottom() - m - h } else { screen.top() + m };
         Rect::from_min_size(pos2(x, y + rise), vec2(w.min(screen.width() - m * 2.0), h))
     };
     let typing = !s.query.trim().is_empty();
@@ -1001,7 +1115,7 @@ fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], screen: R
             pen.button(off, Key::Power, "Выключение…", false);
         }
         "ubuntu" => {
-            p.rect_filled(screen, 0.0, Color32::from_black_alpha((150.0 * k) as u8));
+            p.rect_filled(whole, 0.0, Color32::from_black_alpha((150.0 * k) as u8));
             let body = screen.shrink2(vec2(40.0, 30.0));
             s.body = body;
             let f = Rect::from_center_size(pos2(screen.center().x, body.top() + 24.0), vec2(360.0, 40.0));
@@ -1102,6 +1216,11 @@ fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], screen: R
     if apps.is_empty() {
         let c = s.body.center();
         pen.text(c, Align2::CENTER_CENTER, "Читаю список программ…", 14.0, DIM, 400.0);
+    }
+    // The field, and its keyboard button over it.
+    if s.field_at != Rect::NOTHING {
+        pen.hits.push((s.field_at, Key::Field));
+        pen.hits.push((keys_at(s.field_at), Key::Keys));
     }
     s.hits = std::mem::take(&mut pen.hits);
 }
@@ -1219,6 +1338,7 @@ impl TouchHandler for Start {
         self.down(at);
         if let Some(s) = &mut self.shown {
             s.hover = s.press.clone();
+            s.touched = true;
         }
         self.dirty = true;
     }
@@ -1268,7 +1388,12 @@ impl PointerHandler for Start {
                         s.hover = None;
                     }
                 }
-                PointerEventKind::Press { button: LEFT, .. } => self.down(at),
+                PointerEventKind::Press { button: LEFT, .. } => {
+                    if let Some(s) = &mut self.shown {
+                        s.touched = false;
+                    }
+                    self.down(at);
+                }
                 PointerEventKind::Release { button: LEFT, .. } => self.up(at),
                 PointerEventKind::Axis { vertical, .. } => {
                     if let Some(s) = &mut self.shown {

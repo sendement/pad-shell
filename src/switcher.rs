@@ -300,7 +300,7 @@ fn run(
         viewporter: globals.bind(&qh, 1..=1, ()).ok(),
         gl,
         painter,
-        ctx: egui::Context::default(),
+        ctx: crate::osk::fonted(),
         capture,
         reply,
         wall_img: load_wallpaper(),

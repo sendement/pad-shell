@@ -125,7 +125,7 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
         layer_shell: LayerShell::bind(&globals, &qh)?,
         gl,
         painter,
-        ctx: egui::Context::default(),
+        ctx: crate::osk::fonted(),
         fractional: globals.bind(&qh, 1..=1, ()).ok(),
         viewporter: globals.bind(&qh, 1..=1, ()).ok(),
         layer: None,

@@ -51,6 +51,27 @@ pub enum Kind {
     Password,
     /// Pressed on the pad, read by the root service; `new`: to be set.
     Code { new: bool },
+    /// Bluetooth pairing: a PIN typed here (old devices).
+    BtPin,
+    /// The number (`command`) is the same as on the device?
+    BtConfirm,
+    /// The number (`command`) to type on the device (a keyboard).
+    BtShow,
+}
+
+impl Kind {
+    /// Typed in the window (the keyboard comes).
+    pub fn types(self) -> bool {
+        matches!(self, Kind::Password | Kind::BtPin)
+    }
+
+    fn bt(self) -> bool {
+        matches!(self, Kind::BtPin | Kind::BtConfirm | Kind::BtShow)
+    }
+
+    fn code(self) -> bool {
+        matches!(self, Kind::Code { .. })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +95,8 @@ pub struct Ask {
 pub enum Answer {
     Password(Zeroizing<String>),
     No,
+    /// Agreed (a number is the same).
+    Yes,
     /// On the screen now (a code's window only).
     Shown,
 }
@@ -82,6 +105,7 @@ impl std::fmt::Debug for Answer {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str(match self {
             Answer::No => "No",
+            Answer::Yes => "Yes",
             Answer::Shown => "Shown",
             Answer::Password(_) => "Password",
         })
@@ -215,6 +239,14 @@ impl Drop for Shown {
     }
 }
 
+/// A Bluetooth number shows in the strip.
+fn number(mut e: Edit, ask: &Ask) -> Edit {
+    if matches!(ask.kind, Kind::BtConfirm | Kind::BtShow) {
+        e.text.push_str(ask.command.as_deref().unwrap_or_default());
+    }
+    e
+}
+
 fn field(label: String, secret: bool) -> Edit {
     // Room for all of it: growing would leave copies behind.
     Edit::new(String::new(), "password", &label, String::with_capacity(LONGEST * 4 + 8), secret)
@@ -225,6 +257,9 @@ fn label(a: &Ask) -> String {
         Kind::Password => format!("Пароль {}", a.user),
         Kind::Code { new: false } => "Код с геймпада".into(),
         Kind::Code { new: true } => "Новый код".into(),
+        Kind::BtPin => "PIN-код устройства (часто 0000 или 1234)".into(),
+        Kind::BtConfirm => "Число на этом экране".into(),
+        Kind::BtShow => "Число для устройства".into(),
     }
 }
 
@@ -437,7 +472,7 @@ impl Window {
             }
             Cmd::Input(b, true)
                 if self.lock.keys.is_some()
-                    && self.shown.as_ref().is_some_and(|s| s.ask.kind == Kind::Password)
+                    && self.shown.as_ref().is_some_and(|s| s.ask.kind.types())
                     && !matches!(b, Btn::B | Btn::R3) =>
             {
                 let typed = self.lock.keys.as_mut().map(|k| k.input(b)).unwrap_or_default();
@@ -451,7 +486,7 @@ impl Window {
                 }
             }
             // A code does not wait: the password is there instead of it.
-            Cmd::Ask(a) if a.kind != Kind::Password && (self.next.is_some() || self.shown.as_ref().is_some_and(|s| s.closing.is_none())) => {
+            Cmd::Ask(a) if a.kind.code() && (self.next.is_some() || self.shown.as_ref().is_some_and(|s| s.closing.is_none())) => {
                 let _ = a.answer.send(Answer::No);
             }
             Cmd::Ask(a) if self.shown.is_some() => self.next = Some(a),
@@ -502,7 +537,13 @@ impl Window {
             }
             Cmd::Refuse => self.press(W::No),
             // Read by the service, all of them.
-            Cmd::Input(..) if self.shown.as_ref().is_some_and(|s| s.ask.kind != Kind::Password) => {}
+            Cmd::Input(..) if self.shown.as_ref().is_some_and(|s| s.ask.kind.code()) => {}
+            // A number to agree with, or only to see.
+            Cmd::Input(b, true) if self.shown.as_ref().is_some_and(|s| !s.ask.kind.types()) => match b {
+                Btn::A | Btn::R2 | Btn::Start => self.press(W::Yes),
+                Btn::B => self.press(W::No),
+                _ => {}
+            },
             Cmd::Input(b, true) => match b {
                 Btn::A => self.press(W::Field),
                 // Something typed: B takes the last of it away, as on a
@@ -553,25 +594,30 @@ impl Window {
             ui: ask.ui.max(0.1),
             since: Instant::now(),
             closing: None,
-            edit: field(label(&ask), true),
+            edit: number(field(label(&ask), ask.kind == Kind::Password), &ask),
             shapes: Shapes::default(),
             // Till the service has the pad.
-            busy: ask.kind != Kind::Password,
+            busy: ask.kind.code(),
             say: None,
             hits: Vec::new(),
             touch: None,
             hover: None,
             ask,
         });
-        let types = self.shown.as_ref().is_some_and(|s| s.ask.kind == Kind::Password);
+        let types = self.shown.as_ref().is_some_and(|s| s.ask.kind.types());
         let _ = self.reply.send(Reply::Opened { types });
-        if let Some(s) = self.shown.as_ref().filter(|_| !types) {
+        if let Some(s) = self.shown.as_ref().filter(|s| s.ask.kind.code()) {
             let _ = s.ask.answer.send(Answer::Shown);
         }
     }
 
     /// On the lock: drawn on it, the lock's keyboard for a password.
     fn open_on_lock(&mut self, ask: Ask) {
+        // Not paired from behind the lock.
+        if ask.kind.bt() {
+            let _ = ask.answer.send(Answer::No);
+            return;
+        }
         sfx::play(Sound::Show);
         let ui = self.lock.ui;
         let password = ask.kind == Kind::Password;
@@ -886,12 +932,17 @@ impl Window {
                 let _ = s.ask.answer.send(Answer::No);
                 self.close();
             }
+            W::Yes if s.ask.kind == Kind::BtConfirm => {
+                let _ = s.ask.answer.send(Answer::Yes);
+                self.close();
+            }
             // Being checked, or pressed on the pad.
-            _ if s.busy || s.ask.kind != Kind::Password => {}
+            _ if s.busy || !s.ask.kind.types() => {}
             W::Field => {
                 let _ = self.reply.send(Reply::Keyboard(true));
             }
             W::Peek => s.edit.peek = s.edit.secret && !s.edit.peek,
+            W::Yes if s.edit.text.is_empty() && s.ask.kind == Kind::BtPin => s.say = Some("Сначала введите код".into()),
             W::Yes if s.edit.text.is_empty() => s.say = Some("Сначала введите пароль".into()),
             W::Yes => {
                 s.busy = true;
@@ -908,7 +959,7 @@ impl Window {
 
     fn typed(&mut self, t: Typed) {
         let Some(s) = &mut self.shown else { return };
-        if s.busy || s.closing.is_some() || s.ask.kind != Kind::Password {
+        if s.busy || s.closing.is_some() || !s.ask.kind.types() {
             return;
         }
         if matches!(&t, Typed::Text(t, 0) if s.edit.text.len() + t.len() > LONGEST) {
@@ -1089,10 +1140,14 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     let w = WIDE.min(screen.width() - 24.0);
     let inner = w - PAD * 2.0;
     // What is said, then how high it all is.
-    let code = s.ask.kind != Kind::Password;
+    let code = s.ask.kind.code();
+    let bt = s.ask.kind.bt();
+    let number = matches!(s.ask.kind, Kind::BtConfirm | Kind::BtShow);
     let new = s.ask.kind == Kind::Code { new: true };
     let on_lock = s.ask.id == "lock";
-    let title = if new {
+    let title = if bt {
+        "Сопряжение Bluetooth"
+    } else if new {
         "Код с геймпада для sudo"
     } else if on_lock {
         "Экран заблокирован"
@@ -1101,14 +1156,14 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     };
     let message = text(&p, &s.ask.message, FontId::proportional(15.0), fade(FG), inner, 3);
     let who = s.ask.who.as_ref().map(|n| text(&p, &format!("Просит программа: {n}"), FontId::proportional(13.0), fade(DIM), inner, 1));
-    let command = s.ask.command.as_ref().map(|c| text(&p, c, FontId::monospace(13.0), fade(FG), inner - 24.0, 2));
+    let command = s.ask.command.as_ref().filter(|_| !bt).map(|c| text(&p, c, FontId::monospace(13.0), fade(FG), inner - 24.0, 2));
     let message = (!on_lock).then_some(message);
     let mut h = PAD + 34.0 + 12.0 + message.as_ref().map_or(0.0, |m| m.size().y + 12.0);
     h += who.as_ref().map_or(0.0, |g| g.size().y + 8.0);
     h += command.as_ref().map_or(0.0, |g| g.size().y + 16.0 + 10.0);
     h += 22.0 + 58.0 + 26.0 + if on_lock { 0.0 } else { 46.0 } + PAD;
     // High up: the keyboard takes the lower part.
-    let top = screen.top() + if code { (screen.height() - h) * 0.4 } else { ((screen.height() - h) * 0.12).clamp(8.0, 70.0) } + (1.0 - here) * -26.0;
+    let top = screen.top() + if code || number { (screen.height() - h) * 0.4 } else { ((screen.height() - h) * 0.12).clamp(8.0, 70.0) } + (1.0 - here) * -26.0;
     let card = Rect::from_min_size(pos2(screen.center().x - w / 2.0, top), vec2(w, h));
     p.rect_filled(card.translate(vec2(0.0, 6.0)).expand(5.0), ROUND + 5.0, fade(Color32::from_black_alpha(90)));
     p.rect_filled(card, ROUND, fade(CARD));
@@ -1153,7 +1208,12 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     p.rect_stroke(r, 14.0, Stroke::new(2.0, fade(if wrong { BAD } else { ACCENT })), StrokeKind::Inside);
     s.hits.push((r, W::Field));
     let q = Rect::from_min_max(r.min + vec2(16.0, 8.0), r.max - vec2(if s.edit.secret && !code { 62.0 } else { 16.0 }, 8.0));
-    let caret = if s.edit.secret && !s.edit.peek {
+    let caret = if number {
+        // Spaced out, to read off and type.
+        let spaced: String = s.edit.text.chars().flat_map(|c| [c, '\u{2009}']).collect();
+        line(&p, q.center(), Align2::CENTER_CENTER, spaced.trim_end(), 30.0, fade(FG), q.width());
+        f32::NAN
+    } else if s.edit.secret && !s.edit.peek {
         // The text has been handed over: the row ends where it ended.
         let mut p = p.clone();
         p.multiply_opacity(here);
@@ -1167,7 +1227,7 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
         p.with_clip_rect(q).galley(pos2(q.left() - shift, q.center().y - g.size().y / 2.0), g, FG);
         q.left() - shift + to
     };
-    if !s.busy && s.closing.is_none() && s.since.elapsed().as_millis() % 1000 < 620 {
+    if !number && !s.busy && s.closing.is_none() && s.since.elapsed().as_millis() % 1000 < 620 {
         p.rect_filled(Rect::from_center_size(pos2(caret + 1.0, q.center().y), vec2(2.0, 28.0)), 1.0, fade(FOCUS));
     }
     if s.edit.secret && !code {
@@ -1181,6 +1241,9 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
         Kind::Password => "A клавиатура    R3 показать    B или X стереть",
         Kind::Code { new: false } => "Menu готово    View стереть    Xbox обычный пароль",
         Kind::Code { new: true } => "Menu готово    View стереть    Xbox отмена",
+        Kind::BtPin => "A клавиатура    B или X стереть",
+        Kind::BtConfirm => "Совпадает с числом на устройстве?",
+        Kind::BtShow => "Окно закроется само, когда устройство подключится",
     };
     line(&p, pos2(x + 2.0, y + 6.0), Align2::LEFT_TOP, words, 12.5, fade(DIM), inner);
     y += 26.0;
@@ -1191,6 +1254,9 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
         Kind::Password => &[("B", "Отказать", W::No), ("RT", "Разрешить", W::Yes)],
         Kind::Code { new: false } => &[("Xbox", "Ввести обычный пароль", W::No)],
         Kind::Code { new: true } => &[("Xbox", "Отмена", W::No)],
+        Kind::BtPin => &[("B", "Отмена", W::No), ("RT", "Готово", W::Yes)],
+        Kind::BtConfirm => &[("B", "Не совпадает", W::No), ("A", "Совпадает", W::Yes)],
+        Kind::BtShow => &[("B", "Отмена", W::No)],
     };
     for (i, &(b, words, w)) in buttons.iter().enumerate() {
         // B erases while there is something typed.

@@ -121,6 +121,8 @@ fn ease(t: f32) -> f32 {
 
 struct Toast {
     note: Note,
+    /// The same program's earlier ones, in its place now.
+    also: Vec<u32>,
     since: Instant,
     until: Instant,
     closing: Option<Instant>,
@@ -128,6 +130,8 @@ struct Toast {
     /// in the stack.
     y: Option<f32>,
     deep: f32,
+    /// When a newer one of the program took its place.
+    bumped: Option<Instant>,
 }
 
 /// Where the cards are and how big.
@@ -358,7 +362,11 @@ fn screen(cfg: &Config) -> Option<(Look, bool)> {
 impl Popup {
     fn moving(&self) -> bool {
         self.sliding
-            || self.toasts.iter().any(|t| t.closing.is_some() || t.since.elapsed().as_secs_f32() < SLIDE + 0.1)
+            || self.toasts.iter().any(|t| {
+                t.closing.is_some()
+                    || t.since.elapsed().as_secs_f32() < SLIDE + 0.1
+                    || t.bumped.is_some_and(|b| b.elapsed().as_secs_f32() < SLIDE + 0.1)
+            })
             || self.list.as_ref().is_some_and(|l| l.closing.is_some() || l.since.elapsed().as_secs_f32() < SLIDE)
     }
 
@@ -447,6 +455,10 @@ impl Popup {
             t.until = until;
             return;
         }
+        if let Some(t) = self.toasts.iter_mut().find(|t| t.also.contains(&id) && t.closing.is_none()) {
+            t.until = until;
+            return;
+        }
         if !note.quiet {
             crate::sfx::play(crate::sfx::Sound::Notice);
         }
@@ -470,7 +482,21 @@ impl Popup {
                 t.until = t.until.max(until);
             }
         }
-        self.toasts.insert(0, Toast { note, since: now, until, closing: None, y: None, deep: 0.0 });
+        // The same program's card: this one in its place, on top.
+        let same = (cfg.notes_by_app && !note.app.is_empty())
+            .then(|| self.toasts.iter().position(|t| t.closing.is_none() && t.note.app == note.app))
+            .flatten();
+        if let Some(i) = same {
+            let mut t = self.toasts.remove(i);
+            let was = std::mem::replace(&mut t.note, note);
+            t.also.push(was.id);
+            t.until = until;
+            t.bumped = Some(now);
+            self.toasts.insert(0, t);
+            self.dirty = true;
+            return;
+        }
+        self.toasts.insert(0, Toast { note, also: Vec::new(), since: now, until, closing: None, y: None, deep: 0.0, bumped: None });
         let most = if self.stack { STACK } else { MOST.min(self.look.rows) };
         for t in self.toasts.iter_mut().filter(|t| t.closing.is_none()).skip(most) {
             t.closing = Some(now);
@@ -557,6 +583,9 @@ impl Popup {
         let gone = |t: &Toast| t.closing.is_some_and(|c| c.elapsed().as_secs_f32() >= SLIDE);
         for t in self.toasts.iter().filter(|t| gone(t)) {
             notes::act(notes::Do::Shown(t.note.id));
+            for &id in &t.also {
+                notes::act(notes::Do::Shown(id));
+            }
             self.dirty = true;
         }
         self.toasts.retain(|t| !gone(t));
@@ -911,7 +940,17 @@ fn cards(p: &Painter, pics: &mut Textures, look: &Look, toasts: &[Toast], press:
         picture(&p, pics, t.note.pic.as_ref(), pos2(r.left() + 36.0, r.center().y), 40.0, &t.note.title);
         let x = r.left() + 68.0;
         let w = r.right() - 16.0 - x;
-        let app = cut(&p, &t.note.app, 11.0, BLUE, 110.0, 1);
+        // How many of the program's this card holds.
+        let app = match t.also.len() {
+            0 => t.note.app.clone(),
+            n => format!("{} · {}", t.note.app, n + 1),
+        };
+        let app = cut(&p, &app, 11.0, BLUE, 130.0, 1);
+        // The new one's text comes up in place.
+        if let Some(b) = t.bumped {
+            let k = ease(b.elapsed().as_secs_f32() / SLIDE);
+            p.multiply_opacity(0.35 + 0.65 * k);
+        }
         let body = t.note.body.replace('\n', " ");
         let more = (under > 0 && top == Some(t.note.id)).then(|| cut(&p, &format!("+{under}"), 11.0, Color32::WHITE, 40.0, 1));
         let more_w = more.as_ref().map_or(0.0, |m| m.size().x + 18.0);

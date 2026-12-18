@@ -70,6 +70,8 @@ pub struct Config {
     pub notes_time: f32,
     /// Several at once lie in a stack, the latest on top.
     pub notes_stack: bool,
+    /// One card a program: its new ones take the place of the last, counted.
+    pub notes_by_app: bool,
     /// Where they come up ("top", "top-left", "top-right", "bottom",
     /// "bottom-left", "bottom-right") and how big, in the game profile and
     /// in the PC one.
@@ -200,6 +202,7 @@ impl Default for Config {
             notes_full: "important".into(),
             notes_time: 5.0,
             notes_stack: true,
+            notes_by_app: true,
             notes_game_pos: "top".into(),
             notes_game_size: 1.0,
             notes_pc_pos: "top-right".into(),

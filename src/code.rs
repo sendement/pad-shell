@@ -82,7 +82,7 @@ async fn screen(window: &Sender<Cmd>, lend: &impl Fn(bool), socket: &Path, servi
                         lend(true);
                         json!({ "ready": true })
                     }
-                    Some(Answer::Password(_)) => continue,
+                    Some(Answer::Password(_) | Answer::Yes) => continue,
                     Some(Answer::No) | None => {
                         shown = None;
                         json!({ "no": true })

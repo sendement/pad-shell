@@ -317,7 +317,7 @@ async fn main() -> anyhow::Result<()> {
     let (auth_tx, mut auth_replies) = mpsc::unbounded_channel();
     let auth = auth::spawn(auth_tx)?;
     polkit::spawn(auth.clone());
-    btagent::spawn();
+    btagent::spawn(auth.clone());
     // The password window is up: over all the rest, buttons go to it.
     let mut auth_open = false;
     if let Input::Own(pad) = &input {
@@ -1428,14 +1428,26 @@ async fn auth_demo() -> anyhow::Result<()> {
     let (ktx, mut typed) = mpsc::unbounded_channel();
     let keys = osk::spawn(ktx)?;
     let (atx, mut answers) = mpsc::unbounded_channel();
+    // PAD_SHELL_DEMO_KIND: the Bluetooth windows.
+    let (kind, message, who, command) = match std::env::var("PAD_SHELL_DEMO_KIND").as_deref() {
+        Ok("confirm") => (auth::Kind::BtConfirm, "«Pixel 9» хочет подключиться. На нём должно быть это же число.".into(), None, Some("482916".into())),
+        Ok("show") => (auth::Kind::BtShow, "Наберите это число на «K380 Keyboard» и нажмите Enter.".into(), None, Some("093517".into())),
+        Ok("pin") => (auth::Kind::BtPin, "«Old Speaker» просит PIN-код. Он есть в инструкции к устройству.".into(), None, None),
+        _ => (
+            auth::Kind::Password,
+            "Чтобы запустить «/usr/bin/pacman» от имени суперпользователя, подтвердите, что это вы".to_owned(),
+            Some("polka".to_owned()),
+            Some("/usr/bin/pacman -U --noconfirm /home/user/.cache/polka/some-package-1.0-1-x86_64.pkg.tar.zst".to_owned()),
+        ),
+    };
     w.send(auth::Cmd::Ask(auth::Ask {
         id: "demo".into(),
-        kind: auth::Kind::Password,
+        kind,
         output: s.output.clone(),
         ui: s.ui,
-        message: "Чтобы запустить «/usr/bin/pacman» от имени суперпользователя, подтвердите, что это вы".into(),
-        who: Some("polka".into()),
-        command: Some("/usr/bin/pacman -U --noconfirm /home/user/.cache/polka/some-package-1.0-1-x86_64.pkg.tar.zst".into()),
+        message,
+        who,
+        command,
         user: "sendem".into(),
         answer: atx,
     }))?;

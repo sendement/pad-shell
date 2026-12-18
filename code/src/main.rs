@@ -77,6 +77,9 @@ enum Ask {
     /// The shell's polkit agent: a check through polkit comes next; who
     /// asks, for what, and in polkit's words.
     Expect { who: Option<String>, command: Option<String>, message: Option<String> },
+    /// The caller itself, with its screen: is it them? (The shell chooser:
+    /// a shell that wants a password.) Tries count as sudo's do.
+    Verify { message: Option<String> },
     Enroll { uid: u32 },
     Remove { uid: u32 },
     Unlock { uid: u32 },
@@ -206,6 +209,13 @@ impl Service {
                     false => json!({ "error": "no shell of yours to show it" }),
                 };
                 return t.say(&v);
+            }
+            Ask::Verify { message } => {
+                let shown = self.screens.lock().expect("not poisoned").contains_key(&peer);
+                match shown {
+                    true => self.check(peer, json!({ "message": message }), &t),
+                    false => Err(anyhow::anyhow!("no screen of yours to show it")),
+                }
             }
             _ if !root => Err(anyhow::anyhow!("only for root")),
             Ask::Check { uid, polkit: true, .. } => {

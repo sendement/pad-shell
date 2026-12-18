@@ -35,6 +35,8 @@ mod shapes;
 mod radial;
 mod saver;
 mod screen;
+mod select;
+mod select_ui;
 mod sfx;
 mod switcher;
 mod tune;
@@ -49,6 +51,22 @@ use tokio::sync::mpsc;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,usvg=error")).init();
+    // The login session: which shell (see select.rs).
+    if std::env::args().nth(1).as_deref() == Some("select") {
+        return select::session();
+    }
+    if std::env::args().nth(1).as_deref() == Some("select-held") {
+        println!("{}", select::held());
+        return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("select-ui") {
+        let ask = std::env::args().skip_while(|a| a != "--ask").nth(1);
+        return select_ui::run(ask).await;
+    }
+    // The next start goes to this shell ("choose": the choice).
+    if std::env::args().nth(1).as_deref() == Some("next-shell") {
+        return select::set_next(&std::env::args().nth(2).unwrap_or_else(|| select::CHOOSE.into()));
+    }
     if std::env::args().nth(1).as_deref() == Some("probe") {
         return probe();
     }

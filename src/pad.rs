@@ -371,7 +371,7 @@ fn revive_later(usb: Option<String>) {
     });
 }
 
-fn btn_of(k: KeyCode) -> Option<Btn> {
+pub(crate) fn btn_of(k: KeyCode) -> Option<Btn> {
     Some(match k {
         KeyCode::BTN_SOUTH => Btn::A,
         KeyCode::BTN_EAST => Btn::B,

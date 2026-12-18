@@ -64,6 +64,7 @@ pub fn page(l: &Lang) -> Value {
     button("poweroff", true, l.t("Power off", "Выключение"), l.t("Power off", "Выключить"), lost);
     button("firmware", Path::new("/sys/firmware/efi").exists(), l.t("Restart into BIOS", "Перезагрузка в BIOS"), l.t("Restart", "Перезагрузить"),
         l.t("To the device's own settings", "В настройки самого устройства"));
+    shells(l, &mut items);
     items.push(json!({ "type": "header", "text": l.t("The device's power button", "Кнопка питания на корпусе") }));
     items.push(json!({ "type": "choice", "id": "power_button", "label": l.t("A press", "Нажатие"), "value": Config::load().power_button,
         "options": [
@@ -75,7 +76,57 @@ pub fn page(l: &Lang) -> Value {
     json!({ "title": l.t("Power", "Питание"), "items": items })
 }
 
+/// The other shells, once the chooser is installed: going there, and which
+/// starts and which asks for a password.
+fn shells(l: &Lang, items: &mut Vec<Value>) {
+    if !Path::new("/usr/share/wayland-sessions").join(format!("{}.desktop", crate::select::SESSION)).exists() {
+        return;
+    }
+    let all = crate::select::shells();
+    let prefs = crate::select::Prefs::load();
+    items.push(json!({ "type": "header", "text": l.t("Shells", "Оболочки") }));
+    for s in all.iter().filter(|s| !s.ours()) {
+        items.push(json!({ "type": "button", "id": format!("shell:{}", s.id), "label": format!("{} {}", l.t("Go to", "Перейти в"), s.name),
+            "text": l.t("Go", "Перейти"), "hint": l.t("This shell closes; unsaved is lost", "Эта оболочка закроется, несохранённое пропадёт") }));
+    }
+    items.push(json!({ "type": "button", "id": format!("shell:{}", crate::select::CHOOSE), "label": l.t("Choose a shell", "Выбор оболочки"),
+        "text": l.t("Open", "Открыть"), "hint": l.t("This shell closes, the choice comes up", "Эта оболочка закроется, откроется выбор") }));
+    items.push(json!({ "type": "choice", "id": "shell_default", "label": l.t("Starts by itself", "Запускается сама"), "value": prefs.default,
+        "options": all.iter().map(|s| json!({ "value": s.id, "label": s.name })).collect::<Vec<_>>(),
+        "hint": l.t("Xbox held at start: the choice", "С зажатой Xbox при включении: выбор") }));
+    for s in &all {
+        items.push(json!({ "type": "toggle", "id": format!("shell_free:{}", s.id), "label": format!("{}: {}", s.name, l.t("no password", "без пароля")),
+            "value": prefs.free(&s.id) }));
+    }
+}
+
+/// A setting of the shells' part.
+pub fn set_shell(id: &str, v: &Value) -> anyhow::Result<()> {
+    let mut p = crate::select::Prefs::load();
+    if id == "shell_default" {
+        p.default = v.as_str().unwrap_or("hyprland").to_owned();
+    } else if let Some(s) = id.strip_prefix("shell_free:") {
+        p.free.retain(|f| f != s);
+        if v.as_bool() == Some(true) {
+            p.free.push(s.to_owned());
+        }
+    }
+    p.save()
+}
+
 pub fn press(l: &Lang, id: &str) -> Value {
+    if let Some(shell) = id.strip_prefix("shell:") {
+        if dry() {
+            eprintln!("dry run: {id}");
+            return json!({ "close": true });
+        }
+        if let Err(e) = crate::select::set_next(shell) {
+            return json!({ "error": format!("{e:#}") });
+        }
+        // The session ends; the login manager starts the chooser again.
+        let _ = crate::hypr::request_blocking("dispatch hl.dsp.exit()");
+        return json!({ "close": true });
+    }
     let method = match id {
         "sleep" => "Suspend",
         "reboot" | "firmware" => "Reboot",

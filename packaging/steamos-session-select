@@ -1,0 +1,18 @@
+#!/bin/sh
+# Steam's "Switch to Desktop" (and the like), for pad-shell's chooser: the
+# next session goes to the shell asked for; this one ends.
+bin="$HOME/.local/bin/pad-shell"
+[ -x "$bin" ] || bin="$(command -v pad-shell)"
+case "$1" in
+    plasma | desktop)
+        "$bin" next-shell hyprland
+        steam -shutdown
+        systemctl --user stop gamescope-session.target
+        ;;
+    gamescope)
+        "$bin" next-shell gamescope-session
+        hyprctl dispatch 'hl.dsp.exit()' >/dev/null 2>&1 || true
+        ;;
+    persistent | oneshot) ;;
+    *) exec /usr/bin/steamos-session-select "$@" ;;
+esac

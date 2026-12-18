@@ -1,0 +1,14 @@
+#!/bin/sh
+# The login session: pad-shell's shell chooser. Should it be missing or
+# fail before a shell starts, Hyprland starts as before: never a login that
+# comes back at once. A shell that ran and ended ends the session.
+bin="$HOME/.local/bin/pad-shell"
+[ -x "$bin" ] || bin="$(command -v pad-shell)"
+ran="${XDG_RUNTIME_DIR:-/tmp}/pad-shell-select.ran"
+rm -f "$ran"
+if [ -n "$bin" ]; then
+    "$bin" select >>"${XDG_RUNTIME_DIR:-/tmp}/pad-shell-select.log" 2>&1
+fi
+[ -e "$ran" ] && exit 0
+export XDG_CURRENT_DESKTOP=Hyprland XDG_SESSION_DESKTOP=hyprland DESKTOP_SESSION=hyprland
+exec /usr/bin/start-hyprland

@@ -170,6 +170,52 @@ pub fn status() -> Option<(bool, u64)> {
     Some((v["set"].as_bool()?, v["left"].as_u64()?))
 }
 
+/// How asking the caller's own code went.
+#[derive(Debug, PartialEq)]
+pub enum Verdict {
+    Right,
+    Wrong,
+    /// Put aside (B): nothing wanted now.
+    Cancelled,
+    /// The password instead: Xbox pressed, or no code to ask.
+    Password,
+}
+
+/// The caller's own code, asked on its screen (the shell chooser).
+pub fn verify(message: &str) -> Verdict {
+    use std::io::{BufRead, Write};
+    if !matches!(status(), Some((true, left)) if left > 0) {
+        return Verdict::Password;
+    }
+    let ask = || -> Result<Value> {
+        let mut s = std::os::unix::net::UnixStream::connect(SOCKET)?;
+        // As long as the window may stay up.
+        s.set_read_timeout(Some(Duration::from_secs(600)))?;
+        s.write_all(format!("{}\n", json!({ "op": "verify", "message": message })).as_bytes())?;
+        let mut l = String::new();
+        std::io::BufReader::new(s).read_line(&mut l)?;
+        Ok(serde_json::from_str(&l)?)
+    };
+    match ask() {
+        Ok(v) if v["ok"] == true => Verdict::Right,
+        Ok(v) => {
+            let e = v["error"].as_str().unwrap_or_default();
+            log::info!("gamepad code: {e}");
+            if e.contains("password instead") || e.contains("too many") || e.contains("no code") || e.contains("no screen") {
+                Verdict::Password
+            } else if e.contains("wrong code") {
+                Verdict::Wrong
+            } else {
+                Verdict::Cancelled
+            }
+        }
+        Err(e) => {
+            log::warn!("gamepad code: {e:#}");
+            Verdict::Password
+        }
+    }
+}
+
 /// The polkit agent: a code may answer what comes next. False: it can't
 /// (no code, no tries left, the service or the window not there).
 pub fn expect(who: Option<&str>, command: Option<&str>, message: &str) -> bool {

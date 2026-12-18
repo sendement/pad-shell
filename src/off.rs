@@ -68,15 +68,6 @@ pub fn page(l: &Lang) -> Value {
     button("poweroff", true, l.t("Power off", "Выключение"), l.t("Power off", "Выключить"), lost);
     button("firmware", Path::new("/sys/firmware/efi").exists(), l.t("Restart into BIOS", "Перезагрузка в BIOS"), l.t("Restart", "Перезагрузить"),
         l.t("To the device's own settings", "В настройки самого устройства"));
-    items.push(json!({ "type": "choice", "id": "lock_after", "label": l.t("Locks after sleep", "Блокировать после сна"),
-        "value": Config::load().lock_after.to_string(),
-        "options": [
-            { "value": "-1", "label": l.t("Never", "Никогда") },
-            { "value": "0", "label": l.t("Always", "Всегда") },
-            { "value": "5", "label": l.t("After 5 min", "Если спал 5 мин") },
-            { "value": "15", "label": l.t("After 15 min", "Если спал 15 мин") },
-            { "value": "60", "label": l.t("After an hour", "Если спал час") },
-        ] }));
     items.push(json!({ "type": "header", "text": l.t("When nobody is about", "При бездействии") }));
     let cfg = Config::load();
     let mins = |v: &[u32]| -> Vec<Value> {
@@ -90,7 +81,6 @@ pub fn page(l: &Lang) -> Value {
     items.push(json!({ "type": "choice", "id": "idle_sleep", "label": l.t("Sleeps", "Сон"),
         "value": cfg.idle_sleep.to_string(), "options": mins(&[0, 5, 10, 15, 20, 30, 60]),
         "hint": l.t("Not while a program asks to wait (downloads)", "Не пока программа просит подождать (загрузки)") }));
-    shells(l, &mut items);
     items.push(json!({ "type": "header", "text": l.t("The device's power button", "Кнопка питания на корпусе") }));
     items.push(json!({ "type": "choice", "id": "power_button", "label": l.t("A press", "Нажатие"), "value": Config::load().power_button,
         "options": [
@@ -104,7 +94,7 @@ pub fn page(l: &Lang) -> Value {
 
 /// The other shells, once the chooser is installed: going there, and which
 /// starts and which asks for a password.
-fn shells(l: &Lang, items: &mut Vec<Value>) {
+pub fn shells(l: &Lang, items: &mut Vec<Value>) {
     if !Path::new("/usr/share/wayland-sessions").join(format!("{}.desktop", crate::select::SESSION)).exists() {
         return;
     }
@@ -130,6 +120,19 @@ fn shells(l: &Lang, items: &mut Vec<Value>) {
             "value": !prefs.hidden(s), "disabled": fixed,
             "hint": if fixed { l.t("It starts by itself, so it stays", "Запускается сама, поэтому остаётся") } else { l.t("Hidden: not offered anywhere", "Скрытая нигде не предлагается") } }));
     }
+}
+
+/// When the device locks by itself.
+pub fn lock_items(l: &Lang, items: &mut Vec<Value>) {
+    items.push(json!({ "type": "choice", "id": "lock_after", "label": l.t("Locks after sleep", "Блокировать после сна"),
+        "value": Config::load().lock_after.to_string(),
+        "options": [
+            { "value": "-1", "label": l.t("Never", "Никогда") },
+            { "value": "0", "label": l.t("Always", "Всегда") },
+            { "value": "5", "label": l.t("After 5 min", "Если спал 5 мин") },
+            { "value": "15", "label": l.t("After 15 min", "Если спал 15 мин") },
+            { "value": "60", "label": l.t("After an hour", "Если спал час") },
+        ] }));
 }
 
 /// A setting of the shells' part.

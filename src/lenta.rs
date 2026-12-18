@@ -84,6 +84,7 @@ pub async fn serve() -> Result<()> {
         "set" if page == "power" => tune::set(&l, id, &req["value"]),
         "press" if page == "power" => tune::press(&l, id),
         "press" if page == crate::off::PAGE => crate::off::press(&l, id),
+        "press" if page == "code" && id.starts_with("shell:") => crate::off::press(&l, id),
         "press" if page == "code" => code_press(&l, id),
         "press" if page == "notes_set" && id == "sample" => notes_sample(&l),
         "set" => match crate::lenta_net::set(&l, page, id, &req["value"]) {
@@ -91,27 +92,7 @@ pub async fn serve() -> Result<()> {
             None => set(&mut h, &l, id, &req["value"]).await,
         },
         "press" => crate::lenta_net::press(&l, page, id).unwrap_or_else(|| json!({})),
-        _ => match page {
-            "power" => tune::page(&l),
-            "system" => system_page(&mut h, &l).await,
-            "code" => code_page(&l),
-            "finger" => finger_page(&l),
-            "paddles" => paddles_page(&l),
-            "bar" => bar_page(&l),
-            "theme" => theme_page(&l),
-            "notes_set" => notes_page(&l),
-            "screen" => screen_page(&l),
-            crate::off::PAGE => crate::off::page(&l),
-            crate::saver::PAGE => crate::saver::page(&l),
-            crate::fans::PAGE => crate::fans::page(&l),
-            crate::lights::PAGE => crate::lights::page(&l),
-            crate::sfx::PAGE => crate::sfx::page(&l),
-            "keyboard" => keyboard_page(&l),
-            p => match crate::lenta_net::page(&l, p) {
-                Some(a) => a,
-                None => main_page(&mut h, &l).await,
-            },
-        },
+        _ => page_named(&mut h, &l, page).await,
     };
     // Every page brings the panel along: its values change.
     if (op == "page" || answer.get("items").is_some())
@@ -123,39 +104,123 @@ pub async fn serve() -> Result<()> {
     Ok(())
 }
 
+/// A page by its name.
+async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
+    match page {
+        "find" => find_index(h, l).await,
+            "power" => tune::page(l),
+            "system" => system_page(h, l).await,
+            "code" => code_page(l),
+            "finger" => finger_page(l),
+            "finger_look" => finger_look_page(l),
+            "radial" => radial_page(l),
+            "touch" => touch_page(l),
+            "windows" => windows_page(l),
+            "panel_look" => panel_look_page(l),
+            "paddles" => paddles_page(l),
+            "bar" => bar_page(l),
+            "theme" => {
+                let mut t = theme_page(l);
+                if let Some(a) = t["items"].as_array_mut() {
+                    let at = scale_items(h, l).await;
+                    a.splice(0..0, at);
+                }
+                t
+            }
+            "notes_set" => notes_page(l),
+            "screen" => screen_page(l),
+            crate::off::PAGE => crate::off::page(l),
+            crate::saver::PAGE => crate::saver::page(l),
+            crate::fans::PAGE => crate::fans::page(l),
+            crate::lights::PAGE => crate::lights::page(l),
+            crate::sfx::PAGE => crate::sfx::page(l),
+            "keyboard" => keyboard_page(l),
+            p => match crate::lenta_net::page(l, p) {
+                Some(a) => a,
+                // "main" too: the list of sections is all it is asked for.
+                None => touch_page(l),
+            },
+        
+    }
+}
+
+/// Pages reached from a section's page, and the section.
+const SUBPAGES: [(&str, &str); 2] = [("finger_look", "finger"), ("radial", "finger")];
+
+/// Every line of every page, for the panel's search: where it is, its
+/// words, its key there (as `settings::lines` makes them).
+async fn find_index(h: &mut Hypr, l: &Lang) -> Value {
+    let nav = nav(l);
+    let mut pages: Vec<(String, String)> = nav.as_array().into_iter().flatten().filter_map(|p| p["page"].as_str()).map(|p| (p.to_owned(), p.to_owned())).collect();
+    pages.extend(SUBPAGES.iter().map(|(p, of)| (p.to_string(), of.to_string())));
+    let mut out = Vec::new();
+    for (page, section) in pages {
+        // These list what is around, not settings.
+        if matches!(page.as_str(), "wifi" | "bluetooth") {
+            continue;
+        }
+        let v = Box::pin(page_named(h, l, &page)).await;
+        let title = v["title"].as_str().unwrap_or_default().to_owned();
+        let mut head = String::new();
+        for (n, i) in v["items"].as_array().into_iter().flatten().enumerate() {
+            let t = i["type"].as_str().unwrap_or_default();
+            if t == "header" {
+                head = i["text"].as_str().unwrap_or_default().to_owned();
+                continue;
+            }
+            let label = i["label"].as_str().unwrap_or_default();
+            if t == "text" || label.is_empty() {
+                continue;
+            }
+            let id = i["id"].as_str().unwrap_or_default();
+            let key = match t {
+                "link" => format!("link:{}", i["page"].as_str().unwrap_or_default()),
+                _ if id.is_empty() => format!("#{n}"),
+                _ => id.to_owned(),
+            };
+            let words = i["options"].as_array().into_iter().flatten().filter_map(|o| o["label"].as_str()).collect::<Vec<_>>().join(" ");
+            out.push(json!({ "page": page, "section": section, "title": title, "head": head, "label": label,
+                             "hint": i["hint"].as_str().unwrap_or_default(), "words": words, "key": key }));
+        }
+    }
+    json!({ "title": "", "find": out })
+}
+
 fn nav(l: &Lang) -> Value {
     let (wifi, bt) = crate::lenta_net::nav_values(l);
-    let mut all = json!([
-        { "page": "main", "label": l.t("Interface", "Интерфейс"), "icon": "sliders" },
-        { "page": "power", "label": l.t("Performance", "Производительность"), "icon": "sliders", "value": tune::nav_value(l) },
-        { "page": "saver", "label": l.t("Saver", "Экономия"), "icon": "sliders", "value": crate::saver::nav_value(l) },
-        { "page": "screen", "label": l.t("Screen", "Экран"), "icon": "sliders" },
-        { "page": "wifi", "label": "Wi-Fi", "icon": "wifi", "value": wifi },
-        { "page": "bluetooth", "label": "Bluetooth", "icon": "bluetooth", "value": bt },
-        { "page": "keyboard", "label": l.t("Keyboard", "Клавиатура"), "icon": "settings" },
-        { "page": "finger", "label": l.t("Sticks", "Стики"), "icon": "play" },
-        { "page": "paddles", "label": l.t("Paddles", "Лепестки"), "icon": "play" },
-        { "page": "bar", "label": l.t("Dock bar", "Док-панель"), "icon": "sliders" },
-        { "page": "theme", "label": l.t("Theme", "Тема"), "icon": "sliders" },
-        { "page": "notes_set", "label": l.t("Notifications", "Уведомления"), "icon": "about" },
-        { "page": "sound", "label": l.t("Sounds", "Звуки"), "icon": "settings" },
-        { "page": "code", "label": l.t("Gamepad code", "Код для sudo"), "icon": "about" },
-        { "page": "system", "label": l.t("System", "Система"), "icon": "about" },
-        { "page": "off", "label": l.t("Power", "Питание"), "icon": "about" },
-    ]);
-    if crate::fans::here()
-        && let Some(a) = all.as_array_mut()
-    {
-        let at = a.iter().position(|p| p["page"] == "saver").map_or(0, |i| i + 1);
-        a.insert(at, json!({ "page": crate::fans::PAGE, "label": l.t("Cooling", "Охлаждение"), "icon": "settings", "value": crate::fans::nav_value(l) }));
-    }
-    if crate::lights::find().is_some()
-        && let Some(a) = all.as_array_mut()
-    {
-        let at = a.iter().position(|p| p["page"] == "wifi").unwrap_or(0);
-        a.insert(at, json!({ "page": crate::lights::PAGE, "label": l.t("Lights", "Подсветка"), "icon": "settings" }));
-    }
-    all
+    let fans = crate::fans::here();
+    let lights = crate::lights::find().is_some();
+    let (net, device, control, look, system) = (
+        l.t("Connections", "Подключения"),
+        l.t("Device", "Устройство"),
+        l.t("Control", "Управление"),
+        l.t("Look", "Внешний вид"),
+        l.t("System", "Система"),
+    );
+    let all = [
+        // Up top in the panel, before the groups.
+        Some(json!({ "page": "power", "label": l.t("Performance", "Производительность"), "icon": "sliders", "value": tune::nav_value(l) })),
+        Some(json!({ "page": "off", "label": l.t("Power", "Питание"), "icon": "about" })),
+        Some(json!({ "page": "wifi", "label": "Wi-Fi", "icon": "wifi", "value": wifi, "group": net })),
+        Some(json!({ "page": "bluetooth", "label": "Bluetooth", "icon": "bluetooth", "value": bt, "group": net })),
+        Some(json!({ "page": "screen", "label": l.t("Screen", "Экран"), "icon": "sliders", "group": device })),
+        Some(json!({ "page": "saver", "label": l.t("Saver", "Экономия"), "icon": "sliders", "value": crate::saver::nav_value(l), "group": device })),
+        fans.then(|| json!({ "page": crate::fans::PAGE, "label": l.t("Cooling", "Охлаждение"), "icon": "settings", "value": crate::fans::nav_value(l), "group": device })),
+        lights.then(|| json!({ "page": crate::lights::PAGE, "label": l.t("Lights", "Подсветка"), "icon": "settings", "group": device })),
+        Some(json!({ "page": "finger", "label": l.t("Sticks", "Стики"), "icon": "play", "group": control })),
+        Some(json!({ "page": "paddles", "label": l.t("Paddles", "Лепестки"), "icon": "play", "group": control })),
+        Some(json!({ "page": "keyboard", "label": l.t("Keyboard", "Клавиатура"), "icon": "settings", "group": control })),
+        Some(json!({ "page": "touch", "label": l.t("Touch", "Касания"), "icon": "settings", "group": control })),
+        Some(json!({ "page": "theme", "label": l.t("Theme", "Тема"), "icon": "sliders", "group": look })),
+        Some(json!({ "page": "bar", "label": l.t("Dock bar", "Док-панель"), "icon": "sliders", "group": look })),
+        Some(json!({ "page": "panel_look", "label": l.t("Control panel", "Панель управления"), "icon": "sliders", "group": look })),
+        Some(json!({ "page": "notes_set", "label": l.t("Notifications", "Уведомления"), "icon": "about", "group": look })),
+        Some(json!({ "page": "sound", "label": l.t("Sounds", "Звуки"), "icon": "settings", "group": look })),
+        Some(json!({ "page": "windows", "label": l.t("Windows", "Окна"), "icon": "sliders", "group": system })),
+        Some(json!({ "page": "code", "label": l.t("Security", "Безопасность"), "icon": "about", "group": system })),
+        Some(json!({ "page": "system", "label": l.t("About", "Об устройстве"), "icon": "about", "group": system })),
+    ];
+    Value::Array(all.into_iter().flatten().collect())
 }
 
 /// The focused monitor as Hyprland reports it.
@@ -174,7 +239,8 @@ fn auto_zoom(m: &Value) -> f32 {
     Config::default().ui_scale((f("width"), f("height")), f("scale").max(0.1), (f("physicalWidth"), f("physicalHeight")))
 }
 
-async fn main_page(h: &mut Hypr, l: &Lang) -> Value {
+/// The shell's size: at the top of the theme.
+async fn scale_items(h: &mut Hypr, l: &Lang) -> Vec<Value> {
     let cfg = Config::load();
     let mon = monitor(h).await;
     let auto = mon.as_ref().map(auto_zoom);
@@ -182,12 +248,11 @@ async fn main_page(h: &mut Hypr, l: &Lang) -> Value {
         let f = |k: &str| m[k].as_f64().unwrap_or(0.0);
         cfg.ui_scale((f("width"), f("height")), f("scale").max(0.1), (f("physicalWidth"), f("physicalHeight")))
     });
-    let profile = crate::profile::current();
     let mut items = vec![
-        json!({ "type": "header", "text": l.t("Shell screens", "Экраны шелла") }),
+        json!({ "type": "header", "text": l.t("Size", "Размер") }),
         json!({
             "type": "slider", "id": "ui_zoom",
-            "label": l.t("Size", "Размер"),
+            "label": l.t("Shell screens", "Экраны шелла"),
             "value": (cfg.ui_zoom * 100.0).round(), "min": 70, "max": 200, "step": 5, "unit": "%",
             "hint": l.t("On top of what suits this screen", "Поверх того, что подходит этому экрану")
         }),
@@ -199,33 +264,43 @@ async fn main_page(h: &mut Hypr, l: &Lang) -> Value {
             "value": format!("{t:.2}× ({}: {a:.2}×)", l.t("for the screen", "под экран")),
         }));
     }
-    items.push(json!({ "type": "header", "text": l.t("Touch", "Касания") }));
-    items.push(json!({
-        "type": "toggle", "id": "gestures",
-        "label": l.t("Swipes from the edges", "Жесты от краёв"),
-        "value": cfg.gestures,
-        "hint": l.t("Up from the bottom: launcher, up and hold: apps, down from the top: quick settings. Over games, twice.",
-                    "Снизу вверх — лаунчер, вверх и задержать — приложения, сверху вниз — быстрые настройки. Поверх игр — дважды.")
-    }));
-    items.push(json!({
-        "type": "slider", "id": "gesture_edge",
-        "label": l.t("Edge width", "Ширина края"),
-        "value": cfg.gesture_edge.round(), "min": 2, "max": 40, "step": 1, "unit": l.t(" px", " пикс"),
-        "disabled": !cfg.gestures,
-        "hint": l.t("Touches and clicks there go to the shell, not the app", "Касания и клики там достаются шеллу, а не приложению")
-    }));
-    items.push(json!({ "type": "header", "text": l.t("Windows", "Окна") }));
-    items.push(json!({
+    items
+}
+
+fn touch_page(l: &Lang) -> Value {
+    let cfg = Config::load();
+    let items = vec![
+        json!({
+            "type": "toggle", "id": "gestures",
+            "label": l.t("Swipes from the edges", "Жесты от краёв"),
+            "value": cfg.gestures,
+            "hint": l.t("Up from the bottom: launcher, up and hold: apps, down from the top: quick settings. Over games, twice.",
+                        "Снизу вверх — лаунчер, вверх и задержать — приложения, сверху вниз — быстрые настройки. Поверх игр — дважды.")
+        }),
+        json!({
+            "type": "slider", "id": "gesture_edge",
+            "label": l.t("Edge width", "Ширина края"),
+            "value": cfg.gesture_edge.round(), "min": 2, "max": 40, "step": 1, "unit": l.t(" px", " пикс"),
+            "disabled": !cfg.gestures,
+            "hint": l.t("Touches and clicks there go to the shell, not the app", "Касания и клики там достаются шеллу, а не приложению")
+        }),
+    ];
+    json!({ "title": l.t("Touch", "Касания"), "items": items })
+}
+
+/// The windows' profiles (the PC one's own settings to come here).
+fn windows_page(l: &Lang) -> Value {
+    let items = vec![json!({
         "type": "choice", "id": "profile",
         "label": l.t("Profile", "Профиль"),
-        "value": profile,
+        "value": crate::profile::current(),
         "options": [
             { "value": "game", "label": l.t("Game: one app per screen", "Игровой: приложение на весь экран") },
             { "value": "pc", "label": l.t("PC: tiling", "ПК: плитка") },
         ],
         "hint": l.t("Also Xbox + View", "Также Xbox + View")
-    }));
-    json!({ "title": l.t("Shell", "Шелл"), "items": items })
+    })];
+    json!({ "title": l.t("Windows", "Окна"), "items": items })
 }
 
 async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
@@ -600,6 +675,25 @@ fn theme_page(l: &Lang) -> Value {
     ] })
 }
 
+/// The control panel's look and side.
+fn panel_look_page(l: &Lang) -> Value {
+    let cfg = Config::load();
+    let mut items = Vec::new();
+    items.push(json!({ "type": "choice", "id": "panel_style", "label": l.t("Shape", "Вид"), "value": cfg.panel_style,
+        "hint": l.t("A bubble keeps off the edges and takes the corners and margins of the theme", "Бабл отходит от краёв и берёт скругление и отступы темы"),
+        "options": [
+            { "value": "sheet", "label": l.t("The whole side", "Панель") },
+            { "value": "bubble", "label": l.t("Bubble", "Бабл") },
+        ] }));
+    items.push(json!({ "type": "choice", "id": "panel_side", "label": l.t("Comes from", "Выезжает"), "value": cfg.panel_side,
+        "hint": l.t("The right ASUS button, Xbox + Menu or a swipe down from the top", "Правая кнопка ASUS, Xbox + Menu или свайп сверху вниз"),
+        "options": [
+            { "value": "right", "label": l.t("The right", "Справа") },
+            { "value": "left", "label": l.t("The left", "Слева") },
+        ] }));
+    json!({ "title": l.t("Control panel", "Панель управления"), "items": items })
+}
+
 fn bar_page(l: &Lang) -> Value {
     let cfg = Config::load();
     let mut items = vec![
@@ -647,19 +741,6 @@ fn bar_page(l: &Lang) -> Value {
         items.push(json!({ "type": "toggle", "id": format!("bar_island_{id}"), "label": l.t(en, ru),
                            "value": cfg.bar_islands.iter().any(|i| i == id), "disabled": !cfg.bar }));
     }
-    items.push(json!({ "type": "header", "text": l.t("Control panel", "Панель управления") }));
-    items.push(json!({ "type": "choice", "id": "panel_style", "label": l.t("Shape", "Вид"), "value": cfg.panel_style,
-        "hint": l.t("A bubble keeps off the edges and takes the corners and margins of the theme", "Бабл отходит от краёв и берёт скругление и отступы темы"),
-        "options": [
-            { "value": "sheet", "label": l.t("The whole side", "Панель") },
-            { "value": "bubble", "label": l.t("Bubble", "Бабл") },
-        ] }));
-    items.push(json!({ "type": "choice", "id": "panel_side", "label": l.t("Comes from", "Выезжает"), "value": cfg.panel_side,
-        "hint": l.t("The right ASUS button, Xbox + Menu or a swipe down from the top", "Правая кнопка ASUS, Xbox + Menu или свайп сверху вниз"),
-        "options": [
-            { "value": "right", "label": l.t("The right", "Справа") },
-            { "value": "left", "label": l.t("The left", "Слева") },
-        ] }));
     json!({ "title": l.t("Dock bar", "Док-панель"), "items": items })
 }
 
@@ -695,6 +776,64 @@ fn paddles_page(l: &Lang) -> Value {
     json!({ "title": l.t("Paddles", "Лепестки"), "items": items })
 }
 
+/// How the sticks' fingers look.
+fn finger_look_page(l: &Lang) -> Value {
+    let cfg = Config::load();
+    let items = vec![
+        json!({
+            "type": "choice", "id": "finger_style", "label": l.t("Shape", "Форма"), "value": cfg.finger_style,
+            "options": [
+                { "value": "ring", "label": l.t("Ring", "Кольцо") },
+                { "value": "dot", "label": l.t("Dot", "Точка") },
+                { "value": "target", "label": l.t("Ring and dot", "Кольцо с точкой") },
+                { "value": "cross", "label": l.t("Crosshair", "Прицел") },
+                { "value": "halo", "label": l.t("Soft spot", "Мягкое пятно") },
+            ]
+        }),
+        json!({
+            "type": "choice", "id": "finger_color", "label": l.t("Colour", "Цвет"), "value": cfg.finger_color,
+            "hint": l.t("The left stick's finger is a little warmer", "Палец левого стика чуть теплее"),
+            "options": [
+                { "value": "white", "label": l.t("White", "Белый") },
+                { "value": "blue", "label": l.t("Blue", "Синий") },
+                { "value": "green", "label": l.t("Green", "Зелёный") },
+                { "value": "yellow", "label": l.t("Yellow", "Жёлтый") },
+                { "value": "pink", "label": l.t("Pink", "Розовый") },
+                { "value": "red", "label": l.t("Red", "Красный") },
+            ]
+        }),
+        json!({ "type": "toggle", "id": "finger_outline", "label": l.t("Dark edge", "Тёмная обводка"), "value": cfg.finger_outline,
+                "hint": l.t("Shows on light pictures", "Видно на светлом") }),
+        json!({ "type": "toggle", "id": "finger_shadow", "label": l.t("Shadow", "Тень"), "value": cfg.finger_shadow }),
+        json!({ "type": "toggle", "id": "finger_glow", "label": l.t("Glow", "Свечение"), "value": cfg.finger_glow }),
+        json!({
+            "type": "slider", "id": "finger_opacity", "label": l.t("Opacity", "Непрозрачность"),
+            "value": (cfg.finger_opacity * 100.0).round(), "min": 30, "max": 100, "step": 5, "unit": "%"
+        }),
+    ];
+    json!({ "title": l.t("Circle look", "Вид кружков"), "items": items })
+}
+
+/// What the radial menu offers.
+fn radial_page(l: &Lang) -> Value {
+    let cfg = Config::load();
+    let on = cfg.finger_trigger.as_deref() == Some("menu");
+    let mut items = Vec::new();
+    if !on {
+        items.push(json!({ "type": "text", "text": l.t(
+            "It opens on the lower trigger: choose the radial menu for it on the sticks' page.",
+            "Открывается нижним курком: выбери для него радиальное меню на странице стиков.") }));
+    }
+    let items_now = cfg.radial_items.clone().unwrap_or_else(|| radial::DEFAULT.iter().map(|s| s.to_string()).collect());
+    for (id, en, ru) in radial::ACTIONS {
+        items.push(json!({
+            "type": "toggle", "id": format!("radial_{id}"), "label": l.t(en, ru),
+            "value": items_now.iter().any(|i| i == id), "disabled": !on
+        }));
+    }
+    json!({ "title": l.t("Radial menu", "Радиальное меню"), "items": items })
+}
+
 fn finger_page(l: &Lang) -> Value {
     let cfg = Config::load();
     let (right, left) = cfg.stick_modes();
@@ -727,37 +866,7 @@ fn finger_page(l: &Lang) -> Value {
             "label": l.t("Circle size", "Размер кружка"),
             "value": (cfg.finger_size * 100.0).round(), "min": 50, "max": 250, "step": 10, "unit": "%"
         }),
-        json!({ "type": "header", "text": l.t("Circle look", "Вид кружков") }),
-        json!({
-            "type": "choice", "id": "finger_style", "label": l.t("Shape", "Форма"), "value": cfg.finger_style,
-            "options": [
-                { "value": "ring", "label": l.t("Ring", "Кольцо") },
-                { "value": "dot", "label": l.t("Dot", "Точка") },
-                { "value": "target", "label": l.t("Ring and dot", "Кольцо с точкой") },
-                { "value": "cross", "label": l.t("Crosshair", "Прицел") },
-                { "value": "halo", "label": l.t("Soft spot", "Мягкое пятно") },
-            ]
-        }),
-        json!({
-            "type": "choice", "id": "finger_color", "label": l.t("Colour", "Цвет"), "value": cfg.finger_color,
-            "hint": l.t("The left stick's finger is a little warmer", "Палец левого стика чуть теплее"),
-            "options": [
-                { "value": "white", "label": l.t("White", "Белый") },
-                { "value": "blue", "label": l.t("Blue", "Синий") },
-                { "value": "green", "label": l.t("Green", "Зелёный") },
-                { "value": "yellow", "label": l.t("Yellow", "Жёлтый") },
-                { "value": "pink", "label": l.t("Pink", "Розовый") },
-                { "value": "red", "label": l.t("Red", "Красный") },
-            ]
-        }),
-        json!({ "type": "toggle", "id": "finger_outline", "label": l.t("Dark edge", "Тёмная обводка"), "value": cfg.finger_outline,
-                "hint": l.t("Shows on light pictures", "Видно на светлом") }),
-        json!({ "type": "toggle", "id": "finger_shadow", "label": l.t("Shadow", "Тень"), "value": cfg.finger_shadow }),
-        json!({ "type": "toggle", "id": "finger_glow", "label": l.t("Glow", "Свечение"), "value": cfg.finger_glow }),
-        json!({
-            "type": "slider", "id": "finger_opacity", "label": l.t("Opacity", "Непрозрачность"),
-            "value": (cfg.finger_opacity * 100.0).round(), "min": 30, "max": 100, "step": 5, "unit": "%"
-        }),
+        json!({ "type": "link", "page": "finger_look", "label": l.t("Circle look", "Вид кружков"), "value": "" }),
         json!({ "type": "header", "text": l.t("Lower trigger", "Нижний курок") }),
         json!({
             "type": "choice", "id": "finger_trigger", "label": l.t("Lower trigger", "Нижний курок"), "value": trigger,
@@ -776,15 +885,8 @@ fn finger_page(l: &Lang) -> Value {
             "type": "slider", "id": "lens_size", "label": l.t("Magnifier: size", "Лупа: размер"), "disabled": trigger != "lens",
             "value": cfg.lens_size.round(), "min": 120, "max": 500, "step": 10, "unit": l.t(" px", " пикс")
         }),
-        json!({ "type": "header", "text": l.t("Radial menu", "Радиальное меню") }),
+        json!({ "type": "link", "page": "radial", "label": l.t("Radial menu", "Радиальное меню"), "value": "" }),
     ];
-    let items_now = cfg.radial_items.clone().unwrap_or_else(|| radial::DEFAULT.iter().map(|s| s.to_string()).collect());
-    for (id, en, ru) in radial::ACTIONS {
-        items.push(json!({
-            "type": "toggle", "id": format!("radial_{id}"), "label": l.t(en, ru),
-            "value": items_now.iter().any(|i| i == id), "disabled": trigger != "menu"
-        }));
-    }
     items.extend([
         json!({ "type": "header", "text": l.t("Mouse and scroll", "Мышь и прокрутка") }),
         json!({
@@ -951,7 +1053,11 @@ fn code_page(l: &Lang) -> Value {
             items.push(button("remove", l.t("Password only", "Только пароль"), ask, l.t("Remove the code", "Убрать код")));
         }
     }
-    json!({ "title": l.t("Gamepad code", "Код для sudo"), "items": items, "refresh": 2000 })
+    items.insert(0, json!({ "type": "header", "text": l.t("Gamepad code for sudo", "Код геймпада для sudo") }));
+    items.push(json!({ "type": "header", "text": l.t("Lock", "Блокировка") }));
+    crate::off::lock_items(l, &mut items);
+    crate::off::shells(l, &mut items);
+    json!({ "title": l.t("Security", "Безопасность"), "items": items, "refresh": 2000 })
 }
 
 fn code_press(l: &Lang, id: &str) -> Value {

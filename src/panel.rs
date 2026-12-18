@@ -111,6 +111,81 @@ enum W {
     Line(String),
     Track(String),
     Peek,
+    /// The search field over the sections, and what it found.
+    Search,
+    Found(usize),
+}
+
+/// The search field's id as it is typed into.
+const FIND: &str = "find";
+/// Its height, and a line of what it found.
+const FIND_H: f32 = 40.0;
+const FOUND_H: f32 = 52.0;
+/// The list of sections' own back.
+const NAV_BACK: (u8, u8, u8) = (24, 26, 34);
+
+/// A line of some page, as the search knows it.
+#[derive(Debug, Clone)]
+struct Found {
+    page: String,
+    /// The section it is under (the page itself, or the one leading to it).
+    section: String,
+    title: String,
+    head: String,
+    label: String,
+    hint: String,
+    words: String,
+    /// The line's key on its page; "" for the section itself.
+    key: String,
+}
+
+/// What fits these words: sections first, then lines by how well.
+fn find(query: &str, index: &[Found], parts: &[Part]) -> Vec<Found> {
+    // Words people say that the pages put otherwise.
+    const ALIASES: [(&str, &str); 8] = [
+        ("блюр", "размы"),
+        ("blur", "размы"),
+        ("тдп", "tdp"),
+        ("вайфай", "wi-fi"),
+        ("wifi", "wi-fi"),
+        ("блютуз", "bluetooth"),
+        ("пароль", "пароль"),
+        ("рамк", "скругл"),
+    ];
+    let words: Vec<String> = query
+        .to_lowercase()
+        .split_whitespace()
+        .map(|w| ALIASES.iter().find(|(a, _)| a.starts_with(w) && w.chars().count() >= 3).map_or(w, |(_, to)| to).to_owned())
+        .collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let has = |t: &str| {
+        let t = t.to_lowercase();
+        words.iter().all(|w| t.contains(w.as_str()))
+    };
+    let starts = |t: &str| {
+        let t = t.to_lowercase();
+        t.starts_with(words[0].as_str()) || t.split(|c: char| !c.is_alphanumeric()).any(|x| x.starts_with(words[0].as_str()))
+    };
+    let mut out: Vec<(u8, Found)> = Vec::new();
+    for p in parts.iter().filter(|p| has(&p.label)) {
+        let f = Found { page: p.page.clone(), section: p.page.clone(), title: p.label.clone(), head: String::new(), label: p.label.clone(),
+                        hint: String::new(), words: String::new(), key: String::new() };
+        out.push((0, f));
+    }
+    for f in index {
+        let rank = match () {
+            _ if has(&f.label) && starts(&f.label) => 1,
+            _ if has(&f.label) => 2,
+            _ if has(&format!("{} {} {}", f.title, f.head, f.label)) => 3,
+            _ if has(&format!("{} {} {} {}", f.title, f.label, f.hint, f.words)) => 4,
+            _ => continue,
+        };
+        out.push((rank, f.clone()));
+    }
+    out.sort_by_key(|x| x.0);
+    out.into_iter().map(|x| x.1).take(60).collect()
 }
 
 /// Drawn here; the pages of `settings.rs` come after it: the first of them
@@ -156,6 +231,24 @@ const NAV: f32 = 236.0;
 /// A section in the window's list, with the gap after it.
 const NAV_H: f32 = 44.0;
 const NAV_PAD: f32 = 12.0;
+/// A group's name over its sections in the list.
+const NAV_HEAD: f32 = 30.0;
+
+/// Where section `i` is in the window's list (points from its top), the
+/// groups' names counted.
+fn nav_top(parts: &[Part], i: usize) -> f32 {
+    let heads = (0..=i.saturating_sub(SECTIONS).min(parts.len().saturating_sub(1)))
+        .take_while(|_| i >= SECTIONS)
+        .filter(|&j| group_starts(parts, j))
+        .count();
+    NAV_PAD + i as f32 * NAV_H + heads as f32 * NAV_HEAD
+}
+
+/// Does a group begin at this part?
+fn group_starts(parts: &[Part], j: usize) -> bool {
+    let g = &parts[j].group;
+    !g.is_empty() && (j == 0 || parts[j - 1].group != *g)
+}
 const LINE_GAP: f32 = 6.0;
 
 const FG: Color32 = Color32::from_rgb(232, 234, 240);
@@ -163,7 +256,12 @@ const DIM: Color32 = Color32::from_rgb(160, 166, 180);
 /// Rows and tiles: a little see-through too when the panels are.
 fn boxed() -> Color32 {
     let t = crate::theme::get();
-    Color32::from_rgba_unmultiplied(38, 42, 54, (255.0 * (0.45 + 0.55 * t.glass)) as u8)
+    // See-through for real on the blur, and lighter the more it is, so
+    // that it still stands out of the panel under it.
+    let g = t.glass;
+    let k = 1.0 - g;
+    let mix = |a: f32, b: f32| (a + (b - a) * k) as u8;
+    Color32::from_rgba_unmultiplied(mix(38.0, 74.0), mix(42.0, 80.0), mix(54.0, 100.0), (255.0 * (0.15 + 0.85 * g * g * g)) as u8)
 }
 
 /// The least the panel covers: more than its dim backdrop ever does, so
@@ -253,6 +351,10 @@ struct Shown {
     /// Where the mouse is.
     hover: Option<Pos2>,
     edit: Option<Edit>,
+    /// Searched for, and found: the one chosen last.
+    query: String,
+    found: Vec<Found>,
+    found_at: usize,
     /// What was typed last, to mend rather than type anew: page, id, text.
     tried: Option<(String, String, String)>,
 }
@@ -314,6 +416,8 @@ struct Panel {
     parts: Vec<Part>,
     /// Pages as last read.
     read: HashMap<String, Value>,
+    /// Every line of every page, to search.
+    index: Vec<Found>,
     /// Set here lately: page, id, value.
     set: Vec<(String, String, Value, Instant)>,
     pics: Textures,
@@ -402,6 +506,7 @@ fn run(
         parts: ordered(Vec::new()),
         pics: Textures::default(),
         read: HashMap::new(),
+        index: Vec::new(),
         set: Vec::new(),
     };
     let mut event_loop = EventLoop::<Panel>::try_new()?;
@@ -467,6 +572,15 @@ impl Shown {
         if self.closing.is_some() && self.win_from > 0.0 { MORPH } else { SLIDE }
     }
 
+    /// Back to the list on the left: what was found, or the sections.
+    fn to_list(&mut self) -> W {
+        if self.query.is_empty() || self.found.is_empty() {
+            W::Section(self.section)
+        } else {
+            W::Found(self.found_at.min(self.found.len() - 1))
+        }
+    }
+
     /// The list that is open (not folding up).
     fn open_list(&self) -> Option<List> {
         self.list.filter(|l| !l.2).map(|l| l.0)
@@ -509,7 +623,7 @@ impl Shown {
 /// Can the pad walk onto it? (Sections are LB/RB's, and the window's are
 /// walked by `steer`.)
 fn reachable(w: &W, win: bool) -> bool {
-    !matches!(w, W::Section(_) | W::Mute(_) | W::Shut | W::Back | W::Track(_) | W::Peek) && !(win && *w == W::Expand)
+    !matches!(w, W::Section(_) | W::Mute(_) | W::Shut | W::Back | W::Track(_) | W::Peek | W::Search | W::Found(_)) && !(win && *w == W::Expand)
 }
 
 impl Panel {
@@ -542,6 +656,7 @@ impl Panel {
                         s.say = Some(("Нечего вставить (нужен ещё пакет wl-clipboard)".into(), false, Instant::now()));
                     }
                 }
+                self.refind();
             }
             Cmd::Peek => self.press(W::Peek),
             Cmd::Untype => {
@@ -667,14 +782,19 @@ impl Panel {
             hover: None,
             edit: None,
             tried: None,
+            query: String::new(),
+            found: Vec::new(),
+            found_at: 0,
         });
         // One just came: to it.
         if let Some(page) = o.at.or(notes::fresh().then_some(notes::PAGE)) {
             self.go(page);
         }
         self.quick.send(Do::Open(true));
-        // For the window's list of sections, should it be wanted.
+        // For the window's list of sections, should it be wanted, and
+        // everything there is to search.
         self.pages.ask(Ask::Page("main".into()));
+        self.pages.ask(Ask::Page("find".into()));
     }
 
     /// Slide away, then say so (and what to do after).
@@ -766,13 +886,61 @@ impl Panel {
             Btn::B if s.open_list().is_some() => self.fold(),
             Btn::B if s.choice.is_some() => self.unchoose(),
             Btn::B if !s.stack.is_empty() => self.back(),
+            // Out of the search: the sections again.
+            Btn::B if s.win && matches!(s.focus, W::Search | W::Found(_)) && !s.query.is_empty() => {
+                s.query.clear();
+                s.focus = W::Search;
+                self.refind();
+            }
             Btn::B if s.win => match s.focus {
-                W::Section(_) => self.window(false),
-                _ => s.focus = W::Section(s.section),
+                W::Section(_) | W::Search => self.window(false),
+                _ => s.focus = s.to_list(),
             },
             Btn::B => self.close(None),
             _ => {}
         }
+    }
+
+    /// Search again for what is typed (or was).
+    fn refind(&mut self) {
+        let Some(s) = &mut self.shown else { return };
+        if let Some(e) = s.edit.as_ref().filter(|e| e.id == FIND) {
+            s.query = e.text.clone();
+        }
+        s.found = find(&s.query, &self.index, &self.parts);
+        s.found_at = s.found_at.min(s.found.len().saturating_sub(1));
+        if let W::Found(i) = s.focus
+            && i >= s.found.len()
+        {
+            s.focus = if s.found.is_empty() { W::Search } else { W::Found(s.found_at) };
+        }
+        s.nav_at = None;
+        self.dirty = true;
+    }
+
+    /// To what was found: its section, the page, the line.
+    fn pick(&mut self, i: usize) {
+        let Some(f) = self.shown.as_ref().and_then(|s| s.found.get(i).cloned()) else { return };
+        let Some(n) = self.parts.iter().position(|p| p.page == f.section) else { return };
+        self.untype();
+        self.section(SECTIONS + n);
+        let Some(s) = &mut self.shown else { return };
+        s.found_at = i;
+        let deeper = f.page != f.section;
+        if !s.stack.is_empty() || deeper {
+            s.stack.clear();
+            if deeper {
+                s.stack.push(f.page.clone());
+            }
+            self.fresh();
+        }
+        if f.key.is_empty() {
+            self.enter();
+        } else if let Some(s) = &mut self.shown {
+            s.focus = W::Line(f.key);
+            s.chase = true;
+        }
+        self.pressed = true;
     }
 
     fn go(&mut self, page: &str) {
@@ -973,6 +1141,13 @@ impl Panel {
                 Some(s) if s.win && s.pad && s.section == n => self.enter(),
                 _ => self.section(n),
             },
+            W::Search => {
+                let Some(s) = &mut self.shown else { return };
+                s.focus = W::Search;
+                let q = s.query.clone();
+                self.type_into(Edit::new(String::new(), FIND, "Поиск", q, false));
+            }
+            W::Found(i) => self.pick(i),
             W::Wifi | W::Switch(List::Wifi) => {
                 if let Some(on) = self.net.wifi {
                     self.net.wifi = Some(!on);
@@ -1173,6 +1348,29 @@ impl Panel {
         let aside = matches!(b, Btn::Left | Btn::Right);
         match s.focus.clone() {
             W::Slider(l) if aside => self.nudge(l, sign * if again { 0.02 } else { 0.05 }),
+            W::Section(0) if s.win && b == Btn::Up && !again => s.focus = W::Search,
+            W::Search if s.win => {
+                if b == Btn::Down {
+                    s.focus = if s.query.is_empty() { W::Section(s.section) } else if s.found.is_empty() { W::Search } else { W::Found(0) };
+                }
+            }
+            W::Found(i) if s.win => match b {
+                Btn::Up if i == 0 => {
+                    if !again {
+                        s.focus = W::Search;
+                    }
+                }
+                Btn::Up => {
+                    s.focus = W::Found(i - 1);
+                    s.found_at = i - 1;
+                }
+                Btn::Down if i + 1 < s.found.len() => {
+                    s.focus = W::Found(i + 1);
+                    s.found_at = i + 1;
+                }
+                Btn::Right if !again => self.pick(i),
+                _ => {}
+            },
             W::Section(n) if s.win => match b {
                 Btn::Up | Btn::Down => {
                     let all = SECTIONS + self.parts.len();
@@ -1221,7 +1419,7 @@ impl Panel {
                 s.go(b);
                 // Nothing further left: the sections.
                 if s.win && b == Btn::Left && !again && s.focus == was && s.list.is_none() {
-                    s.focus = W::Section(s.section);
+                    s.focus = s.to_list();
                 }
                 self.follow();
             }
@@ -1484,6 +1682,28 @@ impl Panel {
     fn typed(&mut self, t: Typed) {
         let Some(s) = &mut self.shown else { return };
         let Some(e) = &mut s.edit else { return };
+        if e.id == FIND {
+            match e.typed(t) {
+                Did::Typed => {}
+                Did::Paste => {
+                    let me = self.me.clone();
+                    std::thread::spawn(move || {
+                        let t = crate::lenta_net::run("wl-paste", &["--no-newline", "--type", "text"]);
+                        let _ = me.send(Cmd::Pasted(t));
+                    });
+                }
+                // Done: to the first found.
+                Did::Enter => {
+                    s.query = e.text.clone();
+                    self.untype();
+                    if let Some(s) = &mut self.shown {
+                        s.focus = if s.found.is_empty() { W::Search } else { W::Found(0) };
+                    }
+                }
+            }
+            self.refind();
+            return;
+        }
         match e.typed(t) {
             Did::Typed => {}
             Did::Paste => {
@@ -1525,6 +1745,24 @@ impl Panel {
         let here = self.page().as_deref() == Some(page.as_str());
         if value["nav"].is_array() {
             self.parts = ordered(settings::parts(&value["nav"]));
+        }
+        if let Some(all) = value["find"].as_array() {
+            let s = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+            self.index = all
+                .iter()
+                .map(|f| Found {
+                    page: s(&f["page"]),
+                    section: s(&f["section"]),
+                    title: s(&f["title"]),
+                    head: s(&f["head"]),
+                    label: s(&f["label"]),
+                    hint: s(&f["hint"]),
+                    words: s(&f["words"]),
+                    key: s(&f["key"]),
+                })
+                .collect();
+            self.refind();
+            return;
         }
         // A page read before a value was set does not know it.
         self.set.retain(|x| x.3.elapsed() < OURS);
@@ -1878,9 +2116,12 @@ fn ordered(all: Vec<Part>) -> Vec<Part> {
     let mut rest = all;
     let power = rest.iter().position(|p| p.page == "power").map(|i| rest.remove(i));
     let last = rest.iter().position(|p| p.page == off::PAGE).map(|i| rest.remove(i));
-    let part = |page: &str, label: &str| Part { page: page.into(), label: label.into(), value: String::new() };
+    let part = |page: &str, label: &str| Part { page: page.into(), label: label.into(), value: String::new(), group: String::new() };
     let mut out = vec![power.unwrap_or_else(|| part("power", "Производительность")), part(notes::PAGE, "Уведомления"), part(tray::PAGE, "В фоне")];
     out.push(last.unwrap_or_else(|| part(off::PAGE, "Питание")));
+    for p in &mut out {
+        p.group.clear();
+    }
     // Reached from the notifications themselves.
     out.extend(rest.into_iter().filter(|p| p.page != "notes_set"));
     out
@@ -2076,7 +2317,7 @@ fn side(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     // Its outer corners as round as the card's.
     let c = if margin() > 0.0 { ROUND as u8 } else { 0 };
     let corners = if s.left { egui::CornerRadius { nw: c, sw: c, ne: 0, se: 0 } } else { egui::CornerRadius { ne: c, se: c, nw: 0, sw: 0 } };
-    p.rect_filled(rail, corners, panel_back(12, 13, 18, 255));
+    p.rect_filled(rail, corners, panel_back(NAV_BACK.0, NAV_BACK.1, NAV_BACK.2, 255));
     for n in 0..AT_SIDE {
         let b = Rect::from_center_size(pos2(rail.center().x, rail.top() + 40.0 + n as f32 * 54.0), vec2(44.0, 44.0));
         let on = s.section == n;
@@ -2239,8 +2480,7 @@ fn curve(p: &Painter, r: Rect, g: Rect, l: &Line, (points, lo, hi, unit, now): (
 
 /// Where the list of sections is to be for this one to be seen, and its
 /// neighbours with it.
-fn in_sight(now: f32, i: usize, h: f32) -> f32 {
-    let top = NAV_PAD + i as f32 * NAV_H;
+fn in_sight(now: f32, top: f32, h: f32) -> f32 {
     let (least, most) = (top + NAV_H * 2.0 + NAV_PAD - h, top - NAV_H - NAV_PAD);
     now.max(least).min(most.max(0.0))
 }
@@ -2258,22 +2498,74 @@ fn shade(p: &Painter, r: Rect, from: f32, to: f32, c: Color32) {
 }
 
 /// The window: sections by name, the chosen one beside them.
+/// The search field over the window's sections: its words, a magnifier
+/// after them.
+fn find_field(d: &mut Draw, s: &Shown, r: Rect) {
+    let p = d.p.clone();
+    p.rect_filled(r, 11.0, boxed());
+    let typing = s.edit.as_ref().filter(|e| e.id == FIND);
+    if typing.is_some() {
+        p.rect_stroke(r, 11.0, Stroke::new(2.0, ACCENT), StrokeKind::Inside);
+    }
+    let x = r.left() + 14.0;
+    let most = r.width() - 14.0 - 34.0;
+    let mid = r.center().y;
+    // The magnifier keeps to the right end.
+    match typing {
+        Some(e) => {
+            let font = FontId::proportional(14.5);
+            let before: String = e.text.chars().take(e.at).collect();
+            let caret = p.layout_no_wrap(before, font.clone(), FG).size().x;
+            let shift = (caret - most + 4.0).max(0.0);
+            let q = p.with_clip_rect(Rect::from_min_max(pos2(x, r.top()), pos2(x + most, r.bottom())).intersect(p.clip_rect()));
+            let g = p.layout_no_wrap(e.text.clone(), font, FG);
+            q.galley(pos2(x - shift, mid - g.size().y / 2.0), g, FG);
+            q.rect_filled(Rect::from_center_size(pos2(x - shift + caret + 1.0, mid), vec2(2.0, 20.0)), 1.0, FOCUS);
+        }
+        None if !s.query.is_empty() => {
+            line(&p, pos2(x, mid), Align2::LEFT_CENTER, &s.query, 14.5, FG, most);
+        }
+        None => {
+            line(&p, pos2(x, mid), Align2::LEFT_CENTER, "Поиск", 14.5, DIM, most);
+        }
+    }
+    magnifier_icon(&p, pos2(r.right() - 22.0, mid), 17.0, DIM);
+    d.hit(r, W::Search, 11.0);
+}
+
+/// A magnifier: a ring and its handle.
+fn magnifier_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    let o = c - vec2(s * 0.08, s * 0.08);
+    p.circle_stroke(o, s * 0.32, pen(s, col));
+    let d = vec2(1.0, 1.0).normalized();
+    p.line_segment([o + d * s * 0.32, o + d * s * 0.62], pen(s * 1.15, col));
+}
+
 fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     let p = d.p.clone();
-    let nav = Rect::from_min_max(r.min, pos2(r.left() + NAV, r.bottom()));
+    let side = Rect::from_min_max(r.min, pos2(r.left() + NAV, r.bottom()));
     let round = ROUND as u8;
-    p.rect_filled(nav, egui::CornerRadius { nw: round, sw: round, ne: 0, se: 0 }, panel_back(12, 13, 18, 255));
-    let n = SECTIONS + all.parts.len();
+    let back = panel_back(NAV_BACK.0, NAV_BACK.1, NAV_BACK.2, 255);
+    p.rect_filled(side, egui::CornerRadius { nw: round, sw: round, ne: 0, se: 0 }, back);
+    // Search, over the sections.
+    let search = Rect::from_min_size(side.min + vec2(12.0, NAV_PAD), vec2(NAV - 24.0, FIND_H));
+    find_field(d, s, search);
+    let nav = Rect::from_min_max(pos2(side.left(), search.bottom() + 2.0), side.max);
+    let finding = !s.query.is_empty();
+    let n = if finding { s.found.len() } else { SECTIONS + all.parts.len() };
+    let top_of = |i: usize| if finding { NAV_PAD + i as f32 * FOUND_H } else { nav_top(&all.parts, i) };
+    let row = if finding { FOUND_H } else { NAV_H };
     let new = Some(notes::unread()).filter(|n| *n > 0).map(|n| n.to_string()).unwrap_or_default();
-    let tall = n as f32 * NAV_H - 5.0 + NAV_PAD * 2.0;
-    let on_it = s.pad && matches!(s.focus, W::Section(_));
-    if s.nav_at.is_none_or(|(i, pad)| i != s.section || (on_it && !pad)) {
-        s.nav_to = in_sight(s.nav_to, s.section, nav.height());
+    let tall = if n == 0 { 0.0 } else { top_of(n - 1) + row - 5.0 + NAV_PAD };
+    let at = if finding { s.found_at } else { s.section };
+    let on_it = s.pad && matches!(s.focus, W::Section(_) | W::Found(_));
+    if s.nav_at.is_none_or(|(i, pad)| i != at || (on_it && !pad)) {
+        s.nav_to = in_sight(if s.nav_at.is_none() && finding { 0.0 } else { s.nav_to }, top_of(at), nav.height());
         if s.nav_at.is_none() {
             s.nav = s.nav_to;
         }
     }
-    s.nav_at = Some((s.section, on_it));
+    s.nav_at = Some((at, on_it));
     let most = (tall - nav.height()).max(0.0);
     s.nav_to = s.nav_to.clamp(0.0, most);
     s.nav = s.nav.clamp(0.0, most);
@@ -2282,9 +2574,40 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     d.p = whole.with_clip_rect(nav.intersect(whole.clip_rect()));
     d.clip = nav.intersect(clip);
     let p = d.p.clone();
+    if finding && n == 0 {
+        line(&p, pos2(nav.left() + 24.0, nav.top() + NAV_PAD + 14.0), Align2::LEFT_CENTER, "Ничего не нашлось", 13.5, DIM, NAV - 48.0);
+    }
     for i in 0..n {
-        let top = nav.top() + NAV_PAD + i as f32 * NAV_H - s.nav;
-        let b = Rect::from_min_size(pos2(nav.left() + 12.0, top), vec2(NAV - 24.0, NAV_H - 5.0));
+        let top = nav.top() + top_of(i) - s.nav;
+        let b = Rect::from_min_size(pos2(nav.left() + 12.0, top), vec2(NAV - 24.0, row - 5.0));
+        if finding {
+            if !b.expand(6.0).intersects(nav) {
+                continue;
+            }
+            let f = &s.found[i];
+            let on = s.found_at == i && matches!(s.focus, W::Found(_));
+            if on {
+                p.rect_filled(b, 11.0, ACCENT);
+            }
+            let (c, dim) = if on { (Color32::WHITE, Color32::from_rgb(215, 226, 250)) } else { (FG, DIM) };
+            part_icon(&p, pos2(b.left() + 21.0, b.center().y), 20.0, if on { c } else { dim }, &f.section);
+            let x = b.left() + 42.0;
+            let w = b.right() - x - 8.0;
+            line(&p, pos2(x, b.top() + 15.0), Align2::LEFT_CENTER, &f.label, 14.0, c, w);
+            let place = if f.key.is_empty() {
+                "Раздел".to_owned()
+            } else {
+                [f.title.as_str(), f.head.as_str()].iter().filter(|t| !t.is_empty() && **t != f.label).copied().collect::<Vec<_>>().join(" · ")
+            };
+            line(&p, pos2(x, b.bottom() - 13.0), Align2::LEFT_CENTER, &place, 11.0, dim, w);
+            d.hit(b, W::Found(i), 11.0);
+            continue;
+        }
+        // A group's name over its first.
+        if let Some(j) = i.checked_sub(SECTIONS).filter(|&j| group_starts(&all.parts, j)) {
+            let at = pos2(nav.left() + 22.0, top - NAV_HEAD / 2.0 - 3.0);
+            line(&p, at, Align2::LEFT_CENTER, &all.parts[j].group.to_uppercase(), 11.0, Color32::from_rgb(140, 175, 245), NAV - 40.0);
+        }
         if !b.expand(6.0).intersects(nav) {
             continue;
         }
@@ -2308,10 +2631,11 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     }
     // There is more that way.
     let inner = nav.shrink2(vec2(8.0, 0.0));
+    let fade = Color32::from_rgb(NAV_BACK.0, NAV_BACK.1, NAV_BACK.2);
     for (edge, dir, left) in [(nav.top(), 1.0, s.nav), (nav.bottom(), -1.0, most - s.nav)] {
         let k = (left / 24.0).clamp(0.0, 1.0);
         if k > 0.0 {
-            shade(&p, inner, edge, edge + dir * 30.0, Color32::from_rgb(12, 13, 18).gamma_multiply(k));
+            shade(&p, inner, edge, edge + dir * 30.0, fade.gamma_multiply(k * back.a() as f32 / 255.0));
             let c = pos2(inner.center().x, edge + dir * 8.0);
             let tip = [(-6.0, 2.5), (0.0, -2.5), (6.0, 2.5)].map(|(x, y)| c + vec2(x, y * dir));
             p.add(egui::Shape::line(tip.to_vec(), Stroke::new(1.8, DIM.gamma_multiply(k))));
@@ -2345,6 +2669,8 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     d.hit(b, W::Expand, 10.0);
     let words = match &s.focus {
         W::Section(_) => "A открыть    LB/RB разделы    B или Menu сбоку",
+        W::Search => "A искать    B или Menu сбоку",
+        W::Found(_) => "A перейти    B сбросить поиск",
         W::Line(_) if matches!(focused(s, &all.lines), Some(Kind::Note { .. })) => "A открыть    X убрать    Y раскрыть    держать X: убрать все    B к разделам",
         W::Line(_) if matches!(focused(s, &all.lines), Some(Kind::Item { .. })) => "A открыть    Y меню    B к разделам",
         W::Line(_) if s.choice.is_some() => "A выбрать    B назад",
@@ -2370,7 +2696,7 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
         }
         _ => page_section(d, s, &all.lines, body),
     }
-    if let Some(e) = &s.edit {
+    if let Some(e) = s.edit.as_ref().filter(|e| e.id != FIND) {
         d.hits.clear();
         p.rect_filled(Rect::from_min_max(c.left_top() + vec2(-8.0, 36.0), c.max + vec2(8.0, 0.0)), 0.0, panel_back(18, 20, 27, 235));
         field(d, e, body);
@@ -2710,7 +3036,7 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
     d.clip = clip;
     s.view = Some((view, y));
     let most = (y - view.height()).max(0.0);
-    if s.chase {
+    if s.chase && !s.tops.is_empty() {
         s.chase = false;
         if let W::Line(k) = &s.focus
             && let Some((_, top, h, _)) = s.tops.iter().find(|t| t.0 == *k)
@@ -2938,7 +3264,27 @@ fn part_icon(p: &Painter, c: Pos2, s: f32, col: Color32, page: &str) {
     match page {
         "quick" => sliders_icon(p, c, s, col),
         "power" => bolt_icon(p, c, s * 1.1, col),
-        "main" => windows_icon(p, c, s, col),
+        "main" | "windows" => windows_icon(p, c, s, col),
+        "touch" => {
+            // A tap: a dot and its rings.
+            p.circle_filled(c + vec2(0.0, s * 0.1), s * 0.1, col);
+            for (r, k) in [(0.26, 1.0), (0.42, 0.6)] {
+                arc(p, c + vec2(0.0, s * 0.1), s * r, std::f32::consts::PI * 1.1, std::f32::consts::PI * 1.9, pen(s, col.gamma_multiply(k)));
+            }
+        }
+        "panel_look" => {
+            let r = Rect::from_center_size(c, vec2(s * 0.94, s * 0.7));
+            p.rect_stroke(r, s * 0.1, pen(s, col), StrokeKind::Inside);
+            p.rect_filled(Rect::from_min_max(pos2(r.right() - s * 0.36, r.top()), r.max), s * 0.1, col);
+        }
+        "theme" => {
+            // A palette's dabs round a ring.
+            p.circle_stroke(c, s * 0.42, pen(s, col));
+            for i in 0..4 {
+                let a = std::f32::consts::PI * (1.05 + i as f32 * 0.3);
+                p.circle_filled(c + Vec2::angled(a) * s * 0.22, s * 0.075, col);
+            }
+        }
         "off" => {
             let up = std::f32::consts::FRAC_PI_2 * 3.0;
             arc(p, c + vec2(0.0, s * 0.04), s * 0.4, up + 0.6, up + std::f32::consts::TAU - 0.6, pen(s, col));
@@ -2961,9 +3307,12 @@ fn part_icon(p: &Painter, c: Pos2, s: f32, col: Color32, page: &str) {
         }
         "finger" => target_icon(p, c, s, col),
         "code" => {
-            // Four buttons.
-            for (x, y) in [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
-                p.circle_stroke(c + vec2(x, y) * s * 0.29, s * 0.14, pen(s, col));
+            // A padlock.
+            let body = Rect::from_center_size(c + vec2(0.0, s * 0.14), vec2(s * 0.72, s * 0.5));
+            p.rect_filled(body, s * 0.08, col);
+            arc(p, c - vec2(0.0, s * 0.11), s * 0.22, std::f32::consts::PI, std::f32::consts::TAU, pen(s, col));
+            for x in [-0.22, 0.22] {
+                p.line_segment([c + vec2(x * s, -s * 0.12), c + vec2(x * s, -s * 0.1)], pen(s, col));
             }
         }
         "paddles" => {
@@ -3475,11 +3824,12 @@ mod tests {
         // Eleven of them fit.
         let h = 517.0;
         let top = |i: usize, at: f32| NAV_PAD + i as f32 * NAV_H - at;
-        assert_eq!((in_sight(0.0, 0, h), in_sight(0.0, 5, h)), (0.0, 0.0));
-        let low = in_sight(0.0, 14, h);
+        let at = |i: usize| top(i, 0.0);
+        assert_eq!((in_sight(0.0, at(0), h), in_sight(0.0, at(5), h)), (0.0, 0.0));
+        let low = in_sight(0.0, at(14), h);
         assert!(low > 0.0 && top(13, low) >= 0.0 && top(15, low) + NAV_H <= h);
         // Back up: the one above shows as well.
-        assert!(top(2, in_sight(low, 3, h)) >= 0.0);
-        assert_eq!(in_sight(low, 0, h), 0.0);
+        assert!(top(2, in_sight(low, at(3), h)) >= 0.0);
+        assert_eq!(in_sight(low, at(0), h), 0.0);
     }
 }

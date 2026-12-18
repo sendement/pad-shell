@@ -63,7 +63,7 @@ fn slow(a: &Ask) -> bool {
     let net = |p: &str| p == "wifi" || p == "bluetooth" || p.starts_with("net:") || p.starts_with("bt:");
     match a {
         Ask::Press { .. } => true,
-        Ask::Page(p) => net(p),
+        Ask::Page(p) => net(p) || p == "find",
         Ask::Set { page, .. } => net(page),
     }
 }
@@ -114,6 +114,8 @@ pub struct Part {
     pub page: String,
     pub label: String,
     pub value: String,
+    /// The group it is listed under ("" for none).
+    pub group: String,
 }
 
 pub fn parts(nav: &Value) -> Vec<Part> {
@@ -121,7 +123,7 @@ pub fn parts(nav: &Value) -> Vec<Part> {
     nav.as_array()
         .into_iter()
         .flatten()
-        .map(|n| Part { page: s(&n["page"]), label: s(&n["label"]), value: s(&n["value"]) })
+        .map(|n| Part { page: s(&n["page"]), label: s(&n["label"]), value: s(&n["value"]), group: s(&n["group"]) })
         .collect()
 }
 

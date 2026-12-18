@@ -1342,6 +1342,12 @@ async fn panel_demo() -> anyhow::Result<()> {
             "x" => Btn::X,
             "start" => Btn::Start,
             "rt" => Btn::R2,
+            // Words as if typed on the keyboard.
+            "type" => {
+                p.send(panel::Cmd::Typed(osk::Typed::Text(v.to_owned(), 0)))?;
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                continue;
+            }
             "peek" => {
                 p.send(panel::Cmd::Peek)?;
                 tokio::time::sleep(Duration::from_millis(40)).await;

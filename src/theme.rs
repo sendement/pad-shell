@@ -143,7 +143,7 @@ fn round(s: &mut Shape, k: f32) {
 pub fn recolor(prims: &mut [ClippedPrimitive]) {
     let t = get();
     // Chosen things see-through a little too, when the panels are.
-    let fill = 0.6 + 0.4 * t.glass;
+    let fill = 0.25 + 0.75 * t.glass.powi(3);
     if t.colors == BASE && fill >= 0.999 {
         return;
     }

@@ -78,6 +78,9 @@ async fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("panel-demo") {
         return panel_demo().await;
     }
+    if std::env::args().nth(1).as_deref() == Some("rescue") {
+        return rescue().await;
+    }
     if std::env::args().nth(1).as_deref() == Some("lock-demo") {
         return lock_demo().await;
     }
@@ -332,6 +335,8 @@ async fn main() -> anyhow::Result<()> {
     let mut screen_off = false;
     // Nobody about: what was done of it (dark, asleep) this time.
     let mut idle_dark = false;
+    // Just woken: the press that woke it is not a new "sleep".
+    let mut back_at: Option<Instant> = None;
     let mut idle_slept = false;
     idle::spawn();
     let mut idle_tick = tokio::time::interval(Duration::from_secs(2));
@@ -405,6 +410,10 @@ async fn main() -> anyhow::Result<()> {
         let deadline = chords.deadline();
         let outs = tokio::select! {
             Some(a) = off_rx.recv() => {
+                if a == Action::Sleep && back_at.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+                    log::info!("power button: the press that woke it");
+                    continue;
+                }
                 // The power button lights a screen turned off by hand, as on a phone.
                 if std::mem::take(&mut screen_off) {
                     idle_dark = false;
@@ -468,6 +477,7 @@ async fn main() -> anyhow::Result<()> {
                     lock::Sleep::Asked => {}
                     lock::Sleep::Back(slept) => {
                         log::info!("lock: back after {slept:.0?}");
+                        back_at = Some(Instant::now());
                         // Opened again under the dark, if the sleep was short;
                         // then lit.
                         if locked && (opening || lock::stays(slept)) {
@@ -1417,6 +1427,88 @@ async fn lock_demo() -> anyhow::Result<()> {
     w.send(auth::Cmd::Unlock { quiet: false })?;
     tokio::time::sleep(Duration::from_millis(400)).await;
     r??;
+    Ok(())
+}
+
+/// The shell kept falling while locked and systemd gave up on it: the lock
+/// alone, as little of the shell as can be (its own pads reading, no panel,
+/// no virtual pad). Opened: the shell is started again. Not locked: nothing.
+async fn rescue() -> anyhow::Result<()> {
+    if !lock::was_locked() {
+        log::info!("rescue: not locked, nothing to do");
+        return Ok(());
+    }
+    // Called at every fall (OnFailure): only when systemd gave up on it,
+    // not while it comes back by itself.
+    let state = || {
+        std::process::Command::new("systemctl")
+            .args(["--user", "show", "pad-shell.service", "-p", "ActiveState", "--value"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default()
+    };
+    let until = Instant::now() + Duration::from_secs(6);
+    loop {
+        match state().as_str() {
+            "failed" | "inactive" => break,
+            "active" | "reloading" => {
+                log::info!("rescue: the shell is back by itself");
+                return Ok(());
+            }
+            _ if Instant::now() > until => return Ok(()),
+            _ => tokio::time::sleep(Duration::from_millis(250)).await,
+        }
+    }
+    log::warn!("rescue: the shell is down while locked, locking on my own");
+    lock::guard();
+    let mut hypr = hypr::Hypr::new();
+    lock::allow_restore(&mut hypr).await;
+    let (output, zoom) = match actions::finger_setup(&mut hypr).await {
+        Ok(s) => (s.output, s.ui),
+        Err(_) => (String::new(), 1.0),
+    };
+    let (tx, mut replies) = mpsc::unbounded_channel();
+    let auth = auth::spawn(tx)?;
+    auth.send(auth::Cmd::Lock { bg: None, ui: zoom, cover: false })?;
+    // The gamepad code's window (the root service reads the pad itself).
+    tokio::spawn(code::serve(auth.clone(), |_| {}, code::SOCKET.into(), 0));
+    let (ptx, mut pads) = mpsc::unbounded_channel();
+    select::read_pads(ptx);
+    let (otx, mut opened) = mpsc::unbounded_channel::<bool>();
+    let mut opening = false;
+    loop {
+        tokio::select! {
+            Some((b, pressed)) = pads.recv() => {
+                let _ = auth.send(if b == Btn::R3 && pressed { auth::Cmd::Peek } else { auth::Cmd::Input(b, pressed) });
+            }
+            r = replies.recv() => match r {
+                Some(auth::Reply::Locked) => log::info!("rescue: locked"),
+                Some(auth::Reply::Unlock) if !opening => {
+                    opening = true;
+                    let (auth, output, otx) = (auth.clone(), output.clone(), otx.clone());
+                    tokio::spawn(async move {
+                        let _ = otx.send(lock::open(auth, output, zoom).await);
+                    });
+                }
+                // Not locked by us: tried again (the shell's mark stays).
+                Some(auth::Reply::LockGone) | None => anyhow::bail!("rescue: could not lock"),
+                _ => {}
+            },
+            Some(right) = opened.recv() => {
+                opening = false;
+                if right {
+                    log::info!("rescue: opened");
+                    auth.send(auth::Cmd::Unlock { quiet: false })?;
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    break;
+                }
+            }
+        }
+    }
+    lock::set_locked(false);
+    // The shell once more, from a clean slate.
+    let _ = std::process::Command::new("systemctl").args(["--user", "reset-failed", "pad-shell.service"]).status();
+    let _ = std::process::Command::new("systemctl").args(["--user", "start", "--no-block", "pad-shell.service"]).status();
     Ok(())
 }
 

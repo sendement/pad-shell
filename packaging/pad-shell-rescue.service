@@ -1,0 +1,10 @@
+[Unit]
+Description=pad-shell lock, when the shell itself is down
+# Never given up on: it is what keeps the screen locked.
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/.local/bin/pad-shell rescue
+Environment=RUST_LOG=pad_shell=info
+Restart=on-failure
+RestartSec=2

@@ -17,17 +17,25 @@ pub const TRIES: u32 = 5;
 pub struct Record {
     hash: String,
     wrong: u32,
+    /// How long it is: checked as soon as so many are pressed, no Menu
+    /// (one try still, as with Menu). Learnt at the first right one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    len: Option<usize>,
 }
 
 impl Record {
     pub fn new(code: &[u8]) -> Result<Record> {
         let salt = SaltString::generate(&mut OsRng);
         let hash = Argon2::default().hash_password(code, &salt).map_err(|e| anyhow::anyhow!("{e}"))?;
-        Ok(Record { hash: hash.to_string(), wrong: 0 })
+        Ok(Record { hash: hash.to_string(), wrong: 0, len: Some(code.len()) })
     }
 
     pub fn matches(&self, code: &[u8]) -> bool {
         PasswordHash::new(&self.hash).is_ok_and(|h| Argon2::default().verify_password(code, &h).is_ok())
+    }
+
+    pub fn len(&self) -> Option<usize> {
+        self.len
     }
 
     pub fn left(&self) -> u32 {
@@ -67,9 +75,13 @@ impl Store {
         Ok(r.left())
     }
 
-    pub fn unlock(&self, uid: u32) -> Result<()> {
+    /// No wrong ones any more; `len`: the right one's length, now known.
+    pub fn unlock(&self, uid: u32, len: Option<usize>) -> Result<()> {
         let mut r = self.load(uid).context("no code set")?;
         r.wrong = 0;
+        if len.is_some() {
+            r.len = len;
+        }
         self.save(uid, &r)
     }
 
@@ -100,7 +112,7 @@ mod tests {
         for left in [4, 3, 2, 1, 0, 0] {
             assert_eq!(s.wrong(7).unwrap(), left);
         }
-        s.unlock(7).unwrap();
+        s.unlock(7, None).unwrap();
         assert_eq!(s.load(7).unwrap().left(), TRIES);
         std::fs::write(s.file(7), "{").unwrap();
         assert!(s.load(7).is_none());

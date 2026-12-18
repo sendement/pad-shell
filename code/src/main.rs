@@ -228,7 +228,7 @@ impl Service {
             Ask::Check { uid, who, command, .. } => self.check(uid, json!({ "who": who, "command": command }), &t),
             Ask::Enroll { uid } => self.enroll(uid, &t),
             Ask::Remove { uid } => self.store.remove(uid),
-            Ask::Unlock { uid } => self.store.unlock(uid),
+            Ask::Unlock { uid } => self.store.unlock(uid, None),
         };
         let v = match &done {
             Ok(()) => json!({ "ok": true }),
@@ -249,13 +249,14 @@ impl Service {
         what["new"] = json!(false);
         what["left"] = json!(left);
         let mut e = self.start(uid, what, caller)?;
+        let len = self.store.load(uid).and_then(|r| r.len());
         loop {
-            let code = e.code()?;
+            let code = e.code(len)?;
             e.screen.say(&json!({ "check": true }))?;
             // Counted first: pulling the plug is no way around it.
             let left = self.store.wrong(uid)?;
             if self.store.load(uid).context("no code set")?.matches(&code) {
-                self.store.unlock(uid)?;
+                self.store.unlock(uid, Some(code.len()))?;
                 return Ok(());
             }
             e.screen.say(&json!({ "wrong": "code", "left": left }))?;
@@ -271,13 +272,13 @@ impl Service {
         let _one = self.busy.try_lock().ok().context("busy")?;
         let mut e = self.start(uid, json!({ "new": true }), caller)?;
         loop {
-            let code = e.code()?;
+            let code = e.code(None)?;
             if let Err(why) = entry::good(&code) {
                 e.screen.say(&json!({ "wrong": why }))?;
                 continue;
             }
             e.screen.say(&json!({ "again": true }))?;
-            if *e.code()? != *code {
+            if *e.code(None)? != *code {
                 e.screen.say(&json!({ "wrong": "differ" }))?;
                 continue;
             }
@@ -320,8 +321,8 @@ impl Drop for Entering<'_> {
 }
 
 impl Entering<'_> {
-    /// What is pressed, up to Menu.
-    fn code(&mut self) -> Result<Zeroizing<Vec<u8>>> {
+    /// What is pressed, up to Menu, or up to `len` of them.
+    fn code(&mut self, len: Option<usize>) -> Result<Zeroizing<Vec<u8>>> {
         // All the room it may need: growing would leave copies behind.
         let mut code = Zeroizing::new(Vec::with_capacity(MAX));
         let pads = self.pads.as_mut().context("no pad")?;
@@ -362,6 +363,9 @@ impl Entering<'_> {
                     In::Done => return Ok(code),
                 }
                 self.screen.say(&json!({ "n": code.len() }))?;
+                if len.is_some_and(|n| n >= MIN && code.len() == n) {
+                    return Ok(code);
+                }
             }
         }
     }

@@ -450,6 +450,9 @@ impl Window {
     fn command(&mut self, cmd: Cmd, qh: &QueueHandle<Window>) {
         match cmd {
             Cmd::Lock { bg, ui, cover } => {
+                // Locked again before the black came off: the lock stays
+                // (if it was still up), the black goes.
+                self.shade_down();
                 self.lock_now(bg, ui, qh);
                 self.lock.cover = cover;
                 self.lock.revealed = None;
@@ -711,10 +714,17 @@ impl Window {
         }
     }
 
-    fn shade_up(&mut self, qh: &QueueHandle<Window>) {
-        if self.shade.is_some() {
-            return;
+    fn shade_down(&mut self) {
+        if let Some(mut sh) = self.shade.take()
+            && let Some(s) = sh.egl_surface.take()
+        {
+            let _ = self.gl.egl.destroy_surface(self.gl.display, s);
         }
+    }
+
+    fn shade_up(&mut self, qh: &QueueHandle<Window>) {
+        // One left from before: a new one.
+        self.shade_down();
         let surface = self.compositor.create_surface(qh);
         let layer = self.layer_shell.create_layer_surface(qh, surface, Layer::Overlay, Some("pad-shell-shade"), None);
         layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
@@ -739,7 +749,13 @@ impl Window {
             }
             return;
         };
-        if sh.frame_pending {
+        // Never left up: frames may not come (the screen off), so it goes
+        // by the clock, not by them.
+        if sh.asked.elapsed() > Duration::from_secs(3) {
+            self.shade_down();
+            if self.lock.lock.is_some() && self.lock.cover {
+                self.unlock(true);
+            }
             return;
         }
         let a = match sh.fading {

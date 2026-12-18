@@ -1,0 +1,14 @@
+[Unit]
+Description=pad-shell gamepad shell
+After=inputplumber.service
+# Falling again and again: systemd gives up, and if the screen was locked
+# the lock alone comes up in its place (pad-shell rescue).
+StartLimitIntervalSec=30
+StartLimitBurst=5
+OnFailure=pad-shell-rescue.service
+
+[Service]
+ExecStart=%h/.local/bin/pad-shell
+Environment=RUST_LOG=pad_shell=debug
+Restart=on-failure
+RestartSec=1

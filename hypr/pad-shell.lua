@@ -187,13 +187,15 @@ local function look(game)
     if game then
         hl.config({
             general = { gaps_in = 0, gaps_out = 0, border_size = 0 },
-            decoration = { rounding = 0 },
+            decoration = { rounding = 0, shadow = { enabled = false } },
         })
     else
+        -- The shell's theme may set the frame, the corners and the shadow
+        -- (src/theme.rs).
         local l = P.pc_look
         hl.config({
             general = { gaps_in = l.gaps_in, gaps_out = l.gaps_out, border_size = l.border_size },
-            decoration = { rounding = l.rounding },
+            decoration = { rounding = l.rounding, shadow = l.shadow or { enabled = true } },
         })
     end
 end

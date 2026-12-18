@@ -189,7 +189,15 @@ pub fn apply_hypr() {
     // The focused window's frame in the accent (frames show in the PC
     // profile only).
     let [a, ..] = t.colors;
-    let border = format!("rgba({:02x}{:02x}{:02x}ee)", a.r(), a.g(), a.b());
+    let rgba = |alpha: u8| format!("rgba({:02x}{:02x}{:02x}{alpha:02x})", a.r(), a.g(), a.b());
+    let border = rgba(0xee);
+    // In the PC profile: a frame of one pixel, a soft shadow of the accent
+    // around the windows (stronger round the focused one).
+    let shadow = format!(
+        "{{ enabled = true, range = 9, render_power = 3, color = \"{}\", color_inactive = \"{}\" }}",
+        rgba(0x70),
+        rgba(0x2c)
+    );
     let lua = format!(
         "if PS_BLUR then PS_BLUR:set_enabled(false) end; \
          PS_BLUR = hl.layer_rule({{ name = \"pad-shell-blur\", match = {{ namespace = \"pad-shell-(bar|note|list|keyboard)\" }}, blur = true, ignore_alpha = 0.2 }}); \
@@ -198,13 +206,21 @@ pub fn apply_hypr() {
          PS_BLUR_PANEL = hl.layer_rule({{ name = \"pad-shell-blur-panel\", match = {{ namespace = \"pad-shell-panel\" }}, blur = true, ignore_alpha = {panel_alpha} }}); \
          PS_BLUR_PANEL:set_enabled({panel}); \
          hl.config({{ general = {{ col = {{ active_border = \"{border}\" }} }} }}); \
-         if padshell and padshell.pc_look then padshell.pc_look.rounding = {rounding}; \
-         if padshell.profile ~= \"game\" then hl.config({{ decoration = {{ rounding = {rounding} }} }}) end end",
+         if padshell and padshell.pc_look then \
+         padshell.pc_look.rounding = {rounding}; padshell.pc_look.border_size = 1; padshell.pc_look.shadow = {shadow}; \
+         if padshell.profile ~= \"game\" then hl.config({{ general = {{ border_size = 1 }}, \
+         decoration = {{ rounding = {rounding}, shadow = padshell.pc_look.shadow }} }}) end end",
         blur = t.blur,
         panel = t.blur || backdrop,
     );
-    if let Err(e) = crate::hypr::request_blocking(&format!("eval {lua}")) {
-        log::warn!("theme: hyprland: {e:#}");
+    // Hyprland may be busy a moment (loading the shell's module at start).
+    for left in (0..6).rev() {
+        match crate::hypr::request_blocking(&format!("eval {lua}")) {
+            Ok(r) if r.trim() == "ok" => return,
+            Ok(r) if left == 0 => log::warn!("theme: hyprland: {}", r.trim()),
+            Err(e) if left == 0 => log::warn!("theme: hyprland: {e:#}"),
+            _ => std::thread::sleep(std::time::Duration::from_millis(400)),
+        }
     }
 }
 

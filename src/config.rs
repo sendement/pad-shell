@@ -88,6 +88,10 @@ pub struct Config {
     /// The lock after sleep: -1 never, 0 after any, else after a sleep of
     /// at least so many minutes.
     pub lock_after: i64,
+    /// Nobody about for so many minutes: the screen goes dark, then the
+    /// machine sleeps (0: never).
+    pub idle_screen: u32,
+    pub idle_sleep: u32,
     /// A monitor's refresh rate, by its description (one not here: as
     /// Hyprland has it), and changing rates: "off", "full" (full-screen
     /// windows), "on", or "" (left to Hyprland's config).
@@ -205,6 +209,8 @@ impl Default for Config {
             paddle2: "previous".into(),
             power_button: "sleep".into(),
             lock_after: 0,
+            idle_screen: 5,
+            idle_sleep: 20,
             hz: Default::default(),
             vrr: String::new(),
             lights: String::new(),

@@ -14,6 +14,7 @@ mod game;
 mod hypr;
 mod lock;
 mod icons;
+mod idle;
 mod lenta;
 mod lights;
 mod notes;
@@ -327,6 +328,14 @@ async fn main() -> anyhow::Result<()> {
     let mut auth_types = false;
     // The screen is locked (or being locked): all buttons go to the lock.
     let mut locked = false;
+    // Turned off by hand: the next button lights it, and does nothing else.
+    let mut screen_off = false;
+    // Nobody about: what was done of it (dark, asleep) this time.
+    let mut idle_dark = false;
+    let mut idle_slept = false;
+    idle::spawn();
+    let mut idle_tick = tokio::time::interval(Duration::from_secs(2));
+    idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // logind waits for the lock before the machine sleeps.
     let mut sleep_done: Option<tokio::sync::oneshot::Sender<()>> = None;
     // The code or the password is being asked; what came of it.
@@ -358,7 +367,7 @@ async fn main() -> anyhow::Result<()> {
         input.hold();
         input.ui(true);
         let zoom = actions::finger_setup(&mut hypr).await.map_or(1.0, |s| s.ui);
-        let _ = auth.send(auth::Cmd::Lock { bg: None, ui: zoom });
+        let _ = auth.send(auth::Cmd::Lock { bg: None, ui: zoom, cover: false });
     }
     profile::install(&mut hypr).await;
     // Monitors are laid out anew: the sticks' modes must know their sizes.
@@ -395,31 +404,87 @@ async fn main() -> anyhow::Result<()> {
         }
         let deadline = chords.deadline();
         let outs = tokio::select! {
-            Some(a) = off_rx.recv() => vec![Out::Do(a)],
+            Some(a) = off_rx.recv() => {
+                // The power button lights a screen turned off by hand, as on a phone.
+                if std::mem::take(&mut screen_off) {
+                    idle_dark = false;
+                    screen_on(&mut hypr).await;
+                    if !locked && !ui_open && !osk_open && !panel_open && !auth_open {
+                        input.ui(false);
+                        input.pass().await;
+                    }
+                    continue;
+                }
+                vec![Out::Do(a)]
+            }
+            _ = idle_tick.tick() => {
+                let away = idle::idle_for();
+                if away < Duration::from_secs(10) {
+                    idle_slept = false;
+                }
+                // Back by touch, mouse or a key (the pad lights it itself).
+                if screen_off && idle_dark && idle::seat_idle().is_none() {
+                    screen_off = false;
+                    idle_dark = false;
+                    screen_on(&mut hypr).await;
+                    if !locked && !ui_open && !osk_open && !panel_open && !auth_open {
+                        input.ui(false);
+                        input.pass().await;
+                    }
+                    continue;
+                }
+                let cfg = config::Config::load();
+                let after = |m: u32| m > 0 && away >= Duration::from_secs(m as u64 * 60);
+                if !screen_off && after(cfg.idle_screen) {
+                    log::info!("idle for {away:.0?}: the screen goes dark");
+                    screen_dark(&mut hypr, &mut screen_off, &input).await;
+                    idle_dark = screen_off;
+                }
+                if !idle_slept && after(cfg.idle_sleep) {
+                    idle_slept = true;
+                    log::info!("idle for {away:.0?}: sleep");
+                    if let Err(e) = off::sleep().await {
+                        log::info!("idle sleep: {e:#}");
+                    }
+                }
+                continue;
+            }
             Some(sl) = sleep_rx.recv() => {
                 match sl {
                     lock::Sleep::Going(done) if lock::on() && !locked => {
                         locked = true;
                         sleep_done = Some(done);
-                        lock_screen(&mut hypr, &auth, &input, &ui, &panel, &osk, ui_open, panel_open, osk_open).await;
+                        // Dark first, the lock under it: nothing of it shows going to sleep.
+                        lock_screen(&mut hypr, &auth, &input, &ui, &panel, &osk, ui_open, panel_open, osk_open, Some(&mut screen_off)).await;
                     }
                     lock::Sleep::Going(done) => {
+                        screen_dark(&mut hypr, &mut screen_off, &input).await;
                         let _ = done.send(());
                     }
                     lock::Sleep::Asked if !locked => {
                         locked = true;
-                        lock_screen(&mut hypr, &auth, &input, &ui, &panel, &osk, ui_open, panel_open, osk_open).await;
+                        lock_screen(&mut hypr, &auth, &input, &ui, &panel, &osk, ui_open, panel_open, osk_open, None).await;
                     }
                     lock::Sleep::Asked => {}
                     lock::Sleep::Back(slept) => {
                         log::info!("lock: back after {slept:.0?}");
+                        // Opened again under the dark, if the sleep was short;
+                        // then lit.
+                        if locked && (opening || lock::stays(slept)) {
+                            let _ = auth.send(auth::Cmd::Reveal);
+                        }
                         if locked && !opening && !lock::stays(slept) {
-                            let _ = auth.send(auth::Cmd::Unlock);
+                            let _ = auth.send(auth::Cmd::Unlock { quiet: true });
                             locked = false;
                             if !ui_open && !osk_open && !panel_open && !auth_open {
                                 input.ui(false);
                                 input.pass().await;
                             }
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        }
+                        if std::mem::take(&mut screen_off) {
+                            idle_dark = false;
+                            screen_on(&mut hypr).await;
                         }
                     }
                 }
@@ -429,7 +494,7 @@ async fn main() -> anyhow::Result<()> {
                 opening = false;
                 if right && locked {
                     log::info!("lock: opened");
-                    let _ = auth.send(auth::Cmd::Unlock);
+                    let _ = auth.send(auth::Cmd::Unlock { quiet: false });
                     locked = false;
                     if !ui_open && !osk_open && !panel_open && !auth_open {
                         input.ui(false);
@@ -453,6 +518,18 @@ async fn main() -> anyhow::Result<()> {
             }
             ev = rx.recv() => {
                 let Some((b, pressed)) = ev else { break };
+                if screen_off {
+                    if pressed {
+                        screen_off = false;
+                        idle_dark = false;
+                        screen_on(&mut hypr).await;
+                        if !locked && !ui_open && !osk_open && !panel_open && !auth_open {
+                            input.ui(false);
+                            input.pass().await;
+                        }
+                    }
+                    continue;
+                }
                 // Locked: nothing but the lock (the code is read by its service).
                 if locked {
                     let _ = auth.send(if b == Btn::R3 && pressed { auth::Cmd::Peek } else { auth::Cmd::Input(b, pressed) });
@@ -739,9 +816,14 @@ async fn main() -> anyhow::Result<()> {
                 // Locked: the power button may still put it to sleep.
                 Out::Do(a) if locked && a != Action::Sleep => log::debug!("locked: not {a:?}"),
                 Out::Release if locked => {}
+                Out::Do(Action::ScreenOff) => {
+                    // The panel's last frame goes first.
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    screen_dark(&mut hypr, &mut screen_off, &input).await;
+                }
                 Out::Do(Action::Lock) => {
                     locked = true;
-                    lock_screen(&mut hypr, &auth, &input, &ui, &panel, &osk, ui_open, panel_open, osk_open).await;
+                    lock_screen(&mut hypr, &auth, &input, &ui, &panel, &osk, ui_open, panel_open, osk_open, None).await;
                 }
                 // The switcher keeps the pad till it closes.
                 Out::Release if ui_open || osk_open || panel_open || auth_open => {}
@@ -896,6 +978,29 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The screen dark (it lights by a button: see `screen_off`).
+async fn screen_dark(hypr: &mut hypr::Hypr, screen_off: &mut bool, input: &Input) {
+    if *screen_off {
+        return;
+    }
+    match hypr.dispatch("hl.dsp.dpms({ action = \"off\" })").await {
+        Ok(()) => {
+            log::info!("screen off");
+            *screen_off = true;
+            input.hold();
+        }
+        Err(e) => log::warn!("screen off: {e:#}"),
+    }
+}
+
+/// Light the screen turned off by hand.
+async fn screen_on(hypr: &mut hypr::Hypr) {
+    log::info!("screen on");
+    if let Err(e) = hypr.dispatch("hl.dsp.dpms({ action = \"on\" })").await {
+        log::warn!("screen on: {e:#}");
+    }
+}
+
 /// Lock the screen: ours put away, the pad kept, the screen as it was
 /// blurred under the lock.
 #[allow(clippy::too_many_arguments)]
@@ -909,6 +1014,7 @@ async fn lock_screen(
     ui_open: bool,
     panel_open: bool,
     osk_open: bool,
+    dark: Option<&mut bool>,
 ) {
     log::info!("lock: locking");
     input.hold();
@@ -931,7 +1037,11 @@ async fn lock_screen(
         Ok(Ok(Ok(img))) => Some(lock::backdrop(&img)),
         _ => None,
     };
-    let _ = auth.send(auth::Cmd::Lock { bg, ui: zoom });
+    let cover = dark.is_some();
+    if let Some(off) = dark {
+        screen_dark(hypr, off, input).await;
+    }
+    let _ = auth.send(auth::Cmd::Lock { bg, ui: zoom, cover });
 }
 
 /// Whose field the shell's keyboard types into.
@@ -1254,7 +1364,9 @@ async fn lock_demo() -> anyhow::Result<()> {
     let w = auth::spawn(tx)?;
     let s = actions::finger_setup(&mut hypr::Hypr::new()).await?;
     let img = capture::Capture::connect()?.output(&s.output)?;
-    w.send(auth::Cmd::Lock { bg: Some(lock::backdrop(&img)), ui: s.ui })?;
+    // "cover": as going to sleep, black; then opened unseen.
+    let cover = std::env::args().nth(2).as_deref() == Some("cover");
+    w.send(auth::Cmd::Lock { bg: Some(lock::backdrop(&img)), ui: s.ui, cover })?;
     let shot = |name: &str| -> anyhow::Result<()> {
         let path = format!("{}/.cache/pad-shell/lock-{name}.png", std::env::var("HOME")?);
         capture::save_png(&capture::Capture::connect()?.output(&s.output)?, std::path::Path::new(&path))?;
@@ -1271,6 +1383,14 @@ async fn lock_demo() -> anyhow::Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(600)).await;
         shot("screen")?;
+        if cover {
+            w.send(auth::Cmd::Unlock { quiet: true })?;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            shot("fading")?;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            shot("after")?;
+            return anyhow::Ok(());
+        }
         let (atx, _answers) = mpsc::unbounded_channel();
         w.send(auth::Cmd::Ask(auth::Ask {
             id: "lock".into(),
@@ -1294,7 +1414,7 @@ async fn lock_demo() -> anyhow::Result<()> {
         anyhow::Ok(())
     };
     let r = tokio::time::timeout(Duration::from_secs(12), run).await;
-    w.send(auth::Cmd::Unlock)?;
+    w.send(auth::Cmd::Unlock { quiet: false })?;
     tokio::time::sleep(Duration::from_millis(400)).await;
     r??;
     Ok(())

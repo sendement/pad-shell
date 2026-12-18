@@ -54,13 +54,15 @@ pub fn page(l: &Lang) -> Value {
     }
     let mut button = |id: &str, can: bool, label: &str, text: &str, hint: &str| {
         if can {
-            items.push(json!({ "type": "button", "id": id, "label": label, "text": text, "hint": hint, "danger": !matches!(id, "sleep" | "lock") }));
+            items.push(json!({ "type": "button", "id": id, "label": label, "text": text, "hint": hint, "danger": !matches!(id, "sleep" | "lock" | "screen_off") }));
         }
     };
     button("sleep", sleeps(), l.t("Sleep", "Сон"), l.t("Sleep", "Усыпить"),
         l.t("All stays open; downloads stop", "Всё останется открытым, загрузки встанут"));
     button("lock", true, l.t("Lock", "Блокировка"), l.t("Lock", "Заблокировать"),
         l.t("Opened with the gamepad code or the password", "Открывается кодом с геймпада или паролем"));
+    button("screen_off", true, l.t("Screen", "Экран"), l.t("Turn off", "Погасить"),
+        l.t("Games and sound go on; any button lights it", "Игры и звук продолжают работать, любая кнопка включит"));
     let lost = l.t("What is not saved in games is lost", "Несохранённое в играх пропадёт");
     button("reboot", true, l.t("Restart", "Перезагрузка"), l.t("Restart", "Перезагрузить"), lost);
     button("poweroff", true, l.t("Power off", "Выключение"), l.t("Power off", "Выключить"), lost);
@@ -75,6 +77,19 @@ pub fn page(l: &Lang) -> Value {
             { "value": "15", "label": l.t("After 15 min", "Если спал 15 мин") },
             { "value": "60", "label": l.t("After an hour", "Если спал час") },
         ] }));
+    items.push(json!({ "type": "header", "text": l.t("When nobody is about", "При бездействии") }));
+    let cfg = Config::load();
+    let mins = |v: &[u32]| -> Vec<Value> {
+        v.iter()
+            .map(|&m| json!({ "value": m.to_string(), "label": if m == 0 { l.t("Never", "Никогда").to_owned() } else { format!("{m} {}", l.t("min", "мин")) } }))
+            .collect()
+    };
+    items.push(json!({ "type": "choice", "id": "idle_screen", "label": l.t("The screen goes dark", "Гасить экран"),
+        "value": cfg.idle_screen.to_string(), "options": mins(&[0, 1, 2, 3, 5, 10, 15, 30]),
+        "hint": l.t("Not while a program keeps it on (a video)", "Не во время видео и пока программа просит не гасить") }));
+    items.push(json!({ "type": "choice", "id": "idle_sleep", "label": l.t("Sleeps", "Сон"),
+        "value": cfg.idle_sleep.to_string(), "options": mins(&[0, 5, 10, 15, 20, 30, 60]),
+        "hint": l.t("Not while a program asks to wait (downloads)", "Не пока программа просит подождать (загрузки)") }));
     shells(l, &mut items);
     items.push(json!({ "type": "header", "text": l.t("The device's power button", "Кнопка питания на корпусе") }));
     items.push(json!({ "type": "choice", "id": "power_button", "label": l.t("A press", "Нажатие"), "value": Config::load().power_button,
@@ -137,8 +152,8 @@ pub fn set_shell(id: &str, v: &Value) -> anyhow::Result<()> {
 }
 
 pub fn press(l: &Lang, id: &str) -> Value {
-    if id == "lock" {
-        return json!({ "close": true, "then": "lock" });
+    if id == "lock" || id == "screen_off" {
+        return json!({ "close": true, "then": id });
     }
     if let Some(shell) = id.strip_prefix("shell:") {
         if dry() {
@@ -163,11 +178,21 @@ pub fn press(l: &Lang, id: &str) -> Value {
         return json!({ "close": true });
     }
     let [d, p, i] = LOGIND;
+    // Dark on the way out, not a frozen picture.
+    // Not when a password is to be asked: it would be asked in the dark.
+    let dark = id != "sleep"
+        && run("busctl", &["--system", "call", d, p, i, &format!("Can{method}")]).contains("\"yes\"");
+    if dark {
+        let _ = crate::hypr::request_blocking("dispatch hl.dsp.dpms({ action = \"off\" })");
+    }
     // A password may be asked for, on our window.
     let call = |m: &str| act("busctl", &["--system", "--timeout=120", "call", d, p, i, m, "b", "true"], 125);
     let (mut ok, mut e) = if id == "firmware" { call("SetRebootToFirmwareSetup") } else { (true, String::new()) };
     if ok {
         (ok, e) = call(method);
+    }
+    if !ok && dark {
+        let _ = crate::hypr::request_blocking("dispatch hl.dsp.dpms({ action = \"on\" })");
     }
     if ok { json!({ "close": true }) } else { json!({ "error": format!("{}: {e}", l.t("It did not work", "Не получилось")) }) }
 }

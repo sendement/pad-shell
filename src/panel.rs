@@ -1524,7 +1524,12 @@ impl Panel {
             }
             // It goes to sleep or off: nothing more to choose here.
             if value["close"] == true {
-                self.close((value["then"] == "lock").then_some(Action::Lock));
+                let then = match value["then"].as_str() {
+                    Some("lock") => Some(Action::Lock),
+                    Some("screen_off") => Some(Action::ScreenOff),
+                    _ => None,
+                };
+                self.close(then);
                 return;
             }
         }

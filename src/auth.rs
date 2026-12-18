@@ -109,10 +109,14 @@ pub enum Cmd {
     Input(Btn, bool),
     Typed(Typed),
     Peek,
-    /// Lock the screen: the screen as it was (blurred), the shell's zoom.
-    Lock { bg: Option<egui::ColorImage>, ui: f32 },
-    /// Open it again.
-    Unlock,
+    /// Lock the screen: the screen as it was (blurred), the shell's zoom;
+    /// `cover`: black over it till [`Cmd::Reveal`] (going to sleep: on
+    /// waking it may open again unseen).
+    Lock { bg: Option<egui::ColorImage>, ui: f32, cover: bool },
+    /// The lock shows (out of the black).
+    Reveal,
+    /// Open it again; `quiet`: unseen (a short sleep), no sound.
+    Unlock { quiet: bool },
     /// Said on the lock (why it did not open), or nothing.
     LockSay(Option<String>),
 }
@@ -254,6 +258,7 @@ struct Window {
     /// Asked while the last one was still on its way out.
     next: Option<Ask>,
     lock: Locking,
+    shade: Option<Shade>,
 }
 
 /// The session lock (see `lock.rs`), when the screen is locked.
@@ -273,7 +278,27 @@ struct Locking {
     touch: Option<(i32, Option<(usize, usize)>)>,
     /// The keyboard's fonts (its symbols, CJK) are in.
     fonts: bool,
+    /// Black over the lock (1), coming off since.
+    cover: bool,
+    revealed: Option<Instant>,
 }
+
+/// Black over all, for opening the lock unseen: drawn, then the lock goes,
+/// then it fades.
+struct Shade {
+    layer: LayerSurface,
+    egl_window: Option<wayland_egl::WlEglSurface>,
+    egl_surface: Option<egl::Surface>,
+    size: (u32, u32),
+    /// Drawn black once: the lock may go.
+    shown: bool,
+    fading: Option<Instant>,
+    frame_pending: bool,
+    asked: Instant,
+}
+
+/// How long the black takes to come off.
+const FADE: f32 = 0.5;
 
 struct LockSurf {
     surface: SessionLockSurface,
@@ -340,6 +365,7 @@ fn run(
         shown: None,
         next: None,
         lock: Locking { state: Some(SessionLockState::new(&globals, &qh)), ui: 1.0, ..Default::default() },
+        shade: None,
     };
     let mut event_loop = EventLoop::<Window>::try_new()?;
     WaylandSource::new(conn.clone(), queue)
@@ -360,6 +386,9 @@ fn run(
             Some(s) if s.moving() => Some(Duration::from_millis(4)),
             // The caret blinks.
             Some(_) => Some(Duration::from_millis(250)),
+            _ if p.shade.is_some() || p.lock.revealed.is_some_and(|t| t.elapsed().as_secs_f32() < FADE + 0.05) => {
+                Some(Duration::from_millis(8))
+            }
             // The clock goes on.
             None if p.lock.lock.is_some() => Some(Duration::from_millis(1000)),
             None => None,
@@ -377,6 +406,7 @@ fn run(
         } else {
             p.render(&qh);
         }
+        p.render_shade(&qh);
         let _ = conn.flush();
     }
 }
@@ -384,8 +414,19 @@ fn run(
 impl Window {
     fn command(&mut self, cmd: Cmd, qh: &QueueHandle<Window>) {
         match cmd {
-            Cmd::Lock { bg, ui } => self.lock_now(bg, ui, qh),
-            Cmd::Unlock => self.unlock(),
+            Cmd::Lock { bg, ui, cover } => {
+                self.lock_now(bg, ui, qh);
+                self.lock.cover = cover;
+                self.lock.revealed = None;
+            }
+            Cmd::Reveal => self.reveal(),
+            // Black over it: opened under black, which then fades.
+            Cmd::Unlock { quiet: true } if self.lock.cover && self.lock.revealed.is_none() && self.lock.lock.is_some() => {
+                self.shade_up(qh);
+            }
+            Cmd::Unlock { quiet } => self.unlock(quiet),
+            // Still black (the wake was not told): a button shows it.
+            Cmd::Input(_, true) if self.lock.lock.is_some() && self.lock.cover && self.lock.revealed.is_none() => self.reveal(),
             Cmd::LockSay(say) => self.lock.say = say,
             // On the lock: its keyboard, and A asks to open it.
             Cmd::Input(b, true) if self.lock.lock.is_some() && self.shown.is_none() => {
@@ -606,7 +647,85 @@ impl Window {
         self.dirty = true;
     }
 
-    fn unlock(&mut self) {
+    fn reveal(&mut self) {
+        if self.lock.cover && self.lock.revealed.is_none() {
+            self.lock.revealed = Some(Instant::now());
+            self.dirty = true;
+        }
+    }
+
+    /// How black the lock is now.
+    fn covered(&self) -> f32 {
+        if !self.lock.cover {
+            return 0.0;
+        }
+        match self.lock.revealed {
+            None => 1.0,
+            Some(t) => 1.0 - ease(t.elapsed().as_secs_f32() / FADE),
+        }
+    }
+
+    fn shade_up(&mut self, qh: &QueueHandle<Window>) {
+        if self.shade.is_some() {
+            return;
+        }
+        let surface = self.compositor.create_surface(qh);
+        let layer = self.layer_shell.create_layer_surface(qh, surface, Layer::Overlay, Some("pad-shell-shade"), None);
+        layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        // Touches go through it.
+        if let Ok(region) = smithay_client_toolkit::compositor::Region::new(&self.compositor) {
+            layer.wl_surface().set_input_region(Some(region.wl_region()));
+        }
+        layer.commit();
+        self.shade = Some(Shade { layer, egl_window: None, egl_surface: None, size: (0, 0), shown: false, fading: None, frame_pending: false, asked: Instant::now() });
+    }
+
+    /// The black layer: drawn; once it is, the lock goes; then it fades.
+    fn render_shade(&mut self, qh: &QueueHandle<Window>) {
+        let Some(sh) = &mut self.shade else { return };
+        let Some(surf) = sh.egl_surface else {
+            // Never made ready: open anyway, a lock is not to stay for it.
+            if sh.asked.elapsed() > Duration::from_millis(600) {
+                self.shade = None;
+                self.unlock(true);
+            }
+            return;
+        };
+        if sh.frame_pending {
+            return;
+        }
+        let a = match sh.fading {
+            None => 1.0,
+            Some(t) => 1.0 - ease(t.elapsed().as_secs_f32() / FADE),
+        };
+        if a <= 0.0 {
+            if let Some(s) = sh.egl_surface.take() {
+                let _ = self.gl.egl.destroy_surface(self.gl.display, s);
+            }
+            self.shade = None;
+            return;
+        }
+        if self.gl.egl.make_current(self.gl.display, Some(surf), Some(surf), Some(self.gl.context)).is_err() {
+            return;
+        }
+        let wl = sh.layer.wl_surface().clone();
+        egui_glow::painter::clear(&self.gl.gl, [sh.size.0.max(1), sh.size.1.max(1)], [0.0, 0.0, 0.0, a]);
+        wl.frame(qh, wl.clone());
+        sh.frame_pending = true;
+        let _ = self.gl.egl.swap_buffers(self.gl.display, surf);
+        if !sh.shown {
+            // The black is committed: the lock goes, it shows instead, and
+            // fades. (No frames come for it while the lock is up.)
+            sh.shown = true;
+            sh.frame_pending = false;
+            sh.fading = Some(Instant::now());
+            self.unlock(true);
+        }
+    }
+
+    fn unlock(&mut self, quiet: bool) {
         let Some(lock) = self.lock.lock.take() else { return };
         if let Some(s) = self.shown.take() {
             let _ = s.ask.answer.send(Answer::No);
@@ -619,7 +738,11 @@ impl Window {
         self.lock.keys = None;
         self.lock.tex = None;
         self.lock.bg = None;
-        sfx::play(Sound::Activate);
+        self.lock.cover = false;
+        self.lock.revealed = None;
+        if !quiet {
+            sfx::play(Sound::Activate);
+        }
     }
 
     fn drop_lock_surfaces(&mut self) {
@@ -669,6 +792,7 @@ impl Window {
                 ..Default::default()
             };
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+            let covered = self.covered();
             let lock = &mut self.lock;
             let shown = &mut self.shown;
             let mut out = self.ctx.run_ui(raw, |eui| {
@@ -680,6 +804,10 @@ impl Window {
                         let screen = eui.ctx().content_rect();
                         k.draw(eui, (screen.width(), screen.height()));
                     }
+                }
+                if covered > 0.0 {
+                    let screen = eui.ctx().content_rect();
+                    eui.painter().rect_filled(screen, 0.0, Color32::BLACK.gamma_multiply(covered));
                 }
             });
             let prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
@@ -1178,6 +1306,10 @@ impl CompositorHandler for Window {
     }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, _: u32) {
+        if let Some(sh) = self.shade.as_mut().filter(|sh| sh.layer.wl_surface() == surface) {
+            sh.frame_pending = false;
+            return;
+        }
         match self.lock_surf(surface) {
             Some(i) => self.lock.surfaces[i].frame_pending = false,
             None => self.frame_pending = false,
@@ -1204,6 +1336,22 @@ impl LayerShellHandler for Window {
     }
 
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface, cfg: LayerSurfaceConfigure, _: u32) {
+        if let Some(sh) = self.shade.as_mut().filter(|sh| sh.layer == *layer) {
+            sh.size = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
+            if sh.egl_window.is_none()
+                && let Ok(win) = wayland_egl::WlEglSurface::new(layer.wl_surface().id(), sh.size.0 as i32, sh.size.1 as i32)
+                && let Ok(surf) = unsafe {
+                    self.gl.egl.create_window_surface(self.gl.display, self.gl.config, win.ptr() as egl::NativeWindowType, None)
+                }
+            {
+                sh.egl_window = Some(win);
+                sh.egl_surface = Some(surf);
+                // Never waiting on frames: none come while the lock is up.
+                let _ = self.gl.egl.make_current(self.gl.display, Some(surf), Some(surf), Some(self.gl.context));
+                let _ = self.gl.egl.swap_interval(self.gl.display, 0);
+            }
+            return;
+        }
         if self.layer.as_ref() != Some(layer) {
             return;
         }

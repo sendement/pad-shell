@@ -411,6 +411,23 @@ fn forwarded(k: KeyCode) -> bool {
 }
 
 /// The value range of a virtual axis.
+/// When the pad was last used (ms of [`used_ago`]'s clock), for idling.
+static USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn now_ms() -> u64 {
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+fn used() {
+    USED.store(now_ms(), Ordering::Relaxed);
+}
+
+/// How long since a button was pressed or a stick moved.
+pub fn used_ago() -> std::time::Duration {
+    std::time::Duration::from_millis(now_ms().saturating_sub(USED.load(Ordering::Relaxed)))
+}
+
 fn virtual_range(code: u16) -> (i32, i32) {
     match AbsoluteAxisCode(code) {
         AbsoluteAxisCode::ABS_Z | AbsoluteAxisCode::ABS_RZ => (0, 255),
@@ -576,6 +593,7 @@ async fn run(
                 let held = h.held.load(Ordering::SeqCst);
                 match ev.destructure() {
                     EventSummary::Key(_, k, v) if v != 2 => {
+                        used();
                         let down = v == 1;
                         let b = btn_of(k);
                         if b == Some(Btn::Guide) {
@@ -631,6 +649,12 @@ async fn run(
                         let s = src.as_ref().unwrap();
                         let from = s.ranges.get(&a.0).copied().unwrap_or(virtual_range(a.0));
                         let nv = rescale(v, from, virtual_range(a.0));
+                        // Moved for real, not a stick's drift.
+                        let (lo, hi) = virtual_range(a.0);
+                        let mid = if lo < 0 { 0 } else { lo };
+                        if (nv - mid).abs() as f32 > (hi - lo) as f32 * 0.15 {
+                            used();
+                        }
                         // Over the shell's own screens the lower triggers stay its.
                         let trigger = matches!(a, AbsoluteAxisCode::ABS_Z | AbsoluteAxisCode::ABS_RZ);
                         if desk.is_some() && !held && match a {

@@ -119,6 +119,8 @@ pub enum Action {
     PassGuide,
     /// The lock screen, now.
     Lock,
+    /// The screen dark, all else going on; a button lights it again.
+    ScreenOff,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

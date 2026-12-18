@@ -107,6 +107,42 @@ pub struct Data {
     pub size: f32,
     pub items: Vec<String>,
     pub islands: Vec<String>,
+    /// Where items are (`place_of`), and in what order (`in_order`).
+    pub places: std::collections::HashMap<String, String>,
+    pub order: Vec<String>,
+    /// One bubble off the edges by `margin` points, not a strip.
+    pub bubble: bool,
+    pub margin: f32,
+}
+
+impl Data {
+    /// Off the edge, points of the bar's own zoom.
+    fn off(&self) -> f32 {
+        if self.bubble { self.margin.max(6.0) } else { 0.0 }
+    }
+}
+
+/// All the items left to right: as set, then the rest as built in.
+pub fn in_order(order: &[String]) -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = order.iter().filter_map(|o| ITEMS.iter().find(|i| i.0 == o).map(|i| i.0)).collect();
+    for (id, ..) in ITEMS {
+        if !v.contains(id) {
+            v.push(id);
+        }
+    }
+    v
+}
+
+/// Where an item of the dock goes: "left", "center" or "right".
+pub fn place_of<'a>(places: &'a std::collections::HashMap<String, String>, id: &str) -> &'a str {
+    match places.get(id).map(String::as_str) {
+        Some(p @ ("left" | "center" | "right")) => p,
+        _ => match id {
+            "mode" => "left",
+            "clock" => "center",
+            _ => "right",
+        },
+    }
 }
 
 /// What the bar shows now, for drawing it elsewhere too (the switcher).
@@ -121,6 +157,14 @@ pub fn state() -> (PadMode, bool) {
     match &*NOW.lock().unwrap_or_else(|e| e.into_inner()) {
         Some((d, m)) => (*m, d.game_profile),
         None => (PadMode::Games, true),
+    }
+}
+
+/// The dock on this monitor: 1 the bar, 0 islands (a full-screen window).
+pub fn full_on(output: &str) -> f32 {
+    match &*NOW.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some((d, _)) if d.monitors.iter().any(|m| m.name == output && m.fullscreen) => 0.0,
+        _ => 1.0,
     }
 }
 
@@ -411,6 +455,10 @@ fn gather(devices: Vec<Device>) -> Data {
         size: cfg.bar_size.clamp(0.5, 2.0),
         items: cfg.bar_items.clone(),
         islands: cfg.bar_islands.clone(),
+        places: cfg.bar_place.clone(),
+        order: cfg.bar_order.clone(),
+        bubble: cfg.bar_style == "bubble",
+        margin: cfg.theme_margin.clamp(0.0, 60.0),
     }
 }
 
@@ -722,7 +770,8 @@ fn clock() -> String {
 
 /// Bar height, logical px, on a monitor of this zoom.
 fn height(d: &Data, ui: f32) -> u32 {
-    tall(if d.game_profile { 1.0 } else { 0.0 }, ui * d.size).round() as u32
+    // A bubble as far from the windows as from the edge.
+    (tall(if d.game_profile { 1.0 } else { 0.0 }, ui * d.size) + 2.0 * d.off() * ui * d.size).round() as u32
 }
 
 /// The same on the way between the profiles.
@@ -772,7 +821,7 @@ impl Bar {
             // Windows move to their new place by themselves, in their own
             // time: told once, not at every step.
             let zone = if stays { height(d, m.ui) } else { 0 };
-            let tall = room(m.ui, s.zoom.now().max(d.size));
+            let tall = room(m.ui, s.zoom.now().max(d.size), d.off());
             if zone != s.zone || tall > s.tall {
                 s.zone = zone;
                 s.tall = s.tall.max(tall);
@@ -804,7 +853,7 @@ impl Bar {
             let layer = self.layer_shell.create_layer_surface(qh, surface, kind, Some("pad-shell-bar".to_owned()), Some(&out));
             let edge = if self.data.bottom { Anchor::BOTTOM } else { Anchor::TOP };
             layer.set_anchor(edge | Anchor::LEFT | Anchor::RIGHT);
-            let (zone, tall) = (height(&self.data, m.ui), room(m.ui, self.data.size));
+            let (zone, tall) = (height(&self.data, m.ui), room(m.ui, self.data.size, self.data.off()));
             layer.set_size(0, tall);
             // Windows keep clear of the bar, also while it is islands: its
             // place stays taken, or they would be resized there and back.
@@ -857,7 +906,7 @@ impl Bar {
                 s.raise(over);
                 changed = true;
             }
-            let tall = room(s.ui, s.zoom.to);
+            let tall = room(s.ui, s.zoom.to, self.data.off());
             if s.tall != tall && s.show.to > 0.0 {
                 s.tall = tall;
                 s.layer.set_size(0, tall);
@@ -915,7 +964,9 @@ impl Bar {
                 draw(p, data, mode, &clock, lk, w as f32, edge, &how, &mut hits)
             });
             self.flowing |= s.seen.values().any(|s| s.k.moving());
-            let prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+            crate::theme::reshape(&mut out.shapes);
+            let mut prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+            crate::theme::recolor(&mut prims);
             if let Some(p) = &mut self.painter {
                 egui_glow::painter::clear(&self.gl.gl, [pw, ph], [0.0, 0.0, 0.0, 0.0]);
                 p.paint_and_update_textures([pw, ph], ppp, &prims, &mut out.textures_delta);
@@ -976,8 +1027,8 @@ fn there(d: &Data, id: &str) -> bool {
 }
 
 /// How tall a surface must be for all that happens on it.
-fn room(ui: f32, size: f32) -> u32 {
-    (tall(1.0, ui * size) * (1.0 + 2.0 * OFF)).ceil() as u32
+fn room(ui: f32, size: f32, off: f32) -> u32 {
+    (tall(1.0, ui * size) * (1.0 + 2.0 * OFF) + 2.0 * off * ui * size).ceil() as u32
 }
 
 #[derive(Clone, Copy)]
@@ -1018,7 +1069,7 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
         "mode" => {
             let (words, col) = match mode {
                 PadMode::Games => ("Игра", DIM),
-                PadMode::Sticks => ("Стики", Color32::from_rgb(140, 190, 255)),
+                PadMode::Sticks => ("Стики", Color32::from_rgb(150, 190, 255)),
                 PadMode::Desk => ("ПК", Color32::from_rgb(255, 200, 110)),
             };
             if !measure {
@@ -1054,7 +1105,7 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
             if n == 0 {
                 return 0.0;
             }
-            let col = Color32::from_rgb(140, 190, 255);
+            let col = Color32::from_rgb(150, 190, 255);
             if !measure {
                 crate::panel::bell_icon(p, pos2(x + icon * 0.5, y), icon * 1.1, col);
             }
@@ -1106,10 +1157,13 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
     // Into the screen from the edge.
     let into = if d.bottom { -1.0 } else { 1.0 };
     let out = (1.0 - how.show) * h * 1.3;
-    let bar_out = out + (1.0 - how.full) * h;
-    let bar_mid = edge + into * (h / 2.0 - bar_out);
+    // A bubble keeps off the edges.
+    let mg = d.off() * lk.ui;
+    let bar_out = out + (1.0 - how.full) * (h + mg);
+    let bar_mid = edge + into * (h / 2.0 + mg - bar_out);
     let isl_mid = edge + into * (h * (0.5 + OFF) - out);
-    let (pad, gap) = (10.0 * lk.ui, 14.0 * lk.ui);
+    let t = crate::theme::get();
+    let (pad, gap) = (t.room(10.0) * lk.ui, t.room(14.0) * lk.ui);
     let on_bar = |id: &str| d.items.iter().any(|i| i == id);
     let on_isl = |id: &str| id != "tray" && d.islands.iter().any(|i| i == id);
     // How much of it is there, and its width.
@@ -1124,18 +1178,28 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
         })
         .collect();
     let of = |id: &str| seen.iter().find(|s| s.0 == id).map_or((0.0, 0.0), |s| (s.1, s.2));
-    // Where items go: the pad's mode left, the clock in the middle, the
-    // rest right. Left edges, with so much at the sides and between.
+    // Where items go: left, middle or right as set, in the order of the
+    // items' list. Left edges, with so much at the sides and between.
+    let in_order = in_order(&d.order);
     let place = |has: &dyn Fn(&str) -> bool, side: f32, between: f32| -> HashMap<&str, f32> {
         let mut at = HashMap::new();
-        if has("mode") {
-            at.insert("mode", side);
+        let group = |g: &str| in_order.iter().copied().filter(|id| has(id) && place_of(&d.places, id) == g).collect::<Vec<_>>();
+        let mut x = side;
+        for id in group("left") {
+            let (k, iw) = of(id);
+            at.insert(id, x);
+            x += (iw + between) * k;
         }
-        if has("clock") {
-            at.insert("clock", (w - of("clock").1) / 2.0);
+        let mid = group("center");
+        let all: f32 = mid.iter().map(|id| of(id)).map(|(k, iw)| (iw + between) * k).sum::<f32>() - between;
+        let mut x = (w - all.max(0.0)) / 2.0;
+        for id in mid {
+            let (k, iw) = of(id);
+            at.insert(id, x);
+            x += (iw + between) * k;
         }
         let mut x = w - side;
-        for id in ["battery", "tdp", "devices", "notes", "tray"].into_iter().filter(|i| has(i)) {
+        for id in group("right").into_iter().rev() {
             let (k, iw) = of(id);
             x -= iw * k;
             at.insert(id, x);
@@ -1143,11 +1207,17 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
         }
         at
     };
-    let bar = place(&on_bar, pad, gap);
+    let bar = place(&on_bar, pad + mg + if d.bubble { h * 0.3 } else { 0.0 }, gap);
     let isl = place(&on_isl, pad + h * 0.45, h + gap * 0.5);
     if how.full > 0.0 {
-        let r = Rect::from_center_size(pos2(w / 2.0, bar_mid), vec2(w, h));
-        p.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(14, 16, 22, 225).gamma_multiply(how.full));
+        let fill = crate::theme::get().back(14, 16, 22, 225).gamma_multiply(how.full);
+        if d.bubble {
+            let r = Rect::from_center_size(pos2(w / 2.0, bar_mid), vec2(w - mg * 2.0, h));
+            p.rect_filled(r, h / 2.0, fill);
+            p.rect_stroke(r, h / 2.0, Stroke::new(1.0, Color32::from_white_alpha((28.0 * how.full) as u8)), egui::StrokeKind::Inside);
+        } else {
+            p.rect_filled(Rect::from_center_size(pos2(w / 2.0, bar_mid), vec2(w, h)), 0.0, fill);
+        }
     }
     for (id, k, iw) in &seen {
         let (a, x, y) = match (bar.get(id), isl.get(id)) {
@@ -1166,7 +1236,7 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
             let mut p = p.clone();
             p.multiply_opacity(1.0 - how.full);
             let r = Rect::from_min_size(pos2(x - h * 0.45, y - h / 2.0), vec2(iw + h * 0.9, h));
-            p.rect_filled(r, h / 2.0, Color32::from_rgba_unmultiplied(10, 12, 18, 190));
+            p.rect_filled(r, h / 2.0, crate::theme::get().back(10, 12, 18, 190));
             p.rect_stroke(r, h / 2.0, Stroke::new(1.0, Color32::from_white_alpha(28)), egui::StrokeKind::Inside);
         }
         item(&p, id, d, mode, clock, lk, x, y, false);
@@ -1447,7 +1517,7 @@ mod tests {
         let game = height(&d, 2.0);
         d.game_profile = false;
         assert!(height(&d, 2.0) < game);
-        assert!(room(2.0, 1.2) as f32 >= game as f32 * (1.0 + OFF));
+        assert!(room(2.0, 1.2, 0.0) as f32 >= game as f32 * (1.0 + OFF));
     }
 
     #[test]

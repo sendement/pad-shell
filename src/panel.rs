@@ -139,9 +139,14 @@ const WIDTH: f32 = 430.0;
 /// All of the first section needs this much height: a bigger zoom gives way.
 const HEIGHT: f32 = 548.0;
 const RAIL: f32 = 58.0;
-const PAD: f32 = 16.0;
+/// Room inside, and between tiles (as the theme sets it).
+fn pad() -> f32 {
+    crate::theme::get().room(16.0)
+}
 const TILE_H: f32 = 126.0;
-const GAP: f32 = 12.0;
+fn gap() -> f32 {
+    crate::theme::get().room(12.0)
+}
 const ROW_H: f32 = 48.0;
 const SMALL_H: f32 = 60.0;
 const LINE_H: f32 = 52.0;
@@ -155,7 +160,15 @@ const LINE_GAP: f32 = 6.0;
 
 const FG: Color32 = Color32::from_rgb(232, 234, 240);
 const DIM: Color32 = Color32::from_rgb(160, 166, 180);
-const BOX: Color32 = Color32::from_rgb(38, 42, 54);
+/// Rows and tiles: a little see-through too when the panels are.
+fn boxed() -> Color32 {
+    let t = crate::theme::get();
+    Color32::from_rgba_unmultiplied(38, 42, 54, (255.0 * (0.45 + 0.55 * t.glass)) as u8)
+}
+
+/// The least the panel covers: more than its dim backdrop ever does, so
+/// that the blur's rule tells them apart (theme::apply_hypr).
+pub const PANEL_LEAST: u8 = 150;
 const ACCENT: Color32 = Color32::from_rgb(70, 120, 220);
 const FOCUS: Color32 = Color32::from_rgb(150, 190, 255);
 const BAD: Color32 = Color32::from_rgb(255, 120, 110);
@@ -180,6 +193,8 @@ struct Touch {
 }
 
 struct Shown {
+    /// The monitor.
+    output: String,
     /// The shell's zoom, and the panel's own: less where it would not fit.
     zoom: f32,
     ui: f32,
@@ -595,10 +610,11 @@ impl Panel {
         let layer = self
             .layer_shell
             .create_layer_surface(qh, surface.clone(), Layer::Overlay, Some("pad-shell-panel"), output.as_ref());
-        // The whole monitor but for the bar: a touch beside the sheet
+        // The whole monitor, the bar too (dimmed and blurred with the
+        // rest; the sheet keeps clear of it): a touch beside the sheet
         // closes it.
         layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
-        layer.set_exclusive_zone(0);
+        layer.set_exclusive_zone(-1);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         self.frac = self.fractional.as_ref().map(|f| f.get_fractional_scale(&surface, qh, ()));
         self.viewport = if self.frac.is_some() {
@@ -611,6 +627,7 @@ impl Panel {
         self.configured = false;
         self.frame_pending = false;
         self.shown = Some(Shown {
+            output: o.output.clone(),
             zoom: o.ui,
             ui: o.ui.max(0.1),
             left: o.left,
@@ -1813,7 +1830,9 @@ impl Panel {
         self.pics.turn();
         let pics = &mut self.pics;
         let mut out = self.ctx.run_ui(raw, |ui| draw(ui, s, &all, size, pics));
-        let prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+        crate::theme::reshape(&mut out.shapes);
+        let mut prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+        crate::theme::recolor(&mut prims);
         let px = [(w as f64 * self.scale).round() as u32, (h as f64 * self.scale).round() as u32];
         if let Some(p) = &mut self.painter {
             egui_glow::painter::clear(&self.gl.gl, px, [0.0, 0.0, 0.0, 0.0]);
@@ -1900,10 +1919,33 @@ fn rows<'a>(l: List, levels: &'a Levels, net: &'a Net) -> &'a [Row] {
 
 /// The sheet, `k` of the way in (points).
 fn sheet(size: (u32, u32), ui: f32, left: bool, k: f32) -> Rect {
+    let free = free(size, ui);
+    let (w, h) = (free.width(), free.height());
+    // A bubble keeps off the screen's edges, as the theme has it.
+    let mg = margin().min(h / 6.0);
+    let sw = WIDTH.min(w * 0.9 - mg);
+    let x = if left { mg - (sw + mg) * (1.0 - k) } else { w - (sw + mg) * k };
+    Rect::from_min_size(pos2(x, free.top() + mg), vec2(sw, h - mg * 2.0))
+}
+
+/// The screen but for the dock, points.
+fn free(size: (u32, u32), ui: f32) -> Rect {
     let (w, h) = (size.0 as f32 / ui, size.1 as f32 / ui);
-    let sw = WIDTH.min(w * 0.9);
-    let x = if left { -sw * (1.0 - k) } else { w - sw * k };
-    Rect::from_min_size(pos2(x, 0.0), vec2(sw, h))
+    let (top, bottom) = crate::bar::strip(ui);
+    Rect::from_min_max(pos2(0.0, top / ui), pos2(w, h - bottom / ui))
+}
+
+/// Off the edges: only as a bubble.
+fn margin() -> f32 {
+    let t = crate::theme::get();
+    if t.panel_bubble { t.margin.max(8.0) } else { 0.0 }
+}
+
+/// The panel's background: never so thin that the blur's rule takes it
+/// for the dim backdrop (theme::apply_hypr).
+fn panel_back(r: u8, g: u8, b: u8, a: u8) -> Color32 {
+    let t = crate::theme::get();
+    Color32::from_rgba_unmultiplied(r, g, b, t.alpha(a).max(PANEL_LEAST))
 }
 
 /// A slider's groove within its line.
@@ -1953,8 +1995,8 @@ impl Draw<'_> {
 
 /// The window, when it is one (points).
 fn window(size: (u32, u32), ui: f32) -> Rect {
-    let all = vec2(size.0 as f32 / ui, size.1 as f32 / ui);
-    Rect::from_center_size((all / 2.0).to_pos2(), (all - vec2(40.0, 32.0)).min(WINDOW))
+    let free = free(size, ui);
+    Rect::from_center_size(free.center(), (free.size() - vec2(40.0, 32.0)).min(WINDOW))
 }
 
 /// What there is to draw.
@@ -1976,7 +2018,11 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown, all: &All, size: (u32, u32), pics: &mu
     let r = Rect::from_min_max(a.min + (b.min - a.min) * m, a.max + (b.max - a.max) * m);
     let p = ui.painter().clone();
     p.rect_filled(ui.max_rect(), 0.0, Color32::from_black_alpha((70.0 * k + 60.0 * m) as u8));
-    p.rect_filled(r, ROUND * m, Color32::from_rgba_unmultiplied(18, 20, 27, 246));
+    // The dock over the dim and the blur, as it is under them.
+    crate::bar::paint_over(ui, s.zoom, s.ui, crate::bar::full_on(&s.output));
+    // Off the edges it is a card: round all the way.
+    let round = if margin() > 0.0 { ROUND } else { ROUND * m };
+    p.rect_filled(r, round, panel_back(18, 20, 27, 246));
     let focus = s.pad.then(|| s.focus.clone());
     let mut d = Draw { p: p.with_clip_rect(r), hits: Vec::new(), focus: focus.as_ref(), hover: s.hover, clip: r, pics };
     // One fades into the other on the way, each laid out as it will stand.
@@ -1988,8 +2034,8 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown, all: &All, size: (u32, u32), pics: &mu
         d.p.multiply_opacity(m * 2.0 - 1.0);
         big(&mut d, s, all, Rect::from_center_size(r.center(), b.size()));
     }
-    if m > 0.0 {
-        p.rect_stroke(r, ROUND * m, Stroke::new(1.0, Color32::from_white_alpha((26.0 * m) as u8)), StrokeKind::Inside);
+    if m > 0.0 || margin() > 0.0 {
+        p.rect_stroke(r, round, Stroke::new(1.0, Color32::from_white_alpha((26.0 * m) as u8)), StrokeKind::Inside);
     }
     s.hits = std::mem::take(&mut d.hits);
     // Not while it moves: things are not where they will be.
@@ -2027,7 +2073,10 @@ fn side(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     } else {
         Rect::from_min_max(pos2(r.right() - RAIL, r.top()), r.max)
     };
-    p.rect_filled(rail, 0.0, Color32::from_rgb(12, 13, 18));
+    // Its outer corners as round as the card's.
+    let c = if margin() > 0.0 { ROUND as u8 } else { 0 };
+    let corners = if s.left { egui::CornerRadius { nw: c, sw: c, ne: 0, se: 0 } } else { egui::CornerRadius { ne: c, se: c, nw: 0, sw: 0 } };
+    p.rect_filled(rail, corners, panel_back(12, 13, 18, 255));
     for n in 0..AT_SIDE {
         let b = Rect::from_center_size(pos2(rail.center().x, rail.top() + 40.0 + n as f32 * 54.0), vec2(44.0, 44.0));
         let on = s.section == n;
@@ -2051,7 +2100,7 @@ fn side(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     } else {
         Rect::from_min_max(r.min, pos2(rail.left(), r.bottom()))
     }
-    .shrink2(vec2(PAD, 14.0));
+    .shrink2(vec2(pad(), 14.0));
     let title = match s.section.checked_sub(SECTIONS).and_then(|i| all.parts.get(i)) {
         None => OWN[0],
         Some(x) if s.stack.is_empty() => x.label.as_str(),
@@ -2110,7 +2159,7 @@ fn push_point(points: &[[f64; 2]], i: usize, p: [f64; 2], lo: [f64; 2], hi: [f64
 #[allow(clippy::too_many_arguments)]
 fn curve(p: &Painter, r: Rect, g: Rect, l: &Line, (points, lo, hi, unit, now): (&[[f64; 2]], [f64; 2], [f64; 2], &[String; 2], Option<f64>), chosen: Option<usize>, grab: bool, fade: f32) {
     let (fg, dim) = (FG.gamma_multiply(fade), DIM.gamma_multiply(fade));
-    p.rect_filled(r, 12.0, BOX.gamma_multiply(fade));
+    p.rect_filled(r, 12.0, boxed().gamma_multiply(fade));
     line(p, pos2(r.left() + 14.0, r.top() + 20.0), Align2::LEFT_CENTER, &l.label, 14.5, fg, r.width() * 0.5);
     let at = |v: [f64; 2]| graph_at(g, lo, hi, v);
     let num = |v: f64, u: &str| format!("{v:.0} {u}");
@@ -2213,7 +2262,7 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     let p = d.p.clone();
     let nav = Rect::from_min_max(r.min, pos2(r.left() + NAV, r.bottom()));
     let round = ROUND as u8;
-    p.rect_filled(nav, egui::CornerRadius { nw: round, sw: round, ne: 0, se: 0 }, Color32::from_rgb(12, 13, 18));
+    p.rect_filled(nav, egui::CornerRadius { nw: round, sw: round, ne: 0, se: 0 }, panel_back(12, 13, 18, 255));
     let n = SECTIONS + all.parts.len();
     let new = Some(notes::unread()).filter(|n| *n > 0).map(|n| n.to_string()).unwrap_or_default();
     let tall = n as f32 * NAV_H - 5.0 + NAV_PAD * 2.0;
@@ -2323,7 +2372,7 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     }
     if let Some(e) = &s.edit {
         d.hits.clear();
-        p.rect_filled(Rect::from_min_max(c.left_top() + vec2(-8.0, 36.0), c.max + vec2(8.0, 0.0)), 0.0, Color32::from_rgba_unmultiplied(18, 20, 27, 235));
+        p.rect_filled(Rect::from_min_max(c.left_top() + vec2(-8.0, 36.0), c.max + vec2(8.0, 0.0)), 0.0, panel_back(18, 20, 27, 235));
         field(d, e, body);
     }
 }
@@ -2346,7 +2395,7 @@ fn card(d: &mut Draw, l: &Line, at: Pos2, w: f32, view: Rect) -> f32 {
     if !r.intersects(view) {
         return h;
     }
-    d.p.rect_filled(r, 12.0, if open { Color32::from_rgb(44, 49, 64) } else { BOX });
+    d.p.rect_filled(r, 12.0, if open { Color32::from_rgb(44, 49, 64) } else { boxed() });
     let c = pos2(at.x + 31.0, if h > 90.0 { at.y + 32.0 } else { r.center().y });
     picture(d, pic.as_ref(), c, 36.0, &l.label);
     let ty = r.center().y - words / 2.0;
@@ -2419,7 +2468,7 @@ fn field(d: &mut Draw, e: &Edit, body: Rect) {
     let p = d.p.clone();
     line(&p, body.min + vec2(4.0, 2.0), Align2::LEFT_TOP, &e.label, 13.0, Color32::from_rgb(140, 175, 245), body.width());
     let r = Rect::from_min_size(body.min + vec2(0.0, 24.0), vec2(body.width(), 52.0));
-    p.rect_filled(r, 12.0, BOX);
+    p.rect_filled(r, 12.0, boxed());
     p.rect_stroke(r, 12.0, Stroke::new(2.0, ACCENT), StrokeKind::Inside);
     let inner = Rect::from_min_max(r.min + vec2(14.0, 4.0), r.max - vec2(if e.secret { 60.0 } else { 14.0 }, 4.0));
     let text = e.shown();
@@ -2484,7 +2533,7 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
                 }
                 let on = v == value;
                 let (fg, dim) = if on { (Color32::WHITE, Color32::from_rgb(215, 226, 250)) } else { (fg, dim) };
-                d.p.rect_filled(r, 14.0, if on { ACCENT } else { BOX.gamma_multiply(fade) });
+                d.p.rect_filled(r, 14.0, if on { ACCENT } else { boxed().gamma_multiply(fade) });
                 profile_icon(&d.p, pos2(r.center().x, r.top() + 22.0), 20.0, fg, v);
                 line(&d.p, pos2(r.center().x, r.top() + 46.0), Align2::CENTER_CENTER, name, 12.5, fg, one - 8.0);
                 line(&d.p, pos2(r.center().x, r.top() + 63.0), Align2::CENTER_CENTER, note, 11.0, dim, one - 8.0);
@@ -2532,7 +2581,7 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
             s.tops.push((l.key.clone(), y, 40.0, l.live()));
             y += 40.0 + LINE_GAP - 2.0;
             if r.intersects(view) {
-                d.p.rect_filled(r, 10.0, Color32::from_rgb(30, 34, 45));
+                d.p.rect_filled(r, 10.0, crate::theme::get().back(30, 34, 45, 255));
                 let (x, mid) = (r.left() + 14.0, r.center().y);
                 let x = if let Some(on) = mark { tick(&d.p, pos2(x + 7.0, mid), *on, fade); x + 24.0 } else { x };
                 line(&d.p, pos2(x, mid), Align2::LEFT_CENTER, &l.label, 14.0, fg, r.right() - x - 30.0);
@@ -2574,7 +2623,7 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
             continue;
         }
         let on = matches!(l.kind, Kind::Opt { on: true, .. });
-        d.p.rect_filled(r, 12.0, if on { Color32::from_rgb(36, 56, 98) } else { BOX.gamma_multiply(fade) });
+        d.p.rect_filled(r, 12.0, if on { Color32::from_rgb(36, 56, 98) } else { boxed().gamma_multiply(fade) });
         let x = r.left() + 14.0;
         let name_h = name.size().y;
         let ty = r.center().y - (words + under) / 2.0;
@@ -2690,13 +2739,13 @@ fn quick_section(d: &mut Draw, s: &mut Shown, levels: &Levels, net: &Net, body: 
     d.p.multiply_opacity(1.0 - unfold);
     let live = s.list.is_none();
     let top = body.top();
-    let half = (body.width() - GAP) / 2.0;
+    let half = (body.width() - gap()) / 2.0;
     // The window is a little lower than the sheet: the big tiles give way.
     // The window is wide: all the small ones in one line.
     let wide = body.width() > 560.0;
     let tile_h = TILE_H.min(body.height() - if wide { 296.0 } else { 364.0 }).max(84.0);
     let wifi = Rect::from_min_size(body.min, vec2(half, tile_h));
-    let bt = wifi.translate(vec2(half + GAP, 0.0));
+    let bt = wifi.translate(vec2(half + gap(), 0.0));
     let kept = d.hits.len();
     tile(d, wifi, W::Wifi, "Wi-Fi", net.wifi, &net.wifi_to, wifi_icon_full);
     tile(d, bt, W::Bluetooth, "Bluetooth", net.bluetooth, &net.bluetooth_to, bluetooth_icon);
@@ -2713,7 +2762,7 @@ fn quick_section(d: &mut Draw, s: &mut Shown, levels: &Levels, net: &Net, body: 
     }
     let out = Rect::from_min_size(pos2(body.left(), y), vec2(body.width(), LINE_H - 6.0));
     if !levels.outputs.is_empty() {
-        d.p.rect_filled(out, 12.0, BOX);
+        d.p.rect_filled(out, 12.0, boxed());
         headphones_icon(&d.p, pos2(out.left() + 24.0, out.center().y), 18.0, DIM);
         let name = levels.outputs.iter().find(|r| r.on).map_or("Выбрать выход", |r| r.name.as_str());
         line(&d.p, pos2(out.left() + 46.0, out.center().y), Align2::LEFT_CENTER, name, 14.0, FG, out.width() - 80.0);
@@ -2728,8 +2777,8 @@ fn quick_section(d: &mut Draw, s: &mut Shown, levels: &Levels, net: &Net, body: 
         (Action::ProfileToggle, if console { "Консоль" } else { "ПК" }, false, if console { screen_icon } else { windows_icon }),
         (Action::Screenshot, "Снимок", false, camera_icon),
     ];
-    let w = if wide { (body.width() - GAP * 7.0) / 8.0 } else { (body.width() - GAP * 3.0) / 4.0 };
-    let place = |i: usize, y: f32| Rect::from_min_size(pos2(body.left() + i as f32 * (w + GAP), y), vec2(w, SMALL_H));
+    let w = if wide { (body.width() - gap() * 7.0) / 8.0 } else { (body.width() - gap() * 3.0) / 4.0 };
+    let place = |i: usize, y: f32| Rect::from_min_size(pos2(body.left() + i as f32 * (w + gap()), y), vec2(w, SMALL_H));
     for (i, (a, name, on, icon)) in small.into_iter().enumerate() {
         small_tile(d, place(i, y), W::Do(a), name, on, icon);
     }
@@ -2768,7 +2817,7 @@ fn quick_section(d: &mut Draw, s: &mut Shown, levels: &Levels, net: &Net, body: 
 /// A list unfolded out of its tile: an outlined box.
 fn list(d: &mut Draw, s: &mut Shown, l: List, levels: &Levels, net: &Net, r: Rect, k: f32) {
     let whole = d.p.clone();
-    d.p.rect_filled(r, 18.0, Color32::from_rgb(24, 27, 36));
+    d.p.rect_filled(r, 18.0, crate::theme::get().back(24, 27, 36, 255));
     d.p.rect_stroke(r, 18.0, Stroke::new(1.5, ACCENT), StrokeKind::Inside);
     let clip = r.shrink(2.0);
     d.p = whole.with_clip_rect(clip);
@@ -2805,7 +2854,7 @@ fn list(d: &mut Draw, s: &mut Shown, l: List, levels: &Levels, net: &Net, r: Rec
         if !rr.intersects(view) {
             continue;
         }
-        d.p.rect_filled(rr, 10.0, if row.on { Color32::from_rgb(36, 56, 98) } else { BOX });
+        d.p.rect_filled(rr, 10.0, if row.on { Color32::from_rgb(36, 56, 98) } else { boxed() });
         let mid = rr.center().y;
         let x = rr.left() + 22.0;
         match l {
@@ -2833,7 +2882,7 @@ fn list(d: &mut Draw, s: &mut Shown, l: List, levels: &Levels, net: &Net, r: Rec
 
 fn tile(d: &mut Draw, r: Rect, w: W, name: &str, on: Option<bool>, to: &str, icon: fn(&Painter, Pos2, f32, Color32)) {
     let lit = on == Some(true);
-    let (fill, fg, dim) = if lit { (ACCENT, Color32::WHITE, Color32::from_rgb(215, 226, 250)) } else { (BOX, FG, DIM) };
+    let (fill, fg, dim) = if lit { (ACCENT, Color32::WHITE, Color32::from_rgb(215, 226, 250)) } else { (boxed(), FG, DIM) };
     d.p.rect_filled(r, 18.0, fill);
     // A low one has its words beside the picture, not under it.
     let low = r.height() < 112.0;
@@ -2854,7 +2903,7 @@ fn tile(d: &mut Draw, r: Rect, w: W, name: &str, on: Option<bool>, to: &str, ico
 }
 
 fn small_tile(d: &mut Draw, r: Rect, w: W, name: &str, on: bool, icon: fn(&Painter, Pos2, f32, Color32)) {
-    d.p.rect_filled(r, 14.0, if on { ACCENT } else { BOX });
+    d.p.rect_filled(r, 14.0, if on { ACCENT } else { boxed() });
     icon(&d.p, pos2(r.center().x, r.top() + 22.0), 20.0, if on { Color32::WHITE } else { FG });
     line(&d.p, pos2(r.center().x, r.bottom() - 7.0), Align2::CENTER_BOTTOM, name, 11.5, if on { Color32::WHITE } else { DIM }, r.width() - 6.0);
     d.hit(r, w, 14.0);
@@ -3236,7 +3285,10 @@ impl LayerShellHandler for Panel {
         }
         self.size = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
         if let Some(s) = &mut self.shown {
-            s.ui = s.zoom.min(self.size.1 as f32 / HEIGHT).max(0.1);
+            // All of it fits beside the dock and off the edges.
+            let (top, bottom) = crate::bar::strip(s.zoom);
+            let room = self.size.1 as f32 - top - bottom;
+            s.ui = s.zoom.min(room / (HEIGHT + margin() * 2.0)).max(0.1);
         }
         if self.egl_window.is_none() {
             let pw = (self.size.0 as f64 * self.scale).round() as i32;

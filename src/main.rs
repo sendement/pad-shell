@@ -15,6 +15,7 @@ mod hypr;
 mod lock;
 mod icons;
 mod idle;
+mod theme;
 mod lenta;
 mod lights;
 mod notes;
@@ -364,6 +365,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut hypr = hypr::Hypr::new();
     lock::allow_restore(&mut hypr).await;
+    tokio::task::spawn_blocking(theme::apply_hypr);
     lock::guard();
     // Gone down locked: locked again before anything shows.
     if lock::was_locked() {

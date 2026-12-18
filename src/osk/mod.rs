@@ -1035,7 +1035,9 @@ impl Osk {
             fitted = Some(fit(ui, s));
             draw(ui, s)
         });
-        let prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+        crate::theme::reshape(&mut out.shapes);
+        let mut prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+        crate::theme::recolor(&mut prims);
         let px = [w * self.scale as u32, h * self.scale as u32];
         if let Some(p) = &mut self.painter {
             egui_glow::painter::clear(&self.gl.gl, px, [0.0, 0.0, 0.0, 0.0]);

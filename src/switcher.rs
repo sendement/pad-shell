@@ -797,7 +797,9 @@ impl Ui {
         };
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
         let mut out = self.ctx.run_ui(raw, |ui| draw(ui, s, wall, &self.icons, z));
-        let prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+        crate::theme::reshape(&mut out.shapes);
+        let mut prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+        crate::theme::recolor(&mut prims);
         let px = ((w as f64 * self.scale).round() as u32, (h as f64 * self.scale).round() as u32);
         if let Some(p) = &mut self.painter {
             egui_glow::painter::clear(&self.gl.gl, [px.0, px.1], [0.0, 0.0, 0.0, 0.0]);
@@ -1047,7 +1049,7 @@ fn draw(
                 p.rect_stroke(
                     r.expand(3.0),
                     round + 3.0,
-                    Stroke::new(2.5, Color32::from_rgb(120, 170, 255)),
+                    Stroke::new(2.5, Color32::from_rgb(150, 190, 255)),
                     egui::StrokeKind::Outside,
                 );
             }

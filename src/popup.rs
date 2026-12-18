@@ -109,7 +109,10 @@ const MOUSE: i32 = i32::MIN;
 
 const FG: Color32 = Color32::from_rgb(232, 234, 240);
 const DIM: Color32 = Color32::from_rgb(160, 166, 180);
-const BACK: Color32 = Color32::from_rgba_premultiplied(17, 19, 26, 248);
+/// Cards and lists, see-through as the theme sets it.
+fn back() -> Color32 {
+    crate::theme::get().back(17, 19, 26, 248)
+}
 const BOX: Color32 = Color32::from_rgb(38, 42, 54);
 const ACCENT: Color32 = Color32::from_rgb(70, 120, 220);
 const BLUE: Color32 = Color32::from_rgb(140, 175, 245);
@@ -874,7 +877,9 @@ fn paint(gl: &Gl, b: &mut Brush, s: &mut Surf, ui: f32, qh: &QueueHandle<Popup>,
             f(ui.painter(), pics);
         }
     });
-    let prims = b.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+    crate::theme::reshape(&mut out.shapes);
+    let mut prims = b.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+    crate::theme::recolor(&mut prims);
     let px = [(w as f64 * s.scale).round() as u32, (h as f64 * s.scale).round() as u32];
     if let Some(p) = &mut b.painter {
         egui_glow::painter::clear(&gl.gl, px, [0.0; 4]);
@@ -930,7 +935,7 @@ fn cards(p: &Painter, pics: &mut Textures, look: &Look, toasts: &[Toast], press:
         };
         let r = look.rect(t.y.unwrap_or(0.0), t.deep).translate(drag + from * (1.0 - k));
         // Whole under the one above, so that nothing shows through it.
-        p.rect_filled(r, 16.0, if t.deep > 0.0 { Color32::from_rgb(28, 31, 42) } else { BACK });
+        p.rect_filled(r, 16.0, if t.deep > 0.0 { crate::theme::get().back(28, 31, 42, 255) } else { back() });
         let urgent = t.note.urgency >= 2;
         p.rect_stroke(r, 16.0, if urgent { Stroke::new(1.5, BAD) } else { Stroke::new(1.0, Color32::from_white_alpha(30)) }, StrokeKind::Inside);
         if t.deep >= 1.0 {
@@ -1026,7 +1031,7 @@ fn list(p: &Painter, pics: &mut Textures, l: &mut List, lines: &[Line], size: Ve
     let mut p = p.clone();
     p.multiply_opacity(k);
     let r = r.translate(vec2(0.0, (1.0 - k) * if l.at.bottom { 12.0 } else { -12.0 }));
-    p.rect_filled(r, 14.0, BACK);
+    p.rect_filled(r, 14.0, back());
     p.rect_stroke(r, 14.0, Stroke::new(1.0, Color32::from_white_alpha(30)), StrokeKind::Inside);
     let view = r.shrink(PAD - 2.0);
     let p = p.with_clip_rect(view);

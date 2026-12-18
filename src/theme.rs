@@ -1,0 +1,242 @@
+//! The shell's look, as set in the settings (Interface → Theme): the accent
+//! colour, how round corners are, how much room there is, how much shows
+//! through the panels, and the blur under them.
+//!
+//! Colours and corners are done in one place for all the windows: what is
+//! drawn in the built-in blue is painted the chosen colour (`recolor`, on the
+//! finished meshes, so text and fades too), corners are scaled (`reshape`,
+//! before that). Room and see-through are asked for where they are drawn.
+
+use crate::config::Config;
+use egui::epaint::{ClippedPrimitive, ClippedShape, Primitive, Shape};
+use egui::Color32;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
+
+/// The colours everything is drawn in: accent, focus frame, light accent
+/// (headers, labels).
+const BASE: [Color32; 3] = [Color32::from_rgb(70, 120, 220), Color32::from_rgb(150, 190, 255), Color32::from_rgb(140, 175, 245)];
+
+/// id, English, Russian, then the three colours.
+pub const ACCENTS: &[(&str, &str, &str, [(u8, u8, u8); 3])] = &[
+    ("blue", "Blue", "Синий", [(70, 120, 220), (150, 190, 255), (140, 175, 245)]),
+    ("violet", "Violet", "Фиолетовый", [(128, 92, 222), (196, 172, 255), (186, 162, 250)]),
+    ("pink", "Pink", "Розовый", [(212, 78, 148), (255, 172, 212), (250, 160, 202)]),
+    ("red", "Red", "Красный", [(208, 72, 72), (255, 168, 160), (250, 152, 146)]),
+    ("orange", "Orange", "Оранжевый", [(214, 118, 40), (255, 196, 140), (250, 186, 130)]),
+    ("yellow", "Yellow", "Жёлтый", [(196, 160, 30), (255, 226, 130), (245, 214, 120)]),
+    ("green", "Green", "Зелёный", [(58, 158, 88), (160, 232, 176), (150, 222, 166)]),
+    ("teal", "Teal", "Бирюзовый", [(28, 148, 160), (140, 222, 228), (130, 212, 218)]),
+    ("grey", "Grey", "Серый", [(104, 112, 130), (200, 206, 220), (186, 192, 206)]),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Theme {
+    /// Corners: times the built-in ones (0 square, 2 twice as round).
+    pub round: f32,
+    /// Room: times the built-in paddings and gaps.
+    pub space: f32,
+    /// How much the panels' backgrounds cover (1: nothing shows through).
+    pub glass: f32,
+    pub blur: bool,
+    /// How far panels keep off the screen's edges, points.
+    pub margin: f32,
+    /// The control panel as a bubble.
+    pub panel_bubble: bool,
+    colors: [Color32; 3],
+}
+
+impl Default for Theme {
+    fn default() -> Theme {
+        Theme { round: 1.0, space: 1.0, glass: 1.0, blur: false, margin: 0.0, panel_bubble: false, colors: BASE }
+    }
+}
+
+impl Theme {
+    fn of(cfg: &Config) -> Theme {
+        let colors = ACCENTS
+            .iter()
+            .find(|a| a.0 == cfg.theme_accent)
+            .map_or(BASE, |a| a.3.map(|(r, g, b)| Color32::from_rgb(r, g, b)));
+        Theme {
+            round: cfg.theme_round.clamp(0.0, 2.0),
+            space: cfg.theme_space.clamp(0.6, 1.6),
+            glass: cfg.theme_glass.clamp(0.3, 1.0),
+            blur: cfg.theme_blur,
+            margin: cfg.theme_margin.clamp(0.0, 60.0),
+            panel_bubble: cfg.panel_style == "bubble",
+            colors,
+        }
+    }
+
+    /// A background's alpha (as built in) as the theme has it.
+    pub fn alpha(&self, a: u8) -> u8 {
+        (a as f32 * self.glass).round().clamp(0.0, 255.0) as u8
+    }
+
+    /// A background colour (unmultiplied alpha) see-through as set.
+    pub fn back(&self, r: u8, g: u8, b: u8, a: u8) -> Color32 {
+        Color32::from_rgba_unmultiplied(r, g, b, self.alpha(a))
+    }
+
+    /// Some built-in room, as set.
+    pub fn room(&self, v: f32) -> f32 {
+        v * self.space
+    }
+}
+
+struct Cache {
+    theme: Theme,
+    checked: Instant,
+    stamp: Option<SystemTime>,
+}
+
+static NOW: Mutex<Option<Cache>> = Mutex::new(None);
+
+/// The theme now (read again when the config changes; cheap to call each
+/// frame).
+pub fn get() -> Theme {
+    let mut c = NOW.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = c.as_ref().filter(|c| c.checked.elapsed() < Duration::from_millis(400)) {
+        return c.theme;
+    }
+    let stamp = std::fs::metadata(crate::config::path()).and_then(|m| m.modified()).ok();
+    match c.as_mut() {
+        Some(c) if c.stamp == stamp => {
+            c.checked = Instant::now();
+            c.theme
+        }
+        _ => {
+            let theme = Theme::of(&Config::load());
+            *c = Some(Cache { theme, checked: Instant::now(), stamp });
+            theme
+        }
+    }
+}
+
+/// Corners as set, before the shapes are made into meshes.
+pub fn reshape(shapes: &mut [ClippedShape]) {
+    let t = get();
+    if (t.round - 1.0).abs() < 0.01 {
+        return;
+    }
+    for s in shapes {
+        round(&mut s.shape, t.round);
+    }
+}
+
+fn round(s: &mut Shape, k: f32) {
+    match s {
+        Shape::Vec(v) => v.iter_mut().for_each(|s| round(s, k)),
+        Shape::Rect(r) => {
+            let most = (r.rect.width().min(r.rect.height()) / 2.0).clamp(0.0, 255.0);
+            let c = &mut r.corner_radius;
+            for v in [&mut c.nw, &mut c.ne, &mut c.sw, &mut c.se] {
+                *v = (*v as f32 * k).min(most.max(*v as f32 * k.min(1.0))).round() as u8;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Colours as set, on the finished meshes.
+pub fn recolor(prims: &mut [ClippedPrimitive]) {
+    let t = get();
+    // Chosen things see-through a little too, when the panels are.
+    let fill = 0.6 + 0.4 * t.glass;
+    if t.colors == BASE && fill >= 0.999 {
+        return;
+    }
+    for p in prims {
+        let Primitive::Mesh(m) = &mut p.primitive else { continue };
+        for v in &mut m.vertices {
+            v.color = swap(v.color, &t.colors, fill);
+        }
+    }
+}
+
+/// One of the built-in colours (at any fade: premultiplied) made the chosen
+/// one, at the same fade.
+/// `fill`: how much the accent itself covers.
+fn swap(c: Color32, to: &[Color32; 3], fill: f32) -> Color32 {
+    let a = c.a() as u32;
+    if a < 8 {
+        return c;
+    }
+    let near = |x: u8, base: u8| (x as i32 - (base as u32 * a / 255) as i32).abs() <= 2;
+    for (i, (b, t)) in BASE.iter().zip(to).enumerate() {
+        if near(c.r(), b.r()) && near(c.g(), b.g()) && near(c.b(), b.b()) {
+            let a = if i == 0 { (a as f32 * fill) as u32 } else { a };
+            let f = |v: u8| (v as u32 * a / 255) as u8;
+            return Color32::from_rgba_premultiplied(f(t.r()), f(t.g()), f(t.b()), a as u8);
+        }
+    }
+    c
+}
+
+/// Hyprland's part of the look, as set: the blur under the shell's panels
+/// (layer rules, made again each time; the control panel's own, so that its
+/// dim backdrop is blurred only when asked), and the windows' corners in the
+/// PC profile as round as the shell's.
+pub fn apply_hypr() {
+    let cfg = Config::load();
+    let t = Theme::of(&cfg);
+    let backdrop = cfg.theme_backdrop_blur;
+    // The panel's dim backdrop is at most 130 alpha (as a window), its card
+    // at least PANEL_LEAST.
+    let panel_alpha = if backdrop { 0.05 } else { (crate::panel::PANEL_LEAST as f32 - 8.0) / 255.0 };
+    let rounding = (WINDOW_ROUND * t.round).round() as i64;
+    // The focused window's frame in the accent (frames show in the PC
+    // profile only).
+    let [a, ..] = t.colors;
+    let border = format!("rgba({:02x}{:02x}{:02x}ee)", a.r(), a.g(), a.b());
+    let lua = format!(
+        "if PS_BLUR then PS_BLUR:set_enabled(false) end; \
+         PS_BLUR = hl.layer_rule({{ name = \"pad-shell-blur\", match = {{ namespace = \"pad-shell-(bar|note|list|keyboard)\" }}, blur = true, ignore_alpha = 0.2 }}); \
+         PS_BLUR:set_enabled({blur}); \
+         if PS_BLUR_PANEL then PS_BLUR_PANEL:set_enabled(false) end; \
+         PS_BLUR_PANEL = hl.layer_rule({{ name = \"pad-shell-blur-panel\", match = {{ namespace = \"pad-shell-panel\" }}, blur = true, ignore_alpha = {panel_alpha} }}); \
+         PS_BLUR_PANEL:set_enabled({panel}); \
+         hl.config({{ general = {{ col = {{ active_border = \"{border}\" }} }} }}); \
+         if padshell and padshell.pc_look then padshell.pc_look.rounding = {rounding}; \
+         if padshell.profile ~= \"game\" then hl.config({{ decoration = {{ rounding = {rounding} }} }}) end end",
+        blur = t.blur,
+        panel = t.blur || backdrop,
+    );
+    if let Err(e) = crate::hypr::request_blocking(&format!("eval {lua}")) {
+        log::warn!("theme: hyprland: {e:#}");
+    }
+}
+
+/// Windows' corners at 100 %, logical px: as the shell's small cards.
+const WINDOW_ROUND: f32 = 14.0;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_blue_at_any_fade_is_swapped() {
+        let to = [Color32::from_rgb(200, 0, 0), Color32::WHITE, Color32::BLACK];
+        assert_eq!(swap(BASE[0], &to, 1.0), Color32::from_rgb(200, 0, 0));
+        let half = BASE[0].gamma_multiply(0.5);
+        let got = swap(half, &to, 1.0);
+        assert_eq!(got.a(), half.a());
+        assert!((got.r() as i32 - 100).abs() <= 1 && got.g() == 0);
+        // Others stay.
+        assert_eq!(swap(Color32::from_rgb(232, 234, 240), &to, 1.0), Color32::from_rgb(232, 234, 240));
+        // The accent itself see-through as asked.
+        assert_eq!(swap(BASE[0], &to, 0.5).a(), 127);
+    }
+
+    #[test]
+    fn corners_scale_but_stay_inside() {
+        let mut s = Shape::rect_filled(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(40.0, 20.0)), 8.0, Color32::RED);
+        round(&mut s, 2.0);
+        let Shape::Rect(r) = &s else { panic!() };
+        assert_eq!(r.corner_radius.nw, 10);
+        round(&mut s, 0.0);
+        let Shape::Rect(r) = &s else { panic!() };
+        assert_eq!(r.corner_radius.nw, 0);
+    }
+}

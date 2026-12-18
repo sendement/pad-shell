@@ -72,6 +72,27 @@ pub struct Config {
     pub notes_stack: bool,
     /// One card a program: its new ones take the place of the last, counted.
     pub notes_by_app: bool,
+    /// The look (theme.rs): accent colour id, corners and room (times the
+    /// built-in ones), how much the panels cover, blur under them.
+    pub theme_accent: String,
+    pub theme_round: f32,
+    pub theme_space: f32,
+    pub theme_glass: f32,
+    pub theme_blur: bool,
+    /// The screen behind the control panel blurred while it is open.
+    pub theme_backdrop_blur: bool,
+    /// How far panels keep off the screen's edges, points.
+    pub theme_margin: f32,
+    /// The dock: "solid" (edge to edge) or "bubble" (one, off the edges).
+    pub bar_style: String,
+    /// The control panel: "sheet" (the whole side) or "bubble" (off the
+    /// edges by the theme's margin).
+    pub panel_style: String,
+    /// Where each item of the dock is: "left", "center", "right" (the
+    /// order in `bar_items` within each).
+    pub bar_place: std::collections::HashMap<String, String>,
+    /// The dock's items left to right (those missing: after, as built in).
+    pub bar_order: Vec<String>,
     /// Where they come up ("top", "top-left", "top-right", "bottom",
     /// "bottom-left", "bottom-right") and how big, in the game profile and
     /// in the PC one.
@@ -203,6 +224,17 @@ impl Default for Config {
             notes_time: 5.0,
             notes_stack: true,
             notes_by_app: true,
+            theme_accent: "blue".into(),
+            theme_round: 1.0,
+            theme_space: 1.0,
+            theme_glass: 1.0,
+            theme_blur: false,
+            theme_backdrop_blur: false,
+            theme_margin: 0.0,
+            bar_style: "solid".into(),
+            panel_style: "sheet".into(),
+            bar_place: std::collections::HashMap::new(),
+            bar_order: Vec::new(),
             notes_game_pos: "top".into(),
             notes_game_size: 1.0,
             notes_pc_pos: "top-right".into(),

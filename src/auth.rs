@@ -173,7 +173,9 @@ const WIDE: f32 = 580.0;
 /// The least the screen is taken to be high.
 const TALL: f32 = 560.0;
 const ROUND: f32 = 22.0;
-const PAD: f32 = 22.0;
+fn pad() -> f32 {
+    crate::theme::get().room(22.0)
+}
 const OPEN: f32 = 0.22;
 /// Longer than this PAM would cut it.
 const LONGEST: usize = 500;
@@ -872,7 +874,9 @@ impl Window {
                     eui.painter().rect_filled(screen, 0.0, Color32::BLACK.gamma_multiply(covered));
                 }
             });
-            let prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+            crate::theme::reshape(&mut out.shapes);
+            let mut prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+            crate::theme::recolor(&mut prims);
             let px = [(w as f64 * scale).round() as u32, (h as f64 * scale).round() as u32];
             if let Some(p) = &mut self.painter {
                 egui_glow::painter::clear(&self.gl.gl, px, [0.0, 0.0, 0.0, 1.0]);
@@ -1113,7 +1117,9 @@ impl Window {
         };
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
         let mut out = self.ctx.run_ui(raw, |ui| draw(ui, s));
-        let prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+        crate::theme::reshape(&mut out.shapes);
+        let mut prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+        crate::theme::recolor(&mut prims);
         let px = [(w as f64 * self.scale).round() as u32, (h as f64 * self.scale).round() as u32];
         if let Some(p) = &mut self.painter {
             egui_glow::painter::clear(&self.gl.gl, px, [0.0, 0.0, 0.0, 0.0]);
@@ -1154,7 +1160,7 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     p.rect_filled(screen, 0.0, Color32::from_black_alpha((150.0 * here) as u8));
 
     let w = WIDE.min(screen.width() - 24.0);
-    let inner = w - PAD * 2.0;
+    let inner = w - pad() * 2.0;
     // What is said, then how high it all is.
     let code = s.ask.kind.code();
     let bt = s.ask.kind.bt();
@@ -1174,10 +1180,10 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     let who = s.ask.who.as_ref().map(|n| text(&p, &format!("Просит программа: {n}"), FontId::proportional(13.0), fade(DIM), inner, 1));
     let command = s.ask.command.as_ref().filter(|_| !bt).map(|c| text(&p, c, FontId::monospace(13.0), fade(FG), inner - 24.0, 2));
     let message = (!on_lock).then_some(message);
-    let mut h = PAD + 34.0 + 12.0 + message.as_ref().map_or(0.0, |m| m.size().y + 12.0);
+    let mut h = pad() + 34.0 + 12.0 + message.as_ref().map_or(0.0, |m| m.size().y + 12.0);
     h += who.as_ref().map_or(0.0, |g| g.size().y + 8.0);
     h += command.as_ref().map_or(0.0, |g| g.size().y + 16.0 + 10.0);
-    h += 22.0 + 58.0 + 26.0 + if on_lock { 0.0 } else { 46.0 } + PAD;
+    h += 22.0 + 58.0 + 26.0 + if on_lock { 0.0 } else { 46.0 } + pad();
     // High up: the keyboard takes the lower part.
     let top = screen.top() + if code || number { (screen.height() - h) * 0.4 } else { ((screen.height() - h) * 0.12).clamp(8.0, 70.0) } + (1.0 - here) * -26.0;
     let card = Rect::from_min_size(pos2(screen.center().x - w / 2.0, top), vec2(w, h));
@@ -1186,8 +1192,8 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     p.rect_stroke(card, ROUND, Stroke::new(1.0, fade(Color32::from_rgb(58, 64, 82))), StrokeKind::Inside);
 
     s.hits.clear();
-    let x = card.left() + PAD;
-    let mut y = card.top() + PAD;
+    let x = card.left() + pad();
+    let mut y = card.top() + pad();
     lock_icon(&p, pos2(x + 13.0, y + 14.0), 26.0, fade(ACCENT));
     line(&p, pos2(x + 38.0, y + 14.0), Align2::LEFT_CENTER, title, 20.0, fade(FG), inner - 38.0);
     y += 34.0 + 12.0;

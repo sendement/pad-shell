@@ -1,6 +1,7 @@
 mod actions;
 mod auth;
 mod bar;
+mod btagent;
 mod capture;
 mod chord;
 mod code;
@@ -293,6 +294,7 @@ async fn main() -> anyhow::Result<()> {
     let (auth_tx, mut auth_replies) = mpsc::unbounded_channel();
     let auth = auth::spawn(auth_tx)?;
     polkit::spawn(auth.clone());
+    btagent::spawn();
     // The password window is up: over all the rest, buttons go to it.
     let mut auth_open = false;
     if let Input::Own(pad) = &input {

@@ -74,6 +74,9 @@ pub struct Device {
     pub kind: String,
     pub name: String,
     pub pct: u8,
+    /// Earbuds that come as two devices: the other one's charge, and
+    /// whether the two are known as left (this) and right.
+    pub pair: Option<(u8, bool)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -233,22 +236,117 @@ fn watts(tdp: Option<u32>, draw: Option<u32>) -> Option<String> {
 
 /// Battery-powered gear UPower knows (Bluetooth headsets, pads, mice…).
 fn devices() -> Vec<Device> {
-    let Ok(out) = std::process::Command::new("upower").arg("-d").output() else { return Vec::new() };
-    parse_devices(&String::from_utf8_lossy(&out.stdout))
+    // For trying the looks: UPower's answer out of a file.
+    let text = match std::env::var_os("PAD_SHELL_FAKE_UPOWER") {
+        Some(f) => std::fs::read_to_string(f).unwrap_or_default(),
+        None => match std::process::Command::new("upower").arg("-d").output() {
+            Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
+            Err(_) => return Vec::new(),
+        },
+    };
+    let list = parse_devices(&text);
+    pairs(list, |path| set_of(path))
 }
 
-fn parse_devices(text: &str) -> Vec<Device> {
+/// A Bluetooth device's coordinated set (LE Audio earbuds: one per bud)
+/// and its rank in it.
+fn set_of(path: &str) -> Option<(String, u8)> {
+    if !path.starts_with("/org/bluez/") {
+        return None;
+    }
+    let out = std::process::Command::new("busctl").args(["--system", "get-property", "org.bluez", path, "org.bluez.Device1", "Sets"]).output().ok()?;
+    parse_sets(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// `a{oa{sv}} 1 "/org/bluez/hci0/set_1" 1 "Rank" y 2`
+fn parse_sets(text: &str) -> Option<(String, u8)> {
+    let mut w = text.split_whitespace();
+    if w.next()? != "a{oa{sv}}" || w.next()? == "0" {
+        return None;
+    }
+    let set = w.next()?.trim_matches('"').to_owned();
+    let words: Vec<&str> = w.collect();
+    let rank = words.windows(3).find(|t| t[0] == "\"Rank\"" && t[1] == "y").and_then(|t| t[2].parse().ok()).unwrap_or(0);
+    Some((set, rank))
+}
+
+/// "Buds L", "Buds-R", "Buds (Left)": the name without its side, and the
+/// side (true: left).
+fn side(name: &str) -> Option<(String, bool)> {
+    let n = name.trim();
+    let low = n.to_lowercase();
+    for (mark, left) in [("left", true), ("right", false), ("l", true), ("r", false)] {
+        for (open, close) in [("(", ")"), ("[", "]"), ("", "")] {
+            let tail = format!("{open}{mark}{close}");
+            let Some(rest) = low.strip_suffix(&tail) else { continue };
+            // A side is a word of its own: "Buds L", not "Pearl".
+            let Some(sep) = rest.chars().last() else { continue };
+            if !open.is_empty() || matches!(sep, ' ' | '-' | '_') {
+                let base = n[..rest.len()].trim_end_matches([' ', '-', '_']).to_owned();
+                return (!base.is_empty()).then_some((base, left));
+            }
+        }
+    }
+    None
+}
+
+/// Two devices of one pair of earbuds become one: by their Bluetooth set,
+/// or by names that differ only in the side.
+fn pairs(list: Vec<(Device, String)>, set_of: impl Fn(&str) -> Option<(String, u8)>) -> Vec<Device> {
+    let ears = |d: &Device| matches!(d.kind.as_str(), "headset" | "headphones");
+    let keys: Vec<Option<(String, u8, bool)>> = list
+        .iter()
+        .map(|(d, path)| {
+            if !ears(d) {
+                return None;
+            }
+            if let Some((set, rank)) = set_of(path) {
+                return Some((format!("set {set}"), rank, false));
+            }
+            side(&d.name).map(|(base, left)| (format!("name {base}"), if left { 1 } else { 2 }, true))
+        })
+        .collect();
+    let mut out = Vec::new();
+    let mut used = vec![false; list.len()];
+    for i in 0..list.len() {
+        if used[i] {
+            continue;
+        }
+        used[i] = true;
+        let mut d = list[i].0.clone();
+        if let Some(k) = &keys[i]
+            && let Some(j) = (i + 1..list.len()).find(|&j| !used[j] && keys[j].as_ref().is_some_and(|o| o.0 == k.0))
+        {
+            used[j] = true;
+            let o = keys[j].as_ref().expect("found by it");
+            let (first, second) = if k.1 <= o.1 { (&list[i].0, &list[j].0) } else { (&list[j].0, &list[i].0) };
+            let sides = k.2 && o.2 && k.1 != o.1;
+            d = Device {
+                name: if sides { side(&first.name).map_or(first.name.clone(), |s| s.0) } else { first.name.clone() },
+                pct: first.pct,
+                pair: Some((second.pct, sides)),
+                ..first.clone()
+            };
+        }
+        out.push(d);
+    }
+    out
+}
+
+fn parse_devices(text: &str) -> Vec<(Device, String)> {
     let mut list = Vec::new();
     for block in text.split("\nDevice: ").skip(0) {
         if block.contains("DisplayDevice") || block.contains("line_power") {
             continue;
         }
         let mut kind = None;
-        let (mut name, mut pct, mut supply) = (String::new(), None, false);
+        let (mut name, mut pct, mut supply, mut path) = (String::new(), None, false, String::new());
         for line in block.lines().skip(1) {
             let t = line.trim();
             if line.starts_with("  ") && !line.starts_with("   ") && !t.contains(':') && !t.is_empty() {
                 kind.get_or_insert(t.to_owned());
+            } else if let Some(v) = t.strip_prefix("native-path:") {
+                path = v.trim().to_owned();
             } else if let Some(v) = t.strip_prefix("model:") {
                 name = v.trim().to_owned();
             } else if let Some(v) = t.strip_prefix("percentage:") {
@@ -262,7 +360,7 @@ fn parse_devices(text: &str) -> Vec<Device> {
             continue;
         }
         if let (Some(kind), Some(pct)) = (kind, pct) {
-            list.push(Device { kind, name, pct });
+            list.push((Device { kind, name, pct, pair: None }, path));
         }
     }
     list
@@ -980,12 +1078,20 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
                 if n > 0 {
                     at += gap * 2.0;
                 }
-                let col = if dev.pct <= 15 { Color32::from_rgb(255, 110, 100) } else { FG };
+                let col = |pct: u8| if pct <= 15 { Color32::from_rgb(255, 110, 100) } else { FG };
                 if !measure {
                     device_icon(p, pos2(at + icon * 0.6, y), icon, &dev.kind, DIM);
                 }
                 at += icon * 1.2 + gap * 0.6;
-                at += text(&format!("{} %", dev.pct), at, col);
+                // Each of a pair in its own colour: the one running out.
+                match dev.pair {
+                    Some((o, sides)) => {
+                        let (a, b) = if sides { (format!("L {}", dev.pct), format!("  R {} %", o)) } else { (dev.pct.to_string(), format!(" · {o} %")) };
+                        at += text(&a, at, col(dev.pct));
+                        at += text(&b, at, col(o));
+                    }
+                    None => at += text(&format!("{} %", dev.pct), at, col(dev.pct)),
+                }
             }
             at - x
         }
@@ -1363,6 +1469,33 @@ Device: /org/freedesktop/UPower/devices/headset_dev_B8
 ";
         let d = super::parse_devices(text);
         assert_eq!(d.len(), 1);
-        assert_eq!((d[0].kind.as_str(), d[0].name.as_str(), d[0].pct), ("headset", "Technics EAH-AZ100", 70));
+        assert_eq!((d[0].0.kind.as_str(), d[0].0.name.as_str(), d[0].0.pct, d[0].1.as_str()), ("headset", "Technics EAH-AZ100", 70, "/org/bluez/hci0/dev_B8"));
+    }
+
+    #[test]
+    fn earbuds_in_pairs() {
+        use super::{Device, pairs, parse_sets, side};
+        let dev = |kind: &str, name: &str, pct: u8, path: &str| (Device { kind: kind.into(), name: name.into(), pct, pair: None }, path.to_owned());
+        assert_eq!(side("Buds2 Pro (R)"), Some(("Buds2 Pro".into(), false)));
+        assert_eq!(side("QCY T13-L"), Some(("QCY T13".into(), true)));
+        assert_eq!(side("Soundcore Left"), Some(("Soundcore".into(), true)));
+        assert_eq!(side("Pearl"), None);
+        assert_eq!(side("R"), None);
+        assert_eq!(parse_sets("a{oa{sv}} 1 \"/org/bluez/hci0/set_3\" 1 \"Rank\" y 2\n"), Some(("/org/bluez/hci0/set_3".into(), 2)));
+        assert_eq!(parse_sets("a{oa{sv}} 0\n"), None);
+        // By names, the right one first in the list.
+        let got = pairs(
+            vec![dev("headset", "QCY T13 R", 60, "/a"), dev("gaming-input", "Pad", 90, "/p"), dev("headset", "QCY T13 L", 80, "/b")],
+            |_| None,
+        );
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].name.as_str(), got[0].pct, got[0].pair), ("QCY T13", 80, Some((60, true))));
+        // By a Bluetooth set: same names, sides unknown.
+        let set = |p: &str| (p != "/p").then(|| ("/set_1".to_owned(), if p == "/a" { 2 } else { 1 }));
+        let got = pairs(vec![dev("headset", "AZ100", 55, "/a"), dev("headset", "AZ100", 70, "/b")], set);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].name.as_str(), got[0].pct, got[0].pair), ("AZ100", 70, Some((55, false))));
+        // A pad is never a pair.
+        assert_eq!(pairs(vec![dev("gaming-input", "Pad L", 1, "/x"), dev("gaming-input", "Pad R", 2, "/y")], |_| None).len(), 2);
     }
 }

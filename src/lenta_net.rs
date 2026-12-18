@@ -433,6 +433,7 @@ fn dev_page(l: &Lang, mac: &str) -> Value {
 }
 
 fn scan_start() -> Value {
+    crate::btagent::open();
     use std::os::unix::process::CommandExt;
     let child = Command::new("bluetoothctl")
         .args(["--timeout", "30", "scan", "on"])
@@ -558,6 +559,7 @@ pub fn press(l: &Lang, page: &str, id: &str) -> Option<Value> {
             if ok { json!({}) } else { json!({ "error": msg }) }
         }
         "bt_pair" => {
+            crate::btagent::open();
             let (ok, msg) = act("bluetoothctl", &["--timeout", "12", "pair", mac], 15);
             if ok {
                 act("bluetoothctl", &["trust", mac], 5);

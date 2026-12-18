@@ -303,12 +303,9 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
     let cur = mon["activeWorkspace"]["id"].as_i64().unwrap_or(1);
     let clients = h.json("clients").await?;
     let clients = clients.as_array().cloned().unwrap_or_default();
-    let mut wss: Vec<serde_json::Value> = h
-        .json("workspaces")
-        .await?
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
+    let all = h.json("workspaces").await?.as_array().cloned().unwrap_or_default();
+    let taken: Vec<i64> = all.iter().filter_map(|w| w["id"].as_i64()).collect();
+    let mut wss: Vec<serde_json::Value> = all
         .into_iter()
         .filter(|w| w["monitor"].as_str() == Some(output.as_str()))
         .filter(|w| w["id"].as_i64().is_some_and(|id| id > 0))
@@ -340,10 +337,6 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
             if active.as_deref() == Some(c["address"].as_str().unwrap_or_default()) {
                 current = cards.len();
             }
-            // Its picture as big as the card lets it, in the middle.
-            let (w, hh) = (num(c, "size", 0).max(1.0) as f32, num(c, "size", 1).max(1.0) as f32);
-            let k = (screen.0 / w).min(screen.1 / hh);
-            let size = (w * k, hh * k);
             cards.push(Card {
                 ws: c["workspace"]["id"].as_i64().unwrap_or(0),
                 address: s("address"),
@@ -353,8 +346,8 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
                 fullscreen: c["fullscreen"].as_i64() == Some(2),
                 windows: vec![Win {
                     stable_id: c["stableId"].as_str().map(str::to_owned).unwrap_or_else(|| c["stableId"].to_string()),
-                    at: ((screen.0 - size.0) / 2.0, (screen.1 - size.1) / 2.0),
-                    size,
+                    at: ((num(c, "at", 0) - mx) as f32, (num(c, "at", 1) - my) as f32),
+                    size: (num(c, "size", 0) as f32, num(c, "size", 1) as f32),
                 }],
                 one: true,
             });
@@ -362,7 +355,12 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
         if current == usize::MAX {
             current = cards.iter().position(|c| c.ws == cur).unwrap_or(usize::MAX);
         }
-        wss.clear();
+        let ui = crate::config::Config::load().ui_scale(
+            (mon["width"].as_f64().unwrap_or(0.0), mon["height"].as_f64().unwrap_or(0.0)),
+            mscale,
+            (mon["physicalWidth"].as_f64().unwrap_or(0.0), mon["physicalHeight"].as_f64().unwrap_or(0.0)),
+        );
+        return Ok(Open { output, screen, cards, current, ui, grid: Some(crate::switcher::GridOpen { cur, taken }) });
     }
     for w in wss {
         let ws = w["id"].as_i64().unwrap_or(0);
@@ -393,5 +391,5 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
         mscale,
         (mon["physicalWidth"].as_f64().unwrap_or(0.0), mon["physicalHeight"].as_f64().unwrap_or(0.0)),
     );
-    Ok(Open { output, screen, cards, current, ui })
+    Ok(Open { output, screen, cards, current, ui, grid: None })
 }

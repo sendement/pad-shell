@@ -644,6 +644,12 @@ async fn main() -> anyhow::Result<()> {
                             input.pass().await;
                         }
                     }
+                    Reply::MoveTo { address, ws } => {
+                        let lua = format!("hl.dsp.window.move({{ workspace = {ws}, window = {}, follow = false }})", hypr::lua_str(&format!("address:{address}")));
+                        if let Err(e) = hypr.dispatch(&lua).await {
+                            log::warn!("move {address} to {ws}: {e:#}");
+                        }
+                    }
                     Reply::CloseApp { address } => {
                         let lua = format!("hl.dsp.window.close({{ window = \"address:{address}\" }})");
                         if let Err(e) = hypr.dispatch(&lua).await {
@@ -1338,6 +1344,11 @@ async fn demo() -> anyhow::Result<()> {
             "a" => press(Btn::A),
             "b" => press(Btn::B),
             "y" => press(Btn::Y),
+            "x" => press(Btn::X),
+            "u" => press(Btn::Up),
+            "d" => press(Btn::Down),
+            "lb" => press(Btn::L1),
+            "rb" => press(Btn::R1),
             _ => anyhow::bail!("unknown step {step}"),
         }
     }

@@ -38,6 +38,8 @@ use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 
+mod grid;
+
 #[derive(Debug, Clone)]
 pub struct Card {
     pub ws: i64,
@@ -81,6 +83,16 @@ pub struct Open {
     pub current: usize,
     /// The shell's own zoom (text, hints), on top of the monitor's scale.
     pub ui: f32,
+    /// The PC profile's task view instead of the row of cards.
+    pub grid: Option<GridOpen>,
+}
+
+#[derive(Debug)]
+pub struct GridOpen {
+    /// The workspace on screen.
+    pub cur: i64,
+    /// Every workspace id in use, on any monitor.
+    pub taken: Vec<i64>,
 }
 
 #[derive(Debug)]
@@ -100,6 +112,8 @@ pub enum Reply {
     Choose { ws: i64, window: Option<String> },
     /// A card was thrown away: close its window.
     CloseApp { address: String },
+    /// A window was carried to another workspace.
+    MoveTo { address: String, ws: i64 },
     /// Back where we were; the overlay is already gone.
     Cancelled,
 }
@@ -179,8 +193,10 @@ struct Shown {
     /// Pictures still to load: 2 = the app on screen (first frame), 1 = others
     /// (after the first frame is up, so opening is not delayed).
     to_capture: u8,
-    first: Vec<Placed>,
+    /// Cards' pictures taken on opening.
+    first: Vec<(usize, Vec<Placed>)>,
     last: Instant,
+    grid: Option<grid::Grid>,
 }
 
 /// Touch id the mouse plays.
@@ -353,7 +369,9 @@ impl Ui {
     fn command(&mut self, cmd: Cmd, qh: &QueueHandle<Ui>) {
         match cmd {
             Cmd::Open(o) => self.open(o, qh),
+            Cmd::Input(b, down) if self.is_grid() => self.grid_input(b, down),
             Cmd::Input(b, down) => self.input(b, down),
+            Cmd::Cancel if self.is_grid() => self.grid_cancel(),
             Cmd::Cancel => self.cancel(),
             Cmd::Hide => {
                 // A card still flying away is closed all the same.
@@ -369,22 +387,30 @@ impl Ui {
         }
         let t = Instant::now();
         let mut first = Vec::new();
-        if let (Some(cap), Some(card)) = (self.capture.as_mut(), o.cards.get(o.current)) {
+        if let (Some(cap), Some(go)) = (self.capture.as_mut(), &o.grid) {
+            let _ = cap.toplevels();
+            for (i, card) in o.cards.iter().enumerate().filter(|(_, c)| c.ws == go.cur) {
+                first.push((i, windows(cap, card, true)));
+            }
+        } else if let (Some(cap), Some(card)) = (self.capture.as_mut(), o.cards.get(o.current)) {
             let _ = cap.toplevels();
             // On screen now: all one colour is how it looks (a loading game).
-            first = windows(cap, card, true);
-            if first.is_empty() {
+            let mut one = windows(cap, card, true);
+            if one.is_empty() {
                 // Better with the shell's own things than nothing.
                 match cap.output(&o.output) {
-                    Ok(i) => first.push((i, (0.0, 0.0), o.screen)),
+                    Ok(i) => one.push((i, (0.0, 0.0), o.screen)),
                     Err(e) => log::warn!("switcher: screen picture: {e:#}"),
                 }
             }
+            first = vec![(o.current, one)];
         }
         log::debug!("switcher: first picture in {:?}", t.elapsed());
         let n = o.cards.len();
         let current = (o.current < n).then_some(o.current);
+        let grid = o.grid.map(|go| grid::Grid::new(&o.cards, go.cur, go.taken, current));
         self.shown = Some(Shown {
+            grid,
             pics: (0..n).map(|_| Vec::new()).collect(),
             sel: o.current.min(n.saturating_sub(1)),
             scroll: o.current as f32,
@@ -505,6 +531,9 @@ impl Ui {
         let card = s.cards.remove(i);
         s.pics.remove(i);
         off.remove(i);
+        if let Some(g) = &mut s.grid {
+            g.removed(i, &s.cards);
+        }
         s.current = match s.current {
             Some(c) if c == i => None,
             Some(c) if c > i => Some(c - 1),
@@ -576,8 +605,15 @@ impl Ui {
         }
     }
 
+    fn is_grid(&self) -> bool {
+        self.shown.as_ref().is_some_and(|s| s.grid.is_some())
+    }
+
     /// Time passing: key repeat, finished animations.
     fn step(&mut self, _qh: &QueueHandle<Ui>) {
+        if self.is_grid() {
+            return self.grid_step();
+        }
         let Some(s) = &mut self.shown else { return };
         let now = Instant::now();
         let dt = now.duration_since(s.last).as_secs_f32().min(0.05);
@@ -634,6 +670,9 @@ impl Ui {
     }
 
     fn touch_down(&mut self, id: i32, x: f32, y: f32) {
+        if self.is_grid() {
+            return self.grid_touch_down(id, x, y);
+        }
         log::debug!("switcher: touch {id} down at {x:.0},{y:.0}, card {:?}", self.card_at(x, y));
         let Some(s) = &mut self.shown else { return };
         if s.drag.is_some() || s.phase != Phase::Browsing || s.throw.is_some() {
@@ -653,6 +692,9 @@ impl Ui {
     }
 
     fn touch_move(&mut self, id: i32, x: f32, y: f32) {
+        if self.is_grid() {
+            return self.grid_touch_move(id, x, y);
+        }
         let start_card = match &self.shown {
             Some(Shown { drag: Some(d), .. }) if d.id == id && d.kind == DragKind::Undecided => {
                 self.card_at(d.start.0, d.start.1)
@@ -704,6 +746,9 @@ impl Ui {
     }
 
     fn touch_up(&mut self, id: i32) {
+        if self.is_grid() {
+            return self.grid_touch_up(id);
+        }
         let tapped = match &self.shown {
             Some(Shown { drag: Some(d), .. }) if d.id == id => {
                 (d.kind == DragKind::Undecided && d.since.elapsed() < Duration::from_millis(600)).then(|| self.card_at(d.at.0, d.at.1))
@@ -749,9 +794,10 @@ impl Ui {
         }
         s.to_capture -= 1;
         if s.to_capture == 1 {
-            let first = std::mem::take(&mut s.first);
-            if let Some(c) = s.current {
-                s.pics[c] = first.iter().map(|(img, at, size)| pic(&self.ctx, img, *at, *size)).collect();
+            for (c, first) in std::mem::take(&mut s.first) {
+                if c < s.pics.len() {
+                    s.pics[c] = first.iter().map(|(img, at, size)| pic(&self.ctx, img, *at, *size)).collect();
+                }
             }
             return;
         }
@@ -848,8 +894,8 @@ impl Shown {
     }
 }
 
-/// The wallpaper (cover-fitted and dimmed) or a dark gradient, `k` shown.
-fn backdrop(ui: &mut egui::Ui, screen: Rect, wall: Option<(egui::TextureId, egui::Vec2)>, k: f32) {
+/// The wallpaper (cover-fitted and dimmed by `dim`) or a dark gradient, `k` shown.
+fn backdrop(ui: &mut egui::Ui, screen: Rect, wall: Option<(egui::TextureId, egui::Vec2)>, k: f32, dim: f32) {
     let a = (255.0 * k) as u8;
     match wall {
         Some((id, size)) => {
@@ -858,7 +904,7 @@ fn backdrop(ui: &mut egui::Ui, screen: Rect, wall: Option<(egui::TextureId, egui
             let shown = vec2(screen.width() / (size.x * f), screen.height() / size.y / f);
             let uv = Rect::from_center_size(pos2(0.5, 0.5), shown);
             ui.painter().image(id, screen, uv, Color32::from_white_alpha(a));
-            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha((90.0 * k) as u8));
+            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha((90.0 * dim) as u8));
         }
         None => {
             let mut mesh = egui::Mesh::default();
@@ -934,6 +980,9 @@ fn draw(
     icons: &HashMap<String, Option<egui::TextureHandle>>,
     z: f32,
 ) {
+    if let Some(g) = &s.grid {
+        return grid::draw(ui, s, g, wall, icons, z);
+    }
     let screen = ui.max_rect();
     let (sw, sh) = (screen.width(), screen.height());
     let card_size = vec2(sw * CARD, sh * CARD);
@@ -949,7 +998,7 @@ fn draw(
         Phase::Zooming(t, i, _) => (1.0, Some((i, ease(t.elapsed().as_secs_f32() / ZOOM)))),
         Phase::Held(i) => (1.0, Some((i, 1.0))),
     };
-    backdrop(ui, screen, wall, k);
+    backdrop(ui, screen, wall, k, k);
     let p = ui.painter().clone();
     let strip = crate::bar::strip(s.ui);
     let others = k * (1.0 - zoom.map_or(0.0, |(_, z)| z));
@@ -1184,6 +1233,10 @@ impl PointerHandler for Ui {
             }
             let (x, y) = (e.position.0 as f32, e.position.1 as f32);
             self.mouse = (x, y);
+            if let Some(g) = self.shown.as_mut().and_then(|s| s.grid.as_mut()) {
+                g.mouse = if matches!(e.kind, PointerEventKind::Leave { .. }) { None } else { Some((x, y)) };
+                g.mouse_moved = true;
+            }
             match e.kind {
                 PointerEventKind::Press { button: BTN_LEFT, .. } => self.touch_down(MOUSE, x, y),
                 PointerEventKind::Motion { .. } => self.touch_move(MOUSE, x, y),

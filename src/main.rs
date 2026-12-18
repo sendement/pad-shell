@@ -12,6 +12,7 @@ mod fans;
 mod finger;
 mod game;
 mod hypr;
+mod lock;
 mod icons;
 mod lenta;
 mod lights;
@@ -75,6 +76,9 @@ async fn main() -> anyhow::Result<()> {
     }
     if std::env::args().nth(1).as_deref() == Some("panel-demo") {
         return panel_demo().await;
+    }
+    if std::env::args().nth(1).as_deref() == Some("lock-demo") {
+        return lock_demo().await;
     }
     if std::env::args().nth(1).as_deref() == Some("auth-demo") {
         return auth_demo().await;
@@ -321,6 +325,15 @@ async fn main() -> anyhow::Result<()> {
     }
     // It wants the keyboard, once it is free.
     let mut auth_types = false;
+    // The screen is locked (or being locked): all buttons go to the lock.
+    let mut locked = false;
+    // logind waits for the lock before the machine sleeps.
+    let mut sleep_done: Option<tokio::sync::oneshot::Sender<()>> = None;
+    // The code or the password is being asked; what came of it.
+    let mut opening = false;
+    let (opened_tx, mut opened_rx) = mpsc::unbounded_channel::<bool>();
+    let (sleep_tx, mut sleep_rx) = mpsc::unbounded_channel();
+    lock::watch(sleep_tx);
 
     tune::spawn();
     saver::spawn();
@@ -336,6 +349,17 @@ async fn main() -> anyhow::Result<()> {
     off::spawn(off_tx);
 
     let mut hypr = hypr::Hypr::new();
+    lock::allow_restore(&mut hypr).await;
+    lock::guard();
+    // Gone down locked: locked again before anything shows.
+    if lock::was_locked() {
+        log::warn!("lock: was locked, locking again");
+        locked = true;
+        input.hold();
+        input.ui(true);
+        let zoom = actions::finger_setup(&mut hypr).await.map_or(1.0, |s| s.ui);
+        let _ = auth.send(auth::Cmd::Lock { bg: None, ui: zoom });
+    }
     profile::install(&mut hypr).await;
     // Monitors are laid out anew: the sticks' modes must know their sizes.
     let (resized_tx, mut resized) = mpsc::unbounded_channel();
@@ -372,6 +396,48 @@ async fn main() -> anyhow::Result<()> {
         let deadline = chords.deadline();
         let outs = tokio::select! {
             Some(a) = off_rx.recv() => vec![Out::Do(a)],
+            Some(sl) = sleep_rx.recv() => {
+                match sl {
+                    lock::Sleep::Going(done) if lock::on() && !locked => {
+                        locked = true;
+                        sleep_done = Some(done);
+                        lock_screen(&mut hypr, &auth, &input, &ui, &panel, &osk, ui_open, panel_open, osk_open).await;
+                    }
+                    lock::Sleep::Going(done) => {
+                        let _ = done.send(());
+                    }
+                    lock::Sleep::Asked if !locked => {
+                        locked = true;
+                        lock_screen(&mut hypr, &auth, &input, &ui, &panel, &osk, ui_open, panel_open, osk_open).await;
+                    }
+                    lock::Sleep::Asked => {}
+                    lock::Sleep::Back(slept) => {
+                        log::info!("lock: back after {slept:.0?}");
+                        if locked && !opening && !lock::stays(slept) {
+                            let _ = auth.send(auth::Cmd::Unlock);
+                            locked = false;
+                            if !ui_open && !osk_open && !panel_open && !auth_open {
+                                input.ui(false);
+                                input.pass().await;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            Some(right) = opened_rx.recv() => {
+                opening = false;
+                if right && locked {
+                    log::info!("lock: opened");
+                    let _ = auth.send(auth::Cmd::Unlock);
+                    locked = false;
+                    if !ui_open && !osk_open && !panel_open && !auth_open {
+                        input.ui(false);
+                        input.pass().await;
+                    }
+                }
+                continue;
+            }
             Some(()) = resized.recv() => {
                 if let Input::Own(pad) = &input
                     && (desk_on || fingers_on)
@@ -387,6 +453,11 @@ async fn main() -> anyhow::Result<()> {
             }
             ev = rx.recv() => {
                 let Some((b, pressed)) = ev else { break };
+                // Locked: nothing but the lock (the code is read by its service).
+                if locked {
+                    let _ = auth.send(if b == Btn::R3 && pressed { auth::Cmd::Peek } else { auth::Cmd::Input(b, pressed) });
+                    continue;
+                }
                 // Never what is typed: steps over the keyboard tell the keys.
                 if !osk_open && !auth_open {
                     log::debug!("{b:?} {}", if pressed { "down" } else { "up" });
@@ -577,6 +648,37 @@ async fn main() -> anyhow::Result<()> {
                             let _ = osk.send(osk::Cmd::Close);
                         }
                     }
+                    Some(auth::Reply::Locked) => {
+                        if let Some(d) = sleep_done.take() {
+                            let _ = d.send(());
+                        }
+                    }
+                    Some(auth::Reply::LockGone) => {
+                        if let Some(d) = sleep_done.take() {
+                            let _ = d.send(());
+                        }
+                        if locked {
+                            locked = false;
+                            if !ui_open && !osk_open && !panel_open && !auth_open {
+                                input.ui(false);
+                                input.pass().await;
+                            }
+                        }
+                    }
+                    Some(auth::Reply::Unlock) => {
+                        if locked && !opening {
+                            opening = true;
+                            let (output, zoom) = match actions::finger_setup(&mut hypr).await {
+                                Ok(s) => (s.output, s.ui),
+                                Err(_) => (String::new(), 1.0),
+                            };
+                            let auth = auth.clone();
+                            let tx = opened_tx.clone();
+                            tokio::spawn(async move {
+                                let _ = tx.send(lock::open(auth, output, zoom).await);
+                            });
+                        }
+                    }
                     Some(auth::Reply::Closed) => {
                         auth_open = false;
                         auth_types = false;
@@ -634,6 +736,13 @@ async fn main() -> anyhow::Result<()> {
         };
         for o in outs {
             match o {
+                // Locked: the power button may still put it to sleep.
+                Out::Do(a) if locked && a != Action::Sleep => log::debug!("locked: not {a:?}"),
+                Out::Release if locked => {}
+                Out::Do(Action::Lock) => {
+                    locked = true;
+                    lock_screen(&mut hypr, &auth, &input, &ui, &panel, &osk, ui_open, panel_open, osk_open).await;
+                }
                 // The switcher keeps the pad till it closes.
                 Out::Release if ui_open || osk_open || panel_open || auth_open => {}
                 // A password is asked: no screens of ours over it, Xbox says no.
@@ -785,6 +894,44 @@ async fn main() -> anyhow::Result<()> {
     input.release().await;
     log::info!("bye");
     Ok(())
+}
+
+/// Lock the screen: ours put away, the pad kept, the screen as it was
+/// blurred under the lock.
+#[allow(clippy::too_many_arguments)]
+async fn lock_screen(
+    hypr: &mut hypr::Hypr,
+    auth: &smithay_client_toolkit::reexports::calloop::channel::Sender<auth::Cmd>,
+    input: &Input,
+    ui: &smithay_client_toolkit::reexports::calloop::channel::Sender<Cmd>,
+    panel: &smithay_client_toolkit::reexports::calloop::channel::Sender<panel::Cmd>,
+    osk: &smithay_client_toolkit::reexports::calloop::channel::Sender<osk::Cmd>,
+    ui_open: bool,
+    panel_open: bool,
+    osk_open: bool,
+) {
+    log::info!("lock: locking");
+    input.hold();
+    input.ui(true);
+    if ui_open {
+        let _ = ui.send(Cmd::Cancel);
+    }
+    if panel_open {
+        let _ = panel.send(panel::Cmd::Close);
+    }
+    if osk_open {
+        let _ = osk.send(osk::Cmd::Close);
+    }
+    let (output, zoom) = match actions::finger_setup(hypr).await {
+        Ok(s) => (s.output, s.ui),
+        Err(_) => (String::new(), 1.0),
+    };
+    let shot = tokio::task::spawn_blocking(move || crate::capture::Capture::connect().and_then(|mut c| c.output(&output)));
+    let bg = match tokio::time::timeout(Duration::from_millis(800), shot).await {
+        Ok(Ok(Ok(img))) => Some(lock::backdrop(&img)),
+        _ => None,
+    };
+    let _ = auth.send(auth::Cmd::Lock { bg, ui: zoom });
 }
 
 /// Whose field the shell's keyboard types into.
@@ -1101,6 +1248,58 @@ async fn panel_demo() -> anyhow::Result<()> {
 /// `pad-shell auth-demo [steps]`: the password window without polkit, for
 /// testing; "верно"/"right" is the password. Steps: wait:<ms>, shot:<name>,
 /// type:<text>, peek, a, b, x, rt; k-<button>: to the keyboard.
+/// The lock for a few seconds, with shots; it opens by itself at the end.
+async fn lock_demo() -> anyhow::Result<()> {
+    let (tx, mut replies) = mpsc::unbounded_channel();
+    let w = auth::spawn(tx)?;
+    let s = actions::finger_setup(&mut hypr::Hypr::new()).await?;
+    let img = capture::Capture::connect()?.output(&s.output)?;
+    w.send(auth::Cmd::Lock { bg: Some(lock::backdrop(&img)), ui: s.ui })?;
+    let shot = |name: &str| -> anyhow::Result<()> {
+        let path = format!("{}/.cache/pad-shell/lock-{name}.png", std::env::var("HOME")?);
+        capture::save_png(&capture::Capture::connect()?.output(&s.output)?, std::path::Path::new(&path))?;
+        println!("shot {path}");
+        Ok(())
+    };
+    let run = async {
+        loop {
+            match replies.recv().await {
+                Some(auth::Reply::Locked) => break,
+                Some(auth::Reply::LockGone) | None => anyhow::bail!("not locked"),
+                _ => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        shot("screen")?;
+        let (atx, _answers) = mpsc::unbounded_channel();
+        w.send(auth::Cmd::Ask(auth::Ask {
+            id: "lock".into(),
+            kind: auth::Kind::Password,
+            output: s.output.clone(),
+            ui: s.ui,
+            message: "Экран заблокирован".into(),
+            who: None,
+            command: None,
+            user: "sendem".into(),
+            answer: atx,
+        }))?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for b in [Btn::A, Btn::Right, Btn::A, Btn::Up, Btn::A] {
+            w.send(auth::Cmd::Input(b, true))?;
+            w.send(auth::Cmd::Input(b, false))?;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        shot("password")?;
+        anyhow::Ok(())
+    };
+    let r = tokio::time::timeout(Duration::from_secs(12), run).await;
+    w.send(auth::Cmd::Unlock)?;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    r??;
+    Ok(())
+}
+
 async fn auth_demo() -> anyhow::Result<()> {
     let steps = std::env::args().nth(2).unwrap_or_else(|| "wait:600,type:abcdef,wait:400,shot:auth,b,wait:400".into());
     let (tx, mut replies) = mpsc::unbounded_channel();

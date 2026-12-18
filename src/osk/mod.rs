@@ -309,6 +309,8 @@ struct Shown {
     /// Shown for a text field (hidden when it loses the focus).
     auto: bool,
     own: bool,
+    /// Part of another screen (the lock): not moved, not closed by hand.
+    fixed: bool,
 }
 
 impl Shown {
@@ -382,6 +384,79 @@ impl Shown {
         if to != (self.x, self.y) {
             self.slide = Some(((self.x, self.y), to, Instant::now()));
         }
+    }
+
+    /// A key: what it types, and whether it puts the keyboard away.
+    fn press_key(&mut self, key: (usize, usize)) -> (Vec<Typed>, bool) {
+        let s = self;
+        let Some((slot, _)) = keys::row(key.0).get(key.1).copied() else { return (Vec::new(), false) };
+        crate::sfx::play(crate::sfx::Sound::Key);
+        let mods = s.mods();
+        let mut out = Vec::new();
+        match slot {
+            Slot::Ch(i) => {
+                let Some(c) = keys::char_at(s.layout, key.0, i, s.shift, s.caps) else { return (out, false) };
+                match s.prev.filter(|_| mods == 0).and_then(|p| keys::compose(s.layout, p, c)) {
+                    Some(text) => {
+                        s.prev = text.chars().last();
+                        out.push(Typed::Key(Special::BackSpace, 0));
+                        out.push(Typed::Text(text, 0));
+                    }
+                    None => {
+                        out.push(Typed::Text(c.to_string(), mods));
+                        s.prev = (mods == 0).then_some(c);
+                    }
+                }
+                s.shift = false;
+                s.ctrl = false;
+                s.alt = false;
+            }
+            Slot::Key(k) => {
+                let special = match k {
+                    OskKey::Backspace => Some(Special::BackSpace),
+                    OskKey::Tab => Some(Special::Tab),
+                    OskKey::Enter => Some(Special::Return),
+                    OskKey::Left => Some(Special::Left),
+                    OskKey::Right => Some(Special::Right),
+                    OskKey::Up => Some(Special::Up),
+                    OskKey::Down => Some(Special::Down),
+                    _ => None,
+                };
+                if let Some(sp) = special {
+                    out.push(Typed::Key(sp, mods));
+                    s.prev = None;
+                    s.ctrl = false;
+                    s.alt = false;
+                    s.shift = false;
+                } else {
+                    match k {
+                        OskKey::Space => {
+                            out.push(Typed::Text(" ".into(), mods));
+                            s.prev = None;
+                            s.ctrl = false;
+                            s.alt = false;
+                        }
+                        OskKey::Shift => s.shift = !s.shift,
+                        OskKey::Caps => s.caps = !s.caps,
+                        OskKey::Ctrl => s.ctrl = !s.ctrl,
+                        OskKey::Alt => s.alt = !s.alt,
+                        OskKey::Lang => {
+                            s.layout = keys::next_layout(s.layout);
+                            keys::set_last_layout(s.layout);
+                            s.prev = None;
+                        }
+                        // The app's own paste.
+                        OskKey::Paste => {
+                            out.push(Typed::Text("v".into(), vk::CTRL));
+                            s.prev = None;
+                        }
+                        OskKey::Ok => return (out, true),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        (out, false)
     }
 
     fn mods(&self) -> u32 {
@@ -493,7 +568,7 @@ fn run(
 
 /// System fonts for what egui's own lack: Korean, Japanese, Hindi, and
 /// the symbols on the special keys.
-fn fonts(ctx: &egui::Context) {
+pub(crate) fn fonts(ctx: &egui::Context) {
     let mut defs = egui::FontDefinitions::default();
     for (name, pattern) in [
         ("symbols", ":charset=232b 21e7 23ce"),
@@ -578,6 +653,7 @@ impl Osk {
             prev: None,
             auto: p.auto,
             own: p.own,
+            fixed: false,
         };
         let output = self
             .outputs
@@ -667,76 +743,12 @@ impl Osk {
 
     fn press(&mut self, key: (usize, usize)) {
         let Some(s) = &mut self.shown else { return };
-        let Some((slot, _)) = keys::row(key.0).get(key.1).copied() else { return };
-        crate::sfx::play(crate::sfx::Sound::Key);
-        let mods = s.mods();
-        let mut out = Vec::new();
-        match slot {
-            Slot::Ch(i) => {
-                let Some(c) = keys::char_at(s.layout, key.0, i, s.shift, s.caps) else { return };
-                match s.prev.filter(|_| mods == 0).and_then(|p| keys::compose(s.layout, p, c)) {
-                    Some(text) => {
-                        s.prev = text.chars().last();
-                        out.push(Typed::Key(Special::BackSpace, 0));
-                        out.push(Typed::Text(text, 0));
-                    }
-                    None => {
-                        out.push(Typed::Text(c.to_string(), mods));
-                        s.prev = (mods == 0).then_some(c);
-                    }
-                }
-                s.shift = false;
-                s.ctrl = false;
-                s.alt = false;
-            }
-            Slot::Key(k) => {
-                let special = match k {
-                    OskKey::Backspace => Some(Special::BackSpace),
-                    OskKey::Tab => Some(Special::Tab),
-                    OskKey::Enter => Some(Special::Return),
-                    OskKey::Left => Some(Special::Left),
-                    OskKey::Right => Some(Special::Right),
-                    OskKey::Up => Some(Special::Up),
-                    OskKey::Down => Some(Special::Down),
-                    _ => None,
-                };
-                if let Some(sp) = special {
-                    out.push(Typed::Key(sp, mods));
-                    s.prev = None;
-                    s.ctrl = false;
-                    s.alt = false;
-                    s.shift = false;
-                } else {
-                    match k {
-                        OskKey::Space => {
-                            out.push(Typed::Text(" ".into(), mods));
-                            s.prev = None;
-                            s.ctrl = false;
-                            s.alt = false;
-                        }
-                        OskKey::Shift => s.shift = !s.shift,
-                        OskKey::Caps => s.caps = !s.caps,
-                        OskKey::Ctrl => s.ctrl = !s.ctrl,
-                        OskKey::Alt => s.alt = !s.alt,
-                        OskKey::Lang => {
-                            s.layout = keys::next_layout(s.layout);
-                            keys::set_last_layout(s.layout);
-                            s.prev = None;
-                        }
-                        // The app's own paste.
-                        OskKey::Paste => {
-                            out.push(Typed::Text("v".into(), vk::CTRL));
-                            s.prev = None;
-                        }
-                        OskKey::Ok => {
-                            self.close(true);
-                            return;
-                        }
-                        _ => {}
-                    }
-                }
-            }
+        let (out, close) = s.press_key(key);
+        if close {
+            self.close(true);
+            return;
         }
+        let Some(s) = &mut self.shown else { return };
         let own = s.own;
         for t in out {
             match (t, &mut self.vk) {
@@ -1154,7 +1166,9 @@ fn draw(ui: &mut egui::Ui, s: &Shown) {
     let bar_font = FontId::proportional(g.bar * 0.42);
     let grip = Rect::from_center_size(g.o.to_pos2() + vec2(g.w / 2.0, g.bar * 0.32), vec2(g.u * 1.2, g.bar * 0.12));
     p.rect_filled(grip, grip.height() / 2.0, t.dim.gamma_multiply(0.7));
-    let words = if s.moving {
+    let words = if s.fixed {
+        ""
+    } else if s.moving {
         "Стик — двигать · LB/RB — размер · Y — как было · A — готово"
     } else if s.hints {
         "L3 — двигать и менять размер"
@@ -1166,14 +1180,17 @@ fn draw(ui: &mut egui::Ui, s: &Shown) {
     }
     let touching = |grab: Grab| s.touch.as_ref().is_some_and(|x| x.grab == grab);
     let close = g.close();
+    let fixed = s.fixed;
     if touching(Grab::Close) {
         p.rect_filled(close.shrink(2.0), round * 0.6, t.key);
     }
-    p.text(close.center(), egui::Align2::CENTER_CENTER, "✕", bar_font.clone(), t.text);
+    if !fixed {
+        p.text(close.center(), egui::Align2::CENTER_CENTER, "✕", bar_font.clone(), t.text);
+    }
     let rz = g.resize();
     let resizing = s.touch.as_ref().is_some_and(|x| matches!(x.grab, Grab::Resize { .. }));
     // Diagonal lines in the corner, as on resizable windows.
-    for k in 1..=3 {
+    for k in (1..=3).filter(|_| !fixed) {
         let d = rz.height() * 0.22 * k as f32;
         let c = rz.right_bottom() - vec2(rz.height() * 0.2, rz.height() * 0.2);
         p.line_segment(
@@ -1248,6 +1265,115 @@ fn draw(ui: &mut egui::Ui, s: &Shown) {
     }
 }
 
+/// The keyboard drawn into another screen of ours (the lock, where nothing
+/// else shows), typing for it: as the shell's, in its place, not moved.
+pub struct Embedded(Shown);
+
+impl Embedded {
+    /// `screen`: the size it is drawn in (any units).
+    pub fn new(screen: (f32, f32)) -> Embedded {
+        let cfg = Config::load();
+        keys::set_enabled(&cfg.osk_layouts);
+        Embedded(Shown {
+            output: String::new(),
+            screen,
+            width: cfg.osk_width.clamp(MIN_W, MAX_W),
+            x: 0.5,
+            y: 0.0,
+            theme: cfg.osk_theme,
+            hints: cfg.osk_hints,
+            snap: "off".into(),
+            grid: 1,
+            grid_rows: 1,
+            widths: base_widths(),
+            slide: None,
+            layout: keys::last_layout(),
+            shift: false,
+            caps: false,
+            ctrl: false,
+            alt: false,
+            cur: (2, 5),
+            pad_used: true,
+            moving: false,
+            held: None,
+            pad_down: None,
+            touch: None,
+            prev: None,
+            auto: false,
+            own: true,
+            fixed: true,
+        })
+    }
+
+    /// A pad button down: what it types (Return when done).
+    pub fn input(&mut self, b: Btn) -> Vec<Typed> {
+        let s = &mut self.0;
+        s.pad_used = true;
+        let key = |k: OskKey| Osk::key_of(k);
+        let pressed = match b {
+            Btn::Up | Btn::Down => {
+                let (r, i) = s.cur;
+                let nr = if b == Btn::Up { (r + keys::ROWS - 1) % keys::ROWS } else { (r + 1) % keys::ROWS };
+                s.cur = (nr, keys::nearest(nr, keys::center(r, i)));
+                return Vec::new();
+            }
+            Btn::Left | Btn::Right => {
+                let (r, i) = s.cur;
+                let n = keys::row(r).len();
+                s.cur = (r, if b == Btn::Left { (i + n - 1) % n } else { (i + 1) % n });
+                return Vec::new();
+            }
+            Btn::A => {
+                s.pad_down = Some(s.cur);
+                s.cur
+            }
+            Btn::X => key(OskKey::Backspace),
+            Btn::L1 => key(OskKey::Left),
+            Btn::R1 => key(OskKey::Right),
+            Btn::Y => key(OskKey::Space),
+            Btn::L2 => key(OskKey::Shift),
+            Btn::R2 | Btn::Start => key(OskKey::Enter),
+            Btn::Select => key(OskKey::Lang),
+            _ => return Vec::new(),
+        };
+        self.tap(pressed)
+    }
+
+    pub fn release(&mut self, b: Btn) {
+        if b == Btn::A {
+            self.0.pad_down = None;
+        }
+    }
+
+    /// A key, by the pad or a finger.
+    pub fn tap(&mut self, key: (usize, usize)) -> Vec<Typed> {
+        let (mut out, done) = self.0.press_key(key);
+        keys::set_last_layout(self.0.layout);
+        if done {
+            out.push(Typed::Key(Special::Return, 0));
+        }
+        out
+    }
+
+    /// A finger on a key (lit), or off.
+    pub fn touching(&mut self, key: Option<(usize, usize)>) {
+        self.0.pad_used = false;
+        self.0.pad_down = key;
+    }
+
+    pub fn key_at(&self, at: egui::Pos2) -> Option<(usize, usize)> {
+        self.0.geo().key_at(at)
+    }
+
+    /// Drawn at the bottom of what `ui` is, `screen` big.
+    pub fn draw(&mut self, ui: &mut egui::Ui, screen: (f32, f32)) {
+        self.0.screen = screen;
+        let w = fit(ui, &self.0);
+        self.0.widths = w;
+        draw(ui, &self.0);
+    }
+}
+
 /// Where the middle of its top bar is on a screen this size (for tests).
 pub fn bar_point(screen: (f32, f32)) -> (f32, f32) {
     let cfg = Config::load();
@@ -1278,6 +1404,7 @@ pub fn bar_point(screen: (f32, f32)) -> (f32, f32) {
         prev: None,
         auto: false,
         own: false,
+        fixed: false,
     };
     let g = s.geo();
     (g.o.x + g.w * 0.3, g.o.y + g.bar * 0.5)

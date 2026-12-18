@@ -283,6 +283,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "sound_pack" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())),
         "sound_volume" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(50.0).round() / 100.0)),
         "power_button" => config::set(id, toml_edit::value(v.as_str().unwrap_or("sleep"))),
+        "lock_after" => config::set(id, toml_edit::value(v.as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0))),
         id if id == "shell_default" || id.starts_with("shell_free:") || id.starts_with("shell_shown:") => crate::off::set_shell(id, v),
         "panel_side" => config::set(id, toml_edit::value(v.as_str().unwrap_or("right"))),
         "bar_edge" => config::set(id, toml_edit::value(v.as_str().unwrap_or("top"))),

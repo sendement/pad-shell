@@ -54,16 +54,27 @@ pub fn page(l: &Lang) -> Value {
     }
     let mut button = |id: &str, can: bool, label: &str, text: &str, hint: &str| {
         if can {
-            items.push(json!({ "type": "button", "id": id, "label": label, "text": text, "hint": hint, "danger": id != "sleep" }));
+            items.push(json!({ "type": "button", "id": id, "label": label, "text": text, "hint": hint, "danger": !matches!(id, "sleep" | "lock") }));
         }
     };
     button("sleep", sleeps(), l.t("Sleep", "Сон"), l.t("Sleep", "Усыпить"),
         l.t("All stays open; downloads stop", "Всё останется открытым, загрузки встанут"));
+    button("lock", true, l.t("Lock", "Блокировка"), l.t("Lock", "Заблокировать"),
+        l.t("Opened with the gamepad code or the password", "Открывается кодом с геймпада или паролем"));
     let lost = l.t("What is not saved in games is lost", "Несохранённое в играх пропадёт");
     button("reboot", true, l.t("Restart", "Перезагрузка"), l.t("Restart", "Перезагрузить"), lost);
     button("poweroff", true, l.t("Power off", "Выключение"), l.t("Power off", "Выключить"), lost);
     button("firmware", Path::new("/sys/firmware/efi").exists(), l.t("Restart into BIOS", "Перезагрузка в BIOS"), l.t("Restart", "Перезагрузить"),
         l.t("To the device's own settings", "В настройки самого устройства"));
+    items.push(json!({ "type": "choice", "id": "lock_after", "label": l.t("Locks after sleep", "Блокировать после сна"),
+        "value": Config::load().lock_after.to_string(),
+        "options": [
+            { "value": "-1", "label": l.t("Never", "Никогда") },
+            { "value": "0", "label": l.t("Always", "Всегда") },
+            { "value": "5", "label": l.t("After 5 min", "Если спал 5 мин") },
+            { "value": "15", "label": l.t("After 15 min", "Если спал 15 мин") },
+            { "value": "60", "label": l.t("After an hour", "Если спал час") },
+        ] }));
     shells(l, &mut items);
     items.push(json!({ "type": "header", "text": l.t("The device's power button", "Кнопка питания на корпусе") }));
     items.push(json!({ "type": "choice", "id": "power_button", "label": l.t("A press", "Нажатие"), "value": Config::load().power_button,
@@ -126,6 +137,9 @@ pub fn set_shell(id: &str, v: &Value) -> anyhow::Result<()> {
 }
 
 pub fn press(l: &Lang, id: &str) -> Value {
+    if id == "lock" {
+        return json!({ "close": true, "then": "lock" });
+    }
     if let Some(shell) = id.strip_prefix("shell:") {
         if dry() {
             eprintln!("dry run: {id}");

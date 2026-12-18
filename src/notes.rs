@@ -114,6 +114,18 @@ pub fn unread() -> usize {
     store().list.iter().filter(|n| !n.read).count()
 }
 
+/// The programs with unread ones, and how many each.
+pub fn unread_by_app() -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for n in store().list.iter().filter(|n| !n.read) {
+        match out.iter_mut().find(|(a, _)| *a == n.app) {
+            Some(e) => e.1 += 1,
+            None => out.push((n.app.clone(), 1)),
+        }
+    }
+    out
+}
+
 /// One came a moment ago: the panel opens at them.
 pub fn fresh() -> bool {
     store().last.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) && unread() > 0

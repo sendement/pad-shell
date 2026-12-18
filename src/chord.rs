@@ -117,6 +117,8 @@ pub enum Action {
     /// them: Xbox + A (Steam's side panel) and the Xbox button itself.
     PassQuick,
     PassGuide,
+    /// The lock screen, now.
+    Lock,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

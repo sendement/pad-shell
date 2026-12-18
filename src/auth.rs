@@ -26,13 +26,16 @@ use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, 
 use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
 use smithay_client_toolkit::seat::touch::TouchHandler;
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::session_lock::{
+    SessionLock, SessionLockHandler, SessionLockState, SessionLockSurface, SessionLockSurfaceConfigure,
+};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure,
 };
 use smithay_client_toolkit::{
     delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer, delegate_registry,
-    delegate_seat, delegate_touch, registry_handlers,
+    delegate_seat, delegate_session_lock, delegate_touch, registry_handlers,
 };
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
@@ -106,6 +109,12 @@ pub enum Cmd {
     Input(Btn, bool),
     Typed(Typed),
     Peek,
+    /// Lock the screen: the screen as it was (blurred), the shell's zoom.
+    Lock { bg: Option<egui::ColorImage>, ui: f32 },
+    /// Open it again.
+    Unlock,
+    /// Said on the lock (why it did not open), or nothing.
+    LockSay(Option<String>),
 }
 
 #[derive(Debug)]
@@ -115,6 +124,12 @@ pub enum Reply {
     /// The keyboard is wanted, or no more (a real one is used).
     Keyboard(bool),
     Closed,
+    /// The screen is locked now.
+    Locked,
+    /// The lock was refused, or ended by the compositor.
+    LockGone,
+    /// Asked to open the lock (A, a tap, a key).
+    Unlock,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -238,6 +253,38 @@ struct Window {
     shown: Option<Shown>,
     /// Asked while the last one was still on its way out.
     next: Option<Ask>,
+    lock: Locking,
+}
+
+/// The session lock (see `lock.rs`), when the screen is locked.
+#[derive(Default)]
+struct Locking {
+    state: Option<SessionLockState>,
+    lock: Option<SessionLock>,
+    /// The compositor said so.
+    locked: bool,
+    surfaces: Vec<LockSurf>,
+    bg: Option<egui::ColorImage>,
+    tex: Option<egui::TextureHandle>,
+    ui: f32,
+    say: Option<String>,
+    /// The keyboard for the password.
+    keys: Option<crate::osk::Embedded>,
+    touch: Option<(i32, Option<(usize, usize)>)>,
+    /// The keyboard's fonts (its symbols, CJK) are in.
+    fonts: bool,
+}
+
+struct LockSurf {
+    surface: SessionLockSurface,
+    viewport: Option<wp_viewport::WpViewport>,
+    frac: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
+    egl_window: Option<wayland_egl::WlEglSurface>,
+    egl_surface: Option<egl::Surface>,
+    size: (u32, u32),
+    scale: f64,
+    configured: bool,
+    frame_pending: bool,
 }
 
 pub fn spawn(reply: UnboundedSender<Reply>) -> anyhow::Result<channel::Sender<Cmd>> {
@@ -248,6 +295,7 @@ pub fn spawn(reply: UnboundedSender<Reply>) -> anyhow::Result<channel::Sender<Cm
             log::error!("password window: {e:#}");
             let _ = ok_tx.send(Err(e));
         }
+        crate::lock::lost();
     })?;
     ok_rx.recv()??;
     Ok(tx)
@@ -291,6 +339,7 @@ fn run(
         dirty: false,
         shown: None,
         next: None,
+        lock: Locking { state: Some(SessionLockState::new(&globals, &qh)), ui: 1.0, ..Default::default() },
     };
     let mut event_loop = EventLoop::<Window>::try_new()?;
     WaylandSource::new(conn.clone(), queue)
@@ -311,17 +360,23 @@ fn run(
             Some(s) if s.moving() => Some(Duration::from_millis(4)),
             // The caret blinks.
             Some(_) => Some(Duration::from_millis(250)),
+            // The clock goes on.
+            None if p.lock.lock.is_some() => Some(Duration::from_millis(1000)),
             None => None,
         };
         event_loop.dispatch(wait, &mut p)?;
-        p.dirty |= p.shown.is_some();
+        p.dirty |= p.shown.is_some() || p.lock.lock.is_some();
         if p.shown.as_ref().is_some_and(|s| s.closing.is_some() && s.here() <= 0.0) {
             p.gone();
             if let Some(a) = p.next.take() {
                 p.open(a, &qh);
             }
         }
-        p.render(&qh);
+        if p.lock.lock.is_some() {
+            p.render_lock(&qh);
+        } else {
+            p.render(&qh);
+        }
         let _ = conn.flush();
     }
 }
@@ -329,6 +384,31 @@ fn run(
 impl Window {
     fn command(&mut self, cmd: Cmd, qh: &QueueHandle<Window>) {
         match cmd {
+            Cmd::Lock { bg, ui } => self.lock_now(bg, ui, qh),
+            Cmd::Unlock => self.unlock(),
+            Cmd::LockSay(say) => self.lock.say = say,
+            // On the lock: its keyboard, and A asks to open it.
+            Cmd::Input(b, true) if self.lock.lock.is_some() && self.shown.is_none() => {
+                if matches!(b, Btn::A | Btn::Start | Btn::R2) {
+                    self.lock.say = None;
+                    let _ = self.reply.send(Reply::Unlock);
+                }
+            }
+            Cmd::Input(b, true)
+                if self.lock.keys.is_some()
+                    && self.shown.as_ref().is_some_and(|s| s.ask.kind == Kind::Password)
+                    && !matches!(b, Btn::B | Btn::R3) =>
+            {
+                let typed = self.lock.keys.as_mut().map(|k| k.input(b)).unwrap_or_default();
+                for t in typed {
+                    self.typed(t);
+                }
+            }
+            Cmd::Input(b, false) if self.lock.keys.is_some() => {
+                if let Some(k) = &mut self.lock.keys {
+                    k.release(b);
+                }
+            }
             // A code does not wait: the password is there instead of it.
             Cmd::Ask(a) if a.kind != Kind::Password && (self.next.is_some() || self.shown.as_ref().is_some_and(|s| s.closing.is_none())) => {
                 let _ = a.answer.send(Answer::No);
@@ -400,6 +480,9 @@ impl Window {
     }
 
     fn open(&mut self, ask: Ask, qh: &QueueHandle<Window>) {
+        if self.lock.lock.is_some() {
+            return self.open_on_lock(ask);
+        }
         let output = self
             .outputs
             .outputs()
@@ -446,6 +529,191 @@ impl Window {
         }
     }
 
+    /// On the lock: drawn on it, the lock's keyboard for a password.
+    fn open_on_lock(&mut self, ask: Ask) {
+        sfx::play(Sound::Show);
+        let ui = self.lock.ui;
+        let password = ask.kind == Kind::Password;
+        self.lock.keys = password.then(|| crate::osk::Embedded::new((1.0, 1.0)));
+        if password && !self.lock.fonts {
+            crate::osk::fonts(&self.ctx);
+            self.lock.fonts = true;
+        }
+        let busy = !password;
+        self.shown = Some(Shown {
+            zoom: ui,
+            ui,
+            since: Instant::now(),
+            closing: None,
+            edit: field(label(&ask), true),
+            shapes: Shapes::default(),
+            busy,
+            say: None,
+            hits: Vec::new(),
+            touch: None,
+            hover: None,
+            ask,
+        });
+        // The shell's keyboard does not show over the lock: never asked for.
+        let _ = self.reply.send(Reply::Opened { types: false });
+        if let Some(s) = self.shown.as_ref().filter(|_| !password) {
+            let _ = s.ask.answer.send(Answer::Shown);
+        }
+        self.dirty = true;
+    }
+
+    fn lock_now(&mut self, bg: Option<egui::ColorImage>, ui: f32, qh: &QueueHandle<Window>) {
+        if self.lock.lock.is_some() {
+            let _ = self.reply.send(Reply::Locked);
+            return;
+        }
+        // Whatever was asked is not answered behind the lock.
+        if let Some(s) = &self.shown {
+            let _ = s.ask.answer.send(Answer::No);
+            self.close();
+        }
+        if let Some(a) = self.next.take() {
+            let _ = a.answer.send(Answer::No);
+        }
+        let Some(lock) = self.lock.state.as_ref().and_then(|st| st.lock(qh).ok()) else {
+            log::warn!("lock: no session lock here");
+            let _ = self.reply.send(Reply::LockGone);
+            return;
+        };
+        for output in self.outputs.outputs() {
+            let surface = self.compositor.create_surface(qh);
+            let frac = self.fractional.as_ref().map(|f| f.get_fractional_scale(&surface, qh, ()));
+            let viewport = if frac.is_some() { self.viewporter.as_ref().map(|v| v.get_viewport(&surface, qh, ())) } else { None };
+            let surface = lock.create_lock_surface(surface, &output, qh);
+            self.lock.surfaces.push(LockSurf {
+                surface,
+                viewport,
+                frac,
+                egl_window: None,
+                egl_surface: None,
+                size: (0, 0),
+                scale: 1.0,
+                configured: false,
+                frame_pending: false,
+            });
+        }
+        self.lock.lock = Some(lock);
+        self.lock.locked = false;
+        self.lock.bg = bg;
+        self.lock.tex = None;
+        self.lock.ui = ui.max(0.1);
+        self.lock.say = None;
+        self.dirty = true;
+    }
+
+    fn unlock(&mut self) {
+        let Some(lock) = self.lock.lock.take() else { return };
+        if let Some(s) = self.shown.take() {
+            let _ = s.ask.answer.send(Answer::No);
+            let _ = self.reply.send(Reply::Closed);
+        }
+        lock.unlock();
+        crate::lock::set_locked(false);
+        self.drop_lock_surfaces();
+        self.lock.locked = false;
+        self.lock.keys = None;
+        self.lock.tex = None;
+        self.lock.bg = None;
+        sfx::play(Sound::Activate);
+    }
+
+    fn drop_lock_surfaces(&mut self) {
+        for l in self.lock.surfaces.drain(..) {
+            if let Some(surf) = l.egl_surface {
+                let _ = self.gl.egl.destroy_surface(self.gl.display, surf);
+            }
+            if let Some(v) = l.viewport {
+                v.destroy();
+            }
+            if let Some(f) = l.frac {
+                f.destroy();
+            }
+        }
+    }
+
+    fn render_lock(&mut self, qh: &QueueHandle<Window>) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        if self.lock.tex.is_none()
+            && let Some(img) = self.lock.bg.take()
+        {
+            self.lock.tex = Some(self.ctx.load_texture("lock-bg", img, egui::TextureOptions::LINEAR));
+        }
+        for i in 0..self.lock.surfaces.len() {
+            let l = &self.lock.surfaces[i];
+            if !l.configured || l.frame_pending {
+                self.dirty = true;
+                continue;
+            }
+            let Some(surf) = l.egl_surface else { continue };
+            if self.gl.egl.make_current(self.gl.display, Some(surf), Some(surf), Some(self.gl.context)).is_err() {
+                continue;
+            }
+            let (w, h) = l.size;
+            let scale = l.scale;
+            let wl = l.surface.wl_surface().clone();
+            // The first screen asks; the others only show the lock.
+            let main = i == 0;
+            let ui = self.shown.as_ref().filter(|_| main).map_or(self.lock.ui, |s| s.ui);
+            let ppp = scale as f32 * ui;
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w as f32 / ui, h as f32 / ui))),
+                max_texture_side: self.painter.as_ref().map(|p| p.max_texture_side()),
+                ..Default::default()
+            };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+            let lock = &mut self.lock;
+            let shown = &mut self.shown;
+            let mut out = self.ctx.run_ui(raw, |eui| {
+                let asking = main && shown.is_some();
+                crate::lock::draw(eui, lock.tex.as_ref(), lock.ui, asking, lock.say.as_deref());
+                if let Some(s) = shown.as_mut().filter(|_| main) {
+                    draw(eui, s);
+                    if let Some(k) = &mut lock.keys {
+                        let screen = eui.ctx().content_rect();
+                        k.draw(eui, (screen.width(), screen.height()));
+                    }
+                }
+            });
+            let prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+            let px = [(w as f64 * scale).round() as u32, (h as f64 * scale).round() as u32];
+            if let Some(p) = &mut self.painter {
+                egui_glow::painter::clear(&self.gl.gl, px, [0.0, 0.0, 0.0, 1.0]);
+                p.paint_and_update_textures(px, ppp, &prims, &mut out.textures_delta);
+            }
+            wl.frame(qh, wl.clone());
+            self.lock.surfaces[i].frame_pending = true;
+            let _ = self.gl.egl.swap_buffers(self.gl.display, surf);
+        }
+    }
+
+    fn lock_resize(&mut self, i: usize) {
+        let Some(l) = self.lock.surfaces.get(i) else { return };
+        let (w, h) = l.size;
+        if w == 0 || h == 0 {
+            return;
+        }
+        if let Some(win) = &l.egl_window {
+            win.resize((w as f64 * l.scale).round() as i32, (h as f64 * l.scale).round() as i32, 0, 0);
+        }
+        if let Some(vp) = &l.viewport {
+            vp.set_destination(w as i32, h as i32);
+        }
+        self.dirty = true;
+    }
+
+    /// Which lock surface this is.
+    fn lock_surf(&self, s: &wl_surface::WlSurface) -> Option<usize> {
+        self.lock.surfaces.iter().position(|l| l.surface.wl_surface() == s)
+    }
+
     fn close(&mut self) {
         if let Some(s) = &mut self.shown
             && s.closing.is_none()
@@ -461,6 +729,7 @@ impl Window {
 
     fn gone(&mut self) {
         let told = self.shown.take().is_some_and(|s| s.closing.is_some());
+        self.lock.keys = None;
         if let Some(surf) = self.egl_surface.take() {
             let _ = self.gl.egl.destroy_surface(self.gl.display, surf);
         }
@@ -535,6 +804,23 @@ impl Window {
     }
 
     fn touch_down(&mut self, id: i32, x: f32, y: f32) {
+        if self.lock.lock.is_some() {
+            let ui = self.shown.as_ref().map_or(self.lock.ui, |s| s.ui);
+            let at = pos2(x / ui, y / ui);
+            if self.shown.is_none() {
+                // A tap on the lock: open it.
+                self.lock.touch = Some((id, None));
+                return;
+            }
+            if let Some(k) = self.lock.keys.as_ref().and_then(|k| k.key_at(at)) {
+                self.lock.touch = Some((id, Some(k)));
+                if let Some(keys) = &mut self.lock.keys {
+                    keys.touching(Some(k));
+                }
+                self.dirty = true;
+                return;
+            }
+        }
         let on = self.hit(x, y);
         if let Some(s) = &mut self.shown
             && s.touch.is_none()
@@ -559,6 +845,26 @@ impl Window {
     }
 
     fn touch_up(&mut self, id: i32) {
+        if let Some((_, key)) = self.lock.touch.take_if(|t| t.0 == id) {
+            match key {
+                None if self.shown.is_none() => {
+                    self.lock.say = None;
+                    let _ = self.reply.send(Reply::Unlock);
+                }
+                Some(k) => {
+                    let typed = self.lock.keys.as_mut().map(|keys| {
+                        keys.touching(None);
+                        keys.tap(k)
+                    });
+                    for t in typed.unwrap_or_default() {
+                        self.typed(t);
+                    }
+                    self.dirty = true;
+                }
+                None => {}
+            }
+            return;
+        }
         if let Some(s) = &mut self.shown
             && let Some((_, w)) = s.touch.take_if(|t| t.0 == id)
         {
@@ -568,6 +874,12 @@ impl Window {
 
     /// A real keyboard's.
     fn key(&mut self, e: &KeyEvent) {
+        if self.lock.lock.is_some() && self.shown.is_none() {
+            if matches!(e.keysym, Keysym::Return | Keysym::KP_Enter | Keysym::space) {
+                let _ = self.reply.send(Reply::Unlock);
+            }
+            return;
+        }
         let _ = self.reply.send(Reply::Keyboard(false));
         let t = match e.keysym {
             Keysym::Escape => return self.press(W::No),
@@ -651,14 +963,22 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     // What is said, then how high it all is.
     let code = s.ask.kind != Kind::Password;
     let new = s.ask.kind == Kind::Code { new: true };
-    let title = if new { "Код с геймпада для sudo" } else { "Нужны права администратора" };
+    let on_lock = s.ask.id == "lock";
+    let title = if new {
+        "Код с геймпада для sudo"
+    } else if on_lock {
+        "Экран заблокирован"
+    } else {
+        "Нужны права администратора"
+    };
     let message = text(&p, &s.ask.message, FontId::proportional(15.0), fade(FG), inner, 3);
     let who = s.ask.who.as_ref().map(|n| text(&p, &format!("Просит программа: {n}"), FontId::proportional(13.0), fade(DIM), inner, 1));
     let command = s.ask.command.as_ref().map(|c| text(&p, c, FontId::monospace(13.0), fade(FG), inner - 24.0, 2));
-    let mut h = PAD + 34.0 + 12.0 + message.size().y + 12.0;
+    let message = (!on_lock).then_some(message);
+    let mut h = PAD + 34.0 + 12.0 + message.as_ref().map_or(0.0, |m| m.size().y + 12.0);
     h += who.as_ref().map_or(0.0, |g| g.size().y + 8.0);
     h += command.as_ref().map_or(0.0, |g| g.size().y + 16.0 + 10.0);
-    h += 22.0 + 58.0 + 26.0 + 46.0 + PAD;
+    h += 22.0 + 58.0 + 26.0 + if on_lock { 0.0 } else { 46.0 } + PAD;
     // High up: the keyboard takes the lower part.
     let top = screen.top() + if code { (screen.height() - h) * 0.4 } else { ((screen.height() - h) * 0.12).clamp(8.0, 70.0) } + (1.0 - here) * -26.0;
     let card = Rect::from_min_size(pos2(screen.center().x - w / 2.0, top), vec2(w, h));
@@ -672,9 +992,11 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     lock_icon(&p, pos2(x + 13.0, y + 14.0), 26.0, fade(ACCENT));
     line(&p, pos2(x + 38.0, y + 14.0), Align2::LEFT_CENTER, title, 20.0, fade(FG), inner - 38.0);
     y += 34.0 + 12.0;
-    let g = message.size().y;
-    p.galley(pos2(x, y), message, FG);
-    y += g + 12.0;
+    if let Some(message) = message {
+        let g = message.size().y;
+        p.galley(pos2(x, y), message, FG);
+        y += g + 12.0;
+    }
     if let Some(g) = who {
         let h = g.size().y;
         p.galley(pos2(x, y), g, DIM);
@@ -727,6 +1049,7 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     }
     y += 58.0;
     let words = match s.ask.kind {
+        Kind::Password if on_lock => "RT открыть    X стереть    R3 показать    B назад",
         Kind::Password => "A клавиатура    R3 показать    B или X стереть",
         Kind::Code { new: false } => "Menu готово    View стереть    Xbox обычный пароль",
         Kind::Code { new: true } => "Menu готово    View стереть    Xbox отмена",
@@ -735,6 +1058,8 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     y += 26.0;
 
     let buttons: &[(&str, &str, W)] = match s.ask.kind {
+        // The keyboard's own keys say it.
+        Kind::Password if on_lock => &[],
         Kind::Password => &[("B", "Отказать", W::No), ("RT", "Разрешить", W::Yes)],
         Kind::Code { new: false } => &[("Xbox", "Ввести обычный пароль", W::No)],
         Kind::Code { new: true } => &[("Xbox", "Отмена", W::No)],
@@ -837,6 +1162,14 @@ impl KeyboardHandler for Window {
 
 impl CompositorHandler for Window {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, factor: i32) {
+        if let Some(i) = self.lock_surf(surface) {
+            if self.lock.surfaces[i].viewport.is_none() {
+                self.lock.surfaces[i].scale = factor as f64;
+                surface.set_buffer_scale(factor);
+                self.lock_resize(i);
+            }
+            return;
+        }
         if self.viewport.is_none() {
             self.scale = factor as f64;
             surface.set_buffer_scale(factor);
@@ -844,8 +1177,11 @@ impl CompositorHandler for Window {
         }
     }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
-        self.frame_pending = false;
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, _: u32) {
+        match self.lock_surf(surface) {
+            Some(i) => self.lock.surfaces[i].frame_pending = false,
+            None => self.frame_pending = false,
+        }
     }
     fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
     fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
@@ -904,6 +1240,57 @@ impl LayerShellHandler for Window {
     }
 }
 
+impl SessionLockHandler for Window {
+    fn locked(&mut self, _: &Connection, _: &QueueHandle<Self>, _: SessionLock) {
+        log::info!("lock: locked");
+        self.lock.locked = true;
+        crate::lock::set_locked(true);
+        let _ = self.reply.send(Reply::Locked);
+    }
+
+    fn finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: SessionLock) {
+        log::warn!("lock: the compositor ended it");
+        crate::lock::set_locked(false);
+        if let Some(s) = self.shown.take() {
+            let _ = s.ask.answer.send(Answer::No);
+            let _ = self.reply.send(Reply::Closed);
+        }
+        self.lock.lock = None;
+        self.drop_lock_surfaces();
+        self.lock.locked = false;
+        self.lock.keys = None;
+        let _ = self.reply.send(Reply::LockGone);
+    }
+
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: SessionLockSurface, cfg: SessionLockSurfaceConfigure, _: u32) {
+        let Some(i) = self.lock_surf(surface.wl_surface()) else { return };
+        let l = &mut self.lock.surfaces[i];
+        l.size = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
+        if l.egl_window.is_none() {
+            let pw = (l.size.0 as f64 * l.scale).round() as i32;
+            let ph = (l.size.1 as f64 * l.scale).round() as i32;
+            let Ok(win) = wayland_egl::WlEglSurface::new(surface.wl_surface().id(), pw, ph) else { return };
+            let surf = unsafe {
+                self.gl.egl.create_window_surface(self.gl.display, self.gl.config, win.ptr() as egl::NativeWindowType, None)
+            };
+            let Ok(surf) = surf else { return };
+            l.egl_window = Some(win);
+            l.egl_surface = Some(surf);
+            let _ = self.gl.egl.make_current(self.gl.display, Some(surf), Some(surf), Some(self.gl.context));
+            let _ = self.gl.egl.swap_interval(self.gl.display, 0);
+            if let Some(vp) = &l.viewport {
+                vp.set_destination(l.size.0 as i32, l.size.1 as i32);
+            } else {
+                surface.wl_surface().set_buffer_scale(l.scale.round() as i32);
+            }
+            l.configured = true;
+            self.dirty = true;
+        } else {
+            self.lock_resize(i);
+        }
+    }
+}
+
 impl TouchHandler for Window {
     fn down(
         &mut self,
@@ -916,7 +1303,7 @@ impl TouchHandler for Window {
         id: i32,
         p: (f64, f64),
     ) {
-        if self.layer.as_ref().is_some_and(|l| *l.wl_surface() == surface) {
+        if self.layer.as_ref().is_some_and(|l| *l.wl_surface() == surface) || self.lock_surf(&surface) == Some(0) {
             self.touch_down(id, p.0 as f32, p.1 as f32);
         }
     }
@@ -939,7 +1326,7 @@ impl PointerHandler for Window {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         const BTN_LEFT: u32 = 0x110;
         for e in events {
-            if self.layer.as_ref().is_none_or(|l| *l.wl_surface() != e.surface) {
+            if self.layer.as_ref().is_none_or(|l| *l.wl_surface() != e.surface) && self.lock_surf(&e.surface) != Some(0) {
                 continue;
             }
             let (x, y) = (e.position.0 as f32, e.position.1 as f32);
@@ -1011,13 +1398,18 @@ impl ProvidesRegistryState for Window {
 impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Window {
     fn event(
         p: &mut Self,
-        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        frac: &wp_fractional_scale_v1::WpFractionalScaleV1,
         ev: wp_fractional_scale_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = ev {
+            if let Some(i) = p.lock.surfaces.iter().position(|l| l.frac.as_ref() == Some(frac)) {
+                p.lock.surfaces[i].scale = scale as f64 / 120.0;
+                p.lock_resize(i);
+                return;
+            }
             p.scale = scale as f64 / 120.0;
             p.resize();
         }
@@ -1034,4 +1426,5 @@ delegate_pointer!(Window);
 delegate_compositor!(Window);
 delegate_output!(Window);
 delegate_layer!(Window);
+delegate_session_lock!(Window);
 delegate_registry!(Window);

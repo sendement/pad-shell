@@ -166,6 +166,7 @@ pub async fn run(ask: Option<String>) -> Result<()> {
                         let _ = keys.send(osk::Cmd::Close);
                     }
                 }
+                auth::Reply::Locked | auth::Reply::LockGone | auth::Reply::Unlock => {}
             },
             Some(t) = typed.recv() => match t {
                 osk::Reply::Typed(t) => { let _ = auth.send(auth::Cmd::Typed(t)); }

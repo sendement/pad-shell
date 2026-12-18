@@ -85,6 +85,9 @@ pub struct Config {
     /// The device's power button: "sleep", "menu" (the panel's section;
     /// a hold opens it anyway) or "none" (left to the system).
     pub power_button: String,
+    /// The lock after sleep: -1 never, 0 after any, else after a sleep of
+    /// at least so many minutes.
+    pub lock_after: i64,
     /// A monitor's refresh rate, by its description (one not here: as
     /// Hyprland has it), and changing rates: "off", "full" (full-screen
     /// windows), "on", or "" (left to Hyprland's config).
@@ -201,6 +204,7 @@ impl Default for Config {
             paddle1: "desk".into(),
             paddle2: "previous".into(),
             power_button: "sleep".into(),
+            lock_after: 0,
             hz: Default::default(),
             vrr: String::new(),
             lights: String::new(),

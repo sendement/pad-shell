@@ -1524,7 +1524,7 @@ impl Panel {
             }
             // It goes to sleep or off: nothing more to choose here.
             if value["close"] == true {
-                self.close(None);
+                self.close((value["then"] == "lock").then_some(Action::Lock));
                 return;
             }
         }

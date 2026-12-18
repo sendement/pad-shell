@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 /// Where .desktop files and icons live; the user's own first. A systemd
 /// service may not be told about Flatpak's, so those are always looked in.
-fn data_dirs() -> Vec<PathBuf> {
+pub fn data_dirs() -> Vec<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let mut dirs = vec![
         std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share")),
@@ -21,7 +21,7 @@ fn data_dirs() -> Vec<PathBuf> {
 }
 
 /// One key of an ini group (`.desktop`, `index.theme`, `settings.ini`).
-fn ini<'a>(text: &'a str, group: &str, key: &str) -> Option<&'a str> {
+pub fn ini<'a>(text: &'a str, group: &str, key: &str) -> Option<&'a str> {
     let mut inside = false;
     for line in text.lines() {
         let line = line.trim();

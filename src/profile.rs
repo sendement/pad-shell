@@ -30,7 +30,19 @@ pub async fn install(h: &mut Hypr) {
     match h.eval(&format!("dofile({})", lua_str(&path.to_string_lossy()))).await {
         Ok(()) => {
             log::info!("profiles loaded, now: {}", current());
-            if let Err(e) = h.eval("padshell.ensure_launcher(true)").await {
+            // Super alone: the apps menu (the shell keeps it to the PC profile).
+            let me = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "pad-shell".into());
+            let bind = format!(
+                "if PS_START_BIND then pcall(function() PS_START_BIND:remove() end) end; \
+                 PS_START_BIND = hl.bind(\"SUPER + SUPER_L\", hl.dsp.exec_cmd({}), {{ release = true }})",
+                lua_str(&format!("{} do start", me.trim_end_matches(" (deleted)")))
+            );
+            if let Err(e) = h.eval(&bind).await {
+                log::warn!("Super for the apps menu: {e:#}");
+            }
+            // Not in a PC profile that keeps it closed.
+            let lua = "if padshell.profile ~= \"pc\" or not padshell.pc_close_launcher then padshell.ensure_launcher(true) end";
+            if let Err(e) = h.eval(lua).await {
                 log::warn!("launcher: {e:#}");
             }
         }

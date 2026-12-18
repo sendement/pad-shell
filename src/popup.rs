@@ -39,6 +39,8 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 pub enum Which {
     Tray,
     Notes,
+    /// One program of the tray (`tray::tag`), its menu unfolded.
+    App(u64),
 }
 
 /// Where on the dock it is.
@@ -416,7 +418,15 @@ impl Popup {
                     on_icon: !tap,
                     on_list: false,
                     left: None,
-                    open: None,
+                    open: match which {
+                        Which::App(t) => tray::by_tag(t).map(|i| {
+                            if i.menu_path.is_some() && i.menu.is_none() {
+                                tray::act(tray::Do::Menu(i.svc.clone(), 0));
+                            }
+                            format!("t:{}", i.svc)
+                        }),
+                        _ => None,
+                    },
                     scroll: 0.0,
                     rect: Rect::NOTHING,
                     all: 0.0,
@@ -851,6 +861,7 @@ fn lines_of(l: &List) -> Vec<Line> {
     let mut all = match l.which {
         Which::Tray => tray::page(l.open.as_deref()),
         Which::Notes => notes::page(l.open.as_deref()),
+        Which::App(t) => tray::page_one(t, l.open.as_deref()),
     };
     // The panel's own.
     all.retain(|l| !matches!(l.kind, Kind::Link { .. }));
@@ -1181,6 +1192,8 @@ impl LayerShellHandler for Popup {
             };
             let Ok(surf) = surf else { return };
             s.win = Some(win);
+            // Mapped over the fingers: they go back on top.
+            crate::pad::raise_fingers();
             s.egl = Some(surf);
             let _ = self.gl.egl.make_current(self.gl.display, Some(surf), Some(surf), Some(self.gl.context));
             let _ = self.gl.egl.swap_interval(self.gl.display, 0);

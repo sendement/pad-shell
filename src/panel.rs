@@ -2534,7 +2534,7 @@ fn find_field(d: &mut Draw, s: &Shown, r: Rect) {
 }
 
 /// A magnifier: a ring and its handle.
-fn magnifier_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+pub fn magnifier_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
     let o = c - vec2(s * 0.08, s * 0.08);
     p.circle_stroke(o, s * 0.32, pen(s, col));
     let d = vec2(1.0, 1.0).normalized();
@@ -3267,7 +3267,7 @@ fn slider(d: &mut Draw, r: Rect, l: Level, v: f32, muted: bool) {
 // ------------------------------------------------------------ pictures
 
 /// A section of the window, by its page.
-fn part_icon(p: &Painter, c: Pos2, s: f32, col: Color32, page: &str) {
+pub fn part_icon(p: &Painter, c: Pos2, s: f32, col: Color32, page: &str) {
     match page {
         "quick" => sliders_icon(p, c, s, col),
         "power" => bolt_icon(p, c, s * 1.1, col),
@@ -3560,7 +3560,7 @@ fn fan_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
     p.circle_filled(c, s * 0.08, col);
 }
 
-fn sliders_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+pub fn sliders_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
     for (i, x) in [0.18, -0.2, 0.06].into_iter().enumerate() {
         let y = c.y + (i as f32 - 1.0) * s * 0.34;
         p.line_segment([pos2(c.x - s * 0.45, y), pos2(c.x + s * 0.45, y)], pen(s, col));
@@ -3589,7 +3589,7 @@ fn screen_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
     p.line_segment([c + vec2(-s * 0.2, s * 0.42), c + vec2(s * 0.2, s * 0.42)], pen(s, col));
 }
 
-fn windows_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+pub fn windows_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
     for (x, y) in [(-0.22, -0.2), (0.22, -0.2), (-0.22, 0.2), (0.22, 0.2)] {
         p.rect_filled(Rect::from_center_size(c + vec2(x, y) * s, vec2(s * 0.36, s * 0.32)), s * 0.06, col);
     }

@@ -200,16 +200,18 @@ pub fn apply_hypr() {
     );
     let lua = format!(
         "if PS_BLUR then PS_BLUR:set_enabled(false) end; \
-         PS_BLUR = hl.layer_rule({{ name = \"pad-shell-blur\", match = {{ namespace = \"pad-shell-(bar|note|list|keyboard)\" }}, blur = true, ignore_alpha = 0.2 }}); \
+         PS_BLUR = hl.layer_rule({{ name = \"pad-shell-blur\", match = {{ namespace = \"pad-shell-(bar|note|list|keyboard|start)\" }}, blur = true, ignore_alpha = 0.2 }}); \
          PS_BLUR:set_enabled({blur}); \
          if PS_BLUR_PANEL then PS_BLUR_PANEL:set_enabled(false) end; \
          PS_BLUR_PANEL = hl.layer_rule({{ name = \"pad-shell-blur-panel\", match = {{ namespace = \"pad-shell-panel\" }}, blur = true, ignore_alpha = {panel_alpha} }}); \
          PS_BLUR_PANEL:set_enabled({panel}); \
          hl.config({{ general = {{ col = {{ active_border = \"{border}\" }} }} }}); \
+         if padshell then padshell.pc_close_launcher = {close} end; \
          if padshell and padshell.pc_look then \
          padshell.pc_look.rounding = {rounding}; padshell.pc_look.border_size = 1; padshell.pc_look.shadow = {shadow}; \
          if padshell.profile ~= \"game\" then hl.config({{ general = {{ border_size = 1 }}, \
          decoration = {{ rounding = {rounding}, shadow = padshell.pc_look.shadow }} }}) end end",
+        close = crate::config::Config::load().pc_close_launcher,
         blur = t.blur,
         panel = t.blur || backdrop,
     );

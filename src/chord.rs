@@ -121,6 +121,10 @@ pub enum Action {
     Lock,
     /// The screen dark, all else going on; a button lights it again.
     ScreenOff,
+    /// The apps menu of the PC profile, open or shut.
+    StartMenu,
+    /// To this workspace (the dock's dots).
+    WsGo(i64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

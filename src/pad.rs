@@ -53,6 +53,17 @@ pub enum FingerCmd {
     /// Let go of the real pad for a while (the code's service reads it),
     /// or take it back.
     Lend(bool),
+    /// A surface of the shell came up over the fingers: theirs again on top.
+    Raise,
+}
+
+static RAISE: std::sync::OnceLock<mpsc::UnboundedSender<FingerCmd>> = std::sync::OnceLock::new();
+
+/// The fingers over what the shell just put up (from any thread).
+pub fn raise_fingers() {
+    if let Some(t) = RAISE.get() {
+        let _ = t.send(FingerCmd::Raise);
+    }
 }
 
 impl Handle {
@@ -145,6 +156,7 @@ pub fn spawn(
         .ok()
         .and_then(|mut n| n.find_map(|p| p.ok().filter(|p| p.to_string_lossy().contains("/event"))));
     let (ftx, frx) = mpsc::unbounded_channel();
+    let _ = RAISE.set(ftx.clone());
     let handle = Handle {
         held: Arc::new(AtomicBool::new(false)),
         wake: Arc::new(Notify::new()),
@@ -864,6 +876,11 @@ async fn run(
                         if regrab {
                             log::warn!("pad: not given back yet");
                         }
+                    }
+                }
+                Some(FingerCmd::Raise) => {
+                    if fingers.active() {
+                        raise_at = Some(tokio::time::Instant::now() + Duration::from_millis(120));
                     }
                 }
                 Some(FingerCmd::Ui(open)) => {

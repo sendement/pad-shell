@@ -1,0 +1,1357 @@
+//! The apps menu of the PC profile: the programs installed, the most used
+//! first, a field to find one by its name. It looks like one of the known
+//! menus (`STYLES`): it is for the mouse and the keyboard, so it takes the
+//! keyboard while open, and a click away closes it.
+
+use crate::apps::{self, App, KINDS};
+use crate::icons::Textures;
+use crate::switcher::{Gl, init_egl};
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
+use khronos_egl as egl;
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
+use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::reexports::calloop::{EventLoop, channel};
+use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers};
+use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::seat::touch::TouchHandler;
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shell::wlr_layer::{
+    Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure,
+};
+use smithay_client_toolkit::{
+    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer, delegate_registry,
+    delegate_seat, delegate_touch, registry_handlers,
+};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use wayland_client::globals::registry_queue_init;
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
+use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+
+/// The looks: id, name.
+pub const STYLES: [(&str, &str); 6] = [
+    ("win11", "Windows 11"),
+    ("win10", "Windows 10"),
+    ("win7", "Windows 7"),
+    ("kde", "KDE Plasma"),
+    ("ubuntu", "Ubuntu"),
+    ("spotlight", "Строка поиска"),
+];
+
+#[derive(Debug, Clone)]
+pub struct Open {
+    pub output: String,
+    pub ui: f32,
+}
+
+#[derive(Debug)]
+pub enum Cmd {
+    /// Open on this monitor, or close if open.
+    Toggle(Open),
+    Close,
+    /// The programs read (and again with their pictures).
+    Loaded(Vec<App>),
+}
+
+pub fn spawn() -> anyhow::Result<channel::Sender<Cmd>> {
+    let (tx, rx) = channel::channel::<Cmd>();
+    let me = tx.clone();
+    std::thread::Builder::new().name("start".into()).spawn(move || {
+        if let Err(e) = run(rx, me) {
+            log::error!("apps menu: {e:#}");
+        }
+    })?;
+    Ok(tx)
+}
+
+const FG: Color32 = Color32::from_rgb(232, 234, 240);
+const DIM: Color32 = Color32::from_rgb(160, 166, 180);
+const ACCENT: Color32 = Color32::from_rgb(70, 120, 220);
+const LIGHT: Color32 = Color32::from_rgb(140, 175, 245);
+const SLIDE: f32 = 0.16;
+/// The menu's corners, as the control panel's (the theme scales both).
+const ROUND: f32 = 22.0;
+/// Read the programs again after so long.
+const STALE: Duration = Duration::from_secs(60);
+
+/// What can be pointed at and chosen.
+#[derive(Debug, Clone, PartialEq)]
+enum Key {
+    App(usize),
+    All,
+    Back,
+    Kind(usize),
+    Power,
+    Place(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum View {
+    Home,
+    All,
+    Kind(usize),
+}
+
+/// Folders the Windows 7 menu has on its right.
+const PLACES: [(&str, &str); 6] = [
+    ("", "Домашняя папка"),
+    ("DOCUMENTS", "Документы"),
+    ("PICTURES", "Изображения"),
+    ("MUSIC", "Музыка"),
+    ("VIDEOS", "Видео"),
+    ("DOWNLOAD", "Загрузки"),
+];
+
+struct Shown {
+    ui: f32,
+    style: String,
+    top_n: usize,
+    bottom: bool,
+    query: String,
+    view: View,
+    /// Chosen by the keys (drawn framed), and under the mouse.
+    focus: Option<Key>,
+    hover: Option<Key>,
+    /// The focus moved by a key: its line is to be brought in sight.
+    chase: bool,
+    scroll: f32,
+    counts: HashMap<String, (u32, u64)>,
+    since: Instant,
+    closing: Option<Instant>,
+    hits: Vec<(Rect, Key)>,
+    /// The menu itself: a click outside closes it.
+    body: Rect,
+    /// Where the list scrolls.
+    list: Rect,
+    press: Option<Key>,
+    /// A finger (or the held button) dragging, and the list's run after it.
+    drag: Option<Drag>,
+    fling: f32,
+    stepped: Instant,
+}
+
+struct Drag {
+    start: Pos2,
+    at: Pos2,
+    scroll0: f32,
+    /// Further than a tap goes.
+    moved: bool,
+    in_list: bool,
+    /// The list's speed, points a second.
+    speed: f32,
+    when: Instant,
+}
+
+/// Further than this, a press is a drag.
+const TAP: f32 = 10.0;
+/// So far sideways is a swipe.
+const SWIPE: f32 = 90.0;
+/// So far towards the dock puts the menu away.
+const AWAY: f32 = 110.0;
+
+struct Surf {
+    layer: LayerSurface,
+    viewport: Option<wp_viewport::WpViewport>,
+    frac: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
+    win: Option<wayland_egl::WlEglSurface>,
+    egl: Option<egl::Surface>,
+    size: (u32, u32),
+    scale: f64,
+    ready: bool,
+    pending: bool,
+}
+
+struct Start {
+    registry: RegistryState,
+    outputs: OutputState,
+    seats: SeatState,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
+    touch: Option<wl_touch::WlTouch>,
+    compositor: CompositorState,
+    layer_shell: LayerShell,
+    fractional: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    viewporter: Option<wp_viewporter::WpViewporter>,
+    gl: Gl,
+    painter: Option<egui_glow::Painter>,
+    ctx: egui::Context,
+    pics: Textures,
+    surf: Option<Surf>,
+    shown: Option<Shown>,
+    apps: Vec<App>,
+    read_at: Option<Instant>,
+    me: channel::Sender<Cmd>,
+    mods: Modifiers,
+    dirty: bool,
+}
+
+fn run(rx: channel::Channel<Cmd>, me: channel::Sender<Cmd>) -> anyhow::Result<()> {
+    let conn = Connection::connect_to_env()?;
+    let (globals, queue) = registry_queue_init::<Start>(&conn)?;
+    let qh = queue.handle();
+    let gl = init_egl(&conn).map_err(anyhow::Error::msg)?;
+    let mut s = Start {
+        registry: RegistryState::new(&globals),
+        outputs: OutputState::new(&globals, &qh),
+        seats: SeatState::new(&globals, &qh),
+        keyboard: None,
+        pointer: None,
+        touch: None,
+        compositor: CompositorState::bind(&globals, &qh)?,
+        layer_shell: LayerShell::bind(&globals, &qh)?,
+        fractional: globals.bind(&qh, 1..=1, ()).ok(),
+        viewporter: globals.bind(&qh, 1..=1, ()).ok(),
+        painter: egui_glow::Painter::new(gl.gl.clone(), "", None, false).ok(),
+        gl,
+        ctx: egui::Context::default(),
+        pics: Textures::default(),
+        surf: None,
+        shown: None,
+        apps: Vec::new(),
+        read_at: None,
+        me,
+        mods: Modifiers::default(),
+        dirty: false,
+    };
+    let mut event_loop = EventLoop::<Start>::try_new()?;
+    WaylandSource::new(conn.clone(), queue).insert(event_loop.handle()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let qh2 = qh.clone();
+    event_loop
+        .handle()
+        .insert_source(rx, move |ev, _, s: &mut Start| {
+            if let channel::Event::Msg(cmd) = ev {
+                s.command(cmd, &qh2);
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    loop {
+        let wait = if s.moving() { Some(Duration::from_millis(4)) } else { None };
+        event_loop.dispatch(wait, &mut s)?;
+        s.step();
+        s.render(&qh);
+        let _ = conn.flush();
+    }
+}
+
+impl Start {
+    fn command(&mut self, cmd: Cmd, qh: &QueueHandle<Start>) {
+        self.dirty = true;
+        match cmd {
+            Cmd::Toggle(_) if self.shown.as_ref().is_some_and(|s| s.closing.is_none()) => self.close(),
+            Cmd::Toggle(o) => self.open(o, qh),
+            Cmd::Close => self.close(),
+            Cmd::Loaded(a) => self.apps = a,
+        }
+    }
+
+    fn open(&mut self, o: Open, qh: &QueueHandle<Start>) {
+        let cfg = crate::config::Config::load();
+        if self.read_at.is_none_or(|t| t.elapsed() > STALE) {
+            self.read_at = Some(Instant::now());
+            let me = self.me.clone();
+            std::thread::spawn(move || {
+                let mut all = apps::all();
+                let _ = me.send(Cmd::Loaded(all.clone()));
+                apps::pictures(&mut all, 64);
+                let _ = me.send(Cmd::Loaded(all));
+            });
+        }
+        self.drop_surf();
+        let out = self.outputs.outputs().find(|w| self.outputs.info(w).and_then(|i| i.name.clone()).as_deref() == Some(o.output.as_str()));
+        let surface = self.compositor.create_surface(qh);
+        let layer = self.layer_shell.create_layer_surface(qh, surface.clone(), Layer::Overlay, Some("pad-shell-start"), out.as_ref());
+        layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        layer.set_size(0, 0);
+        // Clear of the dock: its button closes the menu again.
+        layer.set_exclusive_zone(0);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        let frac = self.fractional.as_ref().map(|f| f.get_fractional_scale(&surface, qh, ()));
+        let viewport = if frac.is_some() { self.viewporter.as_ref().map(|v| v.get_viewport(&surface, qh, ())) } else { None };
+        layer.commit();
+        self.surf = Some(Surf { layer, viewport, frac, win: None, egl: None, size: (0, 0), scale: 1.0, ready: false, pending: false });
+        self.shown = Some(Shown {
+            ui: o.ui.max(0.1),
+            style: if STYLES.iter().any(|s| s.0 == cfg.start_style) { cfg.start_style } else { "win11".into() },
+            top_n: cfg.start_top.clamp(4, 24) as usize,
+            bottom: cfg.bar_edge == "bottom",
+            query: String::new(),
+            view: View::Home,
+            focus: None,
+            hover: None,
+            chase: false,
+            scroll: 0.0,
+            counts: apps::counts(),
+            since: Instant::now(),
+            closing: None,
+            hits: Vec::new(),
+            body: Rect::NOTHING,
+            list: Rect::NOTHING,
+            press: None,
+            drag: None,
+            fling: 0.0,
+            stepped: Instant::now(),
+        });
+        crate::sfx::play(crate::sfx::Sound::MenuIn);
+    }
+
+    fn close(&mut self) {
+        if let Some(s) = &mut self.shown
+            && s.closing.is_none()
+        {
+            s.closing = Some(Instant::now());
+            crate::sfx::play(crate::sfx::Sound::MenuOut);
+            // The keyboard back to the windows at once.
+            if let Some(f) = &self.surf {
+                f.layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+                f.layer.commit();
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn drop_surf(&mut self) {
+        let Some(mut s) = self.surf.take() else { return };
+        if let Some(e) = s.egl.take() {
+            let _ = self.gl.egl.destroy_surface(self.gl.display, e);
+        }
+        s.win = None;
+        if let Some(v) = s.viewport.take() {
+            v.destroy();
+        }
+        if let Some(f) = s.frac.take() {
+            f.destroy();
+        }
+    }
+
+    fn moving(&self) -> bool {
+        self.shown.as_ref().is_some_and(|s| s.closing.is_some() || s.since.elapsed().as_secs_f32() < SLIDE || s.fling != 0.0)
+    }
+
+    fn step(&mut self) {
+        if self.moving() {
+            self.dirty = true;
+        }
+        if let Some(s) = &mut self.shown {
+            let dt = s.stepped.elapsed().as_secs_f32().min(0.05);
+            s.stepped = Instant::now();
+            if s.fling != 0.0 {
+                let before = s.scroll;
+                s.scroll += s.fling * dt;
+                s.fling *= (-3.5 * dt).exp();
+                // Slow, or stopped at an end (the drawing keeps it in).
+                if s.fling.abs() < 30.0 || (s.scroll - before).abs() < 0.01 {
+                    s.fling = 0.0;
+                }
+            }
+        }
+        if self.shown.as_ref().is_some_and(|s| s.closing.is_some_and(|t| t.elapsed().as_secs_f32() >= SLIDE)) {
+            self.shown = None;
+            self.drop_surf();
+        }
+    }
+
+    /// It: start the program, go to the list, the folder…
+    fn choose(&mut self, k: Key) {
+        let Some(s) = &mut self.shown else { return };
+        match k {
+            Key::App(i) => {
+                if let Some(a) = self.apps.get(i) {
+                    let a = a.clone();
+                    std::thread::spawn(move || apps::launch(&a));
+                    crate::sfx::play(crate::sfx::Sound::Activate);
+                }
+                self.close();
+            }
+            Key::All => to(s, View::All),
+            Key::Back => to(s, View::Home),
+            Key::Kind(k) => to(s, View::Kind(k)),
+            Key::Power => {
+                crate::actions::ask(crate::chord::Action::PowerMenu);
+                self.close();
+            }
+            Key::Place(i) => {
+                let path = place(i);
+                let cmd = format!("gio open '{}'", path.to_string_lossy().replace('\'', "'\\''"));
+                std::thread::spawn(move || {
+                    let _ = crate::hypr::request_blocking(&format!("dispatch hl.dsp.exec_cmd({})", crate::hypr::lua_str(&cmd)));
+                });
+                self.close();
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// A real keyboard's.
+    fn key(&mut self, e: &KeyEvent) {
+        let Some(s) = &mut self.shown else { return };
+        if s.closing.is_some() {
+            return;
+        }
+        self.dirty = true;
+        match e.keysym {
+            Keysym::Escape if !s.query.is_empty() => {
+                s.query.clear();
+                s.focus = None;
+                s.scroll = 0.0;
+            }
+            Keysym::Escape | Keysym::Super_L | Keysym::Super_R => self.close(),
+            Keysym::Return | Keysym::KP_Enter => {
+                if let Some(k) = s.focus.clone().or_else(|| first_found(s, &self.apps)) {
+                    self.choose(k);
+                }
+            }
+            Keysym::BackSpace => {
+                s.query.pop();
+                s.focus = None;
+                s.scroll = 0.0;
+            }
+            Keysym::Up | Keysym::Down | Keysym::Left | Keysym::Right | Keysym::Tab | Keysym::ISO_Left_Tab => {
+                let back = e.keysym == Keysym::ISO_Left_Tab || (e.keysym == Keysym::Tab && self.mods.shift);
+                let dir = match e.keysym {
+                    Keysym::Up => (0.0, -1.0),
+                    Keysym::Down => (0.0, 1.0),
+                    Keysym::Left => (-1.0, 0.0),
+                    Keysym::Right => (1.0, 0.0),
+                    _ if back => (0.0, 0.0),
+                    _ => (0.0, 0.0),
+                };
+                walk(s, dir, matches!(e.keysym, Keysym::Tab | Keysym::ISO_Left_Tab).then_some(back), &self.apps);
+                s.chase = true;
+            }
+            _ if self.mods.ctrl || self.mods.alt || self.mods.logo => {}
+            _ => {
+                if let Some(t) = e.utf8.as_deref().filter(|t| !t.is_empty() && !t.chars().any(char::is_control)) {
+                    s.query.push_str(t);
+                    s.focus = None;
+                    s.scroll = 0.0;
+                }
+            }
+        }
+    }
+
+    fn render(&mut self, qh: &QueueHandle<Start>) {
+        if !self.dirty {
+            return;
+        }
+        let (Some(f), Some(s)) = (&mut self.surf, &mut self.shown) else { return };
+        if !f.ready || f.pending {
+            return;
+        }
+        let Some(surf) = f.egl else { return };
+        if self.gl.egl.make_current(self.gl.display, Some(surf), Some(surf), Some(self.gl.context)).is_err() {
+            return;
+        }
+        self.dirty = false;
+        let (w, h) = f.size;
+        let ui = s.ui;
+        let ppp = f.scale as f32 * ui;
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w as f32 / ui, h as f32 / ui))),
+            max_texture_side: self.painter.as_ref().map(|p| p.max_texture_side()),
+            ..Default::default()
+        };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+        self.pics.turn();
+        let (pics, apps) = (&mut self.pics, &self.apps);
+        let mut out = self.ctx.run_ui(raw, |u| {
+            let p = u.painter().clone();
+            draw(&p, pics, s, apps, u.max_rect());
+        });
+        crate::theme::reshape(&mut out.shapes);
+        let mut prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+        crate::theme::recolor(&mut prims);
+        let px = [(w as f64 * f.scale).round() as u32, (h as f64 * f.scale).round() as u32];
+        if let Some(p) = &mut self.painter {
+            egui_glow::painter::clear(&self.gl.gl, px, [0.0; 4]);
+            p.paint_and_update_textures(px, ppp, &prims, &mut out.textures_delta);
+        }
+        let wl = f.layer.wl_surface().clone();
+        wl.frame(qh, wl.clone());
+        f.pending = true;
+        let _ = self.gl.egl.swap_buffers(self.gl.display, surf);
+    }
+
+    fn resize(&mut self) {
+        let Some(s) = &self.surf else { return };
+        let (w, h) = s.size;
+        // Not configured yet: no size to give.
+        if w == 0 || h == 0 || !s.ready {
+            return;
+        }
+        if let Some(win) = &s.win {
+            win.resize((w as f64 * s.scale).round() as i32, (h as f64 * s.scale).round() as i32, 0, 0);
+        }
+        if let Some(vp) = &s.viewport {
+            vp.set_destination(w as i32, h as i32);
+        }
+        self.dirty = true;
+    }
+
+    /// Points of the menu at surface coordinates.
+    fn at(&self, p: (f64, f64)) -> Pos2 {
+        let ui = self.shown.as_ref().map_or(1.0, |s| s.ui);
+        pos2(p.0 as f32 / ui, p.1 as f32 / ui)
+    }
+
+    fn hit(&self, at: Pos2) -> Option<Key> {
+        let s = self.shown.as_ref()?;
+        s.hits.iter().rev().find(|h| h.0.contains(at) && (!s.list.contains(h.0.center()) || s.list.contains(at))).map(|h| h.1.clone())
+    }
+
+    fn down(&mut self, at: Pos2) {
+        let k = self.hit(at);
+        let Some(s) = &mut self.shown else { return };
+        if s.closing.is_some() {
+            return;
+        }
+        if k.is_none() && !s.body.contains(at) {
+            self.close();
+            return;
+        }
+        s.press = k;
+        s.fling = 0.0;
+        s.drag = Some(Drag { start: at, at, scroll0: s.scroll, moved: false, in_list: s.list.contains(at), speed: 0.0, when: Instant::now() });
+    }
+
+    /// The finger (or the held button) moved.
+    fn drag_to(&mut self, at: Pos2) {
+        let Some(s) = &mut self.shown else { return };
+        let Some(d) = &mut s.drag else { return };
+        let gone = at - d.start;
+        if !d.moved && gone.length() > TAP {
+            d.moved = true;
+            s.press = None;
+            s.hover = None;
+        }
+        if d.moved && d.in_list && gone.y.abs() >= gone.x.abs() * 0.7 {
+            let dt = d.when.elapsed().as_secs_f32().max(0.004);
+            let now = -(at.y - d.at.y) / dt;
+            d.speed = d.speed * 0.6 + now * 0.4;
+            s.scroll = d.scroll0 - gone.y;
+            self.dirty = true;
+        }
+        d.at = at;
+        d.when = Instant::now();
+    }
+
+    fn up(&mut self, at: Pos2) {
+        let k = self.hit(at);
+        let Some(s) = &mut self.shown else { return };
+        let drag = s.drag.take();
+        if let Some(d) = drag.filter(|d| d.moved) {
+            s.press = None;
+            let gone = d.at - d.start;
+            // Towards the dock: away with it.
+            let home = if s.bottom { gone.y } else { -gone.y };
+            if gone.x.abs() > SWIPE && gone.x.abs() > gone.y.abs() * 2.0 {
+                self.swipe(gone.x < 0.0);
+            } else if d.in_list {
+                // Still for a moment before letting go: no run.
+                if d.when.elapsed() < Duration::from_millis(80) {
+                    s.fling = d.speed.clamp(-6000.0, 6000.0);
+                }
+            } else if home > AWAY && home > gone.x.abs() * 2.0 {
+                self.close();
+            }
+            self.dirty = true;
+            return;
+        }
+        if let Some(k) = s.press.take().filter(|p| Some(p) == k.as_ref()) {
+            self.choose(k);
+        }
+    }
+
+    /// Sideways: to all of them and back (KDE: the next group).
+    fn swipe(&mut self, left: bool) {
+        let apps = &self.apps;
+        let Some(s) = &mut self.shown else { return };
+        if !s.query.is_empty() {
+            return;
+        }
+        let next = match s.style.as_str() {
+            "kde" => {
+                // Favourites, all, then each group there are programs of.
+                let mut ring = vec![View::Home, View::All];
+                ring.extend((0..KINDS.len()).filter(|&n| apps.iter().any(|a| a.kind == KINDS[n].0)).map(View::Kind));
+                let i = ring.iter().position(|v| *v == s.view).unwrap_or(0);
+                let j = if left { (i + 1).min(ring.len() - 1) } else { i.saturating_sub(1) };
+                ring[j]
+            }
+            "ubuntu" | "spotlight" => return,
+            _ if left => View::All,
+            _ => View::Home,
+        };
+        if next != s.view {
+            to(s, next);
+            crate::sfx::play(crate::sfx::Sound::Tab);
+        }
+        self.dirty = true;
+    }
+}
+
+fn to(s: &mut Shown, v: View) {
+    s.view = v;
+    s.scroll = 0.0;
+    s.focus = None;
+    s.query.clear();
+}
+
+fn place(i: usize) -> std::path::PathBuf {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let (key, _) = PLACES[i.min(PLACES.len() - 1)];
+    if key.is_empty() {
+        return home;
+    }
+    std::process::Command::new("xdg-user-dir")
+        .arg(key)
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or(home)
+}
+
+/// What Enter starts with nothing chosen: the best of what was found.
+fn first_found(s: &Shown, apps: &[App]) -> Option<Key> {
+    if s.query.trim().is_empty() {
+        return None;
+    }
+    apps::search(apps, &s.query).first().map(|&i| Key::App(i))
+}
+
+/// The focus that way (or the next with Tab): the nearest thing there,
+/// those in line first.
+fn walk(s: &mut Shown, dir: (f32, f32), tab: Option<bool>, apps: &[App]) {
+    let all: Vec<(Rect, Key)> = s.hits.clone();
+    if all.is_empty() {
+        return;
+    }
+    let now = s.focus.clone().or_else(|| first_found(s, apps));
+    let Some(i) = now.and_then(|k| all.iter().position(|h| h.1 == k)) else {
+        s.focus = Some(all[0].1.clone());
+        return;
+    };
+    if let Some(back) = tab {
+        let n = all.len();
+        s.focus = Some(all[if back { (i + n - 1) % n } else { (i + 1) % n }].1.clone());
+        return;
+    }
+    let from = all[i].0;
+    let best = all
+        .iter()
+        .filter_map(|(r, k)| {
+            let d = r.center() - from.center();
+            let along = d.x * dir.0 + d.y * dir.1;
+            let side = (d.x * dir.1).abs() + (d.y * dir.0).abs();
+            (along > 4.0).then_some((along + side * 2.0, k))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0));
+    if let Some((_, k)) = best {
+        s.focus = Some(k.clone());
+    }
+}
+
+// ------------------------------------------------------------ drawing
+
+/// The hits and the look of one frame.
+struct Pen<'a> {
+    p: Painter,
+    pics: &'a mut Textures,
+    hits: Vec<(Rect, Key)>,
+    focus: Option<Key>,
+    hover: Option<Key>,
+    /// Text on a light back (the Windows 7 menu's left).
+    light: bool,
+}
+
+impl Pen<'_> {
+    fn fg(&self) -> Color32 {
+        if self.light { Color32::from_rgb(30, 34, 44) } else { FG }
+    }
+    fn dim(&self) -> Color32 {
+        if self.light { Color32::from_rgb(90, 96, 110) } else { DIM }
+    }
+
+    /// Something to choose: its frame when chosen or under the mouse.
+    fn spot(&mut self, r: Rect, k: Key, round: f32) {
+        let keyed = self.focus.as_ref() == Some(&k);
+        if keyed || self.hover.as_ref() == Some(&k) {
+            let c = if self.light { Color32::from_rgba_unmultiplied(70, 120, 220, 40) } else { Color32::from_white_alpha(20) };
+            self.p.rect_filled(r, round, c);
+        }
+        if keyed {
+            self.p.rect_stroke(r, round, Stroke::new(2.0, LIGHT), StrokeKind::Inside);
+        }
+        self.hits.push((r, k));
+    }
+
+    fn text(&self, at: Pos2, align: Align2, t: &str, size: f32, c: Color32, width: f32) -> Rect {
+        let g = self.p.layout(t.to_owned(), FontId::proportional(size), c, f32::INFINITY);
+        let t = if g.size().x > width && width > 10.0 { cut(&self.p, t, size, width) } else { t.to_owned() };
+        self.p.text(at, align, t, FontId::proportional(size), c)
+    }
+
+    fn icon(&mut self, a: &App, c: Pos2, size: f32) {
+        match &a.pic {
+            Some(pic) => self.pics.paint(&self.p, pic, Rect::from_center_size(c, vec2(size, size))),
+            None => {
+                let r = Rect::from_center_size(c, vec2(size, size) * 0.86);
+                self.p.rect_filled(r, size * 0.22, ACCENT.gamma_multiply(0.7));
+                let first: String = a.name.chars().take(1).collect();
+                self.p.text(c, Align2::CENTER_CENTER, first.to_uppercase(), FontId::proportional(size * 0.5), Color32::WHITE);
+            }
+        }
+    }
+
+    /// A program as an icon over its name.
+    fn tile(&mut self, r: Rect, a: &App, i: usize, icon: f32) {
+        self.spot(r, Key::App(i), 12.0);
+        self.icon(a, pos2(r.center().x, r.top() + 10.0 + icon / 2.0), icon);
+        let fg = self.fg();
+        self.text(pos2(r.center().x, r.top() + 18.0 + icon), Align2::CENTER_TOP, &a.name, 12.5, fg, r.width() - 8.0);
+    }
+
+    /// A program as a line: icon, name (and what it is).
+    fn row(&mut self, r: Rect, a: &App, i: usize, icon: f32, more: bool) {
+        self.spot(r, Key::App(i), 10.0);
+        self.icon(a, pos2(r.left() + 8.0 + icon / 2.0, r.center().y), icon);
+        let x = r.left() + icon + 18.0;
+        let (fg, dim) = (self.fg(), self.dim());
+        let sub = if a.generic.is_empty() { &a.comment } else { &a.generic };
+        if more && !sub.is_empty() && r.height() >= 40.0 {
+            self.text(pos2(x, r.center().y - 9.0), Align2::LEFT_CENTER, &a.name, 14.0, fg, r.right() - x - 8.0);
+            self.text(pos2(x, r.center().y + 10.0), Align2::LEFT_CENTER, sub, 11.5, dim, r.right() - x - 8.0);
+        } else {
+            self.text(pos2(x, r.center().y), Align2::LEFT_CENTER, &a.name, 14.0, fg, r.right() - x - 8.0);
+        }
+    }
+
+    /// A button of words (an arrow after them, or not).
+    fn button(&mut self, r: Rect, k: Key, words: &str, filled: bool) {
+        if filled {
+            self.p.rect_filled(r, 10.0, Color32::from_white_alpha(14));
+        }
+        self.spot(r, k, 10.0);
+        let fg = self.fg();
+        self.text(r.center(), Align2::CENTER_CENTER, words, 13.0, fg, r.width() - 8.0);
+    }
+
+    fn power(&mut self, c: Pos2, size: f32) {
+        let r = Rect::from_center_size(c, vec2(size, size));
+        self.spot(r, Key::Power, 10.0);
+        let col = self.fg();
+        crate::panel::part_icon(&self.p, c, size * 0.5, col, "off");
+    }
+}
+
+fn cut(p: &Painter, t: &str, size: f32, width: f32) -> String {
+    let mut s: String = t.to_owned();
+    while !s.is_empty() && p.layout_no_wrap(format!("{s}…"), FontId::proportional(size), FG).size().x > width {
+        s.pop();
+    }
+    format!("{}…", s.trim_end())
+}
+
+/// The menu's own back.
+fn back(p: &Painter, r: Rect, round: f32) {
+    p.rect_filled(r, round, crate::theme::get().back(22, 24, 32, 242));
+    p.rect_stroke(r, round, Stroke::new(1.0, Color32::from_white_alpha(26)), StrokeKind::Inside);
+}
+
+/// The field that finds: what is typed, or the words in it.
+fn field(p: &Painter, r: Rect, s: &Shown, words: &str, light: bool) {
+    let fill = if light { Color32::WHITE } else { Color32::from_white_alpha(16) };
+    p.rect_filled(r, r.height() / 2.0, fill);
+    let line = if light { Color32::from_rgb(170, 178, 196) } else { LIGHT.gamma_multiply(0.7) };
+    p.rect_stroke(r, r.height() / 2.0, Stroke::new(1.0, line), StrokeKind::Inside);
+    let (fg, dim) = if light { (Color32::from_rgb(30, 34, 44), Color32::from_rgb(110, 116, 130)) } else { (FG, DIM) };
+    crate::panel::magnifier_icon(p, pos2(r.left() + r.height() * 0.55, r.center().y), r.height() * 0.42, dim);
+    let x = r.left() + r.height() * 1.05;
+    let size = (r.height() * 0.4).clamp(12.0, 20.0);
+    if s.query.is_empty() {
+        p.text(pos2(x, r.center().y), Align2::LEFT_CENTER, words, FontId::proportional(size), dim);
+        p.rect_filled(Rect::from_center_size(pos2(x, r.center().y), vec2(1.5, size * 1.2)), 0.0, LIGHT);
+    } else {
+        let t = p.text(pos2(x, r.center().y), Align2::LEFT_CENTER, &s.query, FontId::proportional(size), fg);
+        p.rect_filled(Rect::from_center_size(pos2(t.right() + 2.0, r.center().y), vec2(1.5, size * 1.2)), 0.0, LIGHT);
+    }
+}
+
+/// A list of lines that scrolls inside `r`: programs, or a heading.
+enum Item {
+    Head(String),
+    App(usize),
+}
+
+fn list(pen: &mut Pen, s: &mut Shown, apps: &[App], r: Rect, items: &[Item], row_h: f32, icon: f32, more: bool) {
+    s.list = r;
+    let tall: f32 = items.iter().map(|i| if matches!(i, Item::Head(_)) { 30.0 } else { row_h }).sum();
+    // The focus kept in sight.
+    if s.chase
+        && let Some(Key::App(f)) = &s.focus
+    {
+        let mut y = 0.0;
+        for it in items {
+            let h = if matches!(it, Item::Head(_)) { 30.0 } else { row_h };
+            if matches!(it, Item::App(i) if i == f) {
+                s.scroll = s.scroll.clamp(y + h - r.height(), y);
+            }
+            y += h;
+        }
+        s.chase = false;
+    }
+    s.scroll = s.scroll.clamp(0.0, (tall - r.height()).max(0.0));
+    let whole = pen.p.clone();
+    pen.p = whole.with_clip_rect(r.intersect(whole.clip_rect()));
+    let mut y = r.top() - s.scroll;
+    for it in items {
+        match it {
+            Item::Head(t) => {
+                if y + 30.0 > r.top() && y < r.bottom() {
+                    let c = if pen.light { ACCENT } else { LIGHT };
+                    pen.text(pos2(r.left() + 10.0, y + 18.0), Align2::LEFT_CENTER, t, 12.0, c, r.width());
+                }
+                y += 30.0;
+            }
+            Item::App(i) => {
+                let b = Rect::from_min_size(pos2(r.left(), y), vec2(r.width(), row_h - 2.0));
+                if b.bottom() > r.top() && b.top() < r.bottom()
+                    && let Some(a) = apps.get(*i)
+                {
+                    pen.row(b, a, *i, icon, more);
+                }
+                y += row_h;
+            }
+        }
+    }
+    pen.p = whole;
+}
+
+/// All of them by name, each first letter a heading.
+fn by_letter(apps: &[App]) -> Vec<Item> {
+    let mut out = Vec::new();
+    let mut last = String::new();
+    for (i, a) in apps.iter().enumerate() {
+        let l: String = a.name.chars().take(1).flat_map(char::to_uppercase).collect();
+        if l != last {
+            out.push(Item::Head(l.clone()));
+            last = l;
+        }
+        out.push(Item::App(i));
+    }
+    out
+}
+
+fn found(apps: &[App], q: &str) -> Vec<Item> {
+    let hits = apps::search(apps, q);
+    if hits.is_empty() {
+        return vec![Item::Head("Ничего не нашлось".into())];
+    }
+    hits.into_iter().map(Item::App).collect()
+}
+
+fn user() -> String {
+    std::env::var("USER").unwrap_or_default()
+}
+
+fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], screen: Rect) {
+    let k = match s.closing {
+        Some(t) => 1.0 - (t.elapsed().as_secs_f32() / SLIDE).min(1.0),
+        None => (s.since.elapsed().as_secs_f32() / SLIDE).min(1.0),
+    };
+    let k = 1.0 - (1.0 - k).powi(3);
+    let mut p = p.clone();
+    p.multiply_opacity(k);
+    let rise = (1.0 - k) * 24.0 * if s.bottom { 1.0 } else { -1.0 };
+    let mut pen = Pen { p: p.clone(), pics, hits: Vec::new(), focus: s.focus.clone(), hover: s.hover.clone(), light: false };
+    // Nothing chosen yet while typing: the best found shows as Enter's.
+    if pen.focus.is_none() && pen.hover.is_none() {
+        pen.hover = first_found(s, apps);
+    }
+    let top = apps::top(apps, &s.counts, s.top_n);
+    let m = crate::theme::get().margin.max(8.0);
+    let at_edge = |w: f32, h: f32, x: f32| {
+        let h = h.min(screen.height() - m * 2.0);
+        let y = if s.bottom { screen.bottom() - m - h } else { screen.top() + m };
+        Rect::from_min_size(pos2(x, y + rise), vec2(w.min(screen.width() - m * 2.0), h))
+    };
+    let typing = !s.query.trim().is_empty();
+    s.list = Rect::NOTHING;
+    match s.style.as_str() {
+        "win10" => {
+            let body = at_edge(760.0, 640.0, screen.left() + m);
+            s.body = body;
+            back(&pen.p, body, ROUND);
+            // The narrow strip: the user, power.
+            let strip = Rect::from_min_size(body.min, vec2(48.0, body.height()));
+            pen.p.rect_filled(strip, egui::CornerRadius { nw: 22, sw: 22, ne: 0, se: 0 }, Color32::from_black_alpha(40));
+            pen.p.circle_stroke(pos2(strip.center().x, strip.bottom() - 70.0), 11.0, Stroke::new(1.5, DIM));
+            pen.power(pos2(strip.center().x, strip.bottom() - 28.0), 36.0);
+            let mid = Rect::from_min_max(pos2(strip.right() + 6.0, body.top() + 10.0), pos2(strip.right() + 300.0, body.bottom() - 56.0));
+            let f = Rect::from_min_max(pos2(body.left() + 54.0, body.bottom() - 46.0), pos2(mid.right(), body.bottom() - 10.0));
+            field(&pen.p, f, s, "Введите здесь текст для поиска", false);
+            let items = if typing {
+                found(apps, &s.query)
+            } else {
+                let mut v = vec![Item::Head("Часто используемые".into())];
+                v.extend(top.iter().take(6).map(|&i| Item::App(i)));
+                v.extend(by_letter(apps));
+                v
+            };
+            list(&mut pen, s, apps, mid, &items, 40.0, 28.0, false);
+            // The tiles.
+            let tiles = Rect::from_min_max(pos2(mid.right() + 16.0, body.top() + 14.0), pos2(body.right() - 14.0, body.bottom() - 14.0));
+            pen.text(tiles.left_top(), Align2::LEFT_TOP, "Закреплённые", 12.0, LIGHT, tiles.width());
+            let cols = 3;
+            let side = ((tiles.width() - 8.0 * (cols - 1) as f32) / cols as f32).floor();
+            for (n, &i) in top.iter().enumerate() {
+                let (c, r) = (n % cols, n / cols);
+                let t = Rect::from_min_size(pos2(tiles.left() + c as f32 * (side + 8.0), tiles.top() + 26.0 + r as f32 * (side + 8.0)), vec2(side, side));
+                if t.bottom() > tiles.bottom() {
+                    break;
+                }
+                pen.p.rect_filled(t, 8.0, ACCENT.gamma_multiply(0.55));
+                if let Some(a) = apps.get(i) {
+                    pen.spot(t, Key::App(i), 8.0);
+                    pen.icon(a, t.center() - vec2(0.0, 10.0), side * 0.38);
+                    pen.text(pos2(t.left() + 8.0, t.bottom() - 8.0), Align2::LEFT_BOTTOM, &a.name, 11.5, Color32::WHITE, side - 12.0);
+                }
+            }
+        }
+        "win7" => {
+            let body = at_edge(520.0, 600.0, screen.left() + m);
+            s.body = body;
+            back(&pen.p, body, ROUND);
+            let left = Rect::from_min_max(body.min + vec2(8.0, 8.0), pos2(body.left() + 300.0, body.bottom() - 8.0));
+            pen.p.rect_filled(left, 14.0, Color32::from_rgb(244, 246, 250));
+            pen.light = true;
+            let f = Rect::from_min_max(pos2(left.left() + 10.0, left.bottom() - 42.0), pos2(left.right() - 10.0, left.bottom() - 10.0));
+            field(&pen.p, f, s, "Найти программы и файлы", true);
+            let all = Rect::from_min_max(pos2(left.left() + 6.0, f.top() - 44.0), pos2(left.right() - 6.0, f.top() - 8.0));
+            let area = Rect::from_min_max(left.min + vec2(6.0, 8.0), pos2(left.right() - 6.0, all.top() - 6.0));
+            let items: Vec<Item> = match (typing, s.view) {
+                (true, _) => found(apps, &s.query),
+                (false, View::All) => by_letter(apps),
+                _ => top.iter().map(|&i| Item::App(i)).collect(),
+            };
+            list(&mut pen, s, apps, area, &items, 44.0, 32.0, false);
+            pen.p.line_segment([pos2(left.left() + 12.0, all.top() - 3.0), pos2(left.right() - 12.0, all.top() - 3.0)], Stroke::new(1.0, Color32::from_rgb(210, 214, 222)));
+            if s.view == View::All {
+                pen.button(all, Key::Back, "◀  Назад", false);
+            } else {
+                pen.button(all, Key::All, "Все программы  ▶", false);
+            }
+            pen.light = false;
+            // The folders, and shutting down.
+            let right = Rect::from_min_max(pos2(left.right() + 10.0, body.top() + 14.0), pos2(body.right() - 10.0, body.bottom() - 14.0));
+            pen.text(pos2(right.left() + 10.0, right.top() + 14.0), Align2::LEFT_CENTER, &user(), 15.0, FG, right.width());
+            for (n, (_, name)) in PLACES.iter().enumerate() {
+                let r = Rect::from_min_size(pos2(right.left(), right.top() + 40.0 + n as f32 * 38.0), vec2(right.width(), 34.0));
+                pen.spot(r, Key::Place(n), 10.0);
+                pen.text(pos2(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, name, 14.0, FG, r.width() - 12.0);
+            }
+            let off = Rect::from_min_size(pos2(right.left(), right.bottom() - 36.0), vec2(right.width().min(170.0), 34.0));
+            pen.button(off, Key::Power, "Завершение работы", true);
+        }
+        "kde" => {
+            let body = at_edge(680.0, 600.0, screen.left() + m);
+            s.body = body;
+            back(&pen.p, body, ROUND);
+            let headline = Rect::from_min_size(body.min, vec2(body.width(), 56.0));
+            pen.p.rect_filled(headline, egui::CornerRadius { nw: 22, ne: 22, sw: 0, se: 0 }, Color32::from_white_alpha(8));
+            pen.p.circle_filled(pos2(body.left() + 28.0, headline.center().y), 14.0, ACCENT.gamma_multiply(0.8));
+            pen.text(pos2(body.left() + 28.0, headline.center().y), Align2::CENTER_CENTER, &user().chars().take(1).collect::<String>().to_uppercase(), 13.0, Color32::WHITE, 30.0);
+            pen.text(pos2(body.left() + 52.0, headline.center().y), Align2::LEFT_CENTER, &user(), 14.0, FG, 160.0);
+            let f = Rect::from_min_max(pos2(body.left() + 220.0, headline.top() + 12.0), pos2(body.right() - 14.0, headline.bottom() - 12.0));
+            field(&pen.p, f, s, "Поиск…", false);
+            let cats = Rect::from_min_max(pos2(body.left() + 8.0, headline.bottom() + 8.0), pos2(body.left() + 210.0, body.bottom() - 52.0));
+            let mut y = cats.top();
+            let mut cat = |pen: &mut Pen, k: Key, words: &str, on: bool| {
+                let r = Rect::from_min_size(pos2(cats.left(), y), vec2(cats.width(), 34.0));
+                if on {
+                    pen.p.rect_filled(r, 10.0, ACCENT.gamma_multiply(0.5));
+                }
+                pen.spot(r, k, 10.0);
+                pen.text(pos2(r.left() + 12.0, r.center().y), Align2::LEFT_CENTER, words, 13.5, FG, r.width() - 16.0);
+                y += 36.0;
+            };
+            cat(&mut pen, Key::Back, "Избранное", s.view == View::Home && !typing);
+            cat(&mut pen, Key::All, "Все приложения", s.view == View::All && !typing);
+            for (n, (id, name)) in KINDS.iter().enumerate() {
+                if apps.iter().any(|a| a.kind == *id) {
+                    cat(&mut pen, Key::Kind(n), name, s.view == View::Kind(n) && !typing);
+                }
+            }
+            let area = Rect::from_min_max(pos2(cats.right() + 8.0, cats.top()), pos2(body.right() - 8.0, cats.bottom()));
+            let items: Vec<Item> = match (typing, s.view) {
+                (true, _) => found(apps, &s.query),
+                (false, View::All) => by_letter(apps),
+                (false, View::Kind(n)) => (0..apps.len()).filter(|&i| apps[i].kind == KINDS[n].0).map(Item::App).collect(),
+                _ => top.iter().map(|&i| Item::App(i)).collect(),
+            };
+            list(&mut pen, s, apps, area, &items, 46.0, 30.0, true);
+            pen.p.line_segment([pos2(body.left() + 8.0, body.bottom() - 46.0), pos2(body.right() - 8.0, body.bottom() - 46.0)], Stroke::new(1.0, Color32::from_white_alpha(20)));
+            let off = Rect::from_min_size(pos2(body.right() - 150.0, body.bottom() - 40.0), vec2(140.0, 32.0));
+            pen.button(off, Key::Power, "Выключение…", false);
+        }
+        "ubuntu" => {
+            p.rect_filled(screen, 0.0, Color32::from_black_alpha((150.0 * k) as u8));
+            let body = screen.shrink2(vec2(40.0, 30.0));
+            s.body = body;
+            let f = Rect::from_center_size(pos2(screen.center().x, body.top() + 24.0), vec2(360.0, 40.0));
+            field(&pen.p, f, s, "Введите для поиска", false);
+            let area = Rect::from_min_max(pos2(body.left(), f.bottom() + 30.0), body.max);
+            let list_of: Vec<usize> = if typing { apps::search(apps, &s.query) } else { (0..apps.len()).collect() };
+            let cell = vec2(150.0, 140.0);
+            let cols = ((area.width() / cell.x).floor() as usize).clamp(3, 10);
+            let left = area.center().x - cols as f32 * cell.x / 2.0;
+            let rows = list_of.len().div_ceil(cols);
+            let tall = rows as f32 * cell.y;
+            if s.chase
+                && let Some(Key::App(f)) = &s.focus
+                && let Some(n) = list_of.iter().position(|i| i == f)
+            {
+                let y = (n / cols) as f32 * cell.y;
+                s.scroll = s.scroll.clamp(y + cell.y - area.height(), y);
+                s.chase = false;
+            }
+            s.scroll = s.scroll.clamp(0.0, (tall - area.height()).max(0.0));
+            s.list = area;
+            let whole = pen.p.clone();
+            pen.p = whole.with_clip_rect(area.intersect(whole.clip_rect()));
+            for (n, &i) in list_of.iter().enumerate() {
+                let r = Rect::from_min_size(pos2(left + (n % cols) as f32 * cell.x, area.top() + (n / cols) as f32 * cell.y - s.scroll), cell).shrink(6.0);
+                if r.bottom() < area.top() || r.top() > area.bottom() {
+                    continue;
+                }
+                if let Some(a) = apps.get(i) {
+                    pen.tile(r, a, i, 72.0);
+                }
+            }
+            pen.p = whole;
+            if typing && list_of.is_empty() {
+                pen.text(area.center_top() + vec2(0.0, 40.0), Align2::CENTER_CENTER, "Ничего не нашлось", 16.0, DIM, 400.0);
+            }
+        }
+        "spotlight" => {
+            let w = 640.0_f32.min(screen.width() - m * 2.0);
+            let f = Rect::from_center_size(pos2(screen.center().x, screen.top() + screen.height() * 0.28 + rise), vec2(w, 56.0));
+            let items: Vec<Item> = if typing {
+                found(apps, &s.query)
+            } else {
+                let mut v = vec![Item::Head("Часто используемые".into())];
+                v.extend(top.iter().map(|&i| Item::App(i)));
+                v
+            };
+            let tall: f32 = items.iter().map(|i| if matches!(i, Item::Head(_)) { 30.0 } else { 52.0 }).sum::<f32>().min(screen.bottom() - f.bottom() - 60.0);
+            let body = Rect::from_min_max(f.min - vec2(8.0, 8.0), pos2(f.right() + 8.0, f.bottom() + 16.0 + tall));
+            s.body = body;
+            back(&pen.p, body, ROUND);
+            field(&pen.p, f, s, "Название приложения", false);
+            let area = Rect::from_min_max(pos2(f.left(), f.bottom() + 8.0), pos2(f.right(), body.bottom() - 8.0));
+            list(&mut pen, s, apps, area, &items, 52.0, 34.0, true);
+        }
+        // Windows 11.
+        _ => {
+            let w = 640.0;
+            let body = at_edge(w, 700.0, screen.center().x - w.min(screen.width() - m * 2.0) / 2.0);
+            s.body = body;
+            back(&pen.p, body, ROUND);
+            let f = Rect::from_min_size(body.min + vec2(28.0, 24.0), vec2(body.width() - 56.0, 38.0));
+            field(&pen.p, f, s, "Поиск приложений", false);
+            let foot = Rect::from_min_max(pos2(body.left(), body.bottom() - 60.0), body.max);
+            pen.p.rect_filled(foot, egui::CornerRadius { nw: 0, ne: 0, sw: 22, se: 22 }, Color32::from_black_alpha(40));
+            pen.p.circle_stroke(pos2(foot.left() + 44.0, foot.center().y), 13.0, Stroke::new(1.5, DIM));
+            pen.text(pos2(foot.left() + 66.0, foot.center().y), Align2::LEFT_CENTER, &user(), 13.5, FG, 200.0);
+            pen.power(pos2(foot.right() - 44.0, foot.center().y), 38.0);
+            let inner = Rect::from_min_max(pos2(body.left() + 28.0, f.bottom() + 22.0), pos2(body.right() - 28.0, foot.top() - 12.0));
+            if typing || s.view == View::All {
+                let head = Rect::from_min_size(inner.min, vec2(inner.width(), 30.0));
+                let title = if typing { "Лучшие совпадения" } else { "Все приложения" };
+                pen.text(head.left_center(), Align2::LEFT_CENTER, title, 14.0, FG, 300.0);
+                if !typing {
+                    pen.button(Rect::from_min_size(pos2(head.right() - 96.0, head.top()), vec2(96.0, 28.0)), Key::Back, "‹  Назад", true);
+                }
+                let area = Rect::from_min_max(pos2(inner.left(), head.bottom() + 8.0), inner.max);
+                let items = if typing { found(apps, &s.query) } else { by_letter(apps) };
+                list(&mut pen, s, apps, area, &items, 44.0, 30.0, false);
+            } else {
+                let head = Rect::from_min_size(inner.min, vec2(inner.width(), 30.0));
+                pen.text(head.left_center(), Align2::LEFT_CENTER, "Закреплённые", 14.0, FG, 300.0);
+                pen.button(Rect::from_min_size(pos2(head.right() - 150.0, head.top()), vec2(150.0, 28.0)), Key::All, "Все приложения  ›", true);
+                let cols = 6;
+                let cell = vec2(inner.width() / cols as f32, 96.0);
+                for (n, &i) in top.iter().enumerate() {
+                    let r = Rect::from_min_size(pos2(inner.left() + (n % cols) as f32 * cell.x, head.bottom() + 14.0 + (n / cols) as f32 * cell.y), cell).shrink(3.0);
+                    if r.bottom() > inner.bottom() {
+                        break;
+                    }
+                    if let Some(a) = apps.get(i) {
+                        pen.tile(r, a, i, 40.0);
+                    }
+                }
+            }
+        }
+    }
+    if apps.is_empty() {
+        let c = s.body.center();
+        pen.text(c, Align2::CENTER_CENTER, "Читаю список программ…", 14.0, DIM, 400.0);
+    }
+    s.hits = std::mem::take(&mut pen.hits);
+}
+
+// ------------------------------------------------------------ Wayland
+
+impl CompositorHandler for Start {
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, factor: i32) {
+        if let Some(s) = self.surf.as_mut().filter(|s| s.layer.wl_surface() == surface && s.viewport.is_none()) {
+            s.scale = factor as f64;
+            surface.set_buffer_scale(factor);
+            self.resize();
+        }
+    }
+    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        if let Some(s) = &mut self.surf {
+            s.pending = false;
+        }
+    }
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+}
+
+impl OutputHandler for Start {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.outputs
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl LayerShellHandler for Start {
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
+        self.shown = None;
+        self.drop_surf();
+    }
+
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface, cfg: LayerSurfaceConfigure, _: u32) {
+        let Some(s) = self.surf.as_mut().filter(|s| s.layer == *layer) else { return };
+        s.size = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
+        if s.win.is_none() {
+            let pw = (s.size.0 as f64 * s.scale).round() as i32;
+            let ph = (s.size.1 as f64 * s.scale).round() as i32;
+            let Ok(win) = wayland_egl::WlEglSurface::new(layer.wl_surface().id(), pw, ph) else { return };
+            let surf =
+                unsafe { self.gl.egl.create_window_surface(self.gl.display, self.gl.config, win.ptr() as egl::NativeWindowType, None) };
+            let Ok(surf) = surf else { return };
+            s.win = Some(win);
+            s.egl = Some(surf);
+            crate::pad::raise_fingers();
+            let _ = self.gl.egl.make_current(self.gl.display, Some(surf), Some(surf), Some(self.gl.context));
+            let _ = self.gl.egl.swap_interval(self.gl.display, 0);
+            if let Some(sh) = &mut self.shown {
+                sh.since = Instant::now();
+            }
+        }
+        s.ready = true;
+        self.resize();
+    }
+}
+
+impl KeyboardHandler for Start {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+    }
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: KeyEvent) {
+        self.key(&e);
+    }
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: KeyEvent) {
+        self.key(&e);
+    }
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        m: Modifiers,
+        _: RawModifiers,
+        _: u32,
+    ) {
+        self.mods = m;
+    }
+}
+
+impl TouchHandler for Start {
+    fn down(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: u32,
+        _: u32,
+        _: wl_surface::WlSurface,
+        _: i32,
+        p: (f64, f64),
+    ) {
+        let at = self.at(p);
+        if self.shown.as_ref().is_some_and(|s| s.drag.is_some()) {
+            // A second finger: the first goes on alone.
+            return;
+        }
+        self.down(at);
+        if let Some(s) = &mut self.shown {
+            s.hover = s.press.clone();
+        }
+        self.dirty = true;
+    }
+    fn up(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, _: u32, _: i32) {
+        let Some(at) = self.shown.as_ref().and_then(|s| s.drag.as_ref()).map(|d| d.at) else { return };
+        self.up(at);
+        if let Some(s) = &mut self.shown {
+            s.hover = None;
+        }
+    }
+    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, _: i32, p: (f64, f64)) {
+        let at = self.at(p);
+        self.drag_to(at);
+    }
+    fn shape(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64, _: f64) {}
+    fn orientation(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64) {}
+    fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
+        if let Some(s) = &mut self.shown {
+            s.press = None;
+            s.drag = None;
+        }
+    }
+}
+
+impl PointerHandler for Start {
+    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        const LEFT: u32 = 0x110;
+        for e in events {
+            let at = self.at(e.position);
+            match e.kind {
+                PointerEventKind::Motion { .. } | PointerEventKind::Enter { .. } => {
+                    // Held down: the list goes with it, as with a finger.
+                    self.drag_to(at);
+                    if self.shown.as_ref().is_some_and(|s| s.drag.as_ref().is_some_and(|d| d.moved)) {
+                        continue;
+                    }
+                    let k = self.hit(at);
+                    if let Some(s) = &mut self.shown
+                        && s.hover != k
+                    {
+                        s.hover = k;
+                        self.dirty = true;
+                    }
+                }
+                PointerEventKind::Leave { .. } => {
+                    if let Some(s) = &mut self.shown {
+                        s.hover = None;
+                    }
+                }
+                PointerEventKind::Press { button: LEFT, .. } => self.down(at),
+                PointerEventKind::Release { button: LEFT, .. } => self.up(at),
+                PointerEventKind::Axis { vertical, .. } => {
+                    if let Some(s) = &mut self.shown {
+                        let by = if vertical.discrete != 0 { vertical.discrete as f64 * 48.0 } else { vertical.absolute * 2.0 };
+                        s.scroll += by as f32;
+                        self.dirty = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl SeatHandler for Start {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seats
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
+        if cap == Capability::Touch && self.touch.is_none() {
+            self.touch = self.seats.get_touch(qh, &seat).ok();
+        }
+        if cap == Capability::Pointer && self.pointer.is_none() {
+            self.pointer = self.seats.get_pointer(qh, &seat).ok();
+        }
+        if cap == Capability::Keyboard && self.keyboard.is_none() {
+            self.keyboard = self.seats.get_keyboard(qh, &seat, None).ok();
+        }
+    }
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
+        if cap == Capability::Touch
+            && let Some(t) = self.touch.take()
+        {
+            t.release();
+        }
+        if cap == Capability::Pointer
+            && let Some(p) = self.pointer.take()
+        {
+            p.release();
+        }
+        if cap == Capability::Keyboard
+            && let Some(k) = self.keyboard.take()
+        {
+            k.release();
+        }
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl ProvidesRegistryState for Start {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Start {
+    fn event(
+        s: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        ev: wp_fractional_scale_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = ev
+            && let Some(f) = &mut s.surf
+        {
+            f.scale = scale as f64 / 120.0;
+            s.resize();
+        }
+    }
+}
+
+delegate_noop!(Start: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+delegate_noop!(Start: ignore wp_viewporter::WpViewporter);
+delegate_noop!(Start: ignore wp_viewport::WpViewport);
+delegate_seat!(Start);
+delegate_keyboard!(Start);
+delegate_touch!(Start);
+delegate_pointer!(Start);
+delegate_compositor!(Start);
+delegate_output!(Start);
+delegate_layer!(Start);
+delegate_registry!(Start);

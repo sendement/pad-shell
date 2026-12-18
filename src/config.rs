@@ -93,6 +93,16 @@ pub struct Config {
     pub bar_place: std::collections::HashMap<String, String>,
     /// The dock's items left to right (those missing: after, as built in).
     pub bar_order: Vec<String>,
+    /// Items the user has placed or hidden: new ones not among them show.
+    pub bar_seen: Vec<String>,
+    /// The workspaces' dots on the dock, times the built-in size.
+    pub bar_spaces_size: f32,
+    /// The PC profile: the launcher closed in it (and back in the game one).
+    pub pc_close_launcher: bool,
+    /// The apps menu: "win11", "win10", "win7", "kde", "ubuntu", "spotlight".
+    pub start_style: String,
+    /// How many of the most used it shows before anything is typed.
+    pub start_top: u32,
     /// Where they come up ("top", "top-left", "top-right", "bottom",
     /// "bottom-left", "bottom-right") and how big, in the game profile and
     /// in the PC one.
@@ -217,7 +227,7 @@ impl Default for Config {
             bar_edge: "top".into(),
             bar_size: 1.0,
             bar_tdp: "limit".into(),
-            bar_items: ["mode", "clock", "tray", "notes", "devices", "tdp", "battery"].map(String::from).to_vec(),
+            bar_items: ["start", "spaces", "mode", "clock", "tray", "notes", "devices", "tdp", "battery", "panel"].map(String::from).to_vec(),
             bar_islands: ["clock", "battery"].map(String::from).to_vec(),
             notes_toast: "all".into(),
             notes_full: "important".into(),
@@ -235,6 +245,11 @@ impl Default for Config {
             panel_style: "sheet".into(),
             bar_place: std::collections::HashMap::new(),
             bar_order: Vec::new(),
+            bar_seen: Vec::new(),
+            bar_spaces_size: 1.0,
+            pc_close_launcher: true,
+            start_style: "win11".into(),
+            start_top: 8,
             notes_game_pos: "top".into(),
             notes_game_size: 1.0,
             notes_pc_pos: "top-right".into(),
@@ -327,6 +342,9 @@ pub fn set(key: &str, value: toml_edit::Item) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Dock items that came after users had their own lists.
+const NEW_ITEMS: [&str; 3] = ["start", "spaces", "panel"];
+
 impl Config {
     /// (right, left) stick modes.
     pub fn stick_modes(&self) -> (String, String) {
@@ -345,6 +363,12 @@ impl Config {
         match toml::from_str::<Config>(&text) {
             Ok(mut c) => {
                 c.wallpaper = c.wallpaper.map(|p| expand(&p.to_string_lossy()));
+                // Items newer than the user's list show till placed or hidden.
+                for id in NEW_ITEMS {
+                    if !c.bar_seen.iter().any(|s| s == id) && !c.bar_items.iter().any(|s| s == id) {
+                        c.bar_items.push(id.to_string());
+                    }
+                }
                 c
             }
             Err(e) => {

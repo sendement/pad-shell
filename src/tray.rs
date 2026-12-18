@@ -86,12 +86,6 @@ pub fn list() -> Vec<Item> {
     items().clone()
 }
 
-/// How many have something to say, and does one ask for attention.
-pub fn count() -> (usize, bool) {
-    let all = items();
-    (all.iter().filter(|i| !i.passive).count(), all.iter().any(|i| i.alert))
-}
-
 pub fn hear(f: impl Fn() + Send + 'static) {
     EARS.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
 }
@@ -465,6 +459,27 @@ pub const PAGE: &str = "tray";
 /// submenus ("t:<svc>|12|15").
 pub fn page(open: Option<&str>) -> Vec<Line> {
     page_of(&list(), open)
+}
+
+/// One program's mark, short for its `svc` (the dock's icons go by it).
+pub fn tag(svc: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    svc.hash(&mut h);
+    h.finish()
+}
+
+pub fn by_tag(t: u64) -> Option<Item> {
+    items().iter().find(|i| tag(&i.svc) == t).cloned()
+}
+
+/// One program and its menu, for its own list on the dock.
+pub fn page_one(t: u64, open: Option<&str>) -> Vec<Line> {
+    let one: Vec<Item> = items().iter().filter(|i| tag(&i.svc) == t).cloned().collect();
+    if one.is_empty() {
+        return vec![Line { key: "#gone".into(), label: "Программа закрылась".into(), hint: String::new(), off: false, kind: Kind::Text }];
+    }
+    page_of(&one, open)
 }
 
 fn page_of(list: &[Item], open: Option<&str>) -> Vec<Line> {

@@ -143,6 +143,15 @@ local function launcher_running(except)
     return false
 end
 
+-- The PC profile closes the launcher (the shell sets this, src/theme.rs).
+if P.pc_close_launcher == nil then P.pc_close_launcher = true end
+
+local function close_launcher()
+    for _, o in ipairs(hl.get_windows()) do
+        if is_launcher(o) then hl.dispatch(hl.dsp.window.close({ window = sel(o) })) end
+    end
+end
+
 -- Start the launcher on workspace 1 unless it is up.
 function P.ensure_launcher(show)
     if not P.launcher_cmd or P.launcher_cmd == "" or launcher_running() then return end
@@ -154,6 +163,8 @@ local function on_close(w)
     if not w then return end
     if is_launcher(w) then
         if launcher_running(w.address) then return end
+        -- Closed for the PC profile: it stays so.
+        if P.profile == "pc" and P.pc_close_launcher then return end
         -- Closed or crashed: back in a moment (not at once: a crash loop
         -- should not hammer the machine), shown again if it was on screen.
         local active = hl.get_active_workspace()
@@ -221,7 +232,14 @@ end
 function P.set_profile(p)
     P.profile = (p == "pc") and "pc" or "game"
     look(P.profile == "game")
-    if P.profile == "game" then P.spread() end
+    if P.profile == "game" then
+        -- The launcher back on workspace 1: moved there, or started.
+        P.spread()
+        if P.relaunch then P.relaunch:set_enabled(false) end
+        P.ensure_launcher(false)
+    elseif P.pc_close_launcher then
+        close_launcher()
+    end
     save_profile(P.profile)
     return P.profile
 end

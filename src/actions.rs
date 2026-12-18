@@ -14,8 +14,81 @@ pub fn is_launcher(class: &str) -> bool {
     LAUNCHERS.contains(&class)
 }
 
+/// Actions asked for from elsewhere than the pad (the dock, the command
+/// line): they come in as the power button's do.
+static ASK: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<Action>> = std::sync::OnceLock::new();
+
+pub fn set_asker(to: tokio::sync::mpsc::UnboundedSender<Action>) {
+    let _ = ASK.set(to);
+}
+
+/// Where `pad-shell do <action>` reaches the running shell.
+fn socket() -> std::path::PathBuf {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    dir.join("pad-shell.sock")
+}
+
+/// The actions the command line (and Hyprland's binds) may ask for.
+fn named(name: &str) -> Option<Action> {
+    Some(match name {
+        "start" => Action::StartMenu,
+        "panel" => Action::QuickSettings,
+        "power" => Action::PowerMenu,
+        "home" => Action::Home,
+        "switcher" => Action::Menu,
+        "keyboard" => Action::Osk,
+        "screenshot" => Action::Screenshot,
+        "lock" => Action::Lock,
+        "profile" => Action::ProfileToggle,
+        _ => return None,
+    })
+}
+
+/// Hear `pad-shell do …` (one word a connection).
+pub fn listen() {
+    use std::io::Read;
+    let path = socket();
+    let _ = std::fs::remove_file(&path);
+    let l = match std::os::unix::net::UnixListener::bind(&path) {
+        Ok(l) => l,
+        Err(e) => return log::warn!("{}: {e}", path.display()),
+    };
+    let _ = std::thread::Builder::new().name("ask".into()).spawn(move || {
+        for c in l.incoming().flatten() {
+            let mut word = String::new();
+            let _ = c.take(64).read_to_string(&mut word);
+            match named(word.trim()) {
+                Some(a) => ask(a),
+                None => log::warn!("asked for {:?}: no such action", word.trim()),
+            }
+        }
+    });
+}
+
+/// `pad-shell do <action>`.
+pub fn tell(word: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    if named(word).is_none() {
+        anyhow::bail!("no such action: {word} (start, panel, power, home, switcher, keyboard, screenshot, lock, profile)");
+    }
+    std::os::unix::net::UnixStream::connect(socket())
+        .context("the shell is not running")?
+        .write_all(word.as_bytes())?;
+    Ok(())
+}
+
+pub fn ask(a: Action) {
+    if let Some(t) = ASK.get() {
+        let _ = t.send(a);
+    }
+}
+
 pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
     match a {
+        Action::WsGo(ws) => {
+            sfx::play(Sound::Tab);
+            h.dispatch(&format!("hl.dsp.focus({{ workspace = {ws} }})")).await
+        }
         Action::WsNext => cycle(h, 1).await,
         Action::Home => {
             let _ = h.eval("padshell.ensure_launcher(true)").await;

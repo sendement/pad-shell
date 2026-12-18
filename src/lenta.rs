@@ -290,7 +290,9 @@ fn touch_page(l: &Lang) -> Value {
 
 /// The windows' profiles (the PC one's own settings to come here).
 fn windows_page(l: &Lang) -> Value {
-    let items = vec![json!({
+    let cfg = Config::load();
+    let pc = crate::profile::current() == "pc";
+    let mut items = vec![json!({
         "type": "choice", "id": "profile",
         "label": l.t("Profile", "Профиль"),
         "value": crate::profile::current(),
@@ -300,6 +302,24 @@ fn windows_page(l: &Lang) -> Value {
         ],
         "hint": l.t("Also Xbox + View", "Также Xbox + View")
     })];
+    items.extend([
+        json!({ "type": "header", "text": l.t("PC profile", "Профиль ПК") }),
+        json!({ "type": "toggle", "id": "pc_close_launcher",
+                "label": l.t("Close the launcher", "Закрывать лаунчер"), "value": cfg.pc_close_launcher,
+                "hint": l.t("It opens again in the game profile", "Он откроется снова в игровом профиле") }),
+        json!({ "type": "choice", "id": "start_style", "label": l.t("Apps menu", "Меню приложений"),
+                "value": cfg.start_style,
+                "hint": l.t("The Super key or the dock's button", "Клавиша Super или кнопка в доке"),
+                "options": crate::start::STYLES.iter().map(|(v, n)| json!({ "value": v, "label": n })).collect::<Vec<_>>() }),
+        json!({ "type": "slider", "id": "start_top", "label": l.t("Most used in it", "Часто используемых в нём"),
+                "value": cfg.start_top, "min": 4, "max": 18, "step": 1 }),
+        json!({ "type": "slider", "id": "bar_spaces_size", "label": l.t("Workspace dots", "Точки рабочих столов"),
+                "value": (cfg.bar_spaces_size * 100.0).round(), "min": 50, "max": 200, "step": 10, "unit": "%" }),
+    ]);
+    if !pc {
+        items.push(json!({ "type": "text", "text": l.t(
+            "These work in the PC profile.", "Это работает в профиле ПК.") }));
+    }
     json!({ "title": l.t("Windows", "Окна"), "items": items })
 }
 
@@ -367,6 +387,14 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "bar_edge" => config::set(id, toml_edit::value(v.as_str().unwrap_or("top"))),
         "bar_tdp" => config::set(id, toml_edit::value(v.as_str().unwrap_or("limit"))),
         "bar_size" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0)),
+        "bar_spaces_size" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0)),
+        "start_style" => config::set(id, toml_edit::value(v.as_str().unwrap_or("win11"))),
+        "start_top" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(8.0).round() as i64)),
+        "pc_close_launcher" => {
+            let r = config::set(id, toml_edit::value(v.as_bool().unwrap_or(true)));
+            crate::theme::apply_hypr();
+            r
+        }
         "theme_accent" => {
             let r = config::set(id, toml_edit::value(v.as_str().unwrap_or("blue")));
             crate::theme::apply_hypr();
@@ -620,12 +648,18 @@ fn bar_spots(l: &Lang, cfg: &Config, id: &str) -> (String, Vec<Value>) {
     (value, options)
 }
 
+/// Every item of the dock now placed or hidden by the user.
+fn seen_all() -> anyhow::Result<()> {
+    config::set("bar_seen", toml_edit::value(bar::ITEMS.iter().map(|i| i.0).collect::<toml_edit::Array>()))
+}
+
 /// A dock item put somewhere ("hidden" or "group:n").
 fn bar_put(id: &str, to: &str) -> anyhow::Result<()> {
     let cfg = Config::load();
     let mut items = cfg.bar_items.clone();
     items.retain(|i| i != id);
     let Some((g, n)) = to.split_once(':') else {
+        seen_all()?;
         return config::set("bar_items", toml_edit::value(items.iter().map(String::as_str).collect::<toml_edit::Array>()));
     };
     let n: usize = n.parse().unwrap_or(1).max(1);
@@ -646,6 +680,7 @@ fn bar_put(id: &str, to: &str) -> anyhow::Result<()> {
     };
     order.insert(at, bar::ITEMS.iter().find(|i| i.0 == id).map_or("", |i| i.0));
     order.retain(|i| !i.is_empty());
+    seen_all()?;
     config::set("bar_items", toml_edit::value(items.iter().map(String::as_str).collect::<toml_edit::Array>()))?;
     config::set("bar_order", toml_edit::value(order.into_iter().collect::<toml_edit::Array>()))?;
     let table: toml_edit::InlineTable = places.iter().map(|(k, v)| (k.as_str(), toml_edit::Value::from(v.as_str()))).collect();
@@ -737,7 +772,7 @@ fn bar_page(l: &Lang) -> Value {
         "There the bar gives way to islands: the items chosen here, each on its own, not clickable.",
         "Там вместо панели — островки: выбранные здесь элементы, каждый отдельно, некликабельные.") }));
     // The tray is for the mouse: nothing to do with it there.
-    for (id, en, ru) in bar::ITEMS.iter().filter(|i| i.0 != "tray") {
+    for (id, en, ru) in bar::ITEMS.iter().filter(|i| !bar::PC_ONLY.contains(&i.0)) {
         items.push(json!({ "type": "toggle", "id": format!("bar_island_{id}"), "label": l.t(en, ru),
                            "value": cfg.bar_islands.iter().any(|i| i == id), "disabled": !cfg.bar }));
     }

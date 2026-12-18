@@ -59,6 +59,8 @@ pub enum Cmd {
 
 /// The bar's items: id, words (for settings).
 pub const ITEMS: &[(&str, &str, &str)] = &[
+    ("start", "Apps menu (PC profile)", "Меню приложений (в профиле ПК)"),
+    ("spaces", "Workspaces (PC profile)", "Рабочие столы (в профиле ПК)"),
     ("mode", "Pad mode", "Режим геймпада"),
     ("clock", "Clock", "Часы"),
     ("tray", "Background programs (PC profile)", "Лоток (в профиле ПК)"),
@@ -66,7 +68,23 @@ pub const ITEMS: &[(&str, &str, &str)] = &[
     ("devices", "Bluetooth gear", "Bluetooth-аксессуары"),
     ("tdp", "TDP", "TDP"),
     ("battery", "Battery", "Батарея"),
+    ("panel", "Control panel button (PC profile)", "Кнопка панели управления (в профиле ПК)"),
 ];
+
+/// Items for the mouse: in the PC profile only, never islands.
+pub const PC_ONLY: [&str; 4] = ["tray", "start", "spaces", "panel"];
+
+/// What a click on the dock does.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Hit {
+    /// Unfolds a list of the popups'.
+    Pop(Which),
+    Start,
+    Panel,
+    /// One workspace's dot, and the dots all (the wheel there).
+    Space(i64),
+    Spaces,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Device {
@@ -85,6 +103,9 @@ pub struct Mon {
     pub ui: f32,
     /// A full-screen window is in front.
     pub fullscreen: bool,
+    /// Its workspaces with windows (and the one shown), and that one.
+    pub spaces: Vec<i64>,
+    pub active: i64,
 }
 
 /// Everything shown, gathered.
@@ -113,6 +134,8 @@ pub struct Data {
     /// One bubble off the edges by `margin` points, not a strip.
     pub bubble: bool,
     pub margin: f32,
+    /// The workspaces' dots, times their size.
+    pub spaces_size: f32,
 }
 
 impl Data {
@@ -138,7 +161,7 @@ pub fn place_of<'a>(places: &'a std::collections::HashMap<String, String>, id: &
     match places.get(id).map(String::as_str) {
         Some(p @ ("left" | "center" | "right")) => p,
         _ => match id {
-            "mode" => "left",
+            "mode" | "start" | "spaces" => "left",
             "clock" => "center",
             _ => "right",
         },
@@ -193,7 +216,7 @@ pub fn paint_over(ui: &mut egui::Ui, ui_scale: f32, z: f32, full: f32) -> f32 {
     }
     let screen = ui.max_rect();
     let bar = height(&data, ui_scale);
-    let lk = Look { ui: ui_scale * data.size / z, big: if data.game_profile { 1.0 } else { 0.0 } };
+    let lk = Look { ui: ui_scale * data.size / z, big: if data.game_profile { 1.0 } else { 0.0 }, mon: 0 };
     let edge = if data.bottom { screen.bottom() } else { screen.top() };
     let how = How { full, show: 1.0, seen: None };
     draw(ui.painter(), &data, mode, &clock(), lk, screen.width(), edge, &how, &mut Vec::new());
@@ -417,6 +440,7 @@ fn monitors(cfg: &Config) -> Vec<Mon> {
     };
     let (Some(mons), Some(clients)) = (get("monitors"), get("clients")) else { return Vec::new() };
     let clients = clients.as_array().cloned().unwrap_or_default();
+    let spaces = get("workspaces").and_then(|w| w.as_array().cloned()).unwrap_or_default();
     mons.as_array()
         .map(|a| {
             a.iter()
@@ -428,10 +452,24 @@ fn monitors(cfg: &Config) -> Vec<Mon> {
                         let w = c["workspace"]["id"].as_i64();
                         (w == ws || (special.is_some() && w == special)) && c["fullscreen"].as_i64() == Some(2)
                     });
+                    let name = m["name"].as_str().unwrap_or_default().to_owned();
+                    let mut ids: Vec<i64> = spaces
+                        .iter()
+                        .filter(|w| w["monitor"].as_str() == Some(name.as_str()))
+                        .filter(|w| w["windows"].as_i64().unwrap_or(0) > 0 || w["id"].as_i64() == ws)
+                        .filter_map(|w| w["id"].as_i64())
+                        .filter(|id| *id > 0)
+                        .collect();
+                    if let Some(a) = ws.filter(|a| *a > 0 && !ids.contains(a)) {
+                        ids.push(a);
+                    }
+                    ids.sort();
                     Mon {
-                        name: m["name"].as_str().unwrap_or_default().to_owned(),
                         ui: cfg.ui_scale((f("width"), f("height")), f("scale").max(0.1), (f("physicalWidth"), f("physicalHeight"))),
+                        name,
                         fullscreen,
+                        spaces: ids,
+                        active: ws.unwrap_or(0),
                     }
                 })
                 .collect()
@@ -459,6 +497,7 @@ fn gather(devices: Vec<Device>) -> Data {
         order: cfg.bar_order.clone(),
         bubble: cfg.bar_style == "bubble",
         margin: cfg.theme_margin.clamp(0.0, 60.0),
+        spaces_size: cfg.bar_spaces_size.clamp(0.5, 2.5),
     }
 }
 
@@ -620,7 +659,7 @@ struct Surf {
     frame_pending: bool,
     dirty: bool,
     /// What can be pointed at, as last drawn.
-    hits: Vec<(Which, Rect)>,
+    hits: Vec<(Hit, Rect)>,
     /// 1 the bar, 0 islands.
     full: Flow,
     /// 1 the game profile's size, 0 the PC one's.
@@ -671,6 +710,8 @@ struct Bar {
     pointer: Option<wl_pointer::WlPointer>,
     /// The icon the mouse is on.
     over: Option<Which>,
+    /// The wheel turned over the workspaces' dots, not yet a step.
+    wheeled: f64,
     compositor: CompositorState,
     layer_shell: LayerShell,
     gl: Gl,
@@ -700,6 +741,7 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
         touch: None,
         pointer: None,
         over: None,
+        wheeled: 0.0,
         compositor: CompositorState::bind(&globals, &qh)?,
         layer_shell: LayerShell::bind(&globals, &qh)?,
         gl,
@@ -941,12 +983,14 @@ impl Bar {
                 ..Default::default()
             };
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
-            let lk = Look { ui: s.ui * s.zoom.now(), big: s.big.now() };
             let (data, mode) = (&self.data, self.mode);
+            let mon = data.monitors.iter().position(|m| m.name == s.output).unwrap_or(0);
+            let lk = Look { ui: s.ui * s.zoom.now(), big: s.big.now(), mon };
             let mut hits = Vec::new();
             let (edge, full, show) = (if s.bottom { h as f32 } else { 0.0 }, s.full.now(), s.show.now());
             let seen = &mut s.seen;
             let first = seen.is_empty();
+            PICS.with(|t| t.borrow_mut().turn());
             let mut out = self.ctx.run_ui(raw, |ui| {
                 hits.clear();
                 let p = ui.painter();
@@ -1017,13 +1061,53 @@ fn drop_egl(gl: &Gl, s: &mut Surf) -> bool {
 
 /// Is there anything to show over full-screen windows?
 fn islands(d: &Data) -> bool {
-    d.islands.iter().any(|i| i != "tray")
+    d.islands.iter().any(|i| !PC_ONLY.contains(&i.as_str()))
 }
 
 /// Is this item to be seen at all now? The tray is for the mouse: in the
 /// game profile the panel has it.
 fn there(d: &Data, id: &str) -> bool {
-    id != "tray" || !d.game_profile
+    !PC_ONLY.contains(&id) || !d.game_profile
+}
+
+/// The workspaces' dots from `x` (left edge) at mid-height `y`: each one's
+/// workspace and rectangle (to click), the shown one long.
+fn dots(d: &Data, lk: Look, x: f32, y: f32) -> Vec<(i64, bool, Rect)> {
+    let Some(m) = d.monitors.get(lk.mon).or(d.monitors.first()) else { return Vec::new() };
+    let fs = (11.0 + 4.0 * lk.big) * lk.ui;
+    let r = fs * 0.28 * d.spaces_size;
+    let mut at = x;
+    let mut out = Vec::new();
+    for &id in &m.spaces {
+        let on = id == m.active;
+        let w = if on { r * 4.6 } else { r * 2.0 };
+        out.push((id, on, Rect::from_min_size(pos2(at, y - r), vec2(w, r * 2.0))));
+        at += w + r * 1.4;
+    }
+    out
+}
+
+thread_local! {
+    /// The tray's pictures, for the thread that draws the dock.
+    static PICS: std::cell::RefCell<crate::icons::Textures> = std::cell::RefCell::default();
+}
+
+/// The tray on the dock: each program that has something to say as its
+/// own icon, then one for all (the quiet ones too).
+fn tray_marks(lk: Look, x: f32, y: f32) -> Vec<(Hit, Rect, Option<tray::Item>)> {
+    let fs = (11.0 + 4.0 * lk.big) * lk.ui;
+    let side = fs * 1.3;
+    let all = tray::list();
+    let mut out = Vec::new();
+    let mut at = x;
+    for i in all.iter().filter(|i| !i.passive) {
+        out.push((Hit::Pop(Which::App(tray::tag(&i.svc))), Rect::from_center_size(pos2(at + side / 2.0, y), vec2(side, side)), Some(i.clone())));
+        at += side + fs * 0.45;
+    }
+    if all.iter().any(|i| i.passive) {
+        out.push((Hit::Pop(Which::Tray), Rect::from_center_size(pos2(at + side / 2.0, y), vec2(side, side)), None));
+    }
+    out
 }
 
 /// How tall a surface must be for all that happens on it.
@@ -1033,6 +1117,8 @@ fn room(ui: f32, size: f32, off: f32) -> u32 {
 
 #[derive(Clone, Copy)]
 struct Look {
+    /// The monitor's index in `Data::monitors`.
+    mon: usize,
     ui: f32,
     /// 1 the game profile's, 0 the PC one's.
     big: f32,
@@ -1066,6 +1152,31 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
     };
     match id {
         "clock" => text(clock, x, FG),
+        "start" => {
+            if !measure {
+                crate::panel::windows_icon(p, pos2(x + icon * 0.6, y), icon * 1.05, Color32::from_rgb(150, 190, 255));
+            }
+            icon * 1.2
+        }
+        "panel" => {
+            if !measure {
+                crate::panel::sliders_icon(p, pos2(x + icon * 0.6, y), icon * 1.05, FG);
+            }
+            icon * 1.2
+        }
+        "spaces" => {
+            let all = dots(d, lk, x, y);
+            if all.len() < 2 {
+                return 0.0;
+            }
+            if !measure {
+                for (_, on, r) in &all {
+                    let c = if *on { Color32::from_rgb(150, 190, 255) } else { Color32::from_white_alpha(120) };
+                    pill(p, *r, c);
+                }
+            }
+            all.last().map_or(0.0, |l| l.2.right() - x)
+        }
         "mode" => {
             let (words, col) = match mode {
                 PadMode::Games => ("Игра", DIM),
@@ -1087,18 +1198,31 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
             room + text(&t, x + room, FG)
         }
         "tray" => {
-            let (n, alert) = tray::count();
-            if n == 0 {
-                return 0.0;
-            }
+            let all = tray_marks(lk, x, y);
             if !measure {
-                let c = pos2(x + icon * 0.6, y);
-                crate::panel::tray_icon(p, c, icon * 1.1, FG);
-                if alert {
-                    p.circle_filled(c + vec2(icon * 0.5, -icon * 0.4), icon * 0.2, Color32::from_rgb(255, 110, 100));
+                for (h, r, item) in &all {
+                    let c = r.center();
+                    match item {
+                        Some(i) => {
+                            match &i.pic {
+                                Some(pic) => PICS.with(|t| t.borrow_mut().paint(p, pic, r.shrink(r.width() * 0.08))),
+                                None => {
+                                    p.circle_filled(c, r.width() * 0.42, Color32::from_rgb(70, 90, 140));
+                                    let first: String = i.name.chars().take(1).flat_map(char::to_uppercase).collect();
+                                    p.text(c, egui::Align2::CENTER_CENTER, first, FontId::proportional(r.width() * 0.5), FG);
+                                }
+                            }
+                            if i.alert {
+                                p.circle_filled(r.right_top() + vec2(-r.width() * 0.12, r.width() * 0.12), r.width() * 0.16, Color32::from_rgb(255, 110, 100));
+                            }
+                        }
+                        // The rest, quiet ones: all of them in a list.
+                        None if *h == Hit::Pop(Which::Tray) => crate::panel::tray_icon(p, c, icon * 1.05, DIM),
+                        None => {}
+                    }
                 }
             }
-            icon * 1.2
+            all.last().map_or(0.0, |l| l.1.right() - x)
         }
         "notes" => {
             let n = notes::unread();
@@ -1152,7 +1276,7 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
 
 /// `w` wide, at the screen's edge `edge`.
 #[allow(clippy::too_many_arguments)]
-fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f32, edge: f32, how: &How, hits: &mut Vec<(Which, Rect)>) {
+fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f32, edge: f32, how: &How, hits: &mut Vec<(Hit, Rect)>) {
     let h = tall(lk.big, lk.ui);
     // Into the screen from the edge.
     let into = if d.bottom { -1.0 } else { 1.0 };
@@ -1165,7 +1289,7 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
     let t = crate::theme::get();
     let (pad, gap) = (t.room(10.0) * lk.ui, t.room(14.0) * lk.ui);
     let on_bar = |id: &str| d.items.iter().any(|i| i == id);
-    let on_isl = |id: &str| id != "tray" && d.islands.iter().any(|i| i == id);
+    let on_isl = |id: &str| !PC_ONLY.contains(&id) && d.islands.iter().any(|i| i == id);
     // How much of it is there, and its width.
     let seen: Vec<(&str, f32, f32)> = ITEMS
         .iter()
@@ -1242,14 +1366,52 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
         item(&p, id, d, mode, clock, lk, x, y, false);
         // Islands lie over games: nothing there takes a touch.
         let which = match *id {
-            "tray" => Which::Tray,
-            "notes" => Which::Notes,
+            "tray" => Hit::Pop(Which::Tray),
+            "notes" => Hit::Pop(Which::Notes),
+            "start" => Hit::Start,
+            "panel" => Hit::Panel,
+            "spaces" => Hit::Spaces,
             _ => continue,
         };
         if how.full >= 1.0 && how.show >= 1.0 && *k >= 1.0 {
+            // Each of the tray's icons its own.
+            if *id == "tray" {
+                for (hit, r, _) in tray_marks(lk, x, y) {
+                    hits.push((hit, Rect::from_min_max(pos2(r.left() - 2.0, y - h / 2.0), pos2(r.right() + 2.0, y + h / 2.0))));
+                }
+                continue;
+            }
+            // Each dot first: what a click finds before the whole.
+            if which == Hit::Spaces {
+                for (ws, _, r) in dots(d, lk, x, y) {
+                    hits.push((Hit::Space(ws), Rect::from_min_max(pos2(r.left() - 3.0, y - h / 2.0), pos2(r.right() + 3.0, y + h / 2.0))));
+                }
+            }
             hits.push((which, Rect::from_center_size(pos2(x + iw / 2.0, y), vec2(iw + gap, h))));
         }
     }
+}
+
+/// A dot, or a dot drawn out, as one outline (a corner radius past half
+/// the height leaves seams in such small rectangles).
+fn pill(p: &egui::Painter, r: Rect, c: Color32) {
+    let rad = r.height() / 2.0;
+    let (a, b) = (pos2(r.left() + rad, r.center().y), pos2(r.right() - rad, r.center().y));
+    if b.x - a.x < 0.5 {
+        p.circle_filled(r.center(), rad, c);
+        return;
+    }
+    const STEPS: usize = 12;
+    let mut pts = Vec::with_capacity(STEPS * 2 + 2);
+    for i in 0..=STEPS {
+        let t = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / STEPS as f32;
+        pts.push(b + vec2(t.cos(), t.sin()) * rad);
+    }
+    for i in 0..=STEPS {
+        let t = std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / STEPS as f32;
+        pts.push(a + vec2(t.cos(), t.sin()) * rad);
+    }
+    p.add(egui::Shape::convex_polygon(pts, c, Stroke::NONE));
 }
 
 fn battery_icon(p: &egui::Painter, at: Pos2, s: f32, pct: u8, charging: bool, col: Color32) {
@@ -1381,10 +1543,37 @@ impl ProvidesRegistryState for Bar {
 }
 
 impl Bar {
-    fn icon_at(&self, surface: &wl_surface::WlSurface, x: f64) -> Option<(Which, popup::Place)> {
+    fn icon_at(&self, surface: &wl_surface::WlSurface, x: f64) -> Option<(Hit, popup::Place)> {
         let s = self.surfs.iter().find(|s| s.layer.wl_surface() == surface)?;
         let (which, r) = s.hits.iter().find(|h| (h.1.left()..h.1.right()).contains(&(x as f32)))?;
         Some((*which, popup::Place { output: s.output.clone(), ui: s.ui, x: r.center().x, bottom: s.bottom }))
+    }
+
+    /// A click or a tap on it.
+    fn click(&self, h: Hit) {
+        use crate::chord::Action;
+        let a = match h {
+            Hit::Start => Action::StartMenu,
+            Hit::Panel => Action::QuickSettings,
+            Hit::Space(ws) => Action::WsGo(ws),
+            Hit::Pop(_) | Hit::Spaces => return,
+        };
+        crate::actions::ask(a);
+    }
+
+    /// The wheel over the dots: the next workspace that way, no further.
+    fn wheel(&mut self, output: &str, by: f64) {
+        self.wheeled += by;
+        if self.wheeled.abs() < 10.0 {
+            return;
+        }
+        let step = self.wheeled.signum() as i64;
+        self.wheeled = 0.0;
+        let Some(m) = self.data.monitors.iter().find(|m| m.name == output) else { return };
+        let Some(i) = m.spaces.iter().position(|&w| w == m.active) else { return };
+        if let Some(&to) = m.spaces.get((i as i64 + step).max(0) as usize).filter(|&&w| w != m.active) {
+            crate::actions::ask(crate::chord::Action::WsGo(to));
+        }
     }
 }
 
@@ -1400,8 +1589,10 @@ impl TouchHandler for Bar {
         _: i32,
         p: (f64, f64),
     ) {
-        if let Some((which, at)) = self.icon_at(&surface, p.0) {
-            popup::send(popup::Cmd::Dock { which, at, tap: true });
+        match self.icon_at(&surface, p.0) {
+            Some((Hit::Pop(which), at)) => popup::send(popup::Cmd::Dock { which, at, tap: true }),
+            Some((h, _)) => self.click(h),
+            None => {}
         }
     }
     fn up(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, _: u32, _: i32) {}
@@ -1413,10 +1604,31 @@ impl TouchHandler for Bar {
 
 impl PointerHandler for Bar {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        const LEFT: u32 = 0x110;
         for e in events {
+            let at = self.icon_at(&e.surface, e.position.0);
+            match e.kind {
+                PointerEventKind::Press { button: LEFT, .. } => {
+                    if let Some((h, _)) = at {
+                        self.click(h);
+                    }
+                    continue;
+                }
+                PointerEventKind::Axis { vertical, .. } => {
+                    if let Some((Hit::Space(_) | Hit::Spaces, place)) = &at {
+                        let by = if vertical.discrete != 0 { vertical.discrete as f64 * 10.0 } else { vertical.absolute };
+                        self.wheel(&place.output.clone(), by);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             let on = match e.kind {
                 PointerEventKind::Leave { .. } => None,
-                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => self.icon_at(&e.surface, e.position.0),
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => at.and_then(|(h, p)| match h {
+                    Hit::Pop(w) => Some((w, p)),
+                    _ => None,
+                }),
                 _ => continue,
             };
             let now = on.as_ref().map(|o| o.0);

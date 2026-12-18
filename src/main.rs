@@ -1,4 +1,5 @@
 mod actions;
+mod apps;
 mod auth;
 mod bar;
 mod btagent;
@@ -41,6 +42,7 @@ mod screen;
 mod select;
 mod select_ui;
 mod sfx;
+mod start;
 mod switcher;
 mod tune;
 
@@ -55,6 +57,9 @@ use tokio::sync::mpsc;
 async fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,usvg=error")).init();
     // The login session: which shell (see select.rs).
+    if std::env::args().nth(1).as_deref() == Some("do") {
+        return actions::tell(&std::env::args().nth(2).unwrap_or_default());
+    }
     if std::env::args().nth(1).as_deref() == Some("select") {
         return select::session();
     }
@@ -311,6 +316,8 @@ async fn main() -> anyhow::Result<()> {
     // The on-screen keyboard is up: buttons go to it, the pad stays ours.
     let mut osk_open = false;
 
+    let start = start::spawn()?;
+
     let (panel_tx, mut panel_replies) = mpsc::unbounded_channel();
     let panel = panel::spawn(panel_tx)?;
     // The control panel is up: buttons go to it, the pad stays ours.
@@ -361,6 +368,8 @@ async fn main() -> anyhow::Result<()> {
     tray::spawn();
 
     let (off_tx, mut off_rx) = mpsc::unbounded_channel();
+    actions::set_asker(off_tx.clone());
+    actions::listen();
     off::spawn(off_tx);
 
     let mut hypr = hypr::Hypr::new();
@@ -882,6 +891,16 @@ async fn main() -> anyhow::Result<()> {
                     }
                 },
                 // Xbox with the panel up puts it away.
+                // The apps menu is the PC profile's: the launcher is the game one's.
+                Out::Do(Action::StartMenu) if crate::profile::current() != "pc" => {
+                    let _ = start.send(start::Cmd::Close);
+                }
+                Out::Do(Action::StartMenu) => match actions::finger_setup(&mut hypr).await {
+                    Ok(s) => {
+                        let _ = start.send(start::Cmd::Toggle(start::Open { output: s.output, ui: s.ui }));
+                    }
+                    Err(e) => log::warn!("apps menu: {e:#}"),
+                },
                 Out::Do(Action::Menu) if panel_open => {
                     let _ = panel.send(panel::Cmd::Close);
                 }

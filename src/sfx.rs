@@ -132,8 +132,18 @@ fn lentas() -> String {
     v.and_then(|t| t.get("sound_pack")?.as_str().map(str::to_owned)).unwrap_or_default()
 }
 
-/// The file a sound plays from (none: silent).
+/// The file a sound plays from (none: silent). A switch the pack leaves
+/// silent clicks as the pack's own press does: a switch that makes no
+/// sound feels as if it didn't switch.
 fn resolve(pack: Option<&Pack>, steam: Option<&Path>, sound: Sound, pick: usize) -> Option<PathBuf> {
+    let own = file_of(pack, steam, sound, pick);
+    match sound {
+        Sound::ToggleOn | Sound::ToggleOff if own.is_none() => file_of(pack, steam, Sound::Activate, pick),
+        _ => own,
+    }
+}
+
+fn file_of(pack: Option<&Pack>, steam: Option<&Path>, sound: Sound, pick: usize) -> Option<PathBuf> {
     let name = sound.file();
     if let Some(p) = pack {
         if let Some(m) = p.mappings.get(name).filter(|m| !m.is_empty()) {
@@ -321,7 +331,7 @@ mod tests {
         }
         std::fs::write(
             dir.join("pack.json"),
-            r#"{"name":"T","music":false,"ignore":["deck_ui_hide_modal.wav"],"mappings":{"deck_ui_default_activation.wav":["a.wav","b.wav"]}}"#,
+            r#"{"name":"T","music":false,"ignore":["deck_ui_hide_modal.wav","deck_ui_switch_toggle_on.wav"],"mappings":{"deck_ui_default_activation.wav":["a.wav","b.wav"]}}"#,
         )
         .unwrap();
         let p = read_pack(&dir).unwrap();
@@ -331,6 +341,8 @@ mod tests {
         assert_eq!(of(Sound::Hide, 0), None);
         assert_eq!(of(Sound::Notice, 0), Some(st.join("deck_ui_toast.wav")));
         assert_eq!(of(Sound::Photo, 0), None);
+        // A switch the pack leaves silent: the pack's press.
+        assert_eq!(of(Sound::ToggleOn, 0), Some(dir.join("a.wav")));
         assert_eq!(resolve(None, Some(&st), Sound::Hide, 0), Some(st.join("deck_ui_hide_modal.wav")));
         std::fs::write(dir.join("pack.json"), r#"{"name":"T","music":true}"#).unwrap();
         assert!(read_pack(&dir).is_none());

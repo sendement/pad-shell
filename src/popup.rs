@@ -62,6 +62,8 @@ pub enum Cmd {
     Leave,
     Note(u32),
     Changed,
+    /// Drawn again (the magnifier wants its picture).
+    Redraw,
 }
 
 static TO: Mutex<Option<channel::Sender<Cmd>>> = Mutex::new(None);
@@ -88,6 +90,7 @@ pub fn spawn() -> anyhow::Result<()> {
         })
     });
     tray::hear(|| send(Cmd::Changed));
+    crate::peek::register(|| send(Cmd::Redraw));
     Ok(())
 }
 
@@ -379,6 +382,7 @@ impl Popup {
         self.dirty = true;
         match c {
             Cmd::Note(id) => self.note(id, qh),
+            Cmd::Redraw => {}
             Cmd::Changed => {
                 // Taken back by its program, or opened elsewhere.
                 for t in &mut self.toasts {
@@ -536,6 +540,9 @@ impl Popup {
     }
 
     fn drop_surf(&mut self, i: usize) {
+        if i == 1 {
+            crate::peek::gone("pad-shell-list");
+        }
         let Some(mut s) = self.surfs[i].take() else { return };
         if let Some(e) = s.egl.take() {
             let _ = self.gl.egl.destroy_surface(self.gl.display, e);
@@ -821,13 +828,14 @@ impl Popup {
             let folded = self.folded();
             let (toasts, press, look) = (&self.toasts, &self.press, &self.look);
             let surf = self.surfs[0].as_mut().expect("there");
-            paint(&self.gl, &mut self.brushes[0], surf, look.ui, qh, |p, pics| cards(p, pics, look, toasts, press, folded));
+            paint(&self.gl, &mut self.brushes[0], surf, look.ui, qh, None, |p, pics| cards(p, pics, look, toasts, press, folded));
         }
         if let (Some(s), Some(l)) = (&mut self.surfs[1], &mut self.list) {
             let ui = list_ui(&l.at);
             let size = vec2(s.size.0 as f32, s.size.1 as f32) / ui;
             let lines = lines_of(l);
-            paint(&self.gl, &mut self.brushes[1], s, ui, qh, |p, pics| list(p, pics, l, &lines, size));
+            let output = l.at.output.clone();
+            paint(&self.gl, &mut self.brushes[1], s, ui, qh, Some(("pad-shell-list", &output)), |p, pics| list(p, pics, l, &lines, size));
         }
         // For the next frame, or at once if there is none to come.
         self.region();
@@ -868,7 +876,15 @@ fn lines_of(l: &List) -> Vec<Line> {
     all
 }
 
-fn paint(gl: &Gl, b: &mut Brush, s: &mut Surf, ui: f32, qh: &QueueHandle<Popup>, f: impl FnOnce(&Painter, &mut Textures)) {
+fn paint(
+    gl: &Gl,
+    b: &mut Brush,
+    s: &mut Surf,
+    ui: f32,
+    qh: &QueueHandle<Popup>,
+    peek: Option<(&'static str, &str)>,
+    f: impl FnOnce(&Painter, &mut Textures),
+) {
     let Some(surf) = s.egl else { return };
     if gl.egl.make_current(gl.display, Some(surf), Some(surf), Some(gl.context)).is_err() {
         return;
@@ -895,6 +911,9 @@ fn paint(gl: &Gl, b: &mut Brush, s: &mut Surf, ui: f32, qh: &QueueHandle<Popup>,
     if let Some(p) = &mut b.painter {
         egui_glow::painter::clear(&gl.gl, px, [0.0; 4]);
         p.paint_and_update_textures(px, ppp, &prims, &mut out.textures_delta);
+    }
+    if let Some((ns, output)) = peek {
+        crate::peek::publish(ns, output, &gl.gl, px, s.scale as f32);
     }
     let wl = s.layer.wl_surface().clone();
     wl.frame(qh, wl.clone());

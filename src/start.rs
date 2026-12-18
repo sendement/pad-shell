@@ -58,6 +58,8 @@ pub enum Cmd {
     Typed(crate::osk::Typed),
     /// That keyboard went.
     Untype,
+    /// Drawn again (the magnifier wants its picture).
+    Redraw,
     /// The programs read (and again with their pictures).
     Loaded(Vec<App>),
 }
@@ -121,6 +123,7 @@ const PLACES: [(&str, &str); 6] = [
 ];
 
 struct Shown {
+    output: String,
     ui: f32,
     style: String,
     top_n: usize,
@@ -238,6 +241,10 @@ fn run(rx: channel::Channel<Cmd>, me: channel::Sender<Cmd>, to: tokio::sync::mps
         mods: Modifiers::default(),
         dirty: false,
     };
+    let again = s.me.clone();
+    crate::peek::register(move || {
+        let _ = again.send(Cmd::Redraw);
+    });
     let mut event_loop = EventLoop::<Start>::try_new()?;
     WaylandSource::new(conn.clone(), queue).insert(event_loop.handle()).map_err(|e| anyhow::anyhow!("{e}"))?;
     let qh2 = qh.clone();
@@ -266,6 +273,7 @@ impl Start {
             Cmd::Toggle(o) => self.open(o, qh),
             Cmd::Close => self.close(),
             Cmd::Typed(t) => self.typed(t),
+            Cmd::Redraw => {}
             Cmd::Untype => {
                 if let Some(s) = &mut self.shown {
                     s.keys = false;
@@ -301,6 +309,7 @@ impl Start {
         layer.commit();
         self.surf = Some(Surf { layer, viewport, frac, win: None, egl: None, size: (0, 0), scale: 1.0, ready: false, pending: false });
         self.shown = Some(Shown {
+            output: o.output.clone(),
             ui: o.ui.max(0.1),
             style: if STYLES.iter().any(|s| s.0 == cfg.start_style) { cfg.start_style } else { "win11".into() },
             top_n: cfg.start_top.clamp(4, 24) as usize,
@@ -347,6 +356,7 @@ impl Start {
     }
 
     fn drop_surf(&mut self) {
+        crate::peek::gone("pad-shell-start");
         let Some(mut s) = self.surf.take() else { return };
         if let Some(e) = s.egl.take() {
             let _ = self.gl.egl.destroy_surface(self.gl.display, e);
@@ -554,6 +564,7 @@ impl Start {
             egui_glow::painter::clear(&self.gl.gl, px, [0.0; 4]);
             p.paint_and_update_textures(px, ppp, &prims, &mut out.textures_delta);
         }
+        crate::peek::publish("pad-shell-start", &s.output, &self.gl.gl, px, f.scale as f32);
         let wl = f.layer.wl_surface().clone();
         wl.frame(qh, wl.clone());
         f.pending = true;

@@ -26,6 +26,7 @@ mod lenta_net;
 mod machine;
 mod osk;
 mod pad;
+mod peek;
 mod plumber;
 mod panel;
 mod popup;
@@ -130,6 +131,15 @@ async fn main() -> anyhow::Result<()> {
         let s = actions::finger_setup(&mut hypr).await?;
         let mut f = finger::Fingers::new(cursor::spawn()?)?;
         f.set(Some(s.clone()));
+        // PAD_SHELL_DEMO_START=1: the apps menu open under it (ours, as in
+        // the daemon: its picture reaches the magnifier).
+        let (stx, _keep) = mpsc::unbounded_channel();
+        if std::env::var_os("PAD_SHELL_DEMO_START").is_some() {
+            let st = start::spawn(stx)?;
+            st.send(start::Cmd::Toggle(start::Open { output: s.output.clone(), ui: s.ui }))?;
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            f.raise();
+        }
         tokio::time::sleep(Duration::from_millis(500)).await;
         f.place(0, x, y);
         tokio::time::sleep(Duration::from_millis(200)).await;

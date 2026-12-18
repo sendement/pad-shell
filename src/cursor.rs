@@ -129,6 +129,10 @@ struct Mag {
     /// (premultiplied BGRA, already under the picture) and how much of the
     /// picture shows there (0..256).
     edge: Option<((u32, bool), Vec<([u8; 4], u16)>)>,
+    /// The shell's own overlays there, laid over the window (see peek),
+    /// and which of their pictures.
+    covers: Vec<((f32, f32), std::sync::Arc<crate::peek::Shot>)>,
+    seen: u64,
 }
 
 /// The window under a magnifier, in global logical px.
@@ -152,6 +156,9 @@ struct Cursor {
     lens: Lens,
     dots: Vec<Dot>,
     capture_failed: bool,
+    /// Where the shell's overlays lie on the monitor, by namespace.
+    spots: std::collections::HashMap<String, (f32, f32)>,
+    spots_at: Option<Instant>,
 }
 
 fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()>>) -> anyhow::Result<()> {
@@ -171,6 +178,8 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
         lens: Lens { size: 240, zoom: 2.0 },
         dots: Vec::new(),
         capture_failed: false,
+        spots: std::collections::HashMap::new(),
+        spots_at: None,
     };
     let mut event_loop = EventLoop::<Cursor>::try_new()?;
     WaylandSource::new(conn.clone(), queue)
@@ -280,7 +289,10 @@ impl Cursor {
                         live: None,
                         drawn: None,
                         edge: None,
+                        covers: Vec::new(),
+                        seen: u64::MAX,
                     });
+                    crate::peek::want(true);
                 } else if let Some(m) = &mut self.dots[i].mag {
                     m.on = on;
                     m.last = Instant::now();
@@ -293,6 +305,7 @@ impl Cursor {
     fn hide(&mut self) {
         // Dropping a LayerSurface destroys it.
         self.dots.clear();
+        crate::peek::want(false);
     }
 
     /// Bring every circle (and magnifier) to where it should be.
@@ -309,6 +322,9 @@ impl Cursor {
                 m.t = if m.on { (m.t + step).min(1.0) } else { (m.t - step).max(0.0) };
                 if !m.on && m.t <= 0.0 {
                     self.dots[i].mag = None;
+                    if self.dots.iter().all(|d| d.mag.is_none()) {
+                        crate::peek::want(false);
+                    }
                     self.dots[i].drawn = None;
                     self.lens_away(i);
                 } else {
@@ -434,6 +450,24 @@ impl Cursor {
         })
     }
 
+    /// Where the shell's overlays are on this monitor, logical points.
+    fn layer_spots(&self) -> std::collections::HashMap<String, (f32, f32)> {
+        let mut out = std::collections::HashMap::new();
+        let get = |what: &str| -> Option<serde_json::Value> { serde_json::from_str(&crate::hypr::request_blocking(what).ok()?).ok() };
+        let (Some(mons), Some(layers), Some(name)) = (get("j/monitors"), get("j/layers"), self.output.as_deref()) else {
+            return out;
+        };
+        let Some(mon) = mons.as_array().and_then(|a| a.iter().find(|m| m["name"].as_str() == Some(name))) else { return out };
+        let (mx, my) = (mon["x"].as_f64().unwrap_or(0.0) as f32, mon["y"].as_f64().unwrap_or(0.0) as f32);
+        let Some(levels) = layers[name]["levels"].as_object() else { return out };
+        for l in levels.values().filter_map(|v| v.as_array()).flatten() {
+            if let (Some(ns), Some(x), Some(y)) = (l["namespace"].as_str(), l["x"].as_f64(), l["y"].as_f64()) {
+                out.insert(ns.to_owned(), (x as f32 - mx, y as f32 - my));
+            }
+        }
+        out
+    }
+
     fn draw_mag(&mut self, i: usize) {
         let side = self.mag_side();
         let (at, down) = (self.dots[i].at, self.dots[i].down);
@@ -481,6 +515,23 @@ impl Cursor {
                 }
             }
         }
+        // The shell's overlays: a new picture, or now and then where they are.
+        let g = crate::peek::generation();
+        let stale = self.spots_at.is_none_or(|t| t.elapsed() >= WINDOW_AGAIN);
+        if g != self.dots[i].mag.as_ref().unwrap().seen || stale {
+            let shots = self.output.as_deref().map(crate::peek::shots).unwrap_or_default();
+            if !shots.is_empty() && stale {
+                self.spots = self.layer_spots();
+                self.spots_at = Some(Instant::now());
+            }
+            let spots = &self.spots;
+            let m = self.dots[i].mag.as_mut().unwrap();
+            let covers: Vec<_> = shots.into_iter().filter_map(|s| spots.get(s.ns).map(|&at| (at, s))).collect();
+            fresh |= m.seen != g || covers.len() != m.covers.len();
+            m.covers = covers;
+            m.seen = g;
+        }
+        let m = self.dots[i].mag.as_mut().unwrap();
         let key = ((fx, fy), m.t, down);
         if !fresh && m.drawn == Some(key) {
             return;
@@ -575,9 +626,22 @@ impl Cursor {
                     }
                     _ => bg,
                 };
+                // The shell's own overlays over the window.
+                let mut col = col;
+                if !m.covers.is_empty() {
+                    let (px, py) = (fx + (x as f32 + 0.5 - mid) / zoom, fy + dy / zoom);
+                    for ((ox, oy), shot) in &m.covers {
+                        if let Some(p) = shot.at(px - ox, py - oy)
+                            && p[3] > 0
+                        {
+                            let keep = 255 - p[3] as u32;
+                            col = [p[2] as u32 + col[0] * keep / 255, p[1] as u32 + col[1] * keep / 255, p[0] as u32 + col[2] * keep / 255];
+                        }
+                    }
+                }
                 let w = w as u32;
                 for k in 0..3 {
-                    out[o + k] = (base[k] as u32 + (col[k] * w >> 8)).min(255) as u8;
+                    out[o + k] = (base[k] as u32 + (col[k].min(255) * w >> 8)).min(255) as u8;
                 }
                 out[o + 3] = (base[3] as u32 + (255 * w >> 8)).min(255) as u8;
             }

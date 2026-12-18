@@ -77,6 +77,8 @@ pub enum Cmd {
     Peek,
     /// The keyboard was put away: never mind.
     Untype,
+    /// Drawn again (the magnifier wants its picture).
+    Redraw,
 }
 
 #[derive(Debug)]
@@ -439,6 +441,10 @@ pub fn spawn(reply: UnboundedSender<Reply>) -> anyhow::Result<channel::Sender<Cm
     tray::hear(move || poke(&own2));
     let me = tx.clone();
     let answers = tx.clone();
+    let again = std::sync::Mutex::new(tx.clone());
+    crate::peek::register(move || {
+        let _ = again.lock().unwrap_or_else(|e| e.into_inner()).send(Cmd::Redraw);
+    });
     let pages = Pages::new(move |a| {
         let _ = answers.send(Cmd::Page(a));
     })?;
@@ -631,6 +637,7 @@ impl Panel {
         self.dirty = true;
         match cmd {
             Cmd::Open(o) => self.open(o, qh),
+            Cmd::Redraw => {}
             Cmd::At(page) => self.go(page),
             Cmd::Close => self.close(None),
             Cmd::Input(b, down) => self.input(b, down),
@@ -815,6 +822,7 @@ impl Panel {
 
     fn gone(&mut self) {
         notes::watch(false);
+        crate::peek::gone("pad-shell-panel");
         let then = self.shown.take().and_then(|s| s.closing).and_then(|c| c.1);
         if let Some(surf) = self.egl_surface.take() {
             let _ = self.gl.egl.destroy_surface(self.gl.display, surf);
@@ -2076,6 +2084,7 @@ impl Panel {
             egui_glow::painter::clear(&self.gl.gl, px, [0.0, 0.0, 0.0, 0.0]);
             p.paint_and_update_textures(px, ppp, &prims, &mut out.textures_delta);
         }
+        crate::peek::publish("pad-shell-panel", &s.output, &self.gl.gl, px, self.scale as f32);
         wl.frame(qh, wl.clone());
         self.frame_pending = true;
         let _ = self.gl.egl.swap_buffers(self.gl.display, surf);

@@ -85,18 +85,24 @@ fn shells(l: &Lang, items: &mut Vec<Value>) {
     let all = crate::select::shells();
     let prefs = crate::select::Prefs::load();
     items.push(json!({ "type": "header", "text": l.t("Shells", "Оболочки") }));
-    for s in all.iter().filter(|s| !s.ours()) {
+    for s in all.iter().filter(|s| !s.ours() && !prefs.hidden(s)) {
         items.push(json!({ "type": "button", "id": format!("shell:{}", s.id), "label": format!("{} {}", l.t("Go to", "Перейти в"), s.name),
             "text": l.t("Go", "Перейти"), "hint": l.t("This shell closes; unsaved is lost", "Эта оболочка закроется, несохранённое пропадёт") }));
     }
     items.push(json!({ "type": "button", "id": format!("shell:{}", crate::select::CHOOSE), "label": l.t("Choose a shell", "Выбор оболочки"),
         "text": l.t("Open", "Открыть"), "hint": l.t("This shell closes, the choice comes up", "Эта оболочка закроется, откроется выбор") }));
     items.push(json!({ "type": "choice", "id": "shell_default", "label": l.t("Starts by itself", "Запускается сама"), "value": prefs.default,
-        "options": all.iter().map(|s| json!({ "value": s.id, "label": s.name })).collect::<Vec<_>>(),
+        "options": all.iter().filter(|s| !prefs.hidden(s)).map(|s| json!({ "value": s.id, "label": s.name })).collect::<Vec<_>>(),
         "hint": l.t("Xbox held at start: the choice", "С зажатой Xbox при включении: выбор") }));
     for s in &all {
         items.push(json!({ "type": "toggle", "id": format!("shell_free:{}", s.id), "label": format!("{}: {}", s.name, l.t("no password", "без пароля")),
             "value": prefs.free(&s.id) }));
+    }
+    for s in all.iter().filter(|s| !s.ours()) {
+        let fixed = s.id == prefs.default;
+        items.push(json!({ "type": "toggle", "id": format!("shell_shown:{}", s.id), "label": format!("{}: {}", s.name, l.t("in the choice", "в выборе")),
+            "value": !prefs.hidden(s), "disabled": fixed,
+            "hint": if fixed { l.t("It starts by itself, so it stays", "Запускается сама, поэтому остаётся") } else { l.t("Hidden: not offered anywhere", "Скрытая нигде не предлагается") } }));
     }
 }
 
@@ -105,6 +111,11 @@ pub fn set_shell(id: &str, v: &Value) -> anyhow::Result<()> {
     let mut p = crate::select::Prefs::load();
     if id == "shell_default" {
         p.default = v.as_str().unwrap_or("hyprland").to_owned();
+    } else if let Some(s) = id.strip_prefix("shell_shown:") {
+        p.hidden.retain(|h| h != s);
+        if v.as_bool() == Some(false) {
+            p.hidden.push(s.to_owned());
+        }
     } else if let Some(s) = id.strip_prefix("shell_free:") {
         p.free.retain(|f| f != s);
         if v.as_bool() == Some(true) {

@@ -103,8 +103,8 @@ impl View {
 }
 
 pub async fn run(ask: Option<String>) -> Result<()> {
-    let shells = select::shells();
     let mut prefs = Prefs::load();
+    let shells = select::shown(&prefs);
     let (ev_tx, mut ev) = mpsc::unbounded_channel::<Ev>();
     let start = ask.as_deref().and_then(|a| shells.iter().position(|s| s.id == a)).or_else(|| shells.iter().position(|s| s.id == prefs.default));
     let view = View {

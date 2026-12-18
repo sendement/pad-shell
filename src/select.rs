@@ -47,11 +47,13 @@ pub struct Prefs {
     pub default: String,
     /// Shells let in without a password.
     pub free: Vec<String>,
+    /// Shells left out of the choice (ours and the one set to start never).
+    pub hidden: Vec<String>,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { default: "hyprland".into(), free: vec!["hyprland".into(), "gamescope-session".into()] }
+        Prefs { default: "hyprland".into(), free: vec!["hyprland".into(), "gamescope-session".into()], hidden: Vec::new() }
     }
 }
 
@@ -76,11 +78,20 @@ impl Prefs {
     pub fn free(&self, id: &str) -> bool {
         self.free.iter().any(|f| f == id)
     }
+
+    pub fn hidden(&self, s: &Shell) -> bool {
+        !s.ours() && s.id != self.default && self.hidden.iter().any(|h| *h == s.id)
+    }
 }
 
 /// The shells of this machine, ours first.
 pub fn shells() -> Vec<Shell> {
     shells_in(Path::new(SESSIONS))
+}
+
+/// The shells to choose from: not the hidden ones.
+pub fn shown(prefs: &Prefs) -> Vec<Shell> {
+    shells().into_iter().filter(|s| !prefs.hidden(s)).collect()
 }
 
 fn shells_in(dir: &Path) -> Vec<Shell> {

@@ -50,6 +50,8 @@ pub struct Card {
     pub fullscreen: bool,
     /// The workspace's windows, the topmost last.
     pub windows: Vec<Win>,
+    /// One window's card (the PC profile): choosing it focuses that window.
+    pub one: bool,
 }
 
 /// A window and where it sits on its monitor, in logical pixels.
@@ -93,8 +95,9 @@ pub enum Cmd {
 
 #[derive(Debug)]
 pub enum Reply {
-    /// The chosen card fills the screen: switch to its workspace, then Hide.
-    Choose { ws: i64 },
+    /// The chosen card fills the screen: switch to its workspace (and to
+    /// the window, for a window's card), then Hide.
+    Choose { ws: i64, window: Option<String> },
     /// A card was thrown away: close its window.
     CloseApp { address: String },
     /// Back where we were; the overlay is already gone.
@@ -609,9 +612,9 @@ impl Ui {
                     self.hide();
                     let _ = self.reply.send(Reply::Cancelled);
                 } else {
-                    let ws = s.cards[i].ws;
+                    let (ws, window) = (s.cards[i].ws, s.cards[i].one.then(|| s.cards[i].address.clone()));
                     s.phase = Phase::Held(i);
-                    let _ = self.reply.send(Reply::Choose { ws });
+                    let _ = self.reply.send(Reply::Choose { ws, window });
                 }
             }
             _ => {}

@@ -611,7 +611,7 @@ async fn main() -> anyhow::Result<()> {
                 let Some(r) = r else { break };
                 log::debug!("switcher: {r:?}");
                 match r {
-                    Reply::Choose { ws } => {
+                    Reply::Choose { ws, window } => {
                         // Switch under the full-screen card with no workspace
                         // animation, then drop the overlay.
                         let anim = hypr
@@ -623,6 +623,12 @@ async fn main() -> anyhow::Result<()> {
                         let _ = hypr.eval("hl.config({ animations = { enabled = false } })").await;
                         if let Err(e) = hypr.dispatch(&format!("hl.dsp.focus({{ workspace = {ws} }})")).await {
                             log::warn!("switch to {ws}: {e:#}");
+                        }
+                        if let Some(a) = window {
+                            let lua = format!("hl.dsp.focus({{ window = {} }})", hypr::lua_str(&format!("address:{a}")));
+                            if let Err(e) = hypr.dispatch(&lua).await {
+                                log::warn!("focus {a}: {e:#}");
+                            }
                         }
                         tokio::time::sleep(Duration::from_millis(40)).await;
                         let _ = ui.send(Cmd::Hide);
@@ -1314,7 +1320,7 @@ async fn demo() -> anyhow::Result<()> {
                 let until = Instant::now() + Duration::from_millis(v.parse()?);
                 while let Ok(Some(r)) = tokio::time::timeout_at(until.into(), replies.recv()).await {
                     println!("reply {r:?}");
-                    if let Reply::Choose { ws } = r {
+                    if let Reply::Choose { ws, .. } = r {
                         hypr.dispatch(&format!("hl.dsp.focus({{ workspace = {ws} }})")).await?;
                         tokio::time::sleep(Duration::from_millis(40)).await;
                         ui.send(Cmd::Hide)?;

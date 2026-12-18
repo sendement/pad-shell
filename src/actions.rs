@@ -317,6 +317,53 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
     wss.sort_by_key(|w| w["id"].as_i64());
     let mut cards = Vec::new();
     let mut current = usize::MAX;
+    // The PC profile: windows share workspaces, so each has its own card.
+    if crate::profile::current() == "pc" {
+        let active = h.json("activewindow").await.ok().and_then(|a| a["address"].as_str().map(str::to_owned));
+        let ids: Vec<i64> = wss.iter().filter_map(|w| w["id"].as_i64()).collect();
+        let mut wins: Vec<&serde_json::Value> = clients
+            .iter()
+            .filter(|c| c["workspace"]["id"].as_i64().is_some_and(|ws| ids.contains(&ws)))
+            .filter(|c| c["hidden"].as_bool() != Some(true) && c["mapped"].as_bool() != Some(false))
+            .collect();
+        // By workspace, then as they lie: top to bottom, left to right.
+        let num = |c: &serde_json::Value, k: &str, i: usize| c[k][i].as_f64().unwrap_or(0.0);
+        wins.sort_by(|a, b| {
+            (a["workspace"]["id"].as_i64(), num(a, "at", 1) as i64, num(a, "at", 0) as i64).cmp(&(
+                b["workspace"]["id"].as_i64(),
+                num(b, "at", 1) as i64,
+                num(b, "at", 0) as i64,
+            ))
+        });
+        for c in wins {
+            let s = |k: &str| c[k].as_str().unwrap_or_default().to_owned();
+            if active.as_deref() == Some(c["address"].as_str().unwrap_or_default()) {
+                current = cards.len();
+            }
+            // Its picture as big as the card lets it, in the middle.
+            let (w, hh) = (num(c, "size", 0).max(1.0) as f32, num(c, "size", 1).max(1.0) as f32);
+            let k = (screen.0 / w).min(screen.1 / hh);
+            let size = (w * k, hh * k);
+            cards.push(Card {
+                ws: c["workspace"]["id"].as_i64().unwrap_or(0),
+                address: s("address"),
+                launcher: is_launcher(c["class"].as_str().unwrap_or_default()),
+                class: s("class"),
+                title: s("title"),
+                fullscreen: c["fullscreen"].as_i64() == Some(2),
+                windows: vec![Win {
+                    stable_id: c["stableId"].as_str().map(str::to_owned).unwrap_or_else(|| c["stableId"].to_string()),
+                    at: ((screen.0 - size.0) / 2.0, (screen.1 - size.1) / 2.0),
+                    size,
+                }],
+                one: true,
+            });
+        }
+        if current == usize::MAX {
+            current = cards.iter().position(|c| c.ws == cur).unwrap_or(usize::MAX);
+        }
+        wss.clear();
+    }
     for w in wss {
         let ws = w["id"].as_i64().unwrap_or(0);
         let last = w["lastwindow"].as_str().unwrap_or_default();
@@ -338,6 +385,7 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
             title: s("title"),
             fullscreen: windows_fs,
             windows,
+            one: false,
         });
     }
     let ui = crate::config::Config::load().ui_scale(

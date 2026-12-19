@@ -384,6 +384,7 @@ fn hide(vendor: u16, product: u16) {
     // The Steam Controller, its Bluetooth and its pucks too: read here.
     let mut pads = vec![format!("0x{vendor:04x}/0x{product:04x}")];
     pads.extend(["11ff", "1302", "1303", "1304", "1305"].map(|p| format!("0x28de/0x{p}")));
+    pads.extend(crate::sonypad::PRODUCTS.map(|p| format!("0x054c/0x{p:04x}")));
     std::thread::spawn(move || {
         // What the user has there stays.
         let mut list = std::env::var(VAR).unwrap_or_default();
@@ -614,7 +615,11 @@ async fn run(
     let mut paddles = find_paddles();
     // A pad beside the built-in one; which of them was used last.
     let (ext_tx, mut ext_rx) = mpsc::unbounded_channel();
-    let shake = steampad::spawn(ext_tx);
+    let shakers = [steampad::spawn(ext_tx.clone()), crate::sonypad::spawn(ext_tx, h.held.clone())];
+    // Each knows whether it is the one in hand.
+    let shake = |r: steampad::Rumble| shakers.iter().for_each(|s| {
+        let _ = s.send(r);
+    });
     let mut by_ext = false;
     // Where the axes of each are, and what is to be told of them after the
     // other was taken up.
@@ -753,12 +758,12 @@ async fn run(
                                 if !out.buttons.steams() && let evdev::FFEffectKind::Rumble { strong_magnitude, weak_magnitude } = data.kind {
                                     // No length: till it is stopped.
                                     let long = if data.replay.length == 0 { 60_000 } else { data.replay.length as u64 * v as u64 };
-                                    let _ = shake.send(steampad::Rumble { strong: strong_magnitude, weak: weak_magnitude, long: Duration::from_millis(long) });
+                                    shake(steampad::Rumble { strong: strong_magnitude, weak: weak_magnitude, long: Duration::from_millis(long) });
                                 }
                                 continue;
                             }
                             if v == 0 && by_ext {
-                                let _ = shake.send(steampad::Rumble { strong: 0, weak: 0, long: Duration::ZERO });
+                                shake(steampad::Rumble { strong: 0, weak: 0, long: Duration::ZERO });
                             }
                             // Uploaded while the real pad was away: upload now.
                             if real.is_none() {

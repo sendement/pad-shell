@@ -768,13 +768,20 @@ struct Front {
     game: bool,
     /// Steam gives it a pad of its own.
     steam: bool,
+    /// Started so that it sees Sony's pads itself.
+    sony: bool,
 }
 
 /// Steam hides our pad from a program it has a layout for.
 fn hidden_by_steam(env: &[u8]) -> bool {
+    hidden(env, "0x045e/0x028e")
+}
+
+/// Is this pad one that SDL (and Wine with it) leaves alone there?
+fn hidden(env: &[u8], pad: &str) -> bool {
     env.split(|b| *b == 0)
         .find_map(|kv| kv.strip_prefix(b"SDL_GAMECONTROLLER_IGNORE_DEVICES="))
-        .is_some_and(|v| String::from_utf8_lossy(v).to_lowercase().split(',').any(|d| d.trim() == "0x045e/0x028e"))
+        .is_some_and(|v| String::from_utf8_lossy(v).to_lowercase().split(',').any(|d| d.trim() == pad))
 }
 
 fn front() -> Option<Front> {
@@ -784,7 +791,9 @@ fn front() -> Option<Front> {
     let title = || w["initialTitle"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned);
     let name = crate::icons::name_of(&class).or_else(title).unwrap_or_else(|| class.clone());
     let env = w["pid"].as_i64().and_then(|p| std::fs::read(format!("/proc/{p}/environ")).ok()).unwrap_or_default();
-    Some(Front { game: crate::game::is_game(&w), steam: hidden_by_steam(&env), class, name })
+    let (game, steam) = (crate::game::is_game(&w), hidden_by_steam(&env));
+    let sony = game && !steam && !env.is_empty() && !hidden(&env, "0x054c/0x0ce6");
+    Some(Front { game, steam, sony, class, name })
 }
 
 /// In some of its windows (Big Picture, the layouts' editor) Steam goes by
@@ -885,6 +894,10 @@ pub fn spawn(pad: crate::pad::Handle) {
             let in_steam = front.as_ref().is_some_and(|f| f.class == "steam");
             map.steam_ui = in_steam && steam_goes_now();
             map.steams = map.steam_ui || front.as_ref().is_some_and(|f| f.steam);
+            let sony = front.as_ref().is_some_and(|f| f.sony);
+            if crate::sonypad::NATIVE.swap(sony, std::sync::atomic::Ordering::SeqCst) != sony {
+                log::info!("sony pads are {}", if sony { "the game's" } else { "ours" });
+            }
             if map != held {
                 log::info!("buttons changed for the window in front: {}, sticks {:?}", map.buttons.len(), map.sticks.map(|s| s.mode));
                 pad.buttons(map.clone());
@@ -932,6 +945,7 @@ fn say(l: &Lang) -> Say {
     let look = crate::config::Config::load().pad_look;
     let style = match look.as_str() {
         "auto" if crate::steampad::here() => Style::Steam,
+        "auto" if crate::sonypad::here() => Style::Ps,
         "auto" => Style::Xbox,
         id => Style::named(id),
     };
@@ -1395,7 +1409,7 @@ mod tests {
 
     #[test]
     fn whose_layout_it_is() {
-        let f = |game, steam| Front { class: "g".into(), name: "G".into(), game, steam };
+        let f = |game, steam| Front { class: "g".into(), name: "G".into(), game, steam, sony: false };
         let buttons = BTreeMap::from([("a".to_owned(), "pad:b".to_owned()), ("pl".to_owned(), "key:KEY_M".to_owned())]);
         let mut s = Store { all: Layout { buttons, ..Default::default() }, ..Store::default() };
         assert_eq!(now(&s, Some(&f(true, false))).buttons.len(), 2);

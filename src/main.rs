@@ -50,6 +50,7 @@ mod screen;
 mod select;
 mod select_ui;
 mod sfx;
+mod sonypad;
 mod start;
 mod steampad;
 mod storage;

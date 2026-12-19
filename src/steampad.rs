@@ -11,6 +11,7 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
@@ -26,7 +27,13 @@ pub enum Ev {
     Touch(usize, Option<(f32, f32, f32)>),
 }
 
+/// Which of the pads beside the built-in one was used last: it rumbles.
+pub static IN_HAND: AtomicU8 = AtomicU8::new(0);
+pub const STEAM: u8 = 1;
+pub const SONY: u8 = 2;
+
 /// To rumble so (both 0: stop), and for how long.
+#[derive(Debug, Clone, Copy)]
 pub struct Rumble {
     pub strong: u16,
     pub weak: u16,
@@ -72,20 +79,19 @@ const AXES: [AbsoluteAxisCode; 8] = [
 const REST: f32 = 0.06;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct State {
-    buttons: u32,
+pub struct State {
+    pub buttons: u32,
     /// In the order of `AXES`.
-    axes: [i32; 8],
-    /// The thumbs on the trackpads, as they come: the right one, the left.
-    thumbs: [Option<Thumb>; 2],
+    pub axes: [i32; 8],
+    /// The thumbs on the trackpads: the right one, the left.
+    pub thumbs: [Option<Thumb>; 2],
 }
 
-/// Where it is, how hard it presses, has it clicked.
+/// Where it is (-1..1, down positive), how hard it presses (1: it clicks).
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Thumb {
-    at: (i16, i16),
-    press: i16,
-    click: bool,
+pub struct Thumb {
+    pub at: (f32, f32),
+    pub press: f32,
 }
 
 /// The trackpad clicks when pressed so hard (a real one: 8870 to 9040).
@@ -103,9 +109,24 @@ impl State {
         }
         let buttons = u32::from_le_bytes(r[2..6].try_into().ok()?);
         let v: [i32; 6] = std::array::from_fn(|i| i16::from_le_bytes([r[6 + i * 2], r[7 + i * 2]]) as i32);
-        let stick = |x: i32, y: i32| {
-            // Up is positive here, and negative for evdev.
-            let (x, y) = (x as f32 / 32767.0, -y as f32 / 32767.0);
+        // Up is positive here, and negative for evdev.
+        let part = |v: i32| v as f32 / 32767.0;
+        let thumbs = TRACKPADS.map(|(touched, click, at)| {
+            let v = |i: usize| Some(i16::from_le_bytes([*r.get(i)?, *r.get(i + 1)?]) as f32);
+            if buttons >> touched & 1 == 0 {
+                return None;
+            }
+            let press = v(at + 4)?.max(0.0) / CLICKS;
+            let press = if buttons >> click & 1 == 1 { press.max(1.0) } else { press };
+            Some(Thumb { at: (v(at)? / 32768.0, -v(at + 2)? / 32768.0), press })
+        });
+        let sticks = [part(v[2]), -part(v[3]), part(v[4]), -part(v[5])];
+        Some(State::of(buttons, sticks, [v[0], v[1]].map(|t| t.max(0) * 255 / 32767), thumbs))
+    }
+
+    /// Sticks: -1..1, down positive; triggers: 0..255.
+    pub fn of(buttons: u32, sticks: [f32; 4], trig: [i32; 2], thumbs: [Option<Thumb>; 2]) -> State {
+        let stick = |x: f32, y: f32| {
             let mag = x.hypot(y);
             if mag <= REST {
                 return [0, 0];
@@ -113,28 +134,20 @@ impl State {
             let k = (mag - REST) / (1.0 - REST) / mag;
             [x, y].map(|v| (v * k * 32767.0).round().clamp(-32768.0, 32767.0) as i32)
         };
-        let ([lx, ly], [rx, ry]) = (stick(v[2], v[3]), stick(v[4], v[5]));
-        let trig = |t: i32| t.max(0) * 255 / 32767;
+        let ([lx, ly], [rx, ry]) = (stick(sticks[0], sticks[1]), stick(sticks[2], sticks[3]));
         let on = |b: u32| (buttons >> b & 1) as i32;
-        let thumbs = TRACKPADS.map(|(touched, click, at)| {
-            let v = |i: usize| Some(i16::from_le_bytes([*r.get(i)?, *r.get(i + 1)?]));
-            (buttons >> touched & 1 == 1).then(|| Some(Thumb { at: (v(at)?, v(at + 2)?), press: v(at + 4)?, click: buttons >> click & 1 == 1 })).flatten()
-        });
-        Some(State { buttons, thumbs, axes: [lx, ly, rx, ry, trig(v[0]), trig(v[1]), on(11) - on(12), on(10) - on(13)] })
+        State { buttons, thumbs, axes: [lx, ly, rx, ry, trig[0], trig[1], on(11) - on(12), on(10) - on(13)] }
     }
 
     /// What happened since.
-    fn since(&self, was: &State) -> Vec<Ev> {
+    pub fn since(&self, was: &State) -> Vec<Ev> {
         let turned = |bit: u32| (self.buttons ^ was.buttons) >> bit & 1 == 1;
         let on = |bit: u32| self.buttons >> bit & 1 == 1;
         let keys = KEYS.iter().filter(|k| turned(k.0)).map(|k| Ev::Input(InputEvent::new(EventType::KEY.0, k.1.0, on(k.0) as i32)));
         let paddles = PADDLES.iter().filter(|p| turned(p.0)).map(|p| Ev::Paddle(p.1, on(p.0)));
         let axes = (0..8).filter(|i| self.axes[*i] != was.axes[*i]).map(|i| Ev::Input(InputEvent::new(EventType::ABSOLUTE.0, AXES[i].0, self.axes[i])));
         let thumbs = (0..2).filter(|i| self.thumbs[*i] != was.thumbs[*i]).map(|i| {
-            Ev::Touch(i, self.thumbs[i].map(|t| {
-                let press = t.press.max(0) as f32 / CLICKS;
-                (t.at.0 as f32 / 32768.0, -(t.at.1 as f32) / 32768.0, if t.click { press.max(1.0) } else { press })
-            }))
+            Ev::Touch(i, self.thumbs[i].map(|t| (t.at.0, t.at.1, t.press)))
         });
         keys.chain(paddles).chain(axes).chain(thumbs).collect()
     }
@@ -228,6 +241,9 @@ fn run(tx: UnboundedSender<Ev>, rumble: Receiver<Rumble>) {
         }
         while let Ok(r) = rumble.try_recv() {
             // The new one now, and not when the old one is due again.
+            if IN_HAND.load(Ordering::SeqCst) != STEAM && (r.strong, r.weak) != (0, 0) {
+                continue;
+            }
             sent = Instant::now() - Duration::from_secs(1);
             let until = Instant::now() + r.long;
             shake = Some((r, until));
@@ -261,6 +277,7 @@ fn run(tx: UnboundedSender<Ev>, rumble: Receiver<Rumble>) {
                             log::info!("steam controller: {}", p.path.display());
                         }
                         for e in now.since(&p.last.unwrap_or_default()) {
+                            IN_HAND.store(STEAM, Ordering::SeqCst);
                             if tx.send(e).is_err() {
                                 return;
                             }

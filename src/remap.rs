@@ -257,6 +257,8 @@ pub struct Rules {
     pub sticks: [Stick; 2],
     /// Steam gives the program in front the pads it reads itself.
     pub steams: bool,
+    /// It is a window of Steam's where it goes by the pads itself.
+    pub steam_ui: bool,
 }
 
 const WASD: [KeyCode; 4] = [KeyCode::KEY_W, KeyCode::KEY_A, KeyCode::KEY_S, KeyCode::KEY_D];
@@ -406,6 +408,7 @@ pub enum Act {
 pub struct Engine {
     map: Map,
     steams: bool,
+    steam_ui: bool,
     sticks: [Stick; 2],
     /// Where the sticks are, and which ways they count as pushed.
     tilt: [[i32; 2]; 2],
@@ -438,17 +441,22 @@ fn code(b: Btn) -> Option<KeyCode> {
 impl Engine {
     /// Another map. What is held is let go of: it would mean something else.
     pub fn set(&mut self, rules: Rules) -> Vec<Act> {
-        if rules.buttons == self.map && rules.sticks == self.sticks && rules.steams == self.steams {
+        if rules.buttons == self.map && rules.sticks == self.sticks && (rules.steams, rules.steam_ui) == (self.steams, self.steam_ui) {
             return Vec::new();
         }
         let acts = self.rest();
-        (self.map, self.sticks, self.steams) = (rules.buttons, rules.sticks, rules.steams);
+        (self.map, self.sticks) = (rules.buttons, rules.sticks);
+        (self.steams, self.steam_ui) = (rules.steams, rules.steam_ui);
         acts
     }
 
     /// The program in front hears Steam's copy of a pad Steam reads too.
     pub fn steams(&self) -> bool {
         self.steams
+    }
+
+    pub fn steam_ui(&self) -> bool {
+        self.steam_ui
     }
 
     pub fn maps(&self, b: Btn) -> bool {
@@ -779,10 +787,26 @@ fn front() -> Option<Front> {
     Some(Front { game: crate::game::is_game(&w), steam: hidden_by_steam(&env), class, name })
 }
 
-/// Steam's own window: it hears the pads it reads by itself.
-fn steam_in_front() -> bool {
-    let w = crate::hypr::request_blocking("j/activewindow").ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());
-    w.is_some_and(|w| w["class"].as_str() == Some("steam"))
+/// In some of its windows (Big Picture, the layouts' editor) Steam goes by
+/// the pads it reads, in others it gives them the desktop layout. Which one
+/// is in front it tells in its log.
+fn steam_goes(log: &str) -> bool {
+    log.lines().rev().find(|l| l.contains("OnFocusWindowChanged")).is_some_and(|l| l.trim_end().ends_with("AppID 769"))
+}
+
+fn steam_goes_now() -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Some(home) = std::env::var_os("HOME") else { return false };
+    let path = std::path::Path::new(&home).join(".local/share/Steam/logs/controller_ui.txt");
+    let tail = || -> std::io::Result<Vec<u8>> {
+        let mut f = std::fs::File::open(path)?;
+        let len = f.metadata()?.len();
+        f.seek(SeekFrom::Start(len.saturating_sub(128 * 1024)))?;
+        let mut b = Vec::new();
+        f.read_to_end(&mut b)?;
+        Ok(b)
+    };
+    tail().is_ok_and(|b| steam_goes(&String::from_utf8_lossy(&b)))
 }
 
 /// The map that holds now. Only games have one, and what was given its own.
@@ -858,7 +882,9 @@ pub fn spawn(pad: crate::pad::Handle) {
             }
             let front = front();
             let mut map = now(&store, front.as_ref());
-            map.steams = front.as_ref().map_or_else(steam_in_front, |f| f.steam);
+            let in_steam = front.as_ref().is_some_and(|f| f.class == "steam");
+            map.steam_ui = in_steam && steam_goes_now();
+            map.steams = map.steam_ui || front.as_ref().is_some_and(|f| f.steam);
             if map != held {
                 log::info!("buttons changed for the window in front: {}, sticks {:?}", map.buttons.len(), map.sticks.map(|s| s.mode));
                 pad.buttons(map.clone());
@@ -866,13 +892,16 @@ pub fn spawn(pad: crate::pad::Handle) {
             }
             // Till the window in front changes or the file does.
             loop {
-                match rx.recv_timeout(Duration::from_secs(1)) {
+                // Steam tells a little later than the window comes.
+                let wait = if in_steam { 250 } else { 1000 };
+                match rx.recv_timeout(Duration::from_millis(wait)) {
                     Ok(()) => {
                         while rx.try_recv().is_ok() {}
                         break;
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
                     Err(_) if std::fs::metadata(file()).and_then(|m| m.modified()).ok() != read => break,
+                    Err(_) if in_steam && steam_goes_now() != held.steam_ui => break,
                     Err(_) => {}
                 }
             }
@@ -1405,6 +1434,15 @@ mod tests {
         // One that was given something can still be found.
         change(&mut s, None, "buttons:pl2", "kind", &json!("none")).unwrap();
         assert_eq!(ids(&s, Style::Xbox), (18, true));
+    }
+
+    #[test]
+    fn where_steam_goes_by_the_pad() {
+        let of = |s: &str| format!("[x] Loaded Config\r\n[x] OnFocusWindowChanged to window type: {s}\r\n[x] Loaded Config for App ID 413080\r\n");
+        let (desk, ui) = (of("k_nGameIDControllerConfigs_Desktop, AppID 413080"), of("k_nGameIDControllerConfigs_ClientUI, AppID 769"));
+        assert!(steam_goes(&format!("{desk}{ui}")));
+        assert!(!steam_goes(&format!("{ui}{desk}")));
+        assert!(!steam_goes("nothing of it"));
     }
 
     #[test]

@@ -960,6 +960,16 @@ async fn run(
             continue;
         }
         let held = h.held.load(Ordering::SeqCst);
+        // Steam goes by it in this window: neither keys nor the pointer.
+        let ev = if ext && !held && out.buttons.steam_ui() {
+            match ev.destructure() {
+                EventSummary::Key(_, k, v) if v != 0 && !matches!(btn_of(k), Some(Btn::Guide | Btn::Quick)) => continue,
+                EventSummary::AbsoluteAxis(_, a, _) => InputEvent::new(EventType::ABSOLUTE.0, a.0, 0),
+                _ => ev,
+            }
+        } else {
+            ev
+        };
         match ev.destructure() {
             EventSummary::Key(_, k, v) if v != 2 => {
                 used();

@@ -378,7 +378,7 @@ fn find_source() -> Option<Source> {
 /// this; Steam gives its games a list of its own, and lets its copies in
 /// (SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD goes before the list).
 fn hide(vendor: u16, product: u16) {
-    const VAR: &str = "SDL_GAMECONTROLLER_IGNORE_DEVICES";
+    const VAR: &str = crate::native::VAR;
     static DONE: AtomicBool = AtomicBool::new(false);
     if DONE.swap(true, Ordering::SeqCst) {
         return;

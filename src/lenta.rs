@@ -35,7 +35,8 @@ pub fn install() {
         "exec": ["./pad-shell", "lenta-module"],
         "icon": "settings",
         "pages": true,
-        "show": "section"
+        "show": "section",
+        "game": crate::native::hook()
     });
     let text = serde_json::to_string_pretty(&manifest).unwrap_or_default() + "\n";
     let res = (|| -> std::io::Result<()> {
@@ -81,6 +82,7 @@ pub async fn serve() -> Result<()> {
     let id = req["id"].as_str().unwrap_or_default();
     let op = req["op"].as_str().unwrap_or("page");
     let mut answer = match op {
+        "set" if page == crate::native::PAGE => crate::native::set(&l, id, &req["value"], &req["game"]),
         "set" if page == "power" => tune::set(&l, id, &req["value"]),
         "press" if page == "power" => tune::press(&l, id),
         "press" if page == crate::off::PAGE => crate::off::press(&l, id),
@@ -100,10 +102,12 @@ pub async fn serve() -> Result<()> {
             None => set(&mut h, &l, id, &req["value"]).await,
         },
         "press" => crate::lenta_net::press(&l, page, id).unwrap_or_else(|| json!({})),
+        _ if page == crate::native::PAGE => crate::native::page(&l, &req["game"]),
         _ => page_named(&mut h, &l, page).await,
     };
-    // Every page brings the panel along: its values change.
-    if (op == "page" || answer.get("items").is_some())
+    // Every page brings the panel along: its values change. Not a game's tab.
+    if page != crate::native::PAGE
+        && (op == "page" || answer.get("items").is_some())
         && let Some(o) = answer.as_object_mut()
     {
         o.insert("nav".into(), nav(&l));

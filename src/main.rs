@@ -24,6 +24,7 @@ mod lenta;
 mod lights;
 mod load;
 mod media;
+mod native;
 mod notes;
 mod off;
 mod tray;

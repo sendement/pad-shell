@@ -12,6 +12,7 @@ mod dummy;
 mod edges;
 mod fans;
 mod finger;
+mod frames;
 mod game;
 mod gyro;
 mod hotkeys;

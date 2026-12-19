@@ -83,6 +83,7 @@ pub async fn serve() -> Result<()> {
     let op = req["op"].as_str().unwrap_or("page");
     let mut answer = match op {
         "set" if page == crate::native::PAGE => crate::native::set(&l, id, &req["value"], &req["game"]),
+        "set" if page == crate::frames::PAGE => crate::frames::set(&l, id, &req["value"]),
         "set" if page == "power" => tune::set(&l, id, &req["value"]),
         "press" if page == "power" => tune::press(&l, id),
         "press" if page == crate::off::PAGE => crate::off::press(&l, id),
@@ -149,6 +150,7 @@ async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
             }
             "notes_set" => notes_page(l),
             "screen" => screen_page(l),
+            crate::frames::PAGE => crate::frames::page(l),
             crate::off::PAGE => crate::off::page(l),
             crate::saver::PAGE => crate::saver::page(l),
             crate::fans::PAGE => crate::fans::page(l),

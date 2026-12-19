@@ -707,6 +707,7 @@ fn settings_of(w: &W) -> Option<(&'static str, Option<&'static str>)> {
         W::Flip(Flip::Lights) => (crate::lights::PAGE, None),
         W::Flip(Flip::Saver) => (crate::saver::PAGE, None),
         W::Flip(Flip::Keyboard) => ("keyboard", None),
+        W::Flip(Flip::Frames) => ("power", Some(crate::frames::PAGE)),
         W::Jump(page) => (page, None),
         _ => return None,
     })
@@ -1411,6 +1412,11 @@ impl Panel {
             Flip::Gestures => {
                 flips.gestures = !flips.gestures;
                 flips.gestures
+            }
+            Flip::Frames => {
+                let Some((on, _)) = &mut flips.frames else { return };
+                *on = !*on;
+                *on
             }
         };
         self.ours_flip = Some(Instant::now());
@@ -4043,9 +4049,16 @@ fn quick_section(d: &mut Draw, s: &mut Shown, levels: &Levels, net: &Net, body: 
     // Of the section "Управление": on and off here, or straight there.
     y += small_h + between;
     let w = (body.width() - gap() * 3.0) / 4.0;
+    let frames = f.frames.map(|(_, n)| format!("Кадры {n}×")).unwrap_or_default();
+    // In a game with frame generation its switch takes the hotkeys' place:
+    // they are for programs.
+    let second: (W, &str, bool, fn(&Painter, Pos2, f32, Color32)) = match f.frames {
+        Some((on, _)) => (W::Flip(Flip::Frames), &frames, on, frames_icon),
+        None => (W::Jump(crate::hotkeys::PAGE), "Клавиши", false, |p, c, s, col| part_icon(p, c, s, col, crate::hotkeys::PAGE)),
+    };
     let last: [(W, &str, bool, fn(&Painter, Pos2, f32, Color32)); 4] = [
         (W::Jump(crate::remap::PAGE), "Геймпад", false, crate::bar::pad_icon),
-        (W::Jump(crate::hotkeys::PAGE), "Клавиши", false, |p, c, s, col| part_icon(p, c, s, col, crate::hotkeys::PAGE)),
+        second,
         (W::Flip(Flip::Keyboard), "Клавиатура", f.keyboard, |p, c, s, col| part_icon(p, c, s, col, "keyboard")),
         (W::Flip(Flip::Gestures), "Жесты", f.gestures, |p, c, s, col| part_icon(p, c, s, col, "touch")),
     ];
@@ -4444,6 +4457,14 @@ fn rate_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
     for (i, k) in [0.35, 0.65, 1.0].into_iter().enumerate() {
         let r = Rect::from_center_size(c + vec2((i as f32 - 1.0) * s * 0.24, 0.0), vec2(s * 0.46, s * 0.72));
         p.rect_stroke(r, s * 0.1, pen(s, col.gamma_multiply(k)), StrokeKind::Inside);
+    }
+}
+
+/// Frames one behind another, the last the brightest.
+fn frames_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    for (at, k) in [(-0.2, 0.4), (0.0, 0.65), (0.2, 1.0)] {
+        let r = Rect::from_center_size(c + vec2(at * s, at * s * 0.8), vec2(s * 0.56, s * 0.46));
+        p.rect_stroke(r, s * 0.1, pen(s, col.gamma_multiply(k)), StrokeKind::Middle);
     }
 }
 

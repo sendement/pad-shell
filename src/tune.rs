@@ -435,7 +435,13 @@ pub fn page(l: &Lang) -> Value {
         Ok(s) => s,
         Err(e) => return json!({ "title": l.t("Performance", "Производительность"), "items": [{ "type": "text", "text": format!("{e:#}") }] }),
     };
-    page_of(l, &store, &machine::state(Path::new("/")), front(), helper())
+    let mut page = page_of(l, &store, &machine::state(Path::new("/")), front(), helper());
+    // The watts and the frames are chosen together.
+    if let (Some(link), Some(items)) = (crate::frames::link(l), page["items"].as_array_mut()) {
+        let at = items.iter().position(|i| i["type"] == "header").unwrap_or(items.len());
+        items.insert(at, link);
+    }
+    page
 }
 
 fn page_of(l: &Lang, store: &Store, s: &State, front: Option<(String, String)>, helper: bool) -> Value {

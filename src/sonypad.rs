@@ -3,6 +3,10 @@
 //! hears them there; Steam reads the pad past them (hidraw), as it does with
 //! the Steam Controller, and the same holds for it (see `pad`).
 //!
+//! While Steam has the pad open, its helper (steamos-manager) turns the
+//! touchpad off for everybody else ("inhibited"): then the touches are read
+//! past the kernel's device too.
+//!
 //! A game may be started to see the pad itself (it is not in the list of
 //! those hidden): then it is the game's, and only Guide is ours.
 
@@ -11,8 +15,11 @@ use evdev::{
     AbsoluteAxisCode, Device, EventSummary, FFEffect, FFEffectData, FFEffectKind, FFReplay, FFTrigger, KeyCode,
     SynchronizationCode,
 };
+use std::fs::File;
+use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -54,6 +61,27 @@ struct Slot {
     y: i32,
     /// Which finger it is (0: the right one), since it came.
     side: Option<usize>,
+}
+
+/// What the touchpad does in a pad's own report: each finger's number and
+/// place (None: not there), and whether it is pressed. The kernel's
+/// hid-playstation has the layouts.
+fn raw_touch(product: u16, r: &[u8]) -> Option<([Option<(u8, i32, i32)>; 2], bool)> {
+    let sense = matches!(product, 0x0ce6 | 0x0df2);
+    // By wire, by Bluetooth.
+    let (buttons, points) = match (sense, *r.first()?, r.len()) {
+        (true, 0x01, 64..) => (10, 33),
+        (true, 0x31, 64..) => (11, 34),
+        (false, 0x01, 64..) => (7, 35),
+        (false, 0x11, 64..) => (9, 37),
+        _ => return None,
+    };
+    let point = |i: usize| {
+        let p = &r[points + i * 4..][..4];
+        let (a, b, c, d) = (p[0], p[1] as i32, p[2] as i32, p[3] as i32);
+        (a & 0x80 == 0).then_some((a & 0x7f, (c & 0x0f) << 8 | b, d << 4 | c >> 4))
+    };
+    Some(([point(0), point(1)], r[buttons] & 2 != 0))
 }
 
 #[derive(Debug, Default)]
@@ -109,6 +137,34 @@ impl Now {
         }
     }
 
+    /// As `raw_touch` has it. True: something is new.
+    fn raw(&mut self, (points, pressed): ([Option<(u8, i32, i32)>; 2], bool), ids: &mut [Option<u8>; 2], was: &mut bool, size: (i32, i32)) -> bool {
+        let mut new = false;
+        for i in 0..2 {
+            let s = &mut self.slots[i];
+            let id = points[i].map(|p| p.0);
+            if id != ids[i] {
+                // Another touch, though none was seen to end.
+                *s = Slot { on: id.is_some(), side: None, ..*s };
+                ids[i] = id;
+                new = true;
+            }
+            if let Some((_, x, y)) = points[i].filter(|p| (p.1, p.2) != (s.x, s.y)) {
+                (s.x, s.y) = (x, y);
+                new = true;
+            }
+        }
+        if new {
+            self.settle(size);
+        }
+        if pressed != *was {
+            *was = pressed;
+            self.click(pressed);
+            new = true;
+        }
+        new
+    }
+
     /// A report is over: whose each new touch is. The half it came to says,
     /// unless that finger is there already.
     fn settle(&mut self, (w, _): (i32, i32)) {
@@ -157,8 +213,24 @@ struct Pad {
     size: (i32, i32),
     now: Now,
     told: State,
+    /// The touchpad's switch (see the top), its pad's own reports while it
+    /// is off.
+    off: Option<PathBuf>,
+    raw: Option<Raw>,
     grabbed: bool,
     effect: Option<FFEffect>,
+}
+
+/// A pad's own reports, for its touches.
+struct Raw {
+    file: File,
+    ids: [Option<u8>; 2],
+    pressed: bool,
+}
+
+/// The switch of an input device.
+fn switch(node: &Path) -> Option<PathBuf> {
+    Some(Path::new("/sys/class/input").join(node.file_name()?).join("device/inhibited"))
 }
 
 /// Nodes of the kernel's devices of Sony's pads: which pad (by its HID
@@ -200,7 +272,7 @@ fn find(pads: &mut Vec<Pad>) {
         if pads.iter().any(|p| p.sys == *sys && p.touch.is_some()) {
             continue;
         }
-        let (mut pad, mut touch) = (None, None);
+        let (mut pad, mut touch, mut off) = (None, None, None);
         for (_, path) in all.iter().filter(|n| n.0 == *sys) {
             let Ok(d) = Device::open(path) else { continue };
             let has = |k| d.supported_keys().is_some_and(|s| s.contains(k));
@@ -208,6 +280,7 @@ fn find(pads: &mut Vec<Pad>) {
                 pad = Some(d);
             } else if has(KeyCode::BTN_TOOL_FINGER) {
                 touch = Some(d);
+                off = switch(path);
             }
         }
         let size = |t: &Device| {
@@ -228,6 +301,7 @@ fn find(pads: &mut Vec<Pad>) {
                 }
                 p.size = size(&t);
                 p.touch = Some(t);
+                p.off = off;
             }
             continue;
         }
@@ -241,6 +315,8 @@ fn find(pads: &mut Vec<Pad>) {
             touch,
             now: Now::default(),
             told: State::default(),
+            off,
+            raw: None,
             grabbed: false,
             effect: None,
         });
@@ -263,6 +339,48 @@ impl Pad {
         self.grabbed = on;
     }
 
+    /// The touchpad is off: its touches from the pad's reports, or no more.
+    fn look_past(&mut self) {
+        let off = self.off.as_ref().and_then(|f| std::fs::read(f).ok()).is_some_and(|b| b.starts_with(b"1"));
+        if off == self.raw.is_some() {
+            return;
+        }
+        // Where the fingers were is not known now.
+        self.now.slots = Default::default();
+        self.now.click = None;
+        self.raw = None;
+        if !off {
+            return log::info!("sony pad: its touchpad is on again");
+        }
+        let node = std::fs::read_dir(Path::new(&self.sys).join("hidraw")).ok().and_then(|mut d| d.next()?.ok()).map(|e| Path::new("/dev").join(e.file_name()));
+        let Some(node) = node else { return };
+        match File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(&node) {
+            Ok(file) => {
+                log::info!("sony pad: its touchpad is off, read from {}", node.display());
+                self.raw = Some(Raw { file, ids: [None; 2], pressed: false });
+            }
+            // Tried again by and by.
+            Err(e) => log::debug!("sony pad: {}: {e}", node.display()),
+        }
+    }
+
+    fn read_raw(&mut self, each: &mut impl FnMut(&mut Now)) {
+        let Some(raw) = &mut self.raw else { return };
+        let product = self.pad.input_id().product();
+        let mut buf = [0u8; 128];
+        // It comes to an end: the node gives no more than it has.
+        while let Ok(n) = raw.file.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            if let Some(t) = raw_touch(product, &buf[..n])
+                && self.now.raw(t, &mut raw.ids, &mut raw.pressed, self.size)
+            {
+                each(&mut self.now);
+            }
+        }
+    }
+
     /// Reads what has come. False: it is gone.
     fn read(&mut self, mut each: impl FnMut(&mut Now, &[(u16, (i32, i32))])) -> bool {
         let gone = |e: &std::io::Error| !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted);
@@ -282,6 +400,10 @@ impl Pad {
             }
             Err(e) if gone(&e) => return false,
             Err(_) => {}
+        }
+        if self.raw.is_some() {
+            self.read_raw(&mut |now| each(now, &[]));
+            return true;
         }
         let Some(t) = &mut self.touch else { return true };
         match t.fetch_events() {
@@ -346,6 +468,7 @@ fn run(tx: UnboundedSender<Ev>, held: Arc<AtomicBool>, rumble: Receiver<Rumble>)
         if looked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             looked = Some(Instant::now());
             find(&mut pads);
+            pads.iter_mut().for_each(Pad::look_past);
         }
         let native = || NATIVE.load(Ordering::SeqCst) && !held.load(Ordering::SeqCst);
         for p in &mut pads {
@@ -357,7 +480,13 @@ fn run(tx: UnboundedSender<Ev>, held: Arc<AtomicBool>, rumble: Receiver<Rumble>)
                 p.rumble(r);
             }
         }
-        let fds = pads.iter().flat_map(|p| [Some(p.pad.as_raw_fd()), p.touch.as_ref().map(|t| t.as_raw_fd())]).flatten();
+        // The reports come all the time: not waited for when they are a game's.
+        let lent = native();
+        let touches = |p: &Pad| match &p.raw {
+            Some(r) => (!lent).then(|| r.file.as_raw_fd()),
+            None => p.touch.as_ref().map(|t| t.as_raw_fd()),
+        };
+        let fds = pads.iter().flat_map(|p| [Some(p.pad.as_raw_fd()), touches(p)]).flatten();
         let mut fds: Vec<libc::pollfd> = fds.map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
         // In hand, it may be told to rumble: that waits no longer.
         let wait = if pads.is_empty() { 2000 } else if mine { 20 } else { 250 };
@@ -417,6 +546,37 @@ mod tests {
         n.axis(AbsoluteAxisCode::ABS_HAT0Y, -1, (-1, 1));
         let s = n.state(SIZE);
         assert!(s.axes[1] < -32700 && s.axes[7] == -1, "{s:?}");
+    }
+
+    #[test]
+    fn touches_from_the_pads_own_reports() {
+        // As a DualSense sent it, by wire: both fingers gone, and where they were.
+        let hex = "01807d7e76000082080000001d5876360400fefffaff6d06b01f54005f66575f11ca7f1725ae26f01931090900000000007079575f290800efc492c881b10269";
+        let mut r: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        assert_eq!(raw_touch(0x0ce6, &r), Some(([None, None], false)));
+        r[33] = 0x4b;
+        r[10] |= 2;
+        let there = raw_touch(0x0ce6, &r).unwrap();
+        assert_eq!(there, ([Some((0x4b, 1919, 593)), None], true));
+        // By Bluetooth the same is one byte further; a DualShock's elsewhere.
+        let mut b = vec![0x31u8, 0];
+        b.extend(&r[1..]);
+        assert_eq!(raw_touch(0x0df2, &b), Some(there));
+        let mut d = vec![0u8; 64];
+        (d[0], d[7], d[39]) = (1, 2, 0x80);
+        d[35..39].copy_from_slice(&[5, 0x2c, 0x41, 0x1f]);
+        assert_eq!(raw_touch(0x09cc, &d), Some(([Some((5, 0x12c, 0x1f4)), None], true)));
+        assert_eq!(raw_touch(0x0ce6, &r[..10]), None);
+
+        let (mut n, mut ids, mut was) = (Now::default(), [None; 2], false);
+        assert!(n.raw(there, &mut ids, &mut was, SIZE));
+        assert_eq!(n.state(SIZE).thumbs.map(|t| t.map(|t| t.press)), [Some(1.0), None]);
+        assert!(!n.raw(there, &mut ids, &mut was, SIZE));
+        // Lifted and put down at the left between two reports: the other one.
+        assert!(n.raw(([Some((0x4c, 300, 500)), None], false), &mut ids, &mut was, SIZE));
+        assert_eq!(n.state(SIZE).thumbs.map(|t| t.map(|t| t.press)), [None, Some(0.0)]);
+        assert!(n.raw(([None, None], false), &mut ids, &mut was, SIZE));
+        assert_eq!(n.state(SIZE).thumbs, [None, None]);
     }
 
     #[test]

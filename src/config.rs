@@ -240,7 +240,7 @@ impl Default for Config {
             bar_edge: "top".into(),
             bar_size: 1.0,
             bar_tdp: "limit".into(),
-            bar_items: ["start", "spaces", "mode", "clock", "tray", "notes", "devices", "tdp", "battery", "panel"].map(String::from).to_vec(),
+            bar_items: ["start", "spaces", "mode", "clock", "tray", "layout", "notes", "devices", "tdp", "battery", "panel"].map(String::from).to_vec(),
             bar_islands: ["clock", "battery"].map(String::from).to_vec(),
             notes_toast: "all".into(),
             notes_full: "important".into(),
@@ -358,7 +358,7 @@ pub fn set(key: &str, value: toml_edit::Item) -> anyhow::Result<()> {
 }
 
 /// Dock items that came after users had their own lists.
-const NEW_ITEMS: [&str; 3] = ["start", "spaces", "panel"];
+const NEW_ITEMS: [&str; 4] = ["start", "spaces", "panel", "layout"];
 
 impl Config {
     /// (right, left) stick modes.

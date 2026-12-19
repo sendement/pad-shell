@@ -207,6 +207,8 @@ const OURS_NET: Duration = Duration::from_secs(5);
 /// Touch id the mouse plays.
 const MOUSE: i32 = i32::MIN;
 const TAP: f32 = 12.0;
+/// The second click of two, at most so long after the first.
+const DOUBLE: Duration = Duration::from_millis(400);
 const ROUND: f32 = 22.0;
 /// The names of the sections drawn here.
 const OWN: [&str; SECTIONS] = ["Быстрое"];
@@ -313,6 +315,9 @@ struct Shown {
     view: Option<(Rect, f32)>,
     held: Option<(Btn, Instant)>,
     touch: Option<Touch>,
+    /// The card the mouse clicked last, when and where: a second click
+    /// there opens it (the card may have moved from under it meanwhile).
+    clicked: Option<(String, Instant, Pos2)>,
     scroll: f32,
     scroll_to: f32,
     /// The window's list of sections: where it is, where to, where drawn and
@@ -780,6 +785,7 @@ impl Panel {
             stack: Vec::new(),
             choice: None,
             screen: None,
+            clicked: None,
             armed: None,
             refresh: None,
             tops: Vec::new(),
@@ -1044,6 +1050,23 @@ impl Panel {
             W::Wifi | W::Bluetooth | W::Output => true,
             W::Line(k) => self.lines().iter().any(|l| l.key == *k && matches!(l.kind, Kind::Note { .. } | Kind::Item { menu: true, .. })),
             _ => false,
+        }
+    }
+
+    /// A notification's or a tray program's own line (not one under it).
+    fn is_card(w: &W) -> bool {
+        matches!(w, W::Line(k) if matches!(notes::parse(k), Some((_, None))) || k.starts_with("t:") && !k.contains('|'))
+    }
+
+    /// To the program itself.
+    fn open_card(&mut self, w: W) {
+        // All that some can do is show their menu: not to be folded again.
+        let W::Line(k) = &w else { return };
+        let lines = self.lines();
+        let shows = lines.iter().any(|l| l.key == *k && matches!(l.kind, Kind::Item { open: true, .. }));
+        let only_menu = tray::parse(k).is_some_and(|(svc, _)| tray::list().iter().any(|i| i.svc == svc && i.only_menu));
+        if !(shows && only_menu) {
+            self.press(w);
         }
     }
 
@@ -1958,17 +1981,21 @@ impl Panel {
             return;
         }
         // A finger held on a tile unfolds it.
-        if let Some(t) = &s.touch
-            && !t.spent
-            && t.since.elapsed() >= LONG
-            && let Some(w) = t.on.clone()
-            && self.unfolds(&w)
+        let long = s.touch.as_ref().filter(|t| !t.spent && t.since.elapsed() >= LONG).and_then(|t| Some((t.on.clone()?, t.id == MOUSE)));
+        if let Some((w, mouse)) = long
+            && (self.unfolds(&w) || Self::is_card(&w))
         {
+            // Of a card a finger opens the program; the mouse has its
+            // double click for that.
+            let card = Self::is_card(&w);
+            if card && mouse {
+                return;
+            }
             if let Some(t) = self.shown.as_mut().and_then(|s| s.touch.as_mut()) {
                 t.spent = true;
             }
             self.dirty = true;
-            self.unfold_or(w);
+            if card { self.open_card(w) } else { self.unfold_or(w) }
         }
     }
 
@@ -1999,8 +2026,13 @@ impl Panel {
         s.held = None;
         s.hover = None;
         let on = hit.as_ref().map(|h| h.1.clone());
-        s.touch = Some(Touch { id, start: at, from: at, at, since: Instant::now(), on, spent: false, sliding: false, scroll0: s.scroll });
+        let twice = s.clicked.take().filter(|c| id == MOUSE && c.1.elapsed() < DOUBLE && c.2.distance(at) < TAP);
+        s.touch = Some(Touch { id, start: at, from: at, at, since: Instant::now(), on, spent: twice.is_some(), sliding: false, scroll0: s.scroll });
         self.dirty = true;
+        if let Some((k, ..)) = twice {
+            self.open_card(W::Line(k));
+            return;
+        }
         if let Some((r, W::Slider(l))) = hit {
             self.slide_to(r, l, at.x);
         }
@@ -2079,7 +2111,15 @@ impl Panel {
                 if reachable(&w, s.win) {
                     s.focus = w.clone();
                 }
-                self.press(w);
+                if Self::is_card(&w) {
+                    if let (MOUSE, W::Line(k)) = (id, &w) {
+                        s.clicked = Some((k.clone(), Instant::now(), t.at));
+                    }
+                    // With nothing behind it, a click is all there is.
+                    if self.unfolds(&w) { self.unfold_or(w) } else { self.press(w) }
+                } else {
+                    self.press(w);
+                }
             }
             _ => {}
         }
@@ -2152,6 +2192,9 @@ fn first(lines: &[Line]) -> String {
     let card = lines.iter().find(|l| matches!(l.kind, Kind::Note { .. } | Kind::Item { .. }));
     card.or(lines.iter().find(|l| l.live())).map(|l| l.stop()).unwrap_or_default()
 }
+
+/// What cards do by the mouse and by a finger.
+const BY_HAND: &str = "Клик: раскрыть    2 клика, держать: открыть";
 
 /// Pages made here, not read.
 fn own_page(page: &str) -> bool {
@@ -2409,6 +2452,7 @@ fn side(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
         (0, Some(_)) => "A подключить    B свернуть",
         (0, None) => "A вкл/выкл    Y раскрыть    Menu в окно    B закрыть",
         _ => match focused(s, &all.lines) {
+            Some(Kind::Note { .. } | Kind::Item { .. }) if !s.pad => BY_HAND,
             Some(Kind::Note { .. }) => "A открыть    X убрать    Y раскрыть    B закрыть",
             Some(Kind::Item { .. }) => "A открыть    Y меню    Menu в окно    B закрыть",
             Some(Kind::Act { .. }) => "A выбрать    B свернуть",
@@ -2724,6 +2768,7 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
         W::Section(_) => "A открыть    LB/RB разделы    B или Menu сбоку",
         W::Search => "A искать    B или Menu сбоку",
         W::Found(_) => "A перейти    B сбросить поиск",
+        W::Line(_) if !s.pad && matches!(focused(s, &all.lines), Some(Kind::Note { .. } | Kind::Item { .. })) => BY_HAND,
         W::Line(_) if matches!(focused(s, &all.lines), Some(Kind::Note { .. })) => "A открыть    X убрать    Y раскрыть    держать X: убрать все    B к разделам",
         W::Line(_) if matches!(focused(s, &all.lines), Some(Kind::Item { .. })) => "A открыть    Y меню    B к разделам",
         W::Line(_) if s.choice.is_some() => "A выбрать    B назад",

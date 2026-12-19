@@ -64,6 +64,7 @@ pub const ITEMS: &[(&str, &str, &str)] = &[
     ("mode", "Pad mode", "Режим геймпада"),
     ("clock", "Clock", "Часы"),
     ("tray", "Background programs (PC profile)", "Лоток (в профиле ПК)"),
+    ("layout", "Keyboard layout (PC profile)", "Раскладка клавиатуры (в профиле ПК)"),
     ("notes", "Notifications", "Уведомления"),
     ("devices", "Bluetooth gear", "Bluetooth-аксессуары"),
     ("tdp", "TDP", "TDP"),
@@ -72,7 +73,7 @@ pub const ITEMS: &[(&str, &str, &str)] = &[
 ];
 
 /// Items for the mouse: in the PC profile only, never islands.
-pub const PC_ONLY: [&str; 4] = ["tray", "start", "spaces", "panel"];
+pub const PC_ONLY: [&str; 5] = ["tray", "layout", "start", "spaces", "panel"];
 
 /// What a click on the dock does.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -81,6 +82,8 @@ pub enum Hit {
     Pop(Which),
     Start,
     Panel,
+    /// The next keyboard layout.
+    Layout,
     /// One workspace's dot, and the dots all (the wheel there).
     Space(i64),
     Spaces,
@@ -141,6 +144,9 @@ pub struct Data {
     pub margin: f32,
     /// The workspaces' dots, times their size.
     pub spaces_size: f32,
+    /// The keyboards' layouts ("EN", "RU") and the one in use.
+    pub layouts: Vec<String>,
+    pub layout: usize,
 }
 
 impl Data {
@@ -163,9 +169,11 @@ impl Data {
 /// All the items left to right: as set, then the rest as built in.
 pub fn in_order(order: &[String]) -> Vec<&'static str> {
     let mut v: Vec<&'static str> = order.iter().filter_map(|o| ITEMS.iter().find(|i| i.0 == o).map(|i| i.0)).collect();
-    for (id, ..) in ITEMS {
+    // One the list does not know: next to what it is built in after.
+    for (i, (id, ..)) in ITEMS.iter().enumerate() {
         if !v.contains(id) {
-            v.push(id);
+            let at = i.checked_sub(1).and_then(|b| v.iter().position(|x| *x == ITEMS[b].0)).map_or(0, |b| b + 1);
+            v.insert(at, id);
         }
     }
     v
@@ -502,6 +510,7 @@ fn gather(devices: Vec<Device>) -> Data {
     let cfg = Config::load();
     let draw = if cfg.bar_tdp == "limit" { None } else { drawn() };
     let (monitors, focused) = monitors(&cfg);
+    let (layouts, layout) = keyboards().map_or((Vec::new(), 0), |k| (k.codes, k.on));
     Data {
         battery: battery(),
         tdp: tdp().filter(|_| cfg.bar_tdp != "draw" || draw.is_none()),
@@ -521,7 +530,59 @@ fn gather(devices: Vec<Device>) -> Data {
         bubble: cfg.bar_style == "bubble",
         margin: cfg.theme_margin.clamp(0.0, 60.0),
         spaces_size: cfg.bar_spaces_size.clamp(0.5, 2.5),
+        layouts,
+        layout,
     }
+}
+
+/// The keyboard whose layout changed last: each has its own.
+static TYPED_ON: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+struct Keyboards {
+    names: Vec<String>,
+    codes: Vec<String>,
+    on: usize,
+}
+
+fn keyboards() -> Option<Keyboards> {
+    let v: serde_json::Value = serde_json::from_str(&crate::hypr::request_blocking("j/devices").ok()?).ok()?;
+    layouts_of(&v, &TYPED_ON.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The keyboards and the layouts they share; None with nothing to switch.
+fn layouts_of(devices: &serde_json::Value, last: &str) -> Option<Keyboards> {
+    // Virtual ones (our own types by a keymap of its own) are left alone.
+    let all: Vec<(&str, &str, usize)> = devices["keyboards"]
+        .as_array()?
+        .iter()
+        .filter_map(|k| Some((k["name"].as_str()?, k["layout"].as_str()?, k["active_layout_index"].as_u64()? as usize)))
+        .filter(|k| !k.0.starts_with("hl-virtual"))
+        .collect();
+    let one = all.iter().find(|k| k.0 == last).or_else(|| all.iter().find(|k| k.2 > 0)).or(all.first())?;
+    let codes: Vec<String> = one
+        .1
+        .split(',')
+        .map(|c| match c.trim() {
+            "us" | "gb" => "EN".to_owned(),
+            c => c.chars().take(3).collect::<String>().to_uppercase(),
+        })
+        .collect();
+    (codes.len() > 1).then(|| Keyboards {
+        names: all.iter().filter(|k| k.1 == one.1).map(|k| k.0.to_owned()).collect(),
+        on: one.2.min(codes.len() - 1),
+        codes,
+    })
+}
+
+/// The next layout, on all the keyboards alike.
+fn next_layout() {
+    let Some(k) = keyboards() else { return };
+    let to = (k.on + 1) % k.codes.len();
+    let all: Vec<String> = k.names.iter().map(|n| format!("switchxkblayout {n} {to}")).collect();
+    if let Err(e) = crate::hypr::request_blocking(&format!("[[BATCH]]{}", all.join(";"))) {
+        log::warn!("dock: layout: {e:#}");
+    }
+    nudge();
 }
 
 static NUDGE: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();
@@ -582,11 +643,17 @@ fn gather_loop(tx: channel::Sender<Cmd>) {
                 {
                     for line in std::io::BufReader::new(s).lines() {
                         let Ok(line) = line else { break };
-                        let what = line.split(">>").next().unwrap_or_default();
+                        let (what, rest) = line.split_once(">>").unwrap_or((&line, ""));
+                        if what == "activelayout"
+                            && let Some((name, _)) = rest.split_once(',')
+                            && !name.starts_with("hl-virtual")
+                        {
+                            *TYPED_ON.lock().unwrap_or_else(|e| e.into_inner()) = name.to_owned();
+                        }
                         if matches!(
                             what,
                             "fullscreen" | "workspacev2" | "focusedmonv2" | "activespecialv2" | "monitoraddedv2"
-                                | "monitorremovedv2" | "closewindow" | "openwindow" | "movewindowv2"
+                                | "monitorremovedv2" | "activelayout" | "closewindow" | "openwindow" | "movewindowv2"
                         ) && wake_tx.send(()).is_err()
                         {
                             return;
@@ -1221,6 +1288,13 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
             };
             room + text(&t, x + room, FG)
         }
+        "layout" => {
+            let Some(now) = d.layouts.get(d.layout) else { return 0.0 };
+            // As wide for each, or its neighbours would jump about.
+            let room = d.layouts.iter().map(|l| text_w(l)).fold(0.0, f32::max);
+            text(now, x + (room - text_w(now)) / 2.0, FG);
+            room
+        }
         "tray" => {
             let all = tray_marks(lk, x, y);
             if !measure {
@@ -1394,6 +1468,7 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
             "notes" => Hit::Pop(Which::Notes),
             "start" => Hit::Start,
             "panel" => Hit::Panel,
+            "layout" => Hit::Layout,
             "spaces" => Hit::Spaces,
             _ => continue,
         };
@@ -1588,6 +1663,7 @@ impl Bar {
             Hit::Start => Action::StartMenu,
             Hit::Panel => Action::QuickSettings,
             Hit::Space(ws) => Action::WsGo(ws),
+            Hit::Layout => return next_layout(),
             Hit::Pop(_) | Hit::Spaces => return,
         };
         crate::actions::ask(a);
@@ -1762,6 +1838,25 @@ mod tests {
         d.game_profile = false;
         assert!(height(&d, 2.0) < game);
         assert!(room(2.0, 1.2, 0.0) as f32 >= game as f32 * (1.0 + OFF));
+    }
+
+    #[test]
+    fn a_new_item_goes_by_its_neighbour() {
+        let order: Vec<String> = ["spaces", "clock", "tray", "notes", "devices", "tdp", "battery", "start", "mode", "panel"].map(String::from).to_vec();
+        let o = in_order(&order);
+        assert_eq!(o[2..5], ["tray", "layout", "notes"]);
+        assert_eq!(o.len(), ITEMS.len());
+        assert_eq!(in_order(&[]), ITEMS.iter().map(|i| i.0).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn layouts() {
+        let kb = |name: &str, on: u32| serde_json::json!({ "name": name, "layout": "us,ru", "active_layout_index": on });
+        let v = serde_json::json!({ "keyboards": [kb("a", 0), kb("hl-virtual-keyboard-pad-shell", 0), kb("b", 1)] });
+        let k = layouts_of(&v, "a").unwrap();
+        assert_eq!((k.codes, k.on, k.names), (vec!["EN".to_owned(), "RU".into()], 0, vec!["a".to_owned(), "b".into()]));
+        assert_eq!(layouts_of(&v, "").unwrap().on, 1);
+        assert!(layouts_of(&serde_json::json!({ "keyboards": [{ "name": "a", "layout": "us", "active_layout_index": 0 }] }), "").is_none());
     }
 
     #[test]

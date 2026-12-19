@@ -196,6 +196,10 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
             h.eval(&format!("padshell.new_desk({a}, {to}, {m})")).await?;
             h.dispatch(&format!("hl.dsp.focus({{ window = {} }})", crate::hypr::lua_str(&format!("address:{address}")))).await
         }
+        Action::Media(what) => {
+            crate::media::act("", what);
+            Ok(())
+        }
         other => {
             h.note(&format!("pad-shell: «{}» пока не готово", label(other)))
                 .await;

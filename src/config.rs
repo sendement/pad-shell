@@ -126,6 +126,8 @@ pub struct Config {
     pub terminal: String,
     pub keys_send: bool,
     pub scripts: Vec<Script>,
+    /// Pairs of stick modes to walk through (Xbox + L3). Unset: ours.
+    pub stick_presets: Option<Vec<Preset>>,
     /// What the back paddles do (Ally: KEY_F14 = paddle1, KEY_F15 =
     /// paddle2): "desk" (PC layout on/off), "previous" (the app before),
     /// "menu" (switcher), "home", "keyboard", "screenshot" or "none".
@@ -284,6 +286,7 @@ impl Default for Config {
             terminal: String::new(),
             keys_send: true,
             scripts: Vec::new(),
+            stick_presets: None,
             paddle1: "desk".into(),
             paddle2: "previous".into(),
             power_button: "sleep".into(),
@@ -380,6 +383,15 @@ pub struct Script {
     pub id: u32,
     pub name: String,
     pub cmd: String,
+}
+
+/// What the two sticks do, under a name.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Preset {
+    pub name: String,
+    pub left: String,
+    pub right: String,
 }
 
 /// Dock items that came after users had their own lists.

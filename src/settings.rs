@@ -163,6 +163,10 @@ pub enum Kind {
     Act { depth: u8, mark: Option<bool>, more: Option<bool> },
     /// A line between entries.
     Rule,
+    /// What plays; a month; how something went lately (0..1, the newest last).
+    Player(Box<crate::media::Player>),
+    Month(crate::today::Month),
+    Graph { value: String, points: Vec<f32> },
 }
 
 /// A monitor in the picture of them.
@@ -189,7 +193,7 @@ pub struct Line {
 impl Line {
     /// Can it be chosen?
     pub fn live(&self) -> bool {
-        !self.off && !matches!(self.kind, Kind::Header | Kind::Text | Kind::Info(_) | Kind::Progress(_) | Kind::Rule)
+        !self.off && !matches!(self.kind, Kind::Header | Kind::Text | Kind::Info(_) | Kind::Progress(_) | Kind::Rule | Kind::Graph { .. })
     }
 
     /// Is this key in it? (Its own, or one of its tiles'.)

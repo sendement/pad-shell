@@ -447,6 +447,11 @@ impl Ui {
         }
         g.leave = Some((g.shown.clone(), ws, window));
         s.phase = Phase::Zooming(Instant::now(), window.unwrap_or(usize::MAX), back);
+        // Hyprland gives no window the focus till it lets go.
+        if let Some(l) = &self.layer {
+            l.set_keyboard_interactivity(KeyboardInteractivity::None);
+            l.commit();
+        }
     }
 
     pub(super) fn grid_cancel(&mut self) {
@@ -513,6 +518,47 @@ impl Ui {
             s.held = Some((b, Instant::now() + REPEAT_FIRST));
         }
         self.grid_press(b);
+    }
+
+    /// A key of a real keyboard.
+    pub(super) fn grid_key(&mut self, k: Keysym, down: bool) {
+        if !self.is_grid() {
+            return;
+        }
+        if let Some(s) = &mut self.shown {
+            s.keys = true;
+        }
+        let b = match k {
+            Keysym::Up => Btn::Up,
+            Keysym::Down => Btn::Down,
+            Keysym::Left => Btn::Left,
+            Keysym::Right => Btn::Right,
+            Keysym::Return | Keysym::KP_Enter => Btn::A,
+            Keysym::Escape => Btn::B,
+            Keysym::Delete => Btn::Y,
+            Keysym::space => Btn::X,
+            Keysym::Page_Up => Btn::L1,
+            Keysym::Page_Down => Btn::R1,
+            Keysym::Tab | Keysym::ISO_Left_Tab if down => return self.grid_tab(self.shift),
+            _ => return,
+        };
+        self.grid_input(b, down);
+    }
+
+    /// To the next window of the desk shown, round and round.
+    fn grid_tab(&mut self, back: bool) {
+        let Some((s, l)) = self.grid_mut() else { return };
+        let g = s.grid.as_mut().expect("grid");
+        if g.carry.is_some() || s.phase != Phase::Browsing || l.cards.is_empty() {
+            return;
+        }
+        let n = l.cards.len();
+        let to = match l.cards.iter().position(|c| g.focus == Spot::Win(c.0)) {
+            Some(i) if back => (i + n - 1) % n,
+            Some(i) => (i + 1) % n,
+            None => 0,
+        };
+        g.focus = Spot::Win(l.cards[to].0);
     }
 
     fn grid_press(&mut self, b: Btn) {
@@ -1022,7 +1068,9 @@ pub(super) fn draw(
     crate::bar::paint_over(ui, z, full);
     if k > 0.0 {
         let hint = if g.carry.is_some() {
-            "←→ стол    A положить сюда    B отмена"
+            if s.keys { "←→ стол    Enter положить сюда    Esc отмена" } else { "←→ стол    A положить сюда    B отмена" }
+        } else if s.keys {
+            "Enter открыть    Esc назад    Tab следующее    Del закрыть    Пробел перенести на стол    PgUp PgDn столы"
         } else {
             "A открыть    B назад    Y закрыть    X перенести на стол    LB RB столы    касание: открыть, перетащить на стол, вверх — закрыть"
         };

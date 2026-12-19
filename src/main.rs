@@ -18,8 +18,11 @@ mod lock;
 mod icons;
 mod idle;
 mod theme;
+mod today;
 mod lenta;
 mod lights;
+mod load;
+mod media;
 mod notes;
 mod off;
 mod tray;
@@ -33,6 +36,7 @@ mod panel;
 mod popup;
 mod polkit;
 mod power;
+mod presets;
 mod profile;
 mod outs;
 mod quick;
@@ -378,6 +382,8 @@ async fn main() -> anyhow::Result<()> {
     }
     notes::spawn();
     tray::spawn();
+    media::spawn();
+    load::spawn();
 
     let (off_tx, mut off_rx) = mpsc::unbounded_channel();
     actions::set_asker(off_tx.clone());
@@ -950,7 +956,7 @@ async fn main() -> anyhow::Result<()> {
                 Out::Do(Action::Menu) if auth_open => {
                     let _ = auth.send(auth::Cmd::Refuse);
                 }
-                Out::Do(Action::QuickSettings | Action::PowerMenu) if auth_open => {}
+                Out::Do(Action::QuickSettings | Action::PowerMenu | Action::Panel(_) | Action::Settings) if auth_open => {}
                 Out::Do(Action::Osk) if auth_open && !osk_open => {
                     if open_osk(&mut hypr, &osk, false, true).await {
                         osk_open = true;
@@ -967,13 +973,25 @@ async fn main() -> anyhow::Result<()> {
                 Out::Do(Action::PowerMenu) if panel_open => {
                     let _ = panel.send(panel::Cmd::At(off::PAGE));
                 }
+                // The same keys once more put it away.
+                Out::Do(Action::Panel(page)) if panel_open => {
+                    let _ = panel.send(panel::Cmd::Again(page));
+                }
+                Out::Do(Action::Settings) if panel_open => {
+                    let _ = panel.send(panel::Cmd::Again(""));
+                }
                 // The switcher has the screen.
-                Out::Do(Action::QuickSettings | Action::PowerMenu) if ui_open => {}
-                Out::Do(a @ (Action::QuickSettings | Action::PowerMenu)) => match actions::finger_setup(&mut hypr).await {
+                Out::Do(Action::QuickSettings | Action::PowerMenu | Action::Panel(_) | Action::Settings) if ui_open => {}
+                Out::Do(a @ (Action::QuickSettings | Action::PowerMenu | Action::Panel(_) | Action::Settings)) => match actions::finger_setup(&mut hypr).await {
                     Ok(s) => {
                         let left = config::Config::load().panel_side == "left";
-                        let at = (a == Action::PowerMenu).then_some(off::PAGE);
-                        panel_open = panel.send(panel::Cmd::Open(panel::Open { output: s.output, ui: s.menu, left, at })).is_ok();
+                        let at = match a {
+                            Action::PowerMenu => Some(off::PAGE),
+                            Action::Panel(page) => Some(page),
+                            _ => None,
+                        };
+                        let win = a == Action::Settings;
+                        panel_open = panel.send(panel::Cmd::Open(panel::Open { output: s.output, ui: s.menu, left, at, win })).is_ok();
                         if panel_open {
                             // It would lie over the panel, its buttons taken.
                             if osk_open {
@@ -1045,6 +1063,35 @@ async fn main() -> anyhow::Result<()> {
                             Err(e) => log::warn!("fingers: {e:#}"),
                         }
                     }
+                }
+                Out::Do(Action::PresetNext) => {
+                    let Input::Own(pad) = &input else {
+                        hypr.note("Стики работают только со своим падом (input = \"evdev\")").await;
+                        continue;
+                    };
+                    let Some(p) = presets::next(&config::Config::load(), desk_on, desk_on || fingers_on) else {
+                        hypr.note("Пресетов стиков нет").await;
+                        continue;
+                    };
+                    let (left, right) = if desk_on { ("desk_left", "desk_right") } else { ("stick_left", "stick_right") };
+                    let set = config::set(left, toml_edit::value(p.left.as_str())).and_then(|_| config::set(right, toml_edit::value(p.right.as_str())));
+                    if let Err(e) = set {
+                        log::warn!("stick preset: {e:#}");
+                        continue;
+                    }
+                    if !desk_on && !fingers_on {
+                        match actions::finger_setup(&mut hypr).await {
+                            Ok(s) => {
+                                pad.fingers(Some(s));
+                                fingers_on = true;
+                            }
+                            Err(e) => {
+                                log::warn!("fingers: {e:#}");
+                                continue;
+                            }
+                        }
+                    }
+                    hypr.note(&format!("Стики: {}", p.title())).await;
                 }
                 Out::Do(a @ (Action::PassQuick | Action::PassGuide)) => {
                     let Input::Own(pad) = &input else { continue };
@@ -1401,12 +1448,14 @@ async fn panel_demo() -> anyhow::Result<()> {
     // Ours too, unless the daemon has them already.
     notes::spawn();
     tray::spawn();
+    media::spawn();
+    load::spawn();
     let mut hypr = hypr::Hypr::new();
     let s = actions::finger_setup(&mut hypr).await?;
     let left = config::Config::load().panel_side == "left";
     let (ktx, mut typed) = mpsc::unbounded_channel();
     let keys = osk::spawn(ktx)?;
-    p.send(panel::Cmd::Open(panel::Open { output: s.output.clone(), ui: s.menu, left, at: None }))?;
+    p.send(panel::Cmd::Open(panel::Open { output: s.output.clone(), ui: s.menu, left, at: None, win: false }))?;
     for step in steps.split(',') {
         // The daemon's part between the panel and the keyboard.
         while let Ok(r) = replies.try_recv() {

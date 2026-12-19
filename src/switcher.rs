@@ -17,6 +17,7 @@ use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::{EventLoop, channel};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers};
 use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
 use smithay_client_toolkit::seat::touch::TouchHandler;
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
@@ -25,7 +26,7 @@ use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure,
 };
 use smithay_client_toolkit::{
-    delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry, delegate_seat,
+    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer, delegate_registry, delegate_seat,
     delegate_touch, registry_handlers,
 };
 use std::collections::HashMap;
@@ -33,7 +34,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
@@ -215,6 +216,8 @@ struct Shown {
     /// Cards' pictures taken on opening.
     first: Vec<(usize, Vec<Placed>)>,
     last: Instant,
+    /// The last thing done was by a keyboard.
+    keys: bool,
     grid: Option<grid::Grid>,
 }
 
@@ -261,6 +264,8 @@ struct Ui {
     seats: SeatState,
     touch: Option<wl_touch::WlTouch>,
     pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    shift: bool,
     /// Where the mouse is on the overlay.
     mouse: (f32, f32),
     compositor: CompositorState,
@@ -331,6 +336,8 @@ fn run(
         seats: SeatState::new(&globals, &qh),
         touch: None,
         pointer: None,
+        keyboard: None,
+        shift: false,
         mouse: (0.0, 0.0),
         compositor,
         layer_shell,
@@ -388,7 +395,12 @@ impl Ui {
     fn command(&mut self, cmd: Cmd, qh: &QueueHandle<Ui>) {
         match cmd {
             Cmd::Open(o) => self.open(o, qh),
-            Cmd::Input(b, down) if self.is_grid() => self.grid_input(b, down),
+            Cmd::Input(b, down) if self.is_grid() => {
+                if let Some(s) = &mut self.shown {
+                    s.keys = false;
+                }
+                self.grid_input(b, down)
+            }
             Cmd::Input(b, down) => self.input(b, down),
             Cmd::Cancel if self.is_grid() => self.grid_cancel(),
             Cmd::Cancel => self.cancel(),
@@ -447,6 +459,7 @@ impl Ui {
             to_capture: 2,
             first,
             last: Instant::now(),
+            keys: false,
         });
         self.find_icons();
         let output = self
@@ -459,7 +472,9 @@ impl Ui {
             .create_layer_surface(qh, surface.clone(), Layer::Overlay, Some("pad-shell-switcher"), output.as_ref());
         layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
         layer.set_exclusive_zone(-1);
-        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        // The task view is the desk's, and a desk has a keyboard.
+        let board = self.is_grid();
+        layer.set_keyboard_interactivity(if board { KeyboardInteractivity::Exclusive } else { KeyboardInteractivity::None });
         self.frac = self.fractional.as_ref().map(|f| f.get_fractional_scale(&surface, qh, ()));
         self.viewport = if self.frac.is_some() {
             self.viewporter.as_ref().map(|v| v.get_viewport(&surface, qh, ()))
@@ -1243,6 +1258,21 @@ impl TouchHandler for Ui {
     }
 }
 
+impl KeyboardHandler for Ui {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: KeyEvent) {
+        self.grid_key(e.keysym, true);
+    }
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: KeyEvent) {
+        self.grid_key(e.keysym, false);
+    }
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
+        self.shift = m.shift;
+    }
+}
+
 impl PointerHandler for Ui {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         const BTN_LEFT: u32 = 0x110;
@@ -1278,6 +1308,9 @@ impl SeatHandler for Ui {
         if cap == Capability::Pointer && self.pointer.is_none() {
             self.pointer = self.seats.get_pointer(qh, &seat).ok();
         }
+        if cap == Capability::Keyboard && self.keyboard.is_none() {
+            self.keyboard = self.seats.get_keyboard(qh, &seat, None).ok();
+        }
     }
     fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
         if cap == Capability::Touch
@@ -1289,6 +1322,11 @@ impl SeatHandler for Ui {
             && let Some(p) = self.pointer.take()
         {
             p.release();
+        }
+        if cap == Capability::Keyboard
+            && let Some(k) = self.keyboard.take()
+        {
+            k.release();
         }
     }
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
@@ -1304,6 +1342,7 @@ impl ProvidesRegistryState for Ui {
 delegate_seat!(Ui);
 delegate_touch!(Ui);
 delegate_pointer!(Ui);
+delegate_keyboard!(Ui);
 
 impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Ui {
     fn event(

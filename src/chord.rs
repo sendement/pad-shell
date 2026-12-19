@@ -95,6 +95,11 @@ pub enum Action {
     QuickSettings,
     /// The same panel at sleep, restart and power off.
     PowerMenu,
+    /// The same panel at this page; as the window.
+    Panel(&'static str),
+    Settings,
+    /// The player: "play", "next", "prev".
+    Media(&'static str),
     Sleep,
     WsPrev,
     WsNext,

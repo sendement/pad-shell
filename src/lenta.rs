@@ -87,6 +87,8 @@ pub async fn serve() -> Result<()> {
         "press" if page == "code" && id.starts_with("shell:") => crate::off::press(&l, id),
         "press" if page == "code" => code_press(&l, id),
         "press" if page == "notes_set" && id == "sample" => notes_sample(&l),
+        "set" if crate::presets::ours(page) => crate::presets::set(&l, page, id, &req["value"]),
+        "press" if crate::presets::ours(page) => crate::presets::press(page, id),
         "set" if crate::hotkeys::ours(page) => crate::hotkeys::set(&l, page, id, &req["value"]),
         "press" if crate::hotkeys::ours(page) => crate::hotkeys::press(&l, page, id),
         "set" => match crate::lenta_net::set(&l, page, id, &req["value"]) {
@@ -137,6 +139,7 @@ async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
             crate::lights::PAGE => crate::lights::page(l),
             crate::sfx::PAGE => crate::sfx::page(l),
             "keyboard" => keyboard_page(l),
+            p if crate::presets::ours(p) => crate::presets::page(l, p),
             p if crate::hotkeys::ours(p) => crate::hotkeys::page(l, p),
             p => match crate::lenta_net::page(l, p) {
                 Some(a) => a,
@@ -148,7 +151,7 @@ async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
 }
 
 /// Pages reached from a section's page, and the section.
-const SUBPAGES: [(&str, &str); 2] = [("finger_look", "finger"), ("radial", "finger")];
+const SUBPAGES: [(&str, &str); 3] = [(crate::presets::PAGE, "finger"), ("finger_look", "finger"), ("radial", "finger")];
 
 /// Every line of every page, for the panel's search: where it is, its
 /// words, its key there (as `settings::lines` makes them).
@@ -1018,6 +1021,7 @@ fn finger_page(l: &Lang) -> Value {
             "Xbox + R3 включает и выключает режимы стиков. Палец — кружок, верхний курок с той же стороны касается (тап, удержание, перетаскивание; с двумя стиками — два пальца). Мышь — курсор, верхний курок кликает, нажатие стика — правая кнопка. Прокрутка — колёсико в обе стороны. Ничего — стик остаётся у игры.") }),
         json!({ "type": "choice", "id": "stick_left", "label": l.t("Left stick", "Левый стик"), "value": left, "options": modes("LB") }),
         json!({ "type": "choice", "id": "stick_right", "label": l.t("Right stick", "Правый стик"), "value": right, "options": modes("RB") }),
+        json!({ "type": "link", "page": crate::presets::PAGE, "label": l.t("Presets", "Пресеты"), "value": l.t("Xbox + L3: the next one", "Xbox + L3 — следующий") }),
         json!({ "type": "header", "text": l.t("Finger", "Палец") }),
         json!({
             "type": "slider", "id": "finger_speed",

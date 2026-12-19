@@ -20,6 +20,15 @@ const OWN: &str = "hotkey_own";
 const ACTS: &[(&str, &str, &str, &str, Action)] = &[
     ("switcher", "shell", "App switcher, task view", "Переключатель приложений, представление задач", Action::Menu),
     ("panel", "shell", "Control panel", "Панель управления", Action::QuickSettings),
+    ("notes", "shell", "Notifications", "Уведомления", Action::Panel("notes")),
+    ("player", "shell", "Player", "Плеер", Action::Panel("media")),
+    ("calendar", "shell", "Clock and calendar", "Часы и календарь", Action::Panel("today")),
+    ("load", "shell", "Load monitor", "Монитор нагрузки", Action::Panel("load")),
+    ("settings", "shell", "Settings window", "Окно настроек", Action::Settings),
+    ("play", "shell", "Play or pause", "Воспроизведение или пауза", Action::Media("play")),
+    ("track_next", "shell", "The next track", "Следующий трек", Action::Media("next")),
+    ("track_prev", "shell", "The track before", "Предыдущий трек", Action::Media("prev")),
+    ("preset", "shell", "Next stick preset", "Следующий пресет стиков", Action::PresetNext),
     ("start", "shell", "Apps menu (PC profile)", "Меню приложений (в профиле ПК)", Action::StartMenu),
     ("home", "shell", "Launcher", "Лаунчер", Action::Home),
     ("previous", "shell", "The app before", "Предыдущее приложение", Action::Previous),
@@ -51,7 +60,17 @@ const ACTS: &[(&str, &str, &str, &str, Action)] = &[
 ];
 
 /// The chords a keyboard has from the start; those of hyprland.lua give way.
-const KEYS_SET: [(&str, &str); 5] = [
+const KEYS_SET: [(&str, &str); 15] = [
+    ("SUPER + Tab", "switcher"),
+    ("SUPER + A", "panel"),
+    ("SUPER + N", "notes"),
+    ("SUPER + I", "settings"),
+    ("SUPER + X", "power"),
+    ("SUPER + L", "lock"),
+    ("Print", "screenshot"),
+    ("XF86AudioPlay", "play"),
+    ("XF86AudioNext", "track_next"),
+    ("XF86AudioPrev", "track_prev"),
     ("SUPER + Q", "close"),
     ("SUPER + ALT + T", "terminal"),
     ("SUPER + W", "browser"),
@@ -794,9 +813,9 @@ mod tests {
         cfg.hotkeys = rekeyed(&cfg, "close", Some("SUPER + F4"));
         assert_eq!(keys_of(&cfg, "close"), ["Super + F4"]);
         assert!(!keys(&cfg).contains_key("SUPER + Q"));
-        cfg.hotkeys = rekeyed(&cfg, "lock", Some("SUPER + Q"));
+        cfg.hotkeys = rekeyed(&cfg, "screen_off", Some("SUPER + Q"));
         cfg.hotkeys = rekeyed(&cfg, "close", None);
-        assert_eq!((keys_of(&cfg, "lock"), keys_of(&cfg, "close").len()), (vec!["Super + Q".to_owned()], 0));
+        assert_eq!((keys_of(&cfg, "screen_off"), keys_of(&cfg, "close").len()), (vec!["Super + Q".to_owned()], 0));
         cfg.hotkeys = rekeyed(&cfg, "close", Some("SUPER + Q"));
         assert!(cfg.hotkeys.is_empty());
     }

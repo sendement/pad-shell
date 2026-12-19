@@ -14,10 +14,11 @@ use crate::bar::{self, PadMode};
 use crate::chord::{Action, Btn};
 use crate::icons::{Pic, Textures};
 use crate::sfx::{self, Sound};
-use crate::{notes, off, tray};
+use crate::{load, media, notes, off, today, tray};
 use crate::tune;
 use crate::quick::{Do, Flip, Level, Levels, List, Net, News, Quick, Row};
 use crate::osk::Typed;
+use crate::osk::vk::{CTRL, Special};
 use crate::settings::{self, Answer, Ask, Did, Edit, Kind, Line, Pages, Part};
 use crate::switcher::{Gl, init_egl};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2, vec2};
@@ -58,6 +59,8 @@ pub struct Open {
     pub left: bool,
     /// Straight to this section (its page).
     pub at: Option<&'static str>,
+    /// As the window at once.
+    pub win: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +68,8 @@ pub enum Cmd {
     Open(Open),
     /// To this section, if it is up.
     At(&'static str),
+    /// The same, but put away if it is there already; "": the window.
+    Again(&'static str),
     Close,
     Input(Btn, bool),
     News(News),
@@ -122,6 +127,8 @@ enum W {
     /// The search field over the sections, and what it found.
     Search,
     Found(usize),
+    /// A button of a player or the calendar: what, and whose.
+    Bit(&'static str, String),
 }
 
 /// The search field's id as it is typed into.
@@ -145,6 +152,13 @@ struct Found {
     words: String,
     /// The line's key on its page; "" for the section itself.
     key: String,
+}
+
+/// What these keys type in the Russian layout.
+fn russian(s: &str) -> String {
+    const EN: &str = "`qwertyuiop[]asdfghjkl;'zxcvbnm,.";
+    const RU: &str = "ёйцукенгшщзхъфывапролджэячсмитьбю";
+    s.to_lowercase().chars().map(|c| EN.find(c).and_then(|i| RU.chars().nth(i)).unwrap_or(c)).collect()
 }
 
 /// What fits these words: sections first, then lines by how well.
@@ -199,7 +213,7 @@ fn find(query: &str, index: &[Found], parts: &[Part]) -> Vec<Found> {
 /// Drawn here; the pages of `settings.rs` come after it: the first of them
 /// (power) at the side too, all in the window.
 const SECTIONS: usize = 1;
-const AT_SIDE: usize = 5;
+const AT_SIDE: usize = 8;
 /// The way to the middle of the screen and back.
 const MORPH: f32 = 0.34;
 const SLIDE: f32 = 0.2;
@@ -301,6 +315,9 @@ struct Touch {
 }
 
 struct Shown {
+    /// A real keyboard works it; the last thing done was by it.
+    board: bool,
+    keys: bool,
     /// The monitor.
     output: String,
     /// The shell's zoom, and the panel's own: less where it would not fit.
@@ -414,6 +431,9 @@ struct Panel {
     touch: Option<wl_touch::WlTouch>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    mods: Modifiers,
+    /// The minute the clock was drawn at.
+    minute: u64,
     compositor: CompositorState,
     layer_shell: LayerShell,
     fractional: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
@@ -468,6 +488,9 @@ pub fn spawn(reply: UnboundedSender<Reply>) -> anyhow::Result<channel::Sender<Cm
     };
     notes::hear(move |_| poke(&own));
     tray::hear(move || poke(&own2));
+    let (own3, own4) = (std::sync::Mutex::new(tx.clone()), std::sync::Mutex::new(tx.clone()));
+    media::hear(move || poke(&own3));
+    load::hear(move || poke(&own4));
     let me = tx.clone();
     let answers = tx.clone();
     let again = std::sync::Mutex::new(tx.clone());
@@ -540,6 +563,8 @@ fn run(
         shown: None,
         pages,
         parts: ordered(Vec::new()),
+        mods: Modifiers::default(),
+        minute: 0,
         pics: Textures::default(),
         read: HashMap::new(),
         index: Vec::new(),
@@ -659,7 +684,7 @@ impl Shown {
 /// Can the pad walk onto it? (Sections are LB/RB's, and the window's are
 /// walked by `steer`.)
 fn reachable(w: &W, win: bool) -> bool {
-    !matches!(w, W::Section(_) | W::Mute(_) | W::Shut | W::Back | W::Track(_) | W::Peek | W::Search | W::Found(_)) && !(win && *w == W::Expand)
+    !matches!(w, W::Section(_) | W::Mute(_) | W::Shut | W::Back | W::Track(_) | W::Peek | W::Search | W::Found(_) | W::Bit(..)) && !(win && *w == W::Expand)
 }
 
 impl Panel {
@@ -669,8 +694,22 @@ impl Panel {
             Cmd::Open(o) => self.open(o, qh),
             Cmd::Redraw => {}
             Cmd::At(page) => self.go(page),
+            Cmd::Again(page) => {
+                let Some(s) = &self.shown else { return };
+                let here = if page.is_empty() { s.win } else { s.stack.is_empty() && page_of(s, &self.parts).as_deref() == Some(page) };
+                match page {
+                    _ if here => self.close(None),
+                    "" => self.window(true),
+                    _ => self.go(page),
+                }
+            }
             Cmd::Close => self.close(None),
-            Cmd::Input(b, down) => self.input(b, down),
+            Cmd::Input(b, down) => {
+                if let Some(s) = &mut self.shown {
+                    s.keys = false;
+                }
+                self.input(b, down)
+            }
             Cmd::News(n) => self.news(n),
             Cmd::Page(a) => self.answer(a),
             Cmd::Own => {
@@ -701,6 +740,7 @@ impl Panel {
                 if let Some(s) = &mut self.shown {
                     s.edit = None;
                 }
+                self.board(true);
             }
         }
     }
@@ -768,7 +808,9 @@ impl Panel {
         // closes it.
         layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
         layer.set_exclusive_zone(-1);
-        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        // At a desk the keyboard works it too; a game would lose the focus.
+        let board = crate::profile::current() == "pc";
+        layer.set_keyboard_interactivity(if board { KeyboardInteractivity::Exclusive } else { KeyboardInteractivity::None });
         self.frac = self.fractional.as_ref().map(|f| f.get_fractional_scale(&surface, qh, ()));
         self.viewport = if self.frac.is_some() {
             self.viewporter.as_ref().map(|v| v.get_viewport(&surface, qh, ()))
@@ -821,6 +863,8 @@ impl Panel {
             drag: None,
             hover: None,
             edit: None,
+            board,
+            keys: false,
             catch: None,
             tried: None,
             query: String::new(),
@@ -830,6 +874,10 @@ impl Panel {
         // One just came: to it.
         if let Some(page) = o.at.or(notes::fresh().then_some(notes::PAGE)) {
             self.go(page);
+        }
+        today::turn(0);
+        if o.win {
+            self.window(true);
         }
         self.quick.send(Do::Open(true));
         // For the window's list of sections, should it be wanted, and
@@ -848,16 +896,21 @@ impl Panel {
             s.turn(false);
             s.edit = None;
             s.closing = Some((Instant::now(), then));
+            s.board = false;
             s.held = None;
             s.touch = None;
             self.quick.send(Do::Open(false));
             self.looked();
+            // Windows cannot be given the focus till it lets go.
+            self.board(false);
         }
     }
 
     fn gone(&mut self) {
         self.uncatch();
         notes::watch(false);
+        media::watch(false);
+        load::watch(load::Watch::No);
         crate::peek::gone("pad-shell-panel");
         let then = self.shown.take().and_then(|s| s.closing).and_then(|c| c.1);
         if let Some(surf) = self.egl_surface.take() {
@@ -914,6 +967,9 @@ impl Panel {
             }
             Btn::A => s.held = Some((b, Instant::now() + LONG)),
             Btn::X if page_of(s, &self.parts).as_deref() == Some(notes::PAGE) => s.held = Some((b, Instant::now() + LONG)),
+            Btn::Y | Btn::X if let W::Line(k) = &s.focus && let Some(bus) = k.strip_prefix("play:") => {
+                media::act(bus, if b == Btn::Y { "ahead" } else { "back" });
+            }
             Btn::Y | Btn::X => {
                 let w = s.focus.clone();
                 self.unfold_or(w);
@@ -952,6 +1008,10 @@ impl Panel {
             s.query = e.text.clone();
         }
         s.found = find(&s.query, &self.index, &self.parts);
+        // Nothing: typed in the other layout, perhaps.
+        if s.found.is_empty() && s.query.is_ascii() {
+            s.found = find(&russian(&s.query), &self.index, &self.parts);
+        }
         s.found_at = s.found_at.min(s.found.len().saturating_sub(1));
         if let W::Found(i) = s.focus
             && i >= s.found.len()
@@ -1213,6 +1273,14 @@ impl Panel {
                 self.type_into(Edit::new(String::new(), FIND, "Поиск", q, false));
             }
             W::Found(i) => self.pick(i),
+            W::Bit(what, of) => {
+                self.snd = Some(Sound::Activate);
+                match what {
+                    "before" => today::turn(-1),
+                    "after" => today::turn(1),
+                    _ => media::act(&of, what),
+                }
+            }
             W::Wifi | W::Switch(List::Wifi) => {
                 if let Some(on) = self.net.wifi {
                     self.net.wifi = Some(!on);
@@ -1563,6 +1631,12 @@ impl Panel {
                 }
             }
             Kind::Choice { .. } | Kind::Opt { .. } => {}
+            Kind::Player(p) => {
+                if !again {
+                    self.press(W::Bit(if sign > 0.0 { "next" } else { "prev" }, p.bus));
+                }
+            }
+            Kind::Month(_) => self.press(W::Bit(if sign > 0.0 { "after" } else { "before" }, String::new())),
             // Right unfolds, left folds.
             Kind::Note { open, .. } | Kind::Item { menu: true, open, .. } | Kind::Act { more: Some(open), .. }
                 if !again && open == (sign < 0.0) => self.turn_line(key),
@@ -1675,6 +1749,8 @@ impl Panel {
                 }
             }
             Kind::Toggle(v) => self.set_line(key, json!(!v)),
+            Kind::Player(p) => self.press(W::Bit("play", p.bus)),
+            Kind::Month(_) => today::turn(0),
             Kind::Curve { .. } => {
                 s.grab = !s.grab;
                 self.snd = Some(if s.grab { Sound::Activate } else { Sound::Out });
@@ -1765,6 +1841,80 @@ impl Panel {
             l.commit();
         }
         crate::hotkeys::catching(on);
+        if !on {
+            self.board(true);
+        }
+    }
+
+    /// The desk's keyboard is ours, or (the shell's own one is up, and takes
+    /// the mouse) not now.
+    fn board(&mut self, on: bool) {
+        let on = on && self.shown.as_ref().is_some_and(|s| s.board);
+        if let Some(l) = &self.layer {
+            l.set_keyboard_interactivity(if on { KeyboardInteractivity::Exclusive } else { KeyboardInteractivity::None });
+            l.commit();
+        }
+    }
+
+    /// A key of a real keyboard: it does what the pad does, and types.
+    fn keyed(&mut self, e: &KeyEvent, down: bool, again: bool) {
+        let m = self.mods;
+        let Some(s) = self.shown.as_mut().filter(|s| s.board && s.closing.is_none()) else { return };
+        self.dirty = true;
+        let text = e.utf8.clone().filter(|t| !m.ctrl && !m.alt && !m.logo && !t.is_empty() && !t.chars().any(char::is_control));
+        if let Some(edit) = &s.edit {
+            if !down {
+                return;
+            }
+            let (find, secret) = (edit.id == FIND, edit.secret);
+            let t = match e.keysym {
+                Keysym::Escape => return self.untype(),
+                Keysym::Tab if secret => return self.press(W::Peek),
+                Keysym::Down if find => Typed::Key(Special::Return, 0),
+                Keysym::Return | Keysym::KP_Enter => Typed::Key(Special::Return, 0),
+                Keysym::BackSpace => Typed::Key(Special::BackSpace, 0),
+                Keysym::Left => Typed::Key(Special::Left, 0),
+                Keysym::Right => Typed::Key(Special::Right, 0),
+                Keysym::Up | Keysym::Home => Typed::Key(Special::Up, 0),
+                Keysym::Down | Keysym::End => Typed::Key(Special::Down, 0),
+                // V, in any layout.
+                _ if m.ctrl && e.raw_code == 47 => Typed::Text("v".into(), CTRL),
+                _ => match text {
+                    Some(t) => Typed::Text(t, 0),
+                    None => return,
+                },
+            };
+            return self.typed(t);
+        }
+        // Held, a key is repeated as a button is.
+        if again {
+            return;
+        }
+        s.keys = true;
+        let b = match e.keysym {
+            Keysym::Up => Btn::Up,
+            Keysym::Down => Btn::Down,
+            Keysym::Left => Btn::Left,
+            Keysym::Right => Btn::Right,
+            Keysym::Return | Keysym::KP_Enter if m.shift => Btn::Y,
+            Keysym::Return | Keysym::KP_Enter | Keysym::space => Btn::A,
+            Keysym::Escape => Btn::B,
+            Keysym::Tab if !m.shift => Btn::R1,
+            Keysym::Page_Down => Btn::R1,
+            Keysym::Tab | Keysym::ISO_Left_Tab | Keysym::Page_Up => Btn::L1,
+            Keysym::Delete => Btn::X,
+            Keysym::F11 => Btn::Start,
+            _ => {
+                // In the window letters look for a setting.
+                if down && s.win && let Some(t) = text {
+                    s.query.clear();
+                    self.press(W::Search);
+                    self.typed(Typed::Text(t, 0));
+                }
+                return;
+            }
+        };
+        self.input(b, down);
     }
 
     /// Enough of waiting for a chord.
@@ -1813,6 +1963,12 @@ impl Panel {
 
     /// A key of a keyboard while a chord is chosen (evdev's code).
     fn key(&mut self, code: u32, down: bool) {
+        // A button of the pad is waited for: of the keys only Esc counts.
+        if down && code == 1 && self.shown.as_ref().is_some_and(|s| s.catch.as_ref().is_some_and(|c| c.id != "key")) {
+            self.uncatch();
+            self.snd = Some(Sound::Out);
+            return;
+        }
         let Some(c) = self.shown.as_mut().and_then(|s| s.catch.as_mut()).filter(|c| c.id == "key") else { return };
         if !down {
             c.keys.retain(|k| *k != code);
@@ -1847,6 +2003,11 @@ impl Panel {
         s.edit = Some(e);
         s.say = None;
         s.held = None;
+        // At a real keyboard already.
+        if s.keys {
+            return;
+        }
+        self.board(false);
         let _ = self.reply.send(Reply::Keyboard(true));
     }
 
@@ -1856,6 +2017,7 @@ impl Panel {
         {
             self.dirty = true;
             let _ = self.reply.send(Reply::Keyboard(false));
+            self.board(true);
         }
     }
 
@@ -2058,6 +2220,10 @@ impl Panel {
         for (at, to) in [(&mut s.scroll, s.scroll_to), (&mut s.nav, s.nav_to)] {
             let d = to - *at;
             *at = if d.abs() < 0.5 { to } else { *at + d * (1.0 - (-dt * 18.0).exp()) };
+        }
+        let minute = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 60);
+        if std::mem::replace(&mut self.minute, minute) != minute {
+            self.dirty = true;
         }
         if s.say.as_ref().is_some_and(|(_, _, t)| t.elapsed() > Duration::from_secs(5)) {
             s.say = None;
@@ -2264,7 +2430,14 @@ impl Panel {
             return;
         }
         self.dirty = false;
-        notes::watch(s.closing.is_none() && page_of(s, &self.parts).as_deref() == Some(notes::PAGE));
+        let page = page_of(s, &self.parts).filter(|_| s.closing.is_none());
+        notes::watch(page.as_deref() == Some(notes::PAGE));
+        media::watch(page.as_deref() == Some(media::PAGE));
+        load::watch(match page.as_deref() {
+            Some(load::PAGE) => load::Watch::Full,
+            _ if s.closing.is_some() => load::Watch::No,
+            _ => load::Watch::Light,
+        });
         let (w, h) = self.size;
         let ppp = self.scale as f32 * s.ui;
         let mut raw = egui::RawInput {
@@ -2326,7 +2499,7 @@ const BY_HAND: &str = "Клик: раскрыть    2 клика, держат�
 
 /// Pages made here, not read.
 fn own_page(page: &str) -> bool {
-    matches!(page, notes::PAGE | tray::PAGE)
+    matches!(page, notes::PAGE | tray::PAGE | media::PAGE | today::PAGE | load::PAGE)
 }
 
 fn toggled(on: bool) -> Sound {
@@ -2340,6 +2513,7 @@ fn ordered(all: Vec<Part>) -> Vec<Part> {
     let last = rest.iter().position(|p| p.page == off::PAGE).map(|i| rest.remove(i));
     let part = |page: &str, label: &str| Part { page: page.into(), label: label.into(), value: String::new(), group: String::new() };
     let mut out = vec![power.unwrap_or_else(|| part("power", "Производительность")), part(notes::PAGE, "Уведомления"), part(tray::PAGE, "В фоне")];
+    out.extend([part(media::PAGE, "Медиа"), part(today::PAGE, "Сегодня"), part(load::PAGE, "Нагрузка")]);
     out.push(last.unwrap_or_else(|| part(off::PAGE, "Питание")));
     for p in &mut out {
         p.group.clear();
@@ -2365,6 +2539,9 @@ fn lines_of(
     match page {
         notes::PAGE => return notes::page(choice),
         tray::PAGE => return tray::page(choice),
+        media::PAGE => return media::page(),
+        today::PAGE => return today::page(),
+        load::PAGE => return load::page(),
         _ => {}
     }
     let mut set: Vec<(String, Value)> = set.iter().filter(|x| x.0 == page).map(|x| (x.1.clone(), x.2.clone())).collect();
@@ -2518,9 +2695,28 @@ fn foot(p: &Painter, s: &Shown, c: Rect, words: &str) {
             p.galley(at - vec2(0.0, g.size().y), g, FG);
         }
         None => {
-            line(p, at, Align2::LEFT_BOTTOM, words, 12.0, DIM, c.width());
+            let words = if s.keys { for_keys(words) } else { words.to_owned() };
+            line(p, at, Align2::LEFT_BOTTOM, &words, 12.0, DIM, c.width());
         }
     }
+}
+
+/// The hints' buttons as a keyboard's keys.
+fn for_keys(words: &str) -> String {
+    let one = |w: &str| {
+        let (b, end) = w.strip_suffix(':').map_or((w, ""), |b| (b, ":"));
+        let k = match b {
+            "A" | "RT" => "Enter",
+            "B" => "Esc",
+            "X" => "Del",
+            "Y" => "Shift+Enter",
+            "LB/RB" | "R3" => "Tab",
+            "Menu" => "F11",
+            _ => return w.to_owned(),
+        };
+        format!("{k}{end}")
+    };
+    words.split(' ').map(one).collect::<Vec<_>>().join(" ")
 }
 
 /// What kind of line is chosen.
@@ -2559,7 +2755,7 @@ fn side(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
         }
         d.hit(b, W::Section(n), 12.0);
     }
-    line(&p, pos2(rail.center().x, rail.bottom() - 12.0), Align2::CENTER_BOTTOM, "LB / RB", 10.0, DIM, RAIL);
+    line(&p, pos2(rail.center().x, rail.bottom() - 12.0), Align2::CENTER_BOTTOM, if s.keys { "Tab" } else { "LB / RB" }, 10.0, DIM, RAIL);
     let c = if s.left {
         Rect::from_min_max(pos2(rail.right(), r.top()), r.max)
     } else {
@@ -2584,6 +2780,10 @@ fn side(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
             Some(Kind::Note { .. }) => "A открыть    X убрать    Y раскрыть    B закрыть",
             Some(Kind::Item { .. }) => "A открыть    Y меню    Menu в окно    B закрыть",
             Some(Kind::Act { .. }) => "A выбрать    B свернуть",
+            Some(Kind::Player(_)) if s.keys => "A пауза    ◀ ▶ трек    B закрыть",
+            Some(Kind::Player(_)) => "A пауза    ◀ ▶ трек    X Y ∓10 с    B закрыть",
+            Some(Kind::Month(_)) => "◀ ▶ месяц    A сегодня    Menu в окно    B закрыть",
+            None if s.stack.is_empty() => "Menu в окно    B закрыть",
             Some(Kind::Button { .. } | Kind::Link { .. }) => "A выбрать    Menu в окно    B закрыть",
             _ if !s.stack.is_empty() => "A выбрать    ◀ ▶ изменить    B назад",
             _ => "A выбрать    ◀ ▶ изменить    Menu в окно    B закрыть",
@@ -2906,6 +3106,9 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
             Some(Kind::Slider { .. }) => "◀ ▶ изменить    B к разделам",
             Some(Kind::Choice { .. }) => "A список    ◀ ▶ изменить    B к разделам",
             Some(Kind::Toggle(_)) => "A вкл/выкл    B к разделам",
+            Some(Kind::Player(_)) if s.keys => "A пауза    ◀ ▶ трек    B к разделам",
+            Some(Kind::Player(_)) => "A пауза    ◀ ▶ трек    X Y ∓10 с    B к разделам",
+            Some(Kind::Month(_)) => "◀ ▶ месяц    A сегодня    B к разделам",
             Some(Kind::Curve { .. }) if s.grab => "◀ ▶ температура    вверх, вниз: скорость    A или B отпустить",
             Some(Kind::Curve { .. }) => "◀ ▶ точка    A взять её    B к разделам",
             Some(_) => "A открыть    B назад",
@@ -2933,7 +3136,7 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     if let Some(e) = s.edit.as_ref().filter(|e| e.id != FIND) {
         d.hits.clear();
         p.rect_filled(Rect::from_min_max(c.left_top() + vec2(-8.0, 36.0), c.max + vec2(8.0, 0.0)), 0.0, panel_back(18, 20, 27, 235));
-        field(d, e, body);
+        field(d, e, body, s.keys);
     }
 }
 
@@ -3037,6 +3240,145 @@ fn picture(d: &mut Draw, pic: Option<&Pic>, c: Pos2, s: f32, name: &str) {
     }
 }
 
+/// The player, the month, a graph of the load. Gives the height it took.
+fn widget(d: &mut Draw, l: &Line, at: Pos2, w: f32, view: Rect) -> f32 {
+    let w = if matches!(l.kind, Kind::Graph { .. }) { w } else { w.min(520.0) };
+    let h = match &l.kind {
+        Kind::Player(p) if p.len > 0 => 182.0,
+        Kind::Player(_) => 158.0,
+        Kind::Month(_) => 356.0,
+        _ => 72.0,
+    };
+    let r = Rect::from_min_size(at, vec2(w, h));
+    if !r.intersects(view) {
+        return h;
+    }
+    let p = d.p.clone();
+    p.rect_filled(r, 12.0, boxed());
+    if l.live() {
+        d.hit(r, W::Line(l.key.clone()), 12.0);
+    }
+    match &l.kind {
+        Kind::Player(m) => {
+            let pic = Rect::from_min_size(r.min + vec2(14.0, 14.0), vec2(84.0, 84.0));
+            match &m.pic {
+                Some(i) => d.pics.paint(&p, i, pic),
+                None => {
+                    p.rect_filled(pic, 10.0, Color32::from_rgb(52, 60, 82));
+                    note_icon(&p, pic.center(), 34.0, DIM);
+                }
+            }
+            let x = pic.right() + 14.0;
+            let room = r.right() - 14.0 - x;
+            let name = if m.title.is_empty() { "Без названия" } else { &m.title };
+            let title = p.layout_job(cut(name, 15.5, FG, room, 2));
+            let artist = (!m.artist.is_empty()).then(|| p.layout_job(cut(&m.artist, 13.0, DIM, room, 1)));
+            let mut y = pic.top() + 2.0;
+            for g in [Some(title), artist].into_iter().flatten() {
+                let gh = g.size().y;
+                p.galley(pos2(x, y), g, FG);
+                y += gh + 3.0;
+            }
+            line(&p, pos2(x, pic.bottom() - 2.0), Align2::LEFT_BOTTOM, &m.app, 11.5, Color32::from_rgb(140, 175, 245), room);
+            if m.len > 0 {
+                let (now, all) = (m.now(), m.len as f32 / 1e6);
+                let t = Rect::from_min_max(pos2(r.left() + 14.0, pic.bottom() + 12.0), pos2(r.right() - 14.0, pic.bottom() + 16.0));
+                p.rect_filled(t, 2.0, Color32::from_white_alpha(30));
+                p.rect_filled(t.with_max_x(t.left() + t.width() * (now / all).clamp(0.0, 1.0)), 2.0, ACCENT);
+                let time = |s: f32| {
+                    let s = s as u32;
+                    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+                };
+                line(&p, t.left_bottom() + vec2(0.0, 5.0), Align2::LEFT_TOP, &time(now), 11.0, DIM, 70.0);
+                line(&p, t.right_bottom() + vec2(0.0, 5.0), Align2::RIGHT_TOP, &time(all), 11.0, DIM, 70.0);
+            }
+            let c = pos2(r.center().x, r.bottom() - 30.0);
+            for (dx, what, can) in [(-58.0, "prev", m.prev), (0.0, "play", true), (58.0, "next", m.next)] {
+                let c = c + vec2(dx, 0.0);
+                let big = what == "play";
+                let col = if can { Color32::WHITE } else { DIM.gamma_multiply(0.5) };
+                let size = if big { 42.0 } else { 36.0 };
+                p.circle_filled(c, size / 2.0, if big { ACCENT } else { Color32::from_white_alpha(16) });
+                let tri = |x: f32, s: f32| egui::Shape::convex_polygon(vec![c + vec2(x - 5.0 * s, -7.0), c + vec2(x + 6.0 * s, 0.0), c + vec2(x - 5.0 * s, 7.0)], col, Stroke::NONE);
+                let bar = |x: f32| egui::Shape::rect_filled(Rect::from_center_size(c + vec2(x, 0.0), vec2(3.5, 14.0)), 1.0, col);
+                match what {
+                    "play" if m.playing => p.extend([bar(-4.0), bar(4.0)]),
+                    "play" => p.extend([tri(1.0, 1.1)]),
+                    "next" => p.extend([tri(-1.0, 0.9), bar(6.5)]),
+                    _ => p.extend([tri(1.0, -0.9), bar(-6.5)]),
+                };
+                if can {
+                    d.hit(Rect::from_center_size(c, vec2(size, size)), W::Bit(what, m.bus.clone()), size / 2.0);
+                }
+            }
+        }
+        Kind::Month(m) => {
+            line(&p, r.min + vec2(16.0, 10.0), Align2::LEFT_TOP, &m.clock, 38.0, FG, w * 0.5);
+            line(&p, r.min + vec2(17.0, 58.0), Align2::LEFT_TOP, &m.date, 13.5, DIM, w - 34.0);
+            let mid = r.top() + 102.0;
+            line(&p, pos2(r.center().x, mid), Align2::CENTER_CENTER, &m.title, 15.0, FG, w - 120.0);
+            for (x, s, what) in [(r.left() + 30.0, -1.0, "before"), (r.right() - 30.0, 1.0, "after")] {
+                let c = pos2(x, mid);
+                p.add(egui::Shape::line(vec![c + vec2(-3.5 * s, -7.0), c + vec2(3.5 * s, 0.0), c + vec2(-3.5 * s, 7.0)], Stroke::new(2.2, FG)));
+                d.hit(Rect::from_center_size(c, vec2(40.0, 34.0)), W::Bit(what, String::new()), 10.0);
+            }
+            let one = (w - 28.0) / 7.0;
+            let cell = |i: u32, y: f32| pos2(r.left() + 14.0 + (i as f32 + 0.5) * one, y);
+            let top = mid + 32.0;
+            for (i, n) in ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"].iter().enumerate() {
+                line(&p, cell(i as u32, top), Align2::CENTER_CENTER, n, 11.5, DIM, one);
+            }
+            for day in 1..=m.days {
+                let i = m.skip + day - 1;
+                let c = cell(i % 7, top + 28.0 + (i / 7) as f32 * 32.0);
+                let now = m.today == Some(day);
+                if now {
+                    p.circle_filled(c, 15.0, ACCENT);
+                }
+                let col = if now { Color32::WHITE } else if i % 7 > 4 { Color32::from_rgb(240, 160, 150) } else { FG };
+                line(&p, c, Align2::CENTER_CENTER, &day.to_string(), 14.0, col, one);
+            }
+        }
+        Kind::Graph { value, points } => {
+            line(&p, r.min + vec2(14.0, 16.0), Align2::LEFT_CENTER, &l.label, 13.5, FG, w * 0.4);
+            line(&p, pos2(r.right() - 14.0, r.top() + 16.0), Align2::RIGHT_CENTER, value, 12.5, DIM, w * 0.58);
+            let g = Rect::from_min_max(r.min + vec2(14.0, 30.0), r.max - vec2(14.0, 10.0));
+            p.hline(g.left()..=g.right(), g.bottom(), Stroke::new(1.0, Color32::from_white_alpha(18)));
+            // The newest at the right edge.
+            let step = g.width() / (load::KEPT - 1) as f32;
+            let n = points.len();
+            let path: Vec<Pos2> = points.iter().enumerate().map(|(i, v)| pos2(g.right() - (n - 1 - i) as f32 * step, g.bottom() - g.height() * v)).collect();
+            let mut m = egui::Mesh::default();
+            for (i, q) in path.iter().enumerate() {
+                m.colored_vertex(*q, ACCENT.gamma_multiply(0.3));
+                m.colored_vertex(pos2(q.x, g.bottom()), ACCENT.gamma_multiply(0.04));
+                if i > 0 {
+                    let b = i as u32 * 2;
+                    m.add_triangle(b - 2, b - 1, b);
+                    m.add_triangle(b - 1, b, b + 1);
+                }
+            }
+            p.add(m);
+            match path[..] {
+                [q] => _ = p.circle_filled(q, 2.0, ACCENT),
+                _ => _ = p.add(egui::Shape::line(path, Stroke::new(2.0, ACCENT))),
+            }
+        }
+        _ => {}
+    }
+    h
+}
+
+/// Two notes joined.
+fn note_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    let at = |x: f32, y: f32| c + vec2(x, y) * s;
+    for x in [-0.28, 0.28] {
+        p.circle_filled(at(x - 0.1, 0.32), s * 0.14, col);
+        p.line_segment([at(x + 0.02, 0.32), at(x + 0.02, -0.38)], pen(s, col));
+    }
+    p.line_segment([at(-0.26, -0.36), at(0.3, -0.36)], pen(s * 1.8, col));
+}
+
 /// So many lines at most, the last cut with "…".
 fn cut(text: &str, size: f32, c: Color32, width: f32, rows: usize) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::single_section(text.to_owned(), egui::TextFormat::simple(FontId::proportional(size), c));
@@ -3056,7 +3398,7 @@ fn tick(p: &Painter, c: Pos2, on: bool, fade: f32) {
 }
 
 /// What is being typed, at the top, clear of the keyboard.
-fn field(d: &mut Draw, e: &Edit, body: Rect) {
+fn field(d: &mut Draw, e: &Edit, body: Rect, keys: bool) {
     let p = d.p.clone();
     line(&p, body.min + vec2(4.0, 2.0), Align2::LEFT_TOP, &e.label, 13.0, Color32::from_rgb(140, 175, 245), body.width());
     let r = Rect::from_min_size(body.min + vec2(0.0, 24.0), vec2(body.width(), 52.0));
@@ -3080,7 +3422,8 @@ fn field(d: &mut Draw, e: &Edit, body: Rect) {
         d.hit(b, W::Peek, 10.0);
     }
     let words = if e.secret { "RT готово    R3 показать    B отмена" } else { "RT готово    B отмена" };
-    line(&p, pos2(r.left() + 4.0, r.bottom() + 10.0), Align2::LEFT_TOP, words, 12.0, DIM, r.width());
+    let words = if keys { for_keys(words) } else { words.to_owned() };
+    line(&p, pos2(r.left() + 4.0, r.bottom() + 10.0), Align2::LEFT_TOP, &words, 12.0, DIM, r.width());
 }
 
 /// A page of settings.
@@ -3152,6 +3495,12 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
             d.p.hline(view.left() + 40.0..=view.left() + w - 14.0, top + 4.0, Stroke::new(1.0, Color32::from_white_alpha(26)));
             s.tops.push((l.key.clone(), y, 9.0, false));
             y += 9.0 + LINE_GAP;
+            continue;
+        }
+        if let Kind::Player(_) | Kind::Month(_) | Kind::Graph { .. } = &l.kind {
+            let h = widget(d, l, pos2(view.left(), top), w, view);
+            s.tops.push((l.key.clone(), y, h, l.live()));
+            y += h + LINE_GAP;
             continue;
         }
         if let Kind::Note { .. } | Kind::Item { .. } = &l.kind {
@@ -3310,7 +3659,7 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
                 line(&d.p, pos2(right, mid), Align2::RIGHT_CENTER, t, 13.0, if on { FOCUS } else { dim }, w - share - 30.0);
             }
             // Drawn above.
-            Kind::Header | Kind::Text | Kind::Tiles { .. } | Kind::Screens { .. } | Kind::Note { .. } | Kind::Item { .. } | Kind::Act { .. } | Kind::Rule | Kind::Curve { .. } => {}
+            Kind::Header | Kind::Text | Kind::Tiles { .. } | Kind::Screens { .. } | Kind::Note { .. } | Kind::Item { .. } | Kind::Act { .. } | Kind::Rule | Kind::Curve { .. } | Kind::Player(_) | Kind::Month(_) | Kind::Graph { .. } => {}
         }
         if l.live() {
             d.hit(r, W::Line(l.key.clone()), 12.0);
@@ -3579,6 +3928,20 @@ pub fn part_icon(p: &Painter, c: Pos2, s: f32, col: Color32, page: &str) {
             p.line_segment([c - vec2(0.0, s * 0.46), c - vec2(0.0, s * 0.02)], pen(s, col));
         }
         "notes" => bell_icon(p, c, s, col),
+        media::PAGE => note_icon(p, c, s, col),
+        today::PAGE => {
+            let r = Rect::from_center_size(c + vec2(0.0, s * 0.04), vec2(s * 0.86, s * 0.78));
+            p.rect_stroke(r, s * 0.12, pen(s, col), StrokeKind::Inside);
+            p.hline(r.left()..=r.right(), r.top() + s * 0.24, pen(s, col));
+            for x in [-0.2, 0.2] {
+                p.line_segment([c + vec2(x * s, -s * 0.46), c + vec2(x * s, -s * 0.28)], pen(s, col));
+                p.circle_filled(c + vec2(x * s, s * 0.18), s * 0.06, col);
+            }
+        }
+        load::PAGE => {
+            let pts = [(-0.48, 0.06), (-0.24, 0.06), (-0.1, -0.36), (0.1, 0.38), (0.24, 0.06), (0.48, 0.06)];
+            p.add(egui::Shape::line(pts.iter().map(|(x, y)| c + vec2(*x, *y) * s).collect(), pen(s, col)));
+        }
         crate::saver::PAGE => leaf_icon(p, c, s, col),
         crate::fans::PAGE => fan_icon(p, c, s, col),
         crate::lights::PAGE => ring_icon(p, c, s, col),
@@ -4043,13 +4406,27 @@ impl KeyboardHandler for Panel {
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: KeyEvent) {
-        self.key(e.raw_code, true);
+        if self.shown.as_ref().is_some_and(|s| s.catch.is_some()) {
+            self.key(e.raw_code, true);
+        } else {
+            self.keyed(&e, true, false);
+        }
     }
-    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: KeyEvent) {
+        if self.shown.as_ref().is_some_and(|s| s.catch.is_none()) {
+            self.keyed(&e, true, true);
+        }
+    }
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: KeyEvent) {
-        self.key(e.raw_code, false);
+        if self.shown.as_ref().is_some_and(|s| s.catch.is_some()) {
+            self.key(e.raw_code, false);
+        } else {
+            self.keyed(&e, false, false);
+        }
     }
-    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: Modifiers, _: RawModifiers, _: u32) {}
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
+        self.mods = m;
+    }
 }
 
 impl SeatHandler for Panel {

@@ -304,7 +304,7 @@ fn tdp() -> Option<u32> {
 
 /// What the chip (CPU and graphics in one) takes, as its graphics driver
 /// says. A graphics card of its own is not it: that one has a limit to set.
-fn drawn() -> Option<u32> {
+pub fn drawn() -> Option<u32> {
     static AT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let watts = |p: &str| ["power1_average", "power1_input"].iter().find_map(|f| read(&format!("{p}/{f}"))?.parse::<u64>().ok());
     let at = match AT.get() {

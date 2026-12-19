@@ -70,12 +70,14 @@ pub fn ask(a: Action) {
 pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
     match a {
         Action::WsGo(ws) => {
+            h.eval("padshell.hidden(false)").await?;
             sfx::play(Sound::Tab);
             h.dispatch(&format!("hl.dsp.focus({{ workspace = {ws} }})")).await
         }
         Action::WsNext => cycle(h, 1).await,
         Action::Home => {
             let _ = h.eval("padshell.ensure_launcher(true)").await;
+            let _ = h.eval("padshell.hidden(false)").await;
             sfx::play(Sound::Tab);
             h.dispatch("hl.dsp.focus({ workspace = 1 })").await
         }
@@ -133,10 +135,36 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
             match cmd {
                 Some(c) => h.dispatch(&format!("hl.dsp.exec_cmd({})", crate::hypr::lua_str(&c))).await,
                 None => {
-                    h.note(if target.starts_with("app:") { "Приложение не найдено: возможно, его удалили" } else { "Команда этого скрипта пустая" }).await;
+                    h.note(match target {
+                        "terminal" => "Терминал не найден",
+                        "browser" => "Браузер по умолчанию не задан",
+                        t if t.starts_with("app:") => "Приложение не найдено: возможно, его удалили",
+                        _ => "Команда этого скрипта пустая",
+                    }).await;
                     Ok(())
                 }
             }
+        }
+        Action::Hidden => {
+            let any = h.json("clients").await?.as_array().is_some_and(|a| a.iter().any(|c| crate::hypr::ws_id(&c["workspace"]).is_some_and(|i| i < 0)));
+            if !any {
+                h.note("Скрытый стол пуст").await;
+                return Ok(());
+            }
+            sfx::play(Sound::Tab);
+            h.eval("padshell.hidden()").await
+        }
+        Action::HideWindow => {
+            let w = h.json("activewindow").await?;
+            if is_launcher(w["class"].as_str().unwrap_or_default()) {
+                h.note("Лаунчер не прячется").await;
+                return Ok(());
+            }
+            if w["address"].is_string() {
+                sfx::play(Sound::Activate);
+                h.eval("padshell.hide()").await?;
+            }
+            Ok(())
         }
         Action::OtherMonitor => match other_monitor(h).await? {
             Some((name, ..)) => h.dispatch(&format!("hl.dsp.focus({{ monitor = {} }})", crate::hypr::lua_str(&name))).await,
@@ -300,7 +328,7 @@ fn windows_seen(clients: &[serde_json::Value], ws: i64, (mx, my): (f64, f64)) ->
     let is = |c: &serde_json::Value, k: &str| c[k].as_bool() == Some(true);
     let mut list: Vec<_> = clients
         .iter()
-        .filter(|c| c["workspace"]["id"].as_i64() == Some(ws) && !is(c, "hidden") && c["mapped"].as_bool() != Some(false))
+        .filter(|c| crate::hypr::ws_id(&c["workspace"]) == Some(ws) && !is(c, "hidden") && c["mapped"].as_bool() != Some(false))
         .collect();
     // Tiled below floating; those focused later on top.
     list.sort_by_key(|c| (is(c, "floating"), std::cmp::Reverse(age(c))));
@@ -384,11 +412,11 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
         let desk_mons: Vec<crate::switcher::DeskMon> = order.iter().map(|m| desk_mon(m)).collect();
         let on: std::collections::HashMap<i64, usize> = spaces
             .iter()
-            .filter_map(|w| Some((w["id"].as_i64()?, order.iter().position(|m| m["name"] == w["monitor"])?)))
+            .filter_map(|w| Some((crate::hypr::ws_id(w)?, order.iter().position(|m| m["name"] == w["monitor"])?)))
             .chain(desk_mons.iter().enumerate().map(|(i, m)| (m.active, i)))
-            .filter(|(id, _)| *id > 0)
+            .filter(|(id, _)| *id != 0)
             .collect();
-        let at = |c: &serde_json::Value| c["workspace"]["id"].as_i64().and_then(|ws| on.get(&ws).copied());
+        let at = |c: &serde_json::Value| crate::hypr::ws_id(&c["workspace"]).and_then(|ws| on.get(&ws).copied());
         let mut wins: Vec<&serde_json::Value> = clients
             .iter()
             .filter(|c| at(c).is_some())
@@ -396,7 +424,7 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
             .collect();
         // By workspace, then as they lie: top to bottom, left to right.
         let num = |c: &serde_json::Value, k: &str, i: usize| c[k][i].as_f64().unwrap_or(0.0);
-        wins.sort_by_key(|c| (at(c), c["workspace"]["id"].as_i64(), num(c, "at", 1) as i64, num(c, "at", 0) as i64));
+        wins.sort_by_key(|c| (at(c), crate::hypr::ws_id(&c["workspace"]), num(c, "at", 1) as i64, num(c, "at", 0) as i64));
         for c in wins {
             let s = |k: &str| c[k].as_str().unwrap_or_default().to_owned();
             let m = order[at(c).unwrap_or(0)];
@@ -405,7 +433,7 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
                 current = cards.len();
             }
             cards.push(Card {
-                ws: c["workspace"]["id"].as_i64().unwrap_or(0),
+                ws: crate::hypr::ws_id(&c["workspace"]).unwrap_or(0),
                 address: s("address"),
                 launcher: is_launcher(c["class"].as_str().unwrap_or_default()),
                 class: s("class"),
@@ -435,7 +463,7 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
         let c = clients
             .iter()
             .find(|c| c["address"].as_str() == Some(last))
-            .or_else(|| clients.iter().find(|c| c["workspace"]["id"].as_i64() == Some(ws)));
+            .or_else(|| clients.iter().find(|c| crate::hypr::ws_id(&c["workspace"]) == Some(ws)));
         let Some(c) = c else { continue };
         if ws == cur {
             current = cards.len();
@@ -451,6 +479,26 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
             fullscreen: windows_fs,
             windows,
             one: false,
+        });
+    }
+    // Windows on the hidden desk, last: there is no other way to them here.
+    let hidden = |c: &&serde_json::Value| crate::hypr::ws_id(&c["workspace"]).is_some_and(|i| i < 0) && c["mapped"].as_bool() != Some(false);
+    for c in clients.iter().filter(hidden) {
+        let s = |k: &str| c[k].as_str().unwrap_or_default().to_owned();
+        let num = |k: &str, i: usize| c[k][i].as_f64().unwrap_or(0.0);
+        cards.push(Card {
+            ws: crate::hypr::ws_id(&c["workspace"]).unwrap_or(-1),
+            address: s("address"),
+            launcher: false,
+            class: s("class"),
+            title: format!("Скрыто · {}", if s("title").is_empty() { s("class") } else { s("title") }),
+            fullscreen: c["fullscreen"].as_i64() == Some(2),
+            windows: vec![Win {
+                stable_id: c["stableId"].as_str().map(str::to_owned).unwrap_or_else(|| c["stableId"].to_string()),
+                at: ((num("at", 0) - mx) as f32, (num("at", 1) - my) as f32),
+                size: (num("size", 0) as f32, num("size", 1) as f32),
+            }],
+            one: true,
         });
     }
     let ui = crate::config::Config::load().ui_scale(

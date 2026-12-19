@@ -127,6 +127,9 @@ pub enum Action {
     WsGo(i64),
     /// The focus, or the window in it, to the next monitor.
     OtherMonitor,
+    /// The hidden desk, there or away; the window in focus to it or back.
+    Hidden,
+    HideWindow,
     SendMonitor,
     /// A program or a script of the user's (see `hotkeys`).
     Open(&'static str),

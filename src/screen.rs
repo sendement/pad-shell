@@ -382,7 +382,7 @@ fn events(tx: &Sender<Why>) {
                 let Ok(line) = line else { break };
                 // Its own chords may be others now, ours make way or not.
                 if line.starts_with("configreloaded")
-                    && let Err(e) = crate::hotkeys::apply(false)
+                    && let Err(e) = crate::hotkeys::apply()
                 {
                     log::warn!("hotkeys: {e:#}");
                 }

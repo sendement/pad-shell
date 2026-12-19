@@ -43,8 +43,25 @@ const ACTS: &[(&str, &str, &str, &str, Action)] = &[
     ("ws_prev", "desks", "The workspace before", "Предыдущий стол", Action::WsPrev),
     ("ws_next", "desks", "The next workspace", "Следующий стол", Action::WsNext),
     ("move_prev", "desks", "The window a workspace back", "Окно на стол назад", Action::MovePrev),
+    ("hidden", "desks", "Hidden workspace: show or put away", "Скрытый стол: показать или убрать", Action::Hidden),
+    ("hide", "desks", "The window to the hidden workspace, or back", "Окно на скрытый стол или обратно", Action::HideWindow),
+    ("terminal", "apps", "Terminal", "Терминал", Action::Open("terminal")),
+    ("browser", "apps", "Browser", "Браузер", Action::Open("browser")),
     ("move_next", "desks", "The window a workspace on", "Окно на стол вперёд", Action::MoveNext),
 ];
+
+/// The chords a keyboard has from the start; those of hyprland.lua give way.
+const KEYS_SET: [(&str, &str); 5] = [
+    ("SUPER + Q", "close"),
+    ("SUPER + ALT + T", "terminal"),
+    ("SUPER + W", "browser"),
+    ("SUPER + S", "hidden"),
+    ("SUPER + ALT + S", "hide"),
+];
+
+/// Terminals looked for, in this order.
+const TERMINALS: [&str; 12] =
+    ["xdg-terminal-exec", "kitty", "ghostty", "foot", "alacritty", "wezterm", "konsole", "ptyxis", "gnome-terminal", "kgx", "xfce4-terminal", "xterm"];
 
 /// The buttons that go with Xbox: id, name. B is a hold of its own.
 const PAD: [(Btn, &str, &str); 15] = [
@@ -231,6 +248,25 @@ fn save_over(all: &[String]) -> anyhow::Result<()> {
     Ok(std::fs::write(over_path(), all.iter().map(|l| format!("{l}\n")).collect::<String>())?)
 }
 
+/// The keyboard's chords in force: ours from the start, then the user's
+/// ("none": let go of).
+fn keys(cfg: &Config) -> BTreeMap<String, String> {
+    let mut all: BTreeMap<String, String> = KEYS_SET.iter().map(|(k, t)| (k.to_string(), t.to_string())).collect();
+    all.extend(cfg.hotkeys.clone());
+    all.retain(|_, t| t != "none");
+    all
+}
+
+fn key_set(target: &str) -> Option<&'static str> {
+    KEYS_SET.iter().find(|k| k.1 == target).map(|k| k.0)
+}
+
+fn terminals() -> Vec<&'static str> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    TERMINALS.into_iter().filter(|t| dirs.iter().any(|d| d.join(t).is_file())).collect()
+}
+
 /// Super + n and Super + Alt + n, unless the chord is something else's.
 fn desks(cfg: &Config) -> Vec<(String, String, u32)> {
     let mut out = Vec::new();
@@ -242,12 +278,20 @@ fn desks(cfg: &Config) -> Vec<(String, String, u32)> {
             out.push((format!("SUPER + ALT + {n}"), "send".to_owned(), n));
         }
     }
-    out.retain(|d| !cfg.hotkeys.contains_key(&d.0));
+    let set = keys(cfg);
+    out.retain(|d| !set.contains_key(&d.0));
     out
 }
 
 /// The shell command of a program or a script.
 pub fn command(cfg: &Config, target: &str) -> Option<String> {
+    if target == "terminal" {
+        return Some(cfg.terminal.clone()).filter(|t| !t.is_empty()).or_else(|| terminals().first().map(|t| t.to_string()));
+    }
+    if target == "browser" {
+        let id = crate::lenta_net::run("xdg-mime", &["query", "default", "x-scheme-handler/https"]);
+        return command(cfg, &format!("app:{}", id.trim().strip_suffix(".desktop")?));
+    }
     if let Some(id) = target.strip_prefix("app:") {
         let a = crate::apps::all().into_iter().find(|a| a.id == id)?;
         return Some(format!("gio launch '{}'", a.path.to_string_lossy().replace('\'', "'\\''")));
@@ -283,7 +327,7 @@ fn lua(cfg: &Config, me: &str, over: &[String], theirs: &[String]) -> String {
         let d = if what == "desk" { format!("hl.dsp.focus({{ workspace = {n} }})") } else { format!("hl.dsp.window.move({{ workspace = {n}, follow = false }})") };
         o += &format!("add({}, \"{what}:{n}\", {d})\n", lua_str(&keys));
     }
-    for (keys, target) in &cfg.hotkeys {
+    for (keys, target) in &keys(cfg) {
         let cmd = match target.starts_with("app:") || target.starts_with("run:") {
             true => command(cfg, target),
             false => action(target).map(|_| format!("{me} do {target}")),
@@ -295,13 +339,25 @@ fn lua(cfg: &Config, me: &str, over: &[String], theirs: &[String]) -> String {
     o
 }
 
-/// Write the binds and put them in force; `reload`: Hyprland's own config
-/// read again (a chord of its own is back).
-pub fn apply(reload: bool) -> anyhow::Result<()> {
+/// Write the binds and put them in force. A chord of hyprland.lua we let go
+/// of comes back by Hyprland reading it again.
+pub fn apply() -> anyhow::Result<()> {
     let cfg = Config::load();
+    let set = keys(&cfg);
+    let had = over();
+    let mut now: Vec<String> = had.iter().filter(|k| set.contains_key(*k)).cloned().collect();
+    let reload = now.len() < had.len();
     let me = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "pad-shell".into());
     let theirs: Vec<String> = foreign_now().into_iter().map(|f| f.0).collect();
-    let text = lua(&cfg, me.trim_end_matches(" (deleted)"), &over(), &theirs);
+    for k in &theirs {
+        if set.contains_key(k) && !now.contains(k) {
+            now.push(k.clone());
+        }
+    }
+    if now != had {
+        save_over(&now)?;
+    }
+    let text = lua(&cfg, me.trim_end_matches(" (deleted)"), &now, &theirs);
     let path = crate::profile::state_dir().join("keys.lua");
     std::fs::create_dir_all(crate::profile::state_dir())?;
     std::fs::write(&path, text)?;
@@ -364,24 +420,30 @@ fn give_pad(cfg: &Config, target: &str, id: &str) -> anyhow::Result<()> {
     save_pad(&moved(cfg, target, Some(id)))
 }
 
-/// The keyboard's chord for `target` (None: none); let go of, Hyprland has
-/// its own again.
-fn give_key(cfg: &Config, target: &str, combo: Option<&str>) -> anyhow::Result<()> {
+/// The user's chords after `target` gets this one (None: none).
+fn rekeyed(cfg: &Config, target: &str, combo: Option<&str>) -> BTreeMap<String, String> {
     let mut map = cfg.hotkeys.clone();
-    let mut had = over();
-    let was: Vec<String> = map.iter().filter(|(k, t)| *t == target && Some(k.as_str()) != combo).map(|(k, _)| k.clone()).collect();
-    map.retain(|k, _| !was.contains(k));
-    let back = had.iter().any(|k| was.contains(k));
-    had.retain(|k| !was.contains(k));
+    map.retain(|_, t| t != target);
+    match key_set(target) {
+        Some(k) if combo == Some(k) => {
+            map.remove(k);
+            return map;
+        }
+        // Another's by now, or ours to let go of.
+        Some(k) => {
+            map.entry(k.to_owned()).or_insert_with(|| "none".into());
+        }
+        None => {}
+    }
     if let Some(c) = combo {
         map.insert(c.to_owned(), target.to_owned());
-        if !had.iter().any(|k| k == c) && foreign_now().iter().any(|f| f.0 == c) {
-            had.push(c.to_owned());
-        }
     }
-    save_over(&had)?;
-    save_keys(&map)?;
-    apply(back)
+    map
+}
+
+fn give_key(cfg: &Config, target: &str, combo: Option<&str>) -> anyhow::Result<()> {
+    save_keys(&rekeyed(cfg, target, combo))?;
+    apply()
 }
 
 /// Whose this chord is now ("pad:lb", "key:SUPER + N"), if another's.
@@ -391,7 +453,7 @@ fn taken(cfg: &Config, target: &str, what: &str) -> Option<String> {
         return (!has.is_empty() && has != target).then(|| name(cfg, has));
     }
     let c = what.strip_prefix("key:")?;
-    if let Some(t) = cfg.hotkeys.get(c) {
+    if let Some(t) = keys(cfg).get(c) {
         return (t != target).then(|| name(cfg, t));
     }
     if let Some((_, w, n)) = desks(cfg).into_iter().find(|d| d.0 == c) {
@@ -431,7 +493,7 @@ fn pads_of(cfg: &Config, target: &str) -> Vec<String> {
 
 fn keys_of(cfg: &Config, target: &str) -> Vec<String> {
     let mut out: Vec<String> = if target == "start" { vec!["Super".into()] } else { Vec::new() };
-    out.extend(cfg.hotkeys.iter().filter(|(_, t)| *t == target).map(|(k, _)| combo_label(k)));
+    out.extend(keys(cfg).iter().filter(|(_, t)| *t == target).map(|(k, _)| combo_label(k)));
     out
 }
 
@@ -474,6 +536,7 @@ fn main_page(l: &Lang) -> Value {
         items.extend(ACTS.iter().filter(|a| a.1 == group).map(|a| link(&cfg, a.0)));
     }
     items.push(json!({ "type": "header", "text": l.t("Programs", "Приложения") }));
+    items.extend(ACTS.iter().filter(|a| a.1 == "apps").map(|a| link(&cfg, a.0)));
     let mut had: Vec<String> = cfg.hotkeys.values().chain(cfg.pad_keys.values()).chain([&cfg.paddle1, &cfg.paddle2]).filter(|t| t.starts_with("app:")).cloned().collect();
     had.sort_by_key(|t| name(&cfg, t).to_lowercase());
     had.dedup();
@@ -525,11 +588,11 @@ fn target_page(l: &Lang, target: &str, ask: Option<(&str, &str)>) -> Value {
         items.push(json!({ "type": "text", "text": format!("{label}: {} «{whose}».", l.t("taken by", "уже занято —")) }));
         items.push(json!({ "type": "button", "id": format!("take:{what}"), "label": l.t("Give it here all the same?", "Всё равно назначить сюда?"), "text": l.t("Replace", "Заменить") }));
     }
-    let (pads, keys) = (pads_of(&cfg, target), keys_of(&cfg, target));
+    let (pads, chords) = (pads_of(&cfg, target), keys_of(&cfg, target));
     let words = |v: &[String]| if v.is_empty() { l.t("not set", "не назначено").to_owned() } else { v.join("  ·  ") };
     let hint = l.t("Press to set", "Нажмите, чтобы назначить");
     items.push(json!({ "type": "hotkey", "id": "pad", "label": l.t("Pad", "Геймпад"), "value": words(&pads), "hint": hint }));
-    items.push(json!({ "type": "hotkey", "id": "key", "label": l.t("Keyboard", "Клавиатура"), "value": words(&keys), "hint": hint }));
+    items.push(json!({ "type": "hotkey", "id": "key", "label": l.t("Keyboard", "Клавиатура"), "value": words(&chords), "hint": hint }));
     if let Some(id) = target.strip_prefix("run:") {
         let Some(s) = cfg.scripts.iter().find(|s| s.id.to_string() == id) else {
             return json!({ "title": l.t("Script", "Скрипт"), "items": [{ "type": "text", "text": l.t("Deleted.", "Удалён.") }] });
@@ -542,7 +605,14 @@ fn target_page(l: &Lang, target: &str, ask: Option<(&str, &str)>) -> Value {
         items.push(json!({ "type": "button", "id": "delete", "label": l.t("Delete the script", "Удалить скрипт"), "text": l.t("Delete", "Удалить"), "danger": true }));
     }
     let own_pad = PAD.iter().any(|(b, id, _)| on_button(&cfg, *b, id) == target) || ["paddle1", "paddle2"].iter().any(|p| paddle(&cfg, p) == target);
-    let own_key = cfg.hotkeys.values().any(|t| t == target);
+    if target == "terminal" {
+        let all = terminals();
+        let auto = format!("{} ({})", l.t("Automatic", "Автоматически"), all.first().unwrap_or(&"—"));
+        let mut options = vec![json!({ "value": "", "label": auto })];
+        options.extend(all.iter().map(|t| json!({ "value": t, "label": t })));
+        items.push(json!({ "type": "choice", "id": "terminal", "label": l.t("Which one", "Какой"), "value": cfg.terminal, "options": options }));
+    }
+    let own_key = keys(&cfg).values().any(|t| t == target);
     if own_pad || own_key {
         items.push(json!({ "type": "header", "text": l.t("Take off", "Убрать") }));
     }
@@ -557,6 +627,9 @@ fn target_page(l: &Lang, target: &str, ask: Option<(&str, &str)>) -> Value {
         let label = built_in.iter().map(|b| pad_label(b)).collect::<Vec<_>>().join(", ");
         items.push(json!({ "type": "button", "id": "default", "label": format!("{} {label}", l.t("As built in:", "Как было:")), "text": l.t("Bring back", "Вернуть") }));
     }
+    if let Some(k) = key_set(target).filter(|k| keys(&cfg).get(*k).is_none_or(|t| t != target)) {
+        items.push(json!({ "type": "button", "id": "default_key", "label": format!("{} {}", l.t("As built in:", "Как было:"), combo_label(k)), "text": l.t("Bring back", "Вернуть") }));
+    }
     json!({ "title": name(&cfg, target), "items": items })
 }
 
@@ -569,18 +642,19 @@ fn done(r: anyhow::Result<()>, then: impl FnOnce() -> Value) -> Value {
 
 pub fn set(l: &Lang, page: &str, id: &str, v: &Value) -> Value {
     if matches!(id, "keys_desks" | "keys_send") {
-        return done(config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))).and_then(|_| apply(false)), || json!({}));
+        return done(config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))).and_then(|_| apply()), || json!({}));
     }
     let Some(target) = page.strip_prefix("hotkey:") else { return json!({}) };
     let text = v.as_str().unwrap_or_default();
     let cfg = Config::load();
     match id {
+        "terminal" => done(config::set(id, toml_edit::value(text)), || target_page(l, target, None)),
         "name" | "cmd" => {
             let mut all = cfg.scripts;
             for s in all.iter_mut().filter(|s| Some(s.id.to_string().as_str()) == target.strip_prefix("run:")) {
                 *(if id == "name" { &mut s.name } else { &mut s.cmd }) = text.trim().to_owned();
             }
-            done(save_scripts(&all).and_then(|_| apply(false)), || target_page(l, target, None))
+            done(save_scripts(&all).and_then(|_| apply()), || target_page(l, target, None))
         }
         _ => match taken(&cfg, target, text) {
             Some(whose) => {
@@ -613,6 +687,7 @@ pub fn press(l: &Lang, page: &str, id: &str) -> Value {
     let again = || target_page(l, target, None);
     match id {
         "clear_key" => done(give_key(&cfg, target, None), again),
+        "default_key" => done(give_key(&cfg, target, key_set(target)), again),
         "clear_pad" => done(clear_pad(&cfg, target), again),
         "default" => {
             let mut map = cfg.pad_keys.clone();
@@ -709,6 +784,21 @@ mod tests {
         assert!(!cfg.pad_keys.contains_key("a"));
         cfg.pad_keys = moved(&cfg, "run:1", Some("l3"));
         assert_eq!(pad(&cfg)[&Btn::L3], Some(Action::Open("run:1")));
+    }
+
+    #[test]
+    fn chords_from_the_start() {
+        let mut cfg = Config::default();
+        assert_eq!(keys_of(&cfg, "close"), ["Super + Q"]);
+        // Moved, the old chord is free; brought back, nothing to remember.
+        cfg.hotkeys = rekeyed(&cfg, "close", Some("SUPER + F4"));
+        assert_eq!(keys_of(&cfg, "close"), ["Super + F4"]);
+        assert!(!keys(&cfg).contains_key("SUPER + Q"));
+        cfg.hotkeys = rekeyed(&cfg, "lock", Some("SUPER + Q"));
+        cfg.hotkeys = rekeyed(&cfg, "close", None);
+        assert_eq!((keys_of(&cfg, "lock"), keys_of(&cfg, "close").len()), (vec!["Super + Q".to_owned()], 0));
+        cfg.hotkeys = rekeyed(&cfg, "close", Some("SUPER + Q"));
+        assert!(cfg.hotkeys.is_empty());
     }
 
     #[test]

@@ -411,12 +411,12 @@ impl Cursor {
         let mon = mons.as_array()?.iter().find(|m| m["name"].as_str() == self.output.as_deref())?;
         let (gx, gy) = (mon["x"].as_f64()? as f32 + x, mon["y"].as_f64()? as f32 + y);
         let active = mon["activeWorkspace"]["id"].as_i64();
-        let special = mon["specialWorkspace"]["id"].as_i64().filter(|&id| id != 0);
+        let special = crate::hypr::ws_id(&mon["specialWorkspace"]);
         let clients: serde_json::Value =
             serde_json::from_str(&crate::hypr::request_blocking("j/clients").ok()?).ok()?;
         let mut best: Option<(i64, &serde_json::Value)> = None;
         for c in clients.as_array()? {
-            let ws = c["workspace"]["id"].as_i64();
+            let ws = crate::hypr::ws_id(&c["workspace"]);
             if !(ws == active || (special.is_some() && ws == special)) || c["hidden"].as_bool() == Some(true) {
                 continue;
             }

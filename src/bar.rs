@@ -109,6 +109,9 @@ pub struct Mon {
     /// Its workspaces with windows (and the one shown), and that one.
     pub spaces: Vec<i64>,
     pub active: i64,
+    /// There are windows on the hidden desk; it is over this monitor's.
+    pub hidden: bool,
+    pub hidden_on: bool,
     /// Its profile is the game one.
     pub game: bool,
 }
@@ -474,9 +477,9 @@ fn monitors(cfg: &Config) -> (Vec<Mon>, usize) {
                 .map(|m| {
                     let f = |k: &str| m[k].as_f64().unwrap_or(0.0);
                     let ws = m["activeWorkspace"]["id"].as_i64();
-                    let special = m["specialWorkspace"]["id"].as_i64().filter(|&i| i != 0);
+                    let special = crate::hypr::ws_id(&m["specialWorkspace"]);
                     let fullscreen = clients.iter().any(|c| {
-                        let w = c["workspace"]["id"].as_i64();
+                        let w = crate::hypr::ws_id(&c["workspace"]);
                         (w == ws || (special.is_some() && w == special)) && c["fullscreen"].as_i64() == Some(2)
                     });
                     let name = m["name"].as_str().unwrap_or_default().to_owned();
@@ -497,6 +500,8 @@ fn monitors(cfg: &Config) -> (Vec<Mon>, usize) {
                         fullscreen,
                         spaces: ids,
                         active: ws.unwrap_or(0),
+                        hidden: clients.iter().any(|c| crate::hypr::ws_id(&c["workspace"]).is_some_and(|i| i < 0)),
+                        hidden_on: special.is_some(),
                         game: crate::profile::of_monitor(m) != "pc",
                     }
                 })
@@ -1175,6 +1180,10 @@ fn dots(d: &Data, lk: Look, x: f32, y: f32) -> Vec<(i64, bool, Rect)> {
         out.push((id, on, Rect::from_min_size(pos2(at, y - r), vec2(w, r * 2.0))));
         at += w + r * 1.4;
     }
+    // The hidden desk: a ring after them.
+    if m.hidden {
+        out.push((-1, m.hidden_on, Rect::from_min_size(pos2(at + r * 0.8, y - r), vec2(r * 2.0, r * 2.0))));
+    }
     out
 }
 
@@ -1261,8 +1270,13 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
                 return 0.0;
             }
             if !measure {
-                for (_, on, r) in &all {
+                for (id, on, r) in &all {
                     let c = if *on { Color32::from_rgb(150, 190, 255) } else { Color32::from_white_alpha(120) };
+                    if *id < 0 {
+                        let w = r.height() * 0.22;
+                        p.circle_stroke(r.center(), r.height() / 2.0 - w / 2.0, egui::Stroke::new(w, c));
+                        continue;
+                    }
                     pill(p, *r, c);
                 }
             }
@@ -1652,7 +1666,7 @@ impl Bar {
     fn click(&self, h: Hit, output: &str) {
         use crate::chord::Action;
         // A tap leaves the focus where it was: what opens is to open here.
-        if matches!(h, Hit::Start | Hit::Panel) {
+        if matches!(h, Hit::Start | Hit::Panel | Hit::Space(..0)) {
             let lua = format!("hl.dsp.focus({{ monitor = {} }})", crate::hypr::lua_str(output));
             let there = self.data.monitors.get(self.data.focused).is_some_and(|m| m.name == output);
             if !there && let Err(e) = crate::hypr::request_blocking(&format!("dispatch {lua}")) {
@@ -1662,6 +1676,7 @@ impl Bar {
         let a = match h {
             Hit::Start => Action::StartMenu,
             Hit::Panel => Action::QuickSettings,
+            Hit::Space(..0) => Action::Hidden,
             Hit::Space(ws) => Action::WsGo(ws),
             Hit::Layout => return next_layout(),
             Hit::Pop(_) | Hit::Spaces => return,

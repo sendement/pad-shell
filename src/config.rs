@@ -122,6 +122,8 @@ pub struct Config {
     pub pad_keys: std::collections::BTreeMap<String, String>,
     pub hotkeys: std::collections::BTreeMap<String, String>,
     pub keys_desks: bool,
+    /// The terminal for its chord; "" the first found.
+    pub terminal: String,
     pub keys_send: bool,
     pub scripts: Vec<Script>,
     /// What the back paddles do (Ally: KEY_F14 = paddle1, KEY_F15 =
@@ -279,6 +281,7 @@ impl Default for Config {
             pad_keys: Default::default(),
             hotkeys: Default::default(),
             keys_desks: true,
+            terminal: String::new(),
             keys_send: true,
             scripts: Vec::new(),
             paddle1: "desk".into(),

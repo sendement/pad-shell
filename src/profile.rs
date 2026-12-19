@@ -30,7 +30,7 @@ pub async fn install(h: &mut Hypr) {
     match h.eval(&format!("dofile({})", lua_str(&path.to_string_lossy()))).await {
         Ok(()) => {
             log::info!("profiles loaded, now: {}", current());
-            match tokio::task::spawn_blocking(|| crate::hotkeys::apply(false)).await {
+            match tokio::task::spawn_blocking(crate::hotkeys::apply).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => log::warn!("hotkeys: {e:#}"),
                 Err(e) => log::warn!("hotkeys: {e}"),

@@ -116,6 +116,9 @@ impl Grid {
     /// The desk a window is to go to when dropped on `ws`: where the game
     /// profile is, each app has its own (and 1 is the launcher's).
     fn landing(&mut self, cards: &[Card], ws: i64) -> i64 {
+        if ws < 0 {
+            return ws;
+        }
         let m = self.mon_of(ws);
         let full = ws == 1 || cards.iter().any(|c| c.ws == ws);
         if self.mons.get(m).is_some_and(|m| m.game) && full { self.new_on(m) } else { ws }
@@ -133,7 +136,8 @@ impl Grid {
         let mut d: Vec<i64> = cards.iter().map(|c| c.ws).collect();
         d.push(self.cur);
         d.extend(self.mons.iter().map(|m| m.active).filter(|&a| a > 0));
-        d.sort_by_key(|&ws| (self.mon_of(ws), ws));
+        // The hidden one last on its monitor.
+        d.sort_by_key(|&ws| (self.mon_of(ws), ws < 0, ws));
         d.dedup();
         self.desks = d;
         if !self.desks.contains(&self.view) {
@@ -835,7 +839,7 @@ pub(super) fn draw(
                     }
                 }
                 ui.set_clip_rect(clip);
-                let label = if ws == g.cur { format!("Стол {ws} · сейчас") } else { format!("Стол {ws}") };
+                let label = if ws < 0 { "Скрытый стол".to_owned() } else if ws == g.cur { format!("Стол {ws} · сейчас") } else { format!("Стол {ws}") };
                 p.text(
                     pos2(rp.center().x, rp.bottom() + 5.0),
                     egui::Align2::CENTER_TOP,

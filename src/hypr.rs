@@ -109,6 +109,15 @@ impl Hypr {
     }
 }
 
+/// A workspace's number from Hyprland's JSON; a special one (the hidden
+/// desk) has a name only: -1 here. None: no workspace.
+pub fn ws_id(ws: &serde_json::Value) -> Option<i64> {
+    if ws["type"] == "special" || ws["name"].as_str().is_some_and(|n| n.starts_with("special:")) {
+        return Some(-1);
+    }
+    ws["id"].as_i64().filter(|i| *i != 0)
+}
+
 /// A Lua string literal.
 pub fn lua_str(s: &str) -> String {
     let mut o = String::from("\"");
@@ -122,4 +131,17 @@ pub fn lua_str(s: &str) -> String {
     }
     o.push('"');
     o
+}
+
+#[cfg(test)]
+mod ws_tests {
+    use serde_json::json;
+
+    #[test]
+    fn special_ones_have_no_number() {
+        let id = |v| super::ws_id(&v);
+        assert_eq!(id(json!({ "id": 3, "type": "normal", "name": "3" })), Some(3));
+        assert_eq!(id(json!({ "type": "special", "name": "special:hidden" })), Some(-1));
+        assert_eq!(id(json!({ "address": "", "type": "", "name": "" })), None);
+    }
 }

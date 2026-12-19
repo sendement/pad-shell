@@ -171,7 +171,7 @@ local function free_workspace()
         if o.visible and o.id then used[o.id] = true end
     end
     for _, w in ipairs(hl.get_windows()) do
-        if w.workspace then used[w.workspace.id] = true end
+        if w.workspace and w.workspace.id then used[w.workspace.id] = true end
     end
     local id = 2
     while used[id] do id = id + 1 end
@@ -248,6 +248,95 @@ local function fit_soon(w)
     end
 end
 
+-- The app at the desk left empty went: to the nearest one before it, else
+-- after. `gone`: the address of what is leaving it.
+local function next_app(id, mon, gone)
+    local active = hl.get_active_workspace(mon.name)
+    if not active or active.id ~= id then return end
+    for _, o in ipairs(hl.get_workspace_windows(id)) do
+        if o.address ~= gone then return end
+    end
+    local best
+    for _, o in ipairs(hl.get_windows()) do
+        local oid = o.workspace and o.workspace.id
+        local here = o.workspace and o.workspace.monitor and o.workspace.monitor.name == mon.name
+        if o.address ~= gone and here and oid and oid > 0 and oid ~= id then
+            if not best
+                or (oid < id and (best > id or oid > best))
+                or (oid > id and best > id and oid < best) then
+                best = oid
+            end
+        end
+    end
+    if best then keep_focus(function() hl.dispatch(hl.dsp.focus({ workspace = best })) end) end
+end
+
+-- The hidden desk: Hyprland's special workspace, over the one in use.
+local HIDDEN = "hidden"
+
+-- (It has a name, and no number.)
+local function is_special(ws) return ws.special or (ws.name or ""):match("^special") ~= nil end
+
+local function special_name(ws) return ((ws.name or ""):gsub("^special:", "")) end
+
+local function find_window(address)
+    for _, o in ipairs(hl.get_windows()) do
+        if o.address == address then return o end
+    end
+end
+
+-- Show it (true), put it away (false), or the other way round (nil).
+function P.hidden(on)
+    local m = hl.get_active_monitor()
+    local now = m and m.active_special_workspace
+    if now then
+        if not on then hl.dispatch(hl.dsp.workspace.toggle_special(special_name(now))) end
+        return
+    end
+    if on == false then return end
+    -- Windows on a special workspace of another name count too.
+    local name
+    for _, o in ipairs(hl.get_windows()) do
+        local ws = o.workspace
+        if ws and is_special(ws) then
+            local n = special_name(ws)
+            if n == HIDDEN or not name then name = n end
+        end
+    end
+    hl.dispatch(hl.dsp.workspace.toggle_special(name or HIDDEN))
+end
+
+-- A window to the hidden desk, the one in focus if not told; from there,
+-- back to the desk in use (the game profile: one of its own).
+function P.hide(address, only_away)
+    local w = address and find_window(address) or not address and hl.get_active_window()
+    if not w or not w.workspace or is_launcher(w) then return end
+    local id, mon = w.workspace.id, w.workspace.monitor
+    if not is_special(w.workspace) then
+        hl.dispatch(hl.dsp.window.move({ workspace = "special:" .. HIDDEN, window = sel(w), follow = false }))
+        if mon and is_game(mon) then next_app(id, mon, w.address) end
+        return
+    end
+    if only_away then return end
+    local m = hl.get_active_monitor()
+    local to = m and m.active_workspace and m.active_workspace.id
+    if not to then return end
+    if is_game(m) and not w.floating and (to == 1 or #tiled(to, w.address) > 0) then to = free_workspace() end
+    hl.dispatch(hl.dsp.window.move({ workspace = to, window = sel(w), follow = false }))
+    P.hidden(false)
+    hl.dispatch(hl.dsp.focus({ workspace = to }))
+    hl.dispatch(hl.dsp.focus({ window = sel(w) }))
+end
+
+-- One of its windows was chosen in the switcher.
+function P.show_hidden(address)
+    P.hidden(true)
+    if address then hl.dispatch(hl.dsp.focus({ window = "address:" .. address })) end
+end
+
+-- Going to another desk puts it away.
+hl.config({ binds = { hide_special_on_workspace_change = true } })
+
 local function on_open(w)
     if not w or not P.any_game() then return end
     if is_launcher(w) then
@@ -308,25 +397,7 @@ local function on_close(w)
     end
     local mon = w.workspace and w.workspace.monitor
     if not mon or not is_game(mon) then return end
-    local id = w.workspace.id
-    local active = hl.get_active_workspace(mon.name)
-    if not active or active.id ~= id then return end
-    for _, o in ipairs(hl.get_workspace_windows(id)) do
-        if o.address ~= w.address then return end
-    end
-    local best
-    for _, o in ipairs(hl.get_windows()) do
-        local oid = o.workspace and o.workspace.id
-        local here = o.workspace and o.workspace.monitor and o.workspace.monitor.name == mon.name
-        if o.address ~= w.address and here and oid and oid > 0 and oid ~= id then
-            if not best
-                or (oid < id and (best > id or oid > best))
-                or (oid > id and best > id and oid < best) then
-                best = oid
-            end
-        end
-    end
-    if best then keep_focus(function() hl.dispatch(hl.dsp.focus({ workspace = best })) end) end
+    next_app(w.workspace.id, mon, w.address)
 end
 
 -- The PC look for all (the shell's theme may set the frame, the corners and

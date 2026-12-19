@@ -645,10 +645,18 @@ async fn main() -> anyhow::Result<()> {
                         {
                             log::warn!("focus {m}: {e:#}");
                         }
-                        if let Err(e) = hypr.dispatch(&format!("hl.dsp.focus({{ workspace = {ws} }})")).await {
+                        // The hidden desk lies over the others: shown, or put away.
+                        let lua = match &window {
+                            Some(a) if ws < 0 => format!("padshell.show_hidden({})", hypr::lua_str(a)),
+                            _ => format!("padshell.hidden({})", ws < 0),
+                        };
+                        if let Err(e) = hypr.eval(&lua).await {
+                            log::warn!("hidden desk: {e:#}");
+                        }
+                        if ws > 0 && let Err(e) = hypr.dispatch(&format!("hl.dsp.focus({{ workspace = {ws} }})")).await {
                             log::warn!("switch to {ws}: {e:#}");
                         }
-                        if let Some(a) = window {
+                        if ws > 0 && let Some(a) = window {
                             let lua = format!("hl.dsp.focus({{ window = {} }})", hypr::lua_str(&format!("address:{a}")));
                             if let Err(e) = hypr.dispatch(&lua).await {
                                 log::warn!("focus {a}: {e:#}");
@@ -666,6 +674,11 @@ async fn main() -> anyhow::Result<()> {
                         } else {
                             input.ui(false);
                             input.pass().await;
+                        }
+                    }
+                    Reply::MoveTo { address, ws: ..0, .. } => {
+                        if let Err(e) = hypr.eval(&format!("padshell.hide({}, true)", hypr::lua_str(&address))).await {
+                            log::warn!("hide {address}: {e:#}");
                         }
                     }
                     Reply::MoveTo { address, ws, monitor: Some(m) } => {

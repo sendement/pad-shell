@@ -103,8 +103,12 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
         Action::Close => {
             let w = h.json("activewindow").await?;
             if is_launcher(w["class"].as_str().unwrap_or_default()) {
-                h.note("Лаунчер не закрывается").await;
-                return Ok(());
+                // The game profile lives in it; the PC one does without.
+                if crate::profile::current() != "pc" {
+                    h.note("Лаунчер не закрывается").await;
+                    return Ok(());
+                }
+                h.eval("padshell.let_launcher_go()").await?;
             }
             h.dispatch("hl.dsp.window.close()").await
         }

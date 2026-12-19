@@ -1574,9 +1574,9 @@ fn gyro_page(l: &Say, layout: &Layout, whose: &str, (own, fast): (bool, bool)) -
             "Если прицел ползёт сам, положи геймпад на стол на пару секунд: гироскоп найдёт свой ноль.") }));
     }
     items.push(json!({ "type": "text", "text": if own {
-        l.t("Works with DualSense, DualShock 4 and this handheld itself.", "Работает с DualSense, DualShock 4 и самой приставкой.")
+        l.t("Works with Steam Controller, DualSense, DualShock 4 and this handheld itself.", "Работает со Steam Controller, DualSense, DualShock 4 и самой приставкой.")
     } else {
-        l.t("For now only DualSense and DualShock 4.", "Пока работает только с DualSense и DualShock 4.")
+        l.t("Works with Steam Controller, DualSense and DualShock 4.", "Работает со Steam Controller, DualSense и DualShock 4.")
     } }));
     if own && !fast {
         items.push(json!({ "type": "text", "text": l.t(

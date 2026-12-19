@@ -43,6 +43,12 @@ pub struct Motion {
     sum: Sum,
 }
 
+/// Axes of a chip that has y away from the one who holds the pad and z up
+/// (or of a screen: up along it, out of it), as those above.
+pub fn as_pad([x, y, z]: V3) -> V3 {
+    [x, z, -y]
+}
+
 fn dot(a: V3, b: V3) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }

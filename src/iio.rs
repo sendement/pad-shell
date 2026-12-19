@@ -76,13 +76,8 @@ impl Axes {
             let n = f.read_at(&mut b, 0).ok()?;
             *v = std::str::from_utf8(&b[..n]).ok()?.trim().parse::<f32>().ok()? * self.unit;
         }
-        Some(as_pad(self.mount.map(|r| r[0] * raw[0] + r[1] * raw[1] + r[2] * raw[2])))
+        Some(gyro::as_pad(self.mount.map(|r| r[0] * raw[0] + r[1] * raw[1] + r[2] * raw[2])))
     }
-}
-
-/// A screen's axes (up along it, out of it) as those of a pad on a table.
-fn as_pad([x, y, z]: [f32; 3]) -> [f32; 3] {
-    [x, z, -y]
 }
 
 struct Sensor {

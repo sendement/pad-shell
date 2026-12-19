@@ -5,6 +5,7 @@
 //! a real one over USB: "view" and "menu" are the other way round there.
 
 use crate::chord::Btn;
+use crate::gyro;
 use evdev::{AbsoluteAxisCode, EventType, InputEvent, KeyCode};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -97,6 +98,9 @@ pub struct Thumb {
     pub press: f32,
 }
 
+/// The setting of the sensors: 8 is the accelerometer, 16 the gyroscope.
+const IMU: u8 = 0x30;
+
 /// The trackpad clicks when pressed so hard (a real one: 8870 to 9040).
 const CLICKS: f32 = 8900.0;
 
@@ -156,9 +160,39 @@ impl State {
     }
 }
 
+/// What the sensors show: when (us, its own clock), g, degrees a second.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Sense {
+    stamp: Option<u32>,
+    accel: [f32; 3],
+    turn: [f32; 3],
+}
+
+impl Sense {
+    fn read(r: &[u8]) -> Option<Sense> {
+        if r.len() < 46 || !matches!(r[0], 0x42 | 0x45 | 0x47) {
+            return None;
+        }
+        let v = |at: usize, unit: f32| gyro::as_pad(std::array::from_fn(|i| i16::from_le_bytes([r[at + i * 2], r[at + 1 + i * 2]]) as f32 * unit));
+        let stamp = (r[0] == 0x42).then(|| u32::from_le_bytes([r[30], r[31], r[32], r[33]]));
+        Some(Sense { stamp, accel: v(34, 1.0 / 16384.0), turn: v(40, 2000.0 / 32768.0) })
+    }
+}
+
+/// The sensors, while a game has a use for them.
+#[derive(Default)]
+struct Turns {
+    was: Option<Sense>,
+    /// When something new came of them, when they were asked to work.
+    at: Option<Instant>,
+    asked: Option<Instant>,
+    motion: gyro::Motion,
+}
+
 struct Pad {
     file: File,
     path: PathBuf,
+    turns: Option<Turns>,
     /// None: nothing has come from it yet.
     last: Option<State>,
     kept: Option<Instant>,
@@ -171,14 +205,56 @@ impl Pad {
             return;
         }
         self.kept = Some(Instant::now());
-        // Report 1: set settings (0x87), 3 bytes: the "lizard mode" (9) to 0.
+        // The "lizard mode".
+        self.set(9, 0);
+    }
+
+    /// Report 1: set settings (0x87), 3 bytes: which, to what.
+    fn set(&self, what: u8, to: u16) {
         let mut b = [0u8; 64];
-        b[..6].copy_from_slice(&[1, 0x87, 3, 9, 0, 0]);
+        let [lo, hi] = to.to_le_bytes();
+        b[..6].copy_from_slice(&[1, 0x87, 3, what, lo, hi]);
         const HIDIOCSFEATURE_64: libc::c_ulong = 0xC040_4806;
         // SAFETY: the kernel reads 64 bytes of a buffer that has as many.
         if unsafe { libc::ioctl(self.file.as_raw_fd(), HIDIOCSFEATURE_64, b.as_mut_ptr()) } < 0 {
             log::debug!("steam controller: {}", std::io::Error::last_os_error());
         }
+    }
+
+    /// The sensors are off by themselves, and Steam may turn them off again.
+    fn sense(&mut self, wanted: bool) {
+        if !wanted {
+            if self.turns.take().is_some_and(|t| t.asked.is_some()) {
+                self.set(IMU, 0);
+            }
+            return;
+        }
+        let t = self.turns.get_or_insert_default();
+        let quiet = |t: Option<Instant>| t.is_none_or(|t| t.elapsed() > Duration::from_millis(500));
+        if self.last.is_some() && quiet(t.at) && quiet(t.asked) {
+            if t.asked.is_none() {
+                log::info!("steam controller: its gyroscope is in use");
+            }
+            t.asked = Some(Instant::now());
+            self.set(IMU, 0x18);
+        }
+    }
+
+    /// A report's turn: to the right, up, in so long.
+    fn turned(&mut self, r: &[u8], aims: bool) -> Option<(f32, f32, f32)> {
+        let t = self.turns.as_mut()?;
+        let now = Sense::read(r)?;
+        let was = t.was.replace(now)?;
+        if was == now {
+            return None;
+        }
+        let at = t.at.replace(Instant::now())?;
+        let dt = match (was.stamp, now.stamp) {
+            (Some(a), Some(b)) => b.wrapping_sub(a) as f32 / 1e6,
+            _ => at.elapsed().as_secs_f32(),
+        };
+        let (x, y) = t.motion.read(now.turn, now.accel, dt, aims);
+        Some((x, y, dt))
     }
 
     fn rumble(&mut self, strong: u16, weak: u16) {
@@ -237,7 +313,7 @@ fn run(tx: UnboundedSender<Ev>, rumble: Receiver<Rumble>) {
                     continue;
                 }
                 match File::options().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(&path) {
-                    Ok(file) => pads.push(Pad { file, path, last: None, kept: None }),
+                    Ok(file) => pads.push(Pad { file, path, last: None, kept: None, turns: None }),
                     Err(e) => log::debug!("{}: {e}", path.display()),
                 }
             }
@@ -275,6 +351,10 @@ fn run(tx: UnboundedSender<Ev>, rumble: Receiver<Rumble>) {
                 match p.file.read(&mut b) {
                     Ok(0) => gone.push(i),
                     Ok(n) => {
+                        let aims = gyro::AIM.load(Ordering::SeqCst) && !gyro::OWN.load(Ordering::SeqCst) && IN_HAND.load(Ordering::SeqCst) == STEAM;
+                        if let Some((x, y, dt)) = p.turned(&b[..n], aims).filter(|_| aims) {
+                            let _ = tx.send(Ev::Turn(x, y, dt));
+                        }
                         let Some(now) = State::read(&b[..n]) else { continue };
                         if p.last.is_none() {
                             log::info!("steam controller: {}", p.path.display());
@@ -295,6 +375,7 @@ fn run(tx: UnboundedSender<Ev>, rumble: Receiver<Rumble>) {
                 break;
             }
             p.keep();
+            p.sense(gyro::WANTED.load(Ordering::SeqCst));
         }
         for i in gone.into_iter().rev() {
             let p = pads.remove(i);
@@ -318,6 +399,20 @@ mod tests {
         0x42, 0x58, 0, 0, 0, 0x10, 0, 0, 0, 0, 0xf5, 0xfd, 0xa9, 0xff, 0x9d, 0x01, 0x73, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x2d, 0x72, 0x11, 0, 0xd3, 0xfe, 0x53, 0x0d, 0x18, 0x40, 0x74, 0,
         0x45, 0, 0x19, 0xff, 0xd1, 0x77, 0x53, 0x19, 0xa1, 0xfc, 0xf1, 0xda,
     ];
+
+    #[test]
+    fn its_sensors() {
+        // Lying on a table, from a real one: its weight is all upwards.
+        let s = Sense::read(&REST_REPORT).unwrap();
+        assert_eq!(s.stamp, Some(0x0011_722d));
+        assert!((s.accel[1] - 1.0).abs() < 0.03 && s.accel[2].abs() < 0.3, "{s:?}");
+        assert!(s.turn.iter().all(|w| w.abs() < 20.0), "{s:?}");
+        // By Bluetooth its clock is not the same.
+        let mut r = REST_REPORT;
+        r[0] = 0x45;
+        assert_eq!(Sense::read(&r).unwrap().stamp, None);
+        assert!(Sense::read(&r[..40]).is_none());
+    }
 
     fn key(k: KeyCode, v: i32) -> Ev {
         Ev::Input(InputEvent::new(EventType::KEY.0, k.0, v))

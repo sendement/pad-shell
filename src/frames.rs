@@ -16,7 +16,7 @@ const MODULE: &str = "framegen";
 /// Its name in the module's files, if generation was on when it started.
 fn profile(env: &[u8]) -> Option<String> {
     let get = |k: &str| env.split(|b| *b == 0).find_map(|kv| kv.strip_prefix(k.as_bytes())).map(|v| String::from_utf8_lossy(v).into_owned());
-    ["HAQENGINE_PROFILE=", "MAKO_PROFILE="].into_iter().filter_map(get).find(|p| p.starts_with("lenta-"))
+    ["HAQENGINE_PROFILE=", "MAKO_PROFILE=", "LSFGVK_PROFILE="].into_iter().filter_map(get).find(|p| p.starts_with("lenta-"))
 }
 
 /// The game looked at last: its name there and its process.

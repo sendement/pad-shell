@@ -81,6 +81,8 @@ pub struct Config {
     /// The look (theme.rs): accent colour id, corners and room (times the
     /// built-in ones), how much the panels cover, blur under them.
     pub theme_accent: String,
+    /// How a pad is drawn: "xbox", "ps", "steam".
+    pub pad_look: String,
     pub theme_round: f32,
     pub theme_space: f32,
     pub theme_glass: f32,
@@ -266,6 +268,7 @@ impl Default for Config {
             notes_stack: true,
             notes_by_app: true,
             theme_accent: "blue".into(),
+            pad_look: "xbox".into(),
             theme_round: 1.0,
             theme_space: 1.0,
             theme_glass: 1.0,

@@ -2,6 +2,7 @@
 //! asked the same way, by running ourselves as `lenta-module`, so a setting
 //! is written once and is in both places.
 
+use crate::dummy::Look;
 use crate::icons::Pic;
 use crate::osk::Typed;
 use crate::osk::vk::{CTRL, Special};
@@ -141,6 +142,8 @@ pub enum Kind {
     /// The monitors as they stand; the lines marked `for` another than the
     /// one chosen are left out.
     Screens { value: String, options: Vec<Screen> },
+    /// A pad or a keyboard drawn: the place chosen, those held with it.
+    Board { look: Look, value: String, with: Vec<String>, spots: Vec<Spot> },
     /// One of them, of the choice with this id.
     Opt { of: String, value: Value, on: bool },
     /// Text to type; dots instead of it.
@@ -180,6 +183,16 @@ pub struct Screen {
     pub off: bool,
 }
 
+/// A button in a picture of them: its value, its name, what it does now ("":
+/// as it is), and the page it opens, if it is not to be chosen itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Spot {
+    pub id: String,
+    pub name: String,
+    pub now: String,
+    pub page: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Line {
     /// Stays the same when the page is read again.
@@ -201,13 +214,21 @@ impl Line {
         match &self.kind {
             Kind::Tiles { options, .. } => self.tile(key).is_some_and(|v| options.iter().any(|o| o.0 == v)),
             Kind::Screens { options, .. } => self.tile(key).is_some_and(|v| options.iter().any(|o| o.id == v)),
+            Kind::Board { .. } => self.spot(key).is_some(),
             _ => self.key == key,
         }
     }
 
+    /// The button of a picture this key is of.
+    pub fn spot(&self, key: &str) -> Option<&Spot> {
+        let Kind::Board { spots, .. } = &self.kind else { return None };
+        let v = self.tile(key)?;
+        spots.iter().find(|s| s.id == v)
+    }
+
     /// The tile's value in a key ("profile=fast").
     pub fn tile<'a>(&self, key: &'a str) -> Option<&'a str> {
-        matches!(self.kind, Kind::Tiles { .. } | Kind::Screens { .. }).then(|| key.strip_prefix(self.key.as_str())?.strip_prefix('=')).flatten()
+        matches!(self.kind, Kind::Tiles { .. } | Kind::Screens { .. } | Kind::Board { .. }).then(|| key.strip_prefix(self.key.as_str())?.strip_prefix('=')).flatten()
     }
 
     /// Where the pad lands on it: of tiles, the one in use.
@@ -218,6 +239,11 @@ impl Line {
                 format!("{}={v}", self.key)
             }
             Kind::Screens { value, .. } => format!("{}={value}", self.key),
+            Kind::Board { value, spots, .. } => {
+                let of = |v: &str| crate::dummy::bare(v).to_owned();
+                let v = spots.iter().find(|s| !value.is_empty() && of(&s.id) == of(value)).or(spots.first()).map_or("", |s| s.id.as_str());
+                format!("{}={v}", self.key)
+            }
             _ => self.key.clone(),
         }
     }
@@ -233,6 +259,10 @@ pub fn lines(page: &Value, set: &[(String, Value)], open: Option<&str>) -> Vec<L
         if let (Some(of), Some(now)) = (i["for"].as_str(), &screen)
             && of != now
         {
+            continue;
+        }
+        // For those who cannot draw the picture it is in.
+        if i["instead"] == true {
             continue;
         }
         let id = s(&i["id"]);
@@ -255,6 +285,17 @@ pub fn lines(page: &Value, set: &[(String, Value)], open: Option<&str>) -> Vec<L
             "choice" if i["look"] == "tiles" => Kind::Tiles {
                 value: s(v),
                 options: i["options"].as_array().into_iter().flatten().map(|o| (s(&o["value"]), s(&o["label"]), s(&o["note"]))).collect(),
+            },
+            "board" => Kind::Board {
+                look: if i["look"] == "keys" { Look::Keys } else { Look::Pad(crate::dummy::Style::named(i["style"].as_str().unwrap_or_default())) },
+                value: s(v),
+                with: i["with"].as_array().into_iter().flatten().map(s).collect(),
+                spots: i["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|o| Spot { id: s(&o["value"]), name: s(&o["label"]), now: s(&o["now"]), page: s(&o["page"]) })
+                    .collect(),
             },
             "screens" => {
                 let options: Vec<Screen> = i["options"]

@@ -19,6 +19,7 @@ use crate::tune;
 use crate::quick::{Do, Flip, Level, Levels, List, Net, News, Quick, Row};
 use crate::osk::Typed;
 use crate::osk::vk::{CTRL, Special};
+use crate::dummy::Look as Drawn;
 use crate::settings::{self, Answer, Ask, Did, Edit, Kind, Line, Pages, Part};
 use crate::switcher::{Gl, init_egl};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2, vec2};
@@ -371,10 +372,18 @@ struct Shown {
     /// Lines as last drawn: key, top, height, can be chosen.
     tops: Vec<(String, f32, f32, bool)>,
     tracks: HashMap<String, Rect>,
+    /// The pictures that are of a pad.
+    pads: std::collections::HashSet<String>,
     /// Which of the tracks are graphs.
     curves: std::collections::HashSet<String>,
     /// Bring the chosen line in sight at the next drawing.
     chase: bool,
+    /// The buttons of a picture, by their keys, as last drawn; the picture
+    /// walked last, so that the list goes along with it; and where a page
+    /// was opened from, if from a picture.
+    spots: Vec<(String, Rect)>,
+    along: bool,
+    came: Option<(String, String)>,
     /// On a graph: the point chosen, whether the pad moves it, and the one
     /// a finger holds.
     point: usize,
@@ -402,6 +411,9 @@ struct Catch {
     keys: Vec<u32>,
     got: Option<String>,
 }
+
+/// Before a picture's key: a button of it is waited for, not a chord.
+const SEEK: &str = "seek:";
 
 /// How long a chord is waited for (Hyprland's side lets go a bit later).
 const CATCH: Duration = Duration::from_secs(10);
@@ -856,8 +868,12 @@ impl Panel {
             refresh: None,
             tops: Vec::new(),
             tracks: HashMap::new(),
+            pads: Default::default(),
             curves: Default::default(),
             chase: false,
+            spots: Vec::new(),
+            along: false,
+            came: None,
             point: 0,
             grab: false,
             drag: None,
@@ -969,6 +985,10 @@ impl Panel {
             Btn::X if page_of(s, &self.parts).as_deref() == Some(notes::PAGE) => s.held = Some((b, Instant::now() + LONG)),
             Btn::Y | Btn::X if let W::Line(k) = &s.focus && let Some(bus) = k.strip_prefix("play:") => {
                 media::act(bus, if b == Btn::Y { "ahead" } else { "back" });
+            }
+            Btn::X if let W::Line(k) = &s.focus && let Some((board, _)) = k.split_once('=') && s.pads.contains(board) => {
+                let board = board.to_owned();
+                self.seek(&board);
             }
             Btn::Y | Btn::X => {
                 let w = s.focus.clone();
@@ -1273,6 +1293,7 @@ impl Panel {
                 self.type_into(Edit::new(String::new(), FIND, "Поиск", q, false));
             }
             W::Found(i) => self.pick(i),
+            W::Bit("seek", of) => self.seek(&of),
             W::Bit(what, of) => {
                 self.snd = Some(Sound::Activate);
                 match what {
@@ -1452,7 +1473,7 @@ impl Panel {
     fn back(&mut self) {
         let Some(s) = &mut self.shown else { return };
         let Some(was) = s.stack.pop() else { return };
-        s.focus = W::Line(format!("link:{was}"));
+        s.focus = W::Line(s.came.take().filter(|c| c.0 == was).map_or_else(|| format!("link:{was}"), |c| c.1));
         self.fresh();
         if let Some(s) = &mut self.shown {
             s.chase = true;
@@ -1542,6 +1563,7 @@ impl Panel {
                     self.walk(&k, b == Btn::Down);
                 }
             }
+            W::Line(k) if s.spots.iter().any(|x| x.0 == k) => self.step_spot(&k, b, again),
             W::Line(k) => {
                 if aside {
                     self.adjust(&k, sign as f64, again);
@@ -1557,6 +1579,59 @@ impl Panel {
                 }
                 self.follow();
             }
+        }
+    }
+
+    /// Over a picture's buttons, and out of it where there are no more.
+    fn step_spot(&mut self, key: &str, b: Btn, again: bool) {
+        let Some(s) = &mut self.shown else { return };
+        let own = key.split_once('=').map_or(key, |k| k.0);
+        let all: Vec<(String, Rect)> = s.spots.iter().filter(|x| x.0.split_once('=').is_some_and(|k| k.0 == own)).cloned().collect();
+        match crate::dummy::toward(&all, key, b) {
+            Some(to) => {
+                s.focus = W::Line(to);
+                (s.chase, s.along) = (true, true);
+            }
+            None if matches!(b, Btn::Up | Btn::Down) => {
+                if !again {
+                    self.walk(key, b == Btn::Down);
+                }
+            }
+            None if b == Btn::Left && !again => self.leave_page(),
+            None => {}
+        }
+    }
+
+    /// Wait for a button of the pad, to go to it in the picture.
+    fn seek(&mut self, board: &str) {
+        let page = self.page().unwrap_or_default();
+        let Some(s) = self.shown.as_mut().filter(|s| s.busy.is_none() && s.catch.is_none()) else { return };
+        s.catch = Some(Catch { page, id: format!("{SEEK}{board}"), since: Instant::now(), keys: Vec::new(), got: None });
+        s.say = None;
+        s.held = None;
+        self.snd = Some(Sound::Activate);
+        self.dirty = true;
+        let _ = self.reply.send(Reply::Catch(true));
+    }
+
+    /// It was pressed.
+    fn sought(&mut self, b: Btn) {
+        let Some(board) = self.shown.as_ref().and_then(|s| s.catch.as_ref()).and_then(|c| c.id.strip_prefix(SEEK)).map(str::to_owned) else { return };
+        let lines = self.lines();
+        let spot = crate::remap::button_id(b).and_then(|id| match lines.iter().find(|l| l.key == board).map(|l| &l.kind) {
+            Some(Kind::Board { spots, .. }) => spots.iter().find(|s| crate::dummy::bare(&s.id) == id),
+            _ => None,
+        });
+        match spot {
+            Some(spot) => {
+                self.uncatch();
+                if let Some(s) = &mut self.shown {
+                    s.focus = W::Line(format!("{board}={}", spot.id));
+                    (s.chase, s.along) = (true, true);
+                }
+                self.snd = Some(Sound::Navigate);
+            }
+            None => self.no_chord("Этой кнопки здесь нет"),
         }
     }
 
@@ -1630,7 +1705,7 @@ impl Panel {
                     None => {}
                 }
             }
-            Kind::Choice { .. } | Kind::Opt { .. } => {}
+            Kind::Choice { .. } | Kind::Opt { .. } | Kind::Board { .. } => {}
             Kind::Player(p) => {
                 if !again {
                     self.press(W::Bit(if sign > 0.0 { "next" } else { "prev" }, p.bus));
@@ -1676,7 +1751,9 @@ impl Panel {
             _ => Some(Sound::Activate),
         };
         self.pressed = false;
-        self.set.retain(|x| !(x.0 == page && x.1 == id));
+        // Of two pictures only one has the button chosen.
+        let pictures = ["on_keys", "on_pad", "plain"];
+        self.set.retain(|x| !(x.0 == page && (x.1 == id || pictures.contains(&id) && pictures.contains(&x.1.as_str()))));
         self.set.push((page.clone(), id.to_owned(), value.clone(), Instant::now()));
         self.pages.ask(Ask::Set { page, id: id.to_owned(), value });
         self.dirty = true;
@@ -1748,6 +1825,17 @@ impl Panel {
                     self.choose_screen(&l.key, v);
                 }
             }
+            Kind::Board { .. } => {
+                let Some(spot) = l.spot(key) else { return };
+                if spot.page.is_empty() {
+                    self.set_line(&l.key, json!(spot.id));
+                } else {
+                    s.came = Some((spot.page.clone(), key.to_owned()));
+                    s.stack.push(spot.page.clone());
+                    s.focus = W::Line(String::new());
+                    self.fresh();
+                }
+            }
             Kind::Toggle(v) => self.set_line(key, json!(!v)),
             Kind::Player(p) => self.press(W::Bit("play", p.bus)),
             Kind::Month(_) => today::turn(0),
@@ -1768,6 +1856,7 @@ impl Panel {
                 self.set_line(&of, value);
             }
             Kind::Link { page, .. } => {
+                s.came = None;
                 s.stack.push(page);
                 s.focus = W::Line(String::new());
                 self.fresh();
@@ -1940,6 +2029,10 @@ impl Panel {
     fn caught(&mut self, b: Option<Btn>) {
         let Some(c) = self.shown.as_ref().and_then(|s| s.catch.as_ref()) else { return };
         let keys = c.id == "key";
+        if c.id.starts_with(SEEK) {
+            // B by itself is one of them too.
+            return self.sought(b.unwrap_or(Btn::B));
+        }
         match b {
             None => {
                 self.uncatch();
@@ -3104,6 +3197,10 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
         W::Line(_) if s.choice.is_some() => "A выбрать    B назад",
         W::Line(k) => match all.lines.iter().find(|l| l.has(k)).map(|l| &l.kind) {
             Some(Kind::Tiles { .. }) => "◀ ▶ выбор    A включить    B к разделам",
+            Some(Kind::Board { .. }) if s.catch.is_some() => "Нажмите кнопку на геймпаде: она найдётся на картинке",
+            Some(Kind::Board { look: Drawn::Keys, .. }) => "A назначить    B к разделам",
+            Some(Kind::Board { spots, .. }) if spots.iter().any(|s| !s.page.is_empty()) => "A настроить    X найти нажатием    B к разделам",
+            Some(Kind::Board { .. }) => "A назначить    X найти нажатием    B к разделам",
             Some(Kind::Screens { .. }) => "◀ ▶ экран    ▼ его настройки    B к разделам",
             Some(Kind::Slider { .. }) => "◀ ▶ изменить    B к разделам",
             Some(Kind::Choice { .. }) => "A список    ◀ ▶ изменить    B к разделам",
@@ -3226,6 +3323,66 @@ fn screens(d: &mut Draw, l: &Line, value: &str, options: &[settings::Screen], r:
         // Small ones are no smaller to a finger.
         let touch = Rect::from_center_size(c, b.size().max(vec2(44.0, 44.0)));
         d.hit(touch, W::Line(format!("{}={}", l.key, o.id)), 10.0);
+    }
+}
+
+/// How tall a picture of a pad or a keyboard is, so wide and at most so tall.
+fn board_h(look: Drawn, w: f32, most: f32) -> f32 {
+    let size = look.size();
+    ((w - 20.0) * size.y / size.x + BOARD_HEAD).min(most)
+}
+
+/// Over the picture: whose it is, what is chosen, the search by a press.
+const BOARD_HEAD: f32 = 38.0;
+
+fn board(d: &mut Draw, s: &mut Shown, l: &Line, r: Rect, clip: Rect) {
+    let Kind::Board { look, value, with, spots } = &l.kind else { return };
+    d.p.rect_filled(r, 14.0, boxed().gamma_multiply(0.6));
+    let size = look.size();
+    let k = ((r.width() - 20.0) / size.x).min((r.height() - BOARD_HEAD) / size.y);
+    let o = pos2(r.center().x - size.x * k / 2.0, r.top() + BOARD_HEAD - 6.0);
+    let at = match &s.focus {
+        W::Line(k) => l.spot(k),
+        _ => None,
+    };
+    let near = match &s.focus {
+        W::Line(k) => k.strip_prefix("link:").and_then(|p| spots.iter().find(|s| s.page == p)),
+        _ => None,
+    };
+    let pic = crate::dummy::Picture { look: *look, o, k, spots, value, with, near: near.map(|s| crate::dummy::bare(&s.id)) };
+    pic.draw(&d.p, &crate::dummy::Paint { fg: FG, dim: DIM, accent: ACCENT, focus: FOCUS });
+    let y = r.top() + 17.0;
+    let mut right = r.right() - 12.0;
+    if matches!(look, Drawn::Pad(_)) {
+        let on = s.catch.as_ref().is_some_and(|c| c.id.strip_prefix(SEEK) == Some(l.key.as_str()));
+        let words = if on { "Нажмите кнопку…" } else { "Найти нажатием" };
+        let b = Rect::from_min_max(pos2(right - 134.0, y - 12.0), pos2(right, y + 12.0));
+        d.p.rect_filled(b, 8.0, if on { ACCENT } else { Color32::from_rgb(56, 62, 80) });
+        line(&d.p, b.center(), Align2::CENTER_CENTER, words, 12.0, if on { Color32::WHITE } else { FG }, b.width() - 10.0);
+        d.hit(b, W::Bit("seek", l.key.clone()), 8.0);
+        right = b.left() - 12.0;
+    }
+    // The button the pad is at; else whose all this is, or what is chosen.
+    let words = match at.or(near) {
+        Some(x) if !x.now.is_empty() => format!("{}  \u{2192}  {}", x.name, x.now),
+        Some(x) => x.name.clone(),
+        None => l.label.clone(),
+    };
+    let x = r.left() + 14.0;
+    let end = line(&d.p, pos2(x, y), Align2::LEFT_CENTER, &words, 14.0, FG, (right - x) * 0.6).right();
+    if at.or(near).is_some() && !l.label.is_empty() {
+        let whose = if spots.iter().any(|s| !s.page.is_empty()) { l.label.clone() } else { format!("Сейчас: {}", l.label) };
+        line(&d.p, pos2(right, y), Align2::RIGHT_CENTER, &whose, 12.0, DIM, right - end - 16.0);
+    }
+    for (i, at, round) in pic.spots() {
+        let key = format!("{}={}", l.key, spots[i].id);
+        s.spots.push((key.clone(), at));
+        if at.intersects(clip) {
+            d.hit(at, W::Line(key), round);
+        }
+    }
+    if matches!(look, Drawn::Pad(_)) {
+        s.pads.insert(l.key.clone());
     }
 }
 
@@ -3433,10 +3590,33 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
     s.tops.clear();
     s.tracks.clear();
     s.curves.clear();
+    s.spots.clear();
+    s.pads.clear();
     let (whole, clip) = (d.p.clone(), d.clip);
+    // A picture the list below is about stays while that goes by.
+    let mut view = view;
+    let mut lines = lines;
+    let mut pinned = false;
+    let mut linked = None;
+    if let Some((l, rest)) = lines.split_first()
+        && let Kind::Board { look, spots, .. } = &l.kind
+        && spots.iter().any(|s| !s.page.is_empty())
+    {
+        let h = board_h(*look, view.width() - 10.0, view.height() * 0.6);
+        let r = Rect::from_min_size(view.min, vec2(view.width() - 10.0, h));
+        d.p = whole.with_clip_rect(view.expand2(vec2(6.0, 5.0)).intersect(whole.clip_rect()));
+        d.clip = view;
+        board(d, s, l, r, view);
+        s.tops.extend(spots.iter().map(|x| (format!("{}={}", l.key, x.id), -h, h, true)));
+        view.min.y += h + LINE_GAP + 4.0;
+        (lines, pinned) = (rest, true);
+        if let W::Line(k) = &s.focus {
+            linked = l.spot(k).map(|x| format!("link:{}", x.page));
+        }
+    }
     d.p = whole.with_clip_rect(view.expand2(vec2(6.0, 5.0)).intersect(whole.clip_rect()));
     d.clip = view;
-    if lines.is_empty() {
+    if lines.is_empty() && !pinned {
         line(&d.p, view.min + vec2(2.0, 4.0), Align2::LEFT_TOP, "Читаю…", 14.0, DIM, view.width());
     }
     let w = view.width() - 10.0;
@@ -3491,6 +3671,14 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
             if r.intersects(view) {
                 screens(d, l, value, options, r);
             }
+            continue;
+        }
+        if let Kind::Board { look, spots, .. } = &l.kind {
+            let h = board_h(*look, w, 400.0);
+            s.tops.extend(spots.iter().map(|x| (format!("{}={}", l.key, x.id), y, h, true)));
+            y += h + LINE_GAP + 2.0;
+            // Drawn or not, the pad may walk over it.
+            board(d, s, l, Rect::from_min_size(pos2(view.left(), top), vec2(w, h)), view);
             continue;
         }
         if l.kind == Kind::Rule {
@@ -3578,6 +3766,9 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
         if !r.intersects(view) {
             continue;
         }
+        if linked.as_ref() == Some(&l.key) {
+            d.p.rect_stroke(r, 12.0, Stroke::new(1.6, FOCUS.gamma_multiply(0.75)), StrokeKind::Inside);
+        }
         let on = matches!(l.kind, Kind::Opt { on: true, .. });
         d.p.rect_filled(r, 12.0, if on { Color32::from_rgb(36, 56, 98) } else { boxed().gamma_multiply(fade) });
         let x = r.left() + 14.0;
@@ -3661,7 +3852,7 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
                 line(&d.p, pos2(right, mid), Align2::RIGHT_CENTER, t, 13.0, if on { FOCUS } else { dim }, w - share - 30.0);
             }
             // Drawn above.
-            Kind::Header | Kind::Text | Kind::Tiles { .. } | Kind::Screens { .. } | Kind::Note { .. } | Kind::Item { .. } | Kind::Act { .. } | Kind::Rule | Kind::Curve { .. } | Kind::Player(_) | Kind::Month(_) | Kind::Graph { .. } => {}
+            Kind::Header | Kind::Text | Kind::Tiles { .. } | Kind::Screens { .. } | Kind::Board { .. } | Kind::Note { .. } | Kind::Item { .. } | Kind::Act { .. } | Kind::Rule | Kind::Curve { .. } | Kind::Player(_) | Kind::Month(_) | Kind::Graph { .. } => {}
         }
         if l.live() {
             d.hit(r, W::Line(l.key.clone()), 12.0);
@@ -3677,8 +3868,10 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
     let most = (y - view.height()).max(0.0);
     if s.chase && !s.tops.is_empty() {
         s.chase = false;
+        // Over the picture the list goes to the line of the same button.
+        let of = std::mem::take(&mut s.along).then_some(linked).flatten();
         if let W::Line(k) = &s.focus
-            && let Some((_, top, h, _)) = s.tops.iter().find(|t| t.0 == *k)
+            && let Some((_, top, h, _)) = s.tops.iter().find(|t| t.0 == *of.as_ref().unwrap_or(k))
         {
             // With a bit of what is next to it.
             let hi = (top - 34.0).max(0.0);
@@ -4051,6 +4244,11 @@ fn profile_icon(p: &Painter, c: Pos2, s: f32, col: Color32, id: &str) {
             p.circle_filled(c + vec2(0.0, s * 0.16), s * 0.09, col);
         }
         "fast" => bolt_icon(p, c, s * 1.05, col),
+        "same" | "xbox" | "ps" | "steam" => crate::bar::pad_icon(p, c, s, col),
+        "none" => {
+            p.circle_stroke(c, s * 0.4, pen(s, col));
+            p.line_segment([c + vec2(-s, s) * 0.28, c + vec2(s, -s) * 0.28], pen(s, col));
+        }
         _ => sliders_icon(p, c, s, col),
     }
 }

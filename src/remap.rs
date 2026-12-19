@@ -9,6 +9,7 @@
 //! goes to such games as it is.
 
 use crate::chord::Btn;
+use crate::dummy::Style;
 use crate::lenta::Lang;
 use anyhow::{Context, Result};
 use evdev::KeyCode;
@@ -23,6 +24,8 @@ use std::time::Duration;
 
 pub const PAGE: &str = "buttons";
 const ONE: &str = "buttons:";
+/// How the pad is drawn: config.toml's.
+const LOOK: &str = "pad_look";
 
 /// Buttons that can be something else: id, name.
 const BUTTONS: [(Btn, &str, &str, &str); 18] = [
@@ -152,6 +155,42 @@ const MOUSE: [(KeyCode, &str, &str, &str); 5] = [
     (KeyCode::BTN_EXTRA, "forward", "Forward button", "Боковая кнопка мыши «вперёд»"),
 ];
 
+/// The language, and whose names the buttons go by.
+struct Say {
+    lang: Lang,
+    style: Style,
+}
+
+impl std::ops::Deref for Say {
+    type Target = Lang;
+    fn deref(&self) -> &Lang {
+        &self.lang
+    }
+}
+
+impl Say {
+    fn button(&self, b: Btn) -> String {
+        let other = match (self.style, b) {
+            (Style::Xbox, _) => None,
+            (Style::Ps, Btn::A) => Some(self.t("Cross", "Крестик")),
+            (Style::Ps, Btn::B) => Some(self.t("Circle", "Круг")),
+            (Style::Ps, Btn::X) => Some(self.t("Square", "Квадрат")),
+            (Style::Ps, Btn::Y) => Some(self.t("Triangle", "Треугольник")),
+            (Style::Ps, Btn::Select) => Some("Create"),
+            (Style::Ps, Btn::Start) => Some("Options"),
+            (Style::Steam, Btn::Paddle1) => Some(self.t("L4 (left paddle)", "L4 (левый лепесток)")),
+            (Style::Steam, Btn::Paddle2) => Some(self.t("R4 (right paddle)", "R4 (правый лепесток)")),
+            (_, Btn::L1) => Some("L1"),
+            (_, Btn::R1) => Some("R1"),
+            (_, Btn::L2) => Some("L2"),
+            (_, Btn::R2) => Some("R2"),
+            _ => None,
+        };
+        let usual = || BUTTONS.iter().find(|x| x.0 == b).map_or("", |x| self.t(x.2, x.3));
+        other.unwrap_or_else(usual).to_owned()
+    }
+}
+
 /// What a button is instead of itself.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Target {
@@ -208,10 +247,10 @@ impl Target {
         }
     }
 
-    fn name(&self, l: &Lang) -> String {
+    fn name(&self, l: &Say) -> String {
         match self {
             Target::Nothing => l.t("Nothing", "Ничего").into(),
-            Target::Pad(b) => BUTTONS.iter().find(|x| x.0 == *b).map(|x| l.t(x.2, x.3).to_owned()).unwrap_or_default(),
+            Target::Pad(b) => l.button(*b),
             Target::Mouse(k) => MOUSE.iter().find(|x| x.0 == *k).map(|x| l.t(x.2, x.3).to_owned()).unwrap_or_default(),
             Target::Keys(all) => {
                 let (key, mods) = all.split_last().expect("a key");
@@ -221,6 +260,46 @@ impl Target {
             }
         }
     }
+}
+
+impl Target {
+    /// As short as it goes: for a tag in the picture.
+    fn short(&self, l: &Say) -> String {
+        match self {
+            Target::Nothing => l.t("off", "выкл").into(),
+            Target::Pad(b) => match b {
+                Btn::Up => "\u{2191}".into(),
+                Btn::Down => "\u{2193}".into(),
+                Btn::Left => "\u{2190}".into(),
+                Btn::Right => "\u{2192}".into(),
+                _ => l.button(*b).split(' ').next().unwrap_or_default().to_owned(),
+            },
+            Target::Mouse(k) => match *k {
+                KeyCode::BTN_LEFT => l.t("LMB", "ЛКМ"),
+                KeyCode::BTN_RIGHT => l.t("RMB", "ПКМ"),
+                KeyCode::BTN_MIDDLE => l.t("Wheel", "Колесо"),
+                KeyCode::BTN_SIDE => l.t("Mouse back", "Мышь назад"),
+                _ => l.t("Mouse fwd", "Мышь вперёд"),
+            }
+            .into(),
+            Target::Keys(all) => {
+                let one = |k: &KeyCode| match *k {
+                    KeyCode::KEY_UP => "\u{2191}".to_owned(),
+                    KeyCode::KEY_DOWN => "\u{2193}".to_owned(),
+                    KeyCode::KEY_LEFT => "\u{2190}".to_owned(),
+                    KeyCode::KEY_RIGHT => "\u{2192}".to_owned(),
+                    KeyCode::KEY_GRAVE => "`".to_owned(),
+                    k => KEYS.iter().find(|x| x.0 == k).map(|x| l.t(x.1, x.2).replace(l.t("Numpad", "Цифровая"), "Num")).unwrap_or_default(),
+                };
+                all.iter().map(one).collect::<Vec<_>>().join("+")
+            }
+        }
+    }
+}
+
+/// A pressed button's id in the picture.
+pub fn button_id(b: Btn) -> Option<&'static str> {
+    BUTTONS.iter().find(|x| x.0 == b).map(|x| x.1)
 }
 
 // ------------------------------------------------------------- the engine
@@ -610,21 +689,30 @@ fn title(l: &Lang) -> &'static str {
     l.t("Gamepad in games", "Геймпад в играх")
 }
 
+fn say(l: &Lang) -> Say {
+    Say { lang: Lang(l.0), style: Style::named(&crate::config::Config::load().pad_look) }
+}
+
 pub fn page(l: &Lang, page: &str) -> Value {
     match Store::load() {
-        Ok(s) => page_of(l, page, &s, front()),
+        Ok(s) => page_of(&say(l), page, &s, front()),
         Err(e) => broken(l, e),
     }
 }
 
-fn page_of(l: &Lang, page: &str, store: &Store, front: Option<Front>) -> Value {
+fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
     let own = front.as_ref().and_then(|f| store.apps.get(&f.class));
     let layout = own.map_or(&store.all, |a| &a.layout);
     let whose = own.map_or_else(|| l.t("All games", "Все игры").to_owned(), |a| a.name.clone());
     if let Some(b) = page.strip_prefix(ONE).and_then(|id| BUTTONS.iter().find(|b| b.1 == id)) {
         return button_page(l, b, layout, &whose);
     }
-    let mut items = Vec::new();
+    let map = layout.map();
+    let spots: Vec<Value> = BUTTONS
+        .iter()
+        .map(|(b, id, ..)| json!({ "value": id, "label": l.button(*b), "page": format!("{ONE}{id}"), "now": map.get(b).map(|t| t.short(l)) }))
+        .collect();
+    let mut items = vec![json!({ "type": "board", "look": "pad", "style": l.style.id(), "id": "pad", "label": whose, "options": spots })];
     if let Some(f) = &front {
         let on = own.is_some();
         items.push(json!({ "type": "toggle", "id": "pin", "label": format!("{} {}", l.t("Own layout for", "Своя раскладка для"), f.name), "value": on,
@@ -656,10 +744,9 @@ fn page_of(l: &Lang, page: &str, store: &Store, front: Option<Front>) -> Value {
         items.push(json!({ "type": "text", "text": l.t("Of the changes below only the paddles' hold.", "Из замен ниже действуют только лепестки.") }));
     }
     items.push(json!({ "type": "header", "text": format!("{}: {whose}", l.t("Buttons", "Кнопки")) }));
-    let map = layout.map();
-    for (b, id, en, ru) in BUTTONS {
+    for (b, id, ..) in BUTTONS {
         let to = map.get(&b);
-        items.push(json!({ "type": "link", "page": format!("{ONE}{id}"), "label": l.t(en, ru),
+        items.push(json!({ "type": "link", "page": format!("{ONE}{id}"), "label": l.button(b),
             "value": to.map_or_else(|| as_is(l, b), |t| format!("→ {}", t.name(l))) }));
     }
     if !layout.buttons.is_empty() {
@@ -671,6 +758,9 @@ fn page_of(l: &Lang, page: &str, store: &Store, front: Option<Front>) -> Value {
             items.push(json!({ "type": "button", "id": format!("unpin:{class}"), "label": a.name, "text": l.t("Forget", "Забыть") }));
         }
     }
+    items.push(json!({ "type": "header", "text": l.t("The picture and the names", "Картинка и названия кнопок") }));
+    let looks: Vec<Value> = Style::ALL.iter().map(|s| json!({ "value": s.1, "label": s.2 })).collect();
+    items.push(json!({ "type": "choice", "look": "tiles", "id": LOOK, "label": l.t("The pad is drawn as", "Геймпад нарисован как"), "value": l.style.id(), "options": looks }));
     json!({ "title": title(l), "items": items })
 }
 
@@ -678,7 +768,7 @@ fn as_is(l: &Lang, b: Btn) -> String {
     if paddle(b) { l.t("Its usual action", "Обычное действие") } else { l.t("As it is", "Как есть") }.to_owned()
 }
 
-fn button_page(l: &Lang, b: &(Btn, &str, &str, &str), layout: &Layout, whose: &str) -> Value {
+fn button_page(l: &Say, b: &(Btn, &str, &str, &str), layout: &Layout, whose: &str) -> Value {
     let to = layout.map().remove(&b.0);
     let kind = match &to {
         None => "same",
@@ -687,33 +777,56 @@ fn button_page(l: &Lang, b: &(Btn, &str, &str, &str), layout: &Layout, whose: &s
         Some(Target::Keys(_)) => "key",
         Some(Target::Mouse(_)) => "mouse",
     };
-    let mut items = vec![json!({ "type": "choice", "id": "kind", "label": l.t("Works as", "Работает как"), "value": kind, "options": [
+    // The pictures; then the same as lists, for lenta.
+    let label = to.as_ref().map_or_else(|| as_is(l, b.0), |t| t.name(l));
+    let value = to.as_ref().map(Target::id).unwrap_or_default();
+    let only = |kinds: &[&str]| if kinds.contains(&kind) { value.as_str() } else { "" };
+    let mut keys: Vec<Value> = KEYS.iter().map(|k| json!({ "value": format!("key:{:?}", k.0), "label": l.t(k.1, k.2) })).collect();
+    keys.extend(MOUSE.iter().map(|x| json!({ "value": format!("mouse:{}", x.1), "label": l.t(x.2, x.3) })));
+    let pads: Vec<Value> = BUTTONS.iter().filter(|x| !paddle(x.0)).map(|x| json!({ "value": format!("pad:{}", x.1), "label": l.button(x.0) })).collect();
+    let (key, with) = match &to {
+        Some(Target::Keys(all)) => all.split_last().map_or((None, &[][..]), |(k, m)| (Some(*k), m)),
+        _ => (None, &[][..]),
+    };
+    let names: Vec<String> = with.iter().map(|m| format!("{m:?}")).collect();
+    let mut items = vec![json!({ "type": "board", "look": "keys", "id": "on_keys", "label": label, "value": only(&["key", "mouse"]), "with": names, "options": keys })];
+    if let Some(key) = key {
+        for (m, id, name) in MODS {
+            items.push(json!({ "type": "toggle", "id": id, "label": format!("{} {name}", l.t("Together with", "Вместе с")), "value": with.contains(&m), "disabled": key == m }));
+        }
+    }
+    items.push(json!({ "type": "choice", "look": "tiles", "id": "plain", "value": only(&["none"]).to_owned() + if to.is_none() { "same" } else { "" }, "options": [
+        { "value": "same", "label": l.t("As it is", "Как есть"), "note": if paddle(b.0) { l.t("its usual action", "обычное действие") } else { l.t("not changed", "без замены") } },
+        { "value": "none", "label": l.t("Nothing", "Ничего"), "note": l.t("turned off", "отключена") },
+    ] }));
+    items.push(json!({ "type": "header", "text": l.t("Or another button of the pad", "Или другая кнопка геймпада") }));
+    items.push(json!({ "type": "board", "look": "pad", "style": l.style.id(), "id": "on_pad", "label": label, "value": only(&["pad"]), "options": pads }));
+    let lists = items.len();
+    items.push(json!({ "type": "choice", "id": "kind", "label": l.t("Works as", "Работает как"), "value": kind, "options": [
         { "value": "same", "label": as_is(l, b.0) },
         { "value": "pad", "label": l.t("Another pad button", "Другая кнопка геймпада") },
         { "value": "key", "label": l.t("A key", "Клавиша") },
         { "value": "mouse", "label": l.t("A mouse button", "Кнопка мыши") },
         { "value": "none", "label": l.t("Nothing", "Ничего") },
-    ] })];
+    ] }));
     match &to {
         Some(Target::Pad(_)) => {
-            let options: Vec<Value> = BUTTONS.iter().filter(|x| !paddle(x.0)).map(|x| json!({ "value": format!("pad:{}", x.1), "label": l.t(x.2, x.3) })).collect();
-            items.push(json!({ "type": "choice", "id": "to", "label": l.t("Button", "Кнопка"), "value": to.as_ref().map(Target::id), "options": options }));
+            items.push(json!({ "type": "choice", "id": "to", "label": l.t("Button", "Кнопка"), "value": value, "options": pads }));
         }
         Some(Target::Mouse(_)) => {
             let options: Vec<Value> = MOUSE.iter().map(|x| json!({ "value": format!("mouse:{}", x.1), "label": l.t(x.2, x.3) })).collect();
-            items.push(json!({ "type": "choice", "id": "to", "label": l.t("Button", "Кнопка"), "value": to.as_ref().map(Target::id), "options": options }));
+            items.push(json!({ "type": "choice", "id": "to", "label": l.t("Button", "Кнопка"), "value": value, "options": options }));
         }
-        Some(Target::Keys(all)) => {
-            let (key, mods) = all.split_last().expect("a key");
+        Some(Target::Keys(_)) => {
             let options: Vec<Value> = KEYS.iter().map(|k| json!({ "value": format!("{:?}", k.0), "label": l.t(k.1, k.2) })).collect();
-            items.push(json!({ "type": "choice", "id": "key", "label": l.t("Key", "Клавиша"), "value": format!("{key:?}"), "options": options }));
-            for (m, id, name) in MODS {
-                items.push(json!({ "type": "toggle", "id": id, "label": format!("{} {name}", l.t("Together with", "Вместе с")), "value": mods.contains(&m), "disabled": *key == m }));
-            }
+            items.push(json!({ "type": "choice", "id": "key", "label": l.t("Key", "Клавиша"), "value": key.map(|k| format!("{k:?}")), "options": options }));
         }
         _ => {}
     }
-    json!({ "title": format!("{}: {whose}", l.t(b.2, b.3)), "items": items })
+    for i in &mut items[lists..] {
+        i["instead"] = json!(true);
+    }
+    json!({ "title": format!("{}: {whose}", l.button(b.0)), "items": items })
 }
 
 /// Another target for a button, as its page was asked.
@@ -728,7 +841,19 @@ fn changed(b: Btn, now: Option<Target>, id: &str, v: &Value) -> Result<Option<Ta
             "mouse" => Some(Target::Mouse(KeyCode::BTN_LEFT)),
             _ => anyhow::bail!("no such kind"),
         },
-        "to" => Some(Target::parse(s).context("no such button")?),
+        "to" | "on_pad" => Some(Target::parse(s).context("no such button")?),
+        "plain" => (s == "none").then_some(Target::Nothing),
+        // Held together with it: as it was.
+        "on_keys" => match (Target::parse(s).context("no such key")?, now) {
+            (Target::Keys(new), Some(Target::Keys(mut all))) => {
+                let k = *new.last().context("a key")?;
+                all.pop();
+                all.retain(|m| *m != k);
+                all.push(k);
+                Some(Target::Keys(all))
+            }
+            (t, _) => Some(t),
+        },
         _ => {
             let Some(Target::Keys(mut all)) = now else { anyhow::bail!("not a key") };
             let key = all.pop().context("a key")?;
@@ -781,12 +906,16 @@ fn change(store: &mut Store, front: Option<Front>, page: &str, id: &str, v: &Val
 pub fn set(l: &Lang, on: &str, id: &str, v: &Value) -> Value {
     let front = front();
     let done = Store::load().and_then(|mut store| {
+        if id == LOOK {
+            crate::config::set(LOOK, toml_edit::value(Style::named(v.as_str().unwrap_or_default()).id()))?;
+            return Ok(store);
+        }
         change(&mut store, front.clone(), on, id, v)?;
         store.save()?;
         Ok(store)
     });
     match done {
-        Ok(store) => page_of(l, on, &store, front),
+        Ok(store) => page_of(&say(l), on, &store, front),
         Err(e) => json!({ "error": format!("{}: {e:#}", l.t("Not saved", "Не сохранено")) }),
     }
 }
@@ -858,6 +987,33 @@ mod tests {
     }
 
     #[test]
+    fn every_target_has_a_place_in_the_pictures() {
+        use crate::dummy::{Look, bare, places};
+        assert_eq!(Target::Pad(Btn::A).short(&Say { lang: Lang(true), style: Style::Ps }), "Крестик");
+        let l = Say { lang: Lang(true), style: Style::Xbox };
+        let map = Layout { buttons: [("x".to_owned(), "key:ctrl+KEY_C".to_owned())].into(), ..Default::default() };
+        let page = button_page(&l, &BUTTONS[2], &map, "");
+        for (id, look) in [("on_keys", Look::Keys), ("on_pad", Look::Pad(Style::Xbox))] {
+            let i = page["items"].as_array().unwrap().iter().find(|i| i["id"] == id).unwrap();
+            let ids: Vec<&str> = i["options"].as_array().unwrap().iter().map(|o| o["value"].as_str().unwrap()).collect();
+            let places: Vec<&str> = places(look).iter().map(|p| p.id).filter(|p| !p.is_empty()).collect();
+            for t in &ids {
+                assert!(Target::parse(t).is_some() && places.contains(&bare(t)), "{t}");
+            }
+            let lone: Vec<_> = places.iter().filter(|p| !ids.iter().any(|t| bare(t) == **p)).collect();
+            assert!(if look == Look::Keys { lone.is_empty() } else { lone == [&"pl", &"pr"] }, "{lone:?}");
+        }
+        // Another key keeps what is held with it; the lists are only lenta's.
+        let now = map.map().remove(&Btn::X);
+        assert_eq!(changed(Btn::X, now.clone(), "on_keys", &json!("key:KEY_V")).unwrap().unwrap().id(), "key:ctrl+KEY_V");
+        assert_eq!(changed(Btn::X, now.clone(), "on_keys", &json!("key:KEY_LEFTCTRL")).unwrap().unwrap().id(), "key:KEY_LEFTCTRL");
+        assert_eq!(changed(Btn::X, now, "plain", &json!("same")).unwrap(), None);
+        let lines = crate::settings::lines(&page, &[], None);
+        assert!(!lines.iter().any(|l| l.key == "kind" || l.key == "key"));
+        assert_eq!(lines[0].stop(), "on_keys=key:KEY_C");
+    }
+
+    #[test]
     fn whose_layout_it_is() {
         let f = |game, steam| Front { class: "g".into(), name: "G".into(), game, steam };
         let buttons = BTreeMap::from([("a".to_owned(), "pad:b".to_owned()), ("pl".to_owned(), "key:KEY_M".to_owned())]);
@@ -871,7 +1027,6 @@ mod tests {
         s.all.who = "shell".into();
         assert_eq!(now(&s, Some(&f(true, true))).len(), 2);
         // Its own, changed apart from the common one; not a game either.
-        let l = Lang(true);
         change(&mut s, Some(f(false, false)), PAGE, "pin", &json!(true)).unwrap();
         change(&mut s, Some(f(false, false)), "buttons:a", "kind", &json!("key")).unwrap();
         change(&mut s, Some(f(false, false)), "buttons:a", "key", &json!("KEY_C")).unwrap();
@@ -879,7 +1034,7 @@ mod tests {
         assert_eq!(s.apps["g"].layout.buttons["a"], "key:ctrl+KEY_C");
         assert_eq!(s.all.buttons["a"], "pad:b");
         assert_eq!(now(&s, Some(&f(false, false))).len(), 2);
-        assert!(page_of(&l, PAGE, &s, Some(f(true, true))).to_string().contains("→ Клавиша Ctrl + C"));
+        assert!(page_of(&Say { lang: Lang(true), style: Style::Xbox }, PAGE, &s, Some(f(true, true))).to_string().contains("→ Клавиша Ctrl + C"));
         let back: Store = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
         assert_eq!(back, s);
         change(&mut s, None, PAGE, "unpin:g", &Value::Null).unwrap();

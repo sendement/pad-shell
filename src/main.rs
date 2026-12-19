@@ -8,6 +8,7 @@ mod chord;
 mod code;
 mod config;
 mod cursor;
+mod dummy;
 mod edges;
 mod fans;
 mod finger;

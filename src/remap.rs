@@ -224,13 +224,19 @@ enum Mode {
     Mouse,
 }
 
-/// `speed`: the pointer's at the edge, a second; `dead`: how far it is to be
-/// pushed to count (of 1).
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+/// `sens`: how much comes of a tilt (1: the usual); `dead`: how far it is
+/// to be pushed to count (of 1).
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Stick {
     mode: Mode,
-    speed: f32,
+    sens: f32,
     dead: f32,
+}
+
+impl Default for Stick {
+    fn default() -> Stick {
+        Stick { mode: Mode::Same, sens: 1.0, dead: 0.0 }
+    }
 }
 
 /// Everything that holds for a window.
@@ -252,7 +258,8 @@ const MODES: [(&str, Mode, &str, &str, f64); 6] = [
     ("cross", Mode::Cross, "D-pad", "Крестовина", 40.0),
     ("other", Mode::Other, "Other stick", "Другой стик", 0.0),
 ];
-const SPEED: f64 = 40.0;
+/// The pointer, a second, with the stick at the edge and the usual `sens`.
+const SPEED: f32 = 1200.0;
 
 fn button(id: &str) -> Option<Btn> {
     BUTTONS.iter().find(|b| b.1 == id).map(|b| b.0)
@@ -504,7 +511,7 @@ impl Engine {
                 continue;
             }
             // Slow near the middle, to aim.
-            let t = ((mag - s.dead) / (1.0 - s.dead)).clamp(0.0, 1.0).powf(1.8) * s.speed * dt;
+            let t = ((mag - s.dead) / (1.0 - s.dead)).clamp(0.0, 1.0).powf(1.8) * s.sens * SPEED * dt;
             self.rest_of[0] += x / mag * t;
             self.rest_of[1] += y / mag * t;
         }
@@ -538,12 +545,12 @@ impl Engine {
             match self.sticks[i].mode {
                 Mode::Same | Mode::Other => {
                     let to = if self.sticks[i].mode == Mode::Same { i } else { 1 - i };
-                    let dead = self.sticks[i].dead;
+                    let Stick { dead, sens, .. } = self.sticks[i];
                     let k = match self.at(i).2 {
-                        _ if dead <= 0.0 => 1.0,
+                        _ if dead <= 0.0 && sens == 1.0 => 1.0,
                         mag if mag <= dead => 0.0,
                         // From nothing at the dead zone's edge.
-                        mag => ((mag - dead) / (1.0 - dead)).min(1.0) / mag,
+                        mag => ((mag - dead) / (1.0 - dead) * sens).min(1.0) / mag,
                     };
                     for a in 0..2 {
                         let v = if k == 1.0 { self.tilt[i][a] } else { (self.tilt[i][a] as f32 * k) as i32 };
@@ -649,7 +656,7 @@ struct Layout {
 #[serde(default)]
 struct Tilt {
     mode: String,
-    speed: Option<f64>,
+    sens: Option<f64>,
     dead: Option<f64>,
 }
 
@@ -658,8 +665,8 @@ impl Tilt {
         MODES.iter().find(|m| m.0 == self.mode).unwrap_or(&MODES[0])
     }
 
-    fn speed(&self) -> f64 {
-        self.speed.unwrap_or(SPEED).clamp(5.0, 100.0)
+    fn sens(&self) -> f64 {
+        self.sens.unwrap_or(100.0).clamp(10.0, 300.0)
     }
 
     fn dead(&self) -> f64 {
@@ -721,7 +728,7 @@ impl Layout {
     }
 
     fn rules(&self) -> Rules {
-        let stick = |id: &str| self.sticks.get(id).map(|t| Stick { mode: t.mode().1, speed: t.speed() as f32 * 30.0, dead: t.dead() as f32 / 100.0 }).unwrap_or_default();
+        let stick = |id: &str| self.sticks.get(id).map(|t| Stick { mode: t.mode().1, sens: t.sens() as f32 / 100.0, dead: t.dead() as f32 / 100.0 }).unwrap_or_default();
         Rules { buttons: self.map(), sticks: ["l3", "r3"].map(stick) }
     }
 }
@@ -887,7 +894,7 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
     let spots: Vec<Value> = BUTTONS
         .iter()
         .map(|(b, id, ..)| {
-            let tilt = layout.sticks.get(*id).map(|t| { let m = t.mode(); if m.0 == "same" { l.t("dead zone", "мёртвая зона") } else { l.t(m.2, m.3) }.to_owned() });
+            let tilt = layout.sticks.get(*id).map(|t| { let m = t.mode(); if m.0 == "same" { l.t("tuned", "настроен") } else { l.t(m.2, m.3) }.to_owned() });
             let press = map.get(b).map(|t| t.short(l));
             let now = tilt.into_iter().chain(press).collect::<Vec<_>>().join(" / ");
             json!({ "value": id, "label": l.place(*b), "page": format!("{ONE}{id}"), "now": now })
@@ -929,7 +936,7 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
         let to = map.get(&b);
         items.push(json!({ "type": "link", "page": format!("{ONE}{id}"), "label": l.place(b),
             "value": match (layout.sticks.get(id).map(Tilt::mode).filter(|m| m.0 != "same"), to) {
-                (None, None) if layout.sticks.contains_key(id) => l.t("A dead zone", "Мёртвая зона").to_owned(),
+                (None, None) if layout.sticks.contains_key(id) => l.t("Tuned", "Настроен").to_owned(),
                 (None, None) => as_is(l, b),
                 (None, Some(t)) if stick(b) => format!("{} → {}", l.t("press", "нажатие"), t.name(l)),
                 (None, Some(t)) => format!("→ {}", t.name(l)),
@@ -969,9 +976,11 @@ fn tilt_items(l: &Say, t: &Tilt) -> Vec<Value> {
     };
     let options: Vec<Value> = MODES.iter().map(|m| json!({ "value": m.0, "label": l.t(m.2, m.3), "note": note(m.0) })).collect();
     let mut items = vec![json!({ "type": "choice", "look": "tiles", "id": "stick", "label": l.t("Tilted", "Наклон"), "value": mode.0, "options": options })];
-    if mode.1 == Mode::Mouse {
-        items.push(json!({ "type": "slider", "id": "speed", "label": l.t("Pointer speed", "Скорость курсора"), "value": t.speed(), "min": 5, "max": 100, "step": 5, "unit": "%",
-            "hint": l.t("With the stick pushed all the way", "Когда стик отклонён до упора") }));
+    // Of a key there is no more and no less.
+    if matches!(mode.1, Mode::Mouse | Mode::Same | Mode::Other) {
+        items.push(json!({ "type": "slider", "id": "sens", "label": l.t("Sensitivity", "Чувствительность"), "value": t.sens(), "min": 10, "max": 300, "step": 10, "unit": "%",
+            "hint": if mode.1 == Mode::Mouse { l.t("How fast the pointer goes", "Насколько быстро идёт курсор") }
+                    else { l.t("More: the game sees a full tilt sooner", "Больше: игра раньше видит полный наклон") } }));
     }
     items.push(json!({ "type": "slider", "id": "dead", "label": l.t("Dead zone", "Мёртвая зона"), "value": t.dead(), "min": 0, "max": 80, "step": 5, "unit": "%",
         "hint": if matches!(mode.1, Mode::Keys(_) | Mode::Cross) { l.t("How far to push for a key to be pressed", "Насколько отклонить, чтобы клавиша нажалась") }
@@ -1097,15 +1106,15 @@ fn change(store: &mut Store, front: Option<Front>, page: &str, id: &str, v: &Val
     if let Some(b) = page.strip_prefix(ONE) {
         let btn = button(b).context("no such button")?;
         let layout = store.layout_mut(class.as_deref());
-        if stick(btn) && matches!(id, "stick" | "speed" | "dead") {
+        if stick(btn) && matches!(id, "stick" | "sens" | "dead") {
             let mut t = layout.sticks.remove(b).unwrap_or_default();
             match id {
-                // Each has a dead zone of its own.
-                "stick" => (t.mode, t.dead) = (v.as_str().filter(|v| MODES.iter().any(|m| m.0 == *v)).context("no such mode")?.to_owned(), None),
-                "speed" => t.speed = v.as_f64(),
+                // Each has a dead zone of its own, and its own measure.
+                "stick" => (t.mode, t.sens, t.dead) = (v.as_str().filter(|v| MODES.iter().any(|m| m.0 == *v)).context("no such mode")?.to_owned(), None, None),
+                "sens" => t.sens = v.as_f64(),
                 _ => t.dead = v.as_f64(),
             }
-            if t.mode().0 != "same" || t.dead() > 0.0 {
+            if t.mode().0 != "same" || t.dead() > 0.0 || t.sens() != 100.0 {
                 layout.sticks.insert(b.to_owned(), t);
             }
             return Ok(());
@@ -1248,6 +1257,10 @@ mod tests {
         assert!(e.stick(0, 16000).is_empty());
         assert!(matches!(e.stick(0, 24575)[..], [Act::Stick(0, v)] if (v - 16383).abs() < 20));
         assert_eq!(e.stick(0, 32767), [Act::Stick(0, 32767)]);
+        // Twice as much of it, and no further than the edge.
+        e.set(Rules { sticks: [Stick { sens: 2.0, ..Default::default() }, Stick::default()], ..Default::default() });
+        assert!(matches!(e.stick(0, 8000)[..], [Act::Stick(0, v)] if (v - 16000).abs() < 3));
+        assert!(matches!(e.stick(0, 30000)[..], [Act::Stick(0, v)] if v > 32700));
     }
 
     #[test]
@@ -1255,11 +1268,11 @@ mod tests {
         let mut s = Store::default();
         let set = |s: &mut Store, id: &str, v: Value| change(s, None, "buttons:r3", id, &v);
         set(&mut s, "stick", json!("mouse")).unwrap();
-        set(&mut s, "speed", json!(70)).unwrap();
+        set(&mut s, "sens", json!(150)).unwrap();
         set(&mut s, "dead", json!(20)).unwrap();
         let back: Store = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
         assert_eq!(back, s);
-        assert_eq!(s.all.rules().sticks[1], Stick { mode: Mode::Mouse, speed: 2100.0, dead: 0.2 });
+        assert_eq!(s.all.rules().sticks[1], Stick { mode: Mode::Mouse, sens: 1.5, dead: 0.2 });
         assert!(set(&mut s, "stick", json!("wheel")).is_err());
         set(&mut s, "stick", json!("same")).unwrap();
         assert!(s.all.sticks.is_empty());

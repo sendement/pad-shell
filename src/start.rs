@@ -900,7 +900,7 @@ fn keys_at(field: Rect) -> Rect {
     Rect::from_center_size(pos2(field.right() - h * 0.75, field.center().y), vec2(h * 1.1, h * 0.8))
 }
 
-fn keyboard_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+pub fn keyboard_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
     let body = Rect::from_center_size(c, vec2(s * 1.5, s));
     p.rect_stroke(body, s * 0.15, Stroke::new((s * 0.09).max(1.0), col), StrokeKind::Inside);
     let k = s * 0.14;

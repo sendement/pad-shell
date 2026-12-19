@@ -49,6 +49,8 @@ pub struct Place {
     pub cap: &'static str,
     pub at: Rect,
     pub round: f32,
+    /// How much narrower its top is: at the right, below nought at the left.
+    slant: f32,
     /// Where the words of what it does now go, how wide they may be.
     tag: (Pos2, Align2, f32),
 }
@@ -118,12 +120,15 @@ fn pad(s: Style) -> Vec<Place> {
     let (c, f, d) = (p.cross, p.face, if s == Style::Xbox { 26.0 } else { 27.0 });
     let (sl, sr) = (p.stick_l, p.stick_r);
     let vm = [p.small, pos2(2.0 * FRONT - p.small.x, p.small.y)];
-    let round = |id, cap, c: Pos2, r: f32, tag| Place { id, cap, at: Rect::from_center_size(c, Vec2::splat(r * 2.0)), round: r, tag };
-    let arm = |id, d: Vec2, tag| Place { id, cap: "", at: Rect::from_center_size(c + d * 23.0, vec2(22.0, 22.0)), round: 5.0, tag };
-    let flat = |id, cap, at: Rect, r: f32| Place { id, cap, at, round: r, tag: (at.center_bottom() - vec2(0.0, at.height() * 0.28), A::CENTER_CENTER, at.width() - 10.0) };
+    let round = |id, cap, c: Pos2, r: f32, tag| Place { id, cap, at: Rect::from_center_size(c, Vec2::splat(r * 2.0)), round: r, slant: 0.0, tag };
+    let arm = |id, d: Vec2, tag| Place { id, cap: "", at: Rect::from_center_size(c + d * 23.0, vec2(22.0, 22.0)), round: 5.0, slant: 0.0, tag };
+    let flat = |id, cap, x: f32, y: f32, slant: f32| {
+        let at = bx(x, y, 112.0, 34.0);
+        Place { id, cap, at, round: 11.0, slant, tag: (at.center_bottom() - vec2(slant * 0.25, 9.5), A::CENTER_CENTER, at.width() - 12.0 - slant.abs()) }
+    };
     let small = |id, at: Pos2, tag| {
         let size = match s { Style::Xbox => vec2(20.0, 20.0), Style::Ps => vec2(13.0, 21.0), Style::Steam => vec2(26.0, 14.0) };
-        Place { id, cap: "", at: Rect::from_center_size(at, size), round: size.min_elem() / 2.0, tag }
+        Place { id, cap: "", at: Rect::from_center_size(at, size), round: size.min_elem() / 2.0, slant: 0.0, tag }
     };
     // Room for the words differs with what is around.
     let mid = |p: Pos2, w: f32| (p, A::CENTER_CENTER, w);
@@ -140,17 +145,17 @@ fn pad(s: Style) -> Vec<Place> {
     let paddle = |id, cap, side: f32| {
         let (y, size) = if s == Style::Steam { (174.0, vec2(48.0, 18.0)) } else { (184.0, vec2(48.0, 27.0)) };
         let c = pos2(ASIDE + side * 46.0, y);
-        Place { id, cap, at: Rect::from_center_size(c, size), round: 8.0, tag: mid(c + vec2(0.0, size.y / 2.0 + 10.0), 72.0) }
+        Place { id, cap, at: Rect::from_center_size(c, size), round: 8.0, slant: 0.0, tag: mid(c + vec2(0.0, size.y / 2.0 + 10.0), 72.0) }
     };
     vec![
         round("a", "A", f + vec2(0.0, d), 14.0, mid(f + vec2(0.0, d + 24.0), 54.0)),
         round("b", "B", f + vec2(d, 0.0), 14.0, (f + vec2(d + 20.0, 0.0), A::LEFT_CENTER, 62.0)),
         round("x", "X", f + vec2(-d, 0.0), 14.0, face_x),
         round("y", "Y", f + vec2(0.0, -d), 14.0, mid(f + vec2(0.0, -d - 23.0), 80.0)),
-        flat("lb", caps[0], bx(526.0, 20.0, 108.0, 32.0), 11.0),
-        flat("rb", caps[1], bx(666.0, 20.0, 108.0, 32.0), 11.0),
-        flat("lt", caps[2], bx(536.0, 58.0, 88.0, 46.0), 14.0),
-        flat("rt", caps[3], bx(676.0, 58.0, 88.0, 46.0), 14.0),
+        flat("lb", caps[0], 507.0, 56.0, 0.0),
+        flat("rb", caps[1], 681.0, 56.0, 0.0),
+        flat("lt", caps[2], 507.0, 14.0, 24.0),
+        flat("rt", caps[3], 681.0, 14.0, -24.0),
         round("l3", "L3", sl, p.stick, stick_l),
         round("r3", "R3", sr, p.stick, stick_r),
         arm("up", vec2(0.0, -1.0), mid(c + vec2(0.0, -43.0), 62.0)),
@@ -220,7 +225,7 @@ const ROWS: [&[(&str, &str, f32)]; 6] = [
 const MOUSE: Rect = Rect { min: pos2(666.0, 30.0), max: pos2(762.0, 188.0) };
 
 fn keys() -> Vec<Place> {
-    let key = |id, cap, at: Rect| Place { id, cap, at, round: 5.0, tag: (at.center(), Align2::CENTER_CENTER, at.width()) };
+    let key = |id, cap, at: Rect| Place { id, cap, at, round: 5.0, slant: 0.0, tag: (at.center(), Align2::CENTER_CENTER, at.width()) };
     let mut out = Vec::new();
     for (n, row) in ROWS.iter().enumerate() {
         let (mut x, y) = (0.0, if n == 0 { 0.0 } else { n as f32 * U + 8.0 });
@@ -315,10 +320,29 @@ impl Picture<'_> {
     }
 
     /// Where those that can be chosen are: the spot, its rect, its rounding.
-    pub fn spots(&self) -> Vec<(usize, Rect, f32)> {
+    /// and its outline so far from it, if it is not a plain rect.
+    pub fn spots(&self) -> Vec<(usize, Rect, f32, Option<Vec<Pos2>>)> {
         let places = places(self.look);
-        let at = |s: &Spot| places.iter().find(|p| p.id == bare(&s.id)).map(|p| (self.rect(p.at), p.round * self.k));
-        self.spots.iter().enumerate().filter_map(|(i, s)| at(s).map(|(r, round)| (i, r, round))).collect()
+        let at = |s: &Spot| places.iter().find(|p| p.id == bare(&s.id)).map(|p| (self.rect(p.at), p.round * self.k, (p.slant != 0.0).then(|| self.slanted(p, 3.0))));
+        self.spots.iter().enumerate().filter_map(|(i, s)| at(s).map(|(r, round, line)| (i, r, round, line))).collect()
+    }
+
+    /// The outline of one with a slant, so many points out of it.
+    fn slanted(&self, place: &Place, out: f32) -> Vec<Pos2> {
+        let (r, cut) = (self.rect(place.at).expand(out), place.slant * self.k);
+        let round = place.round * self.k + out;
+        let top = (r.left() + (-cut).max(0.0), r.right() - cut.max(0.0));
+        let c = [pos2(top.0, r.top()), pos2(top.1, r.top()), r.right_bottom(), r.left_bottom()];
+        let mut line = Vec::new();
+        for i in 0..4 {
+            let (a, m, b) = (c[(i + 3) % 4], c[i], c[(i + 1) % 4]);
+            let (from, to) = (m + (a - m).normalized() * round, m + (b - m).normalized() * round);
+            for n in 0..=8 {
+                let t = n as f32 / 8.0;
+                line.push((from + (m - from) * t).lerp(m + (to - m) * t, t));
+            }
+        }
+        line
     }
 
     /// Words no wider than this, in a size that shrinks a little for it.
@@ -361,7 +385,9 @@ impl Picture<'_> {
             let edge = Stroke::new(1.0, Color32::from_white_alpha(if spot.is_some() { 46 } else { 16 }));
             // What is under it does not show through.
             for fill in [GONE, fill] {
-                if round * 2.0 > r.width() - 0.5 && (r.width() - r.height()).abs() < 0.5 {
+                if place.slant != 0.0 {
+                    p.add(Shape::convex_polygon(self.slanted(&place, 0.0), fill, edge));
+                } else if round * 2.0 > r.width() - 0.5 && (r.width() - r.height()).abs() < 0.5 {
                     p.circle(r.center(), round, fill, edge);
                 } else {
                     p.rect(r, round, fill, edge, StrokeKind::Inside);
@@ -372,7 +398,12 @@ impl Picture<'_> {
             }
             self.mark(p, &place, r, fg);
             if spot.is_some() && self.near == Some(place.id) {
-                p.rect_stroke(r.expand(2.5), round + 2.5, Stroke::new(1.6, c.focus.gamma_multiply(0.75)), StrokeKind::Outside);
+                let pen = Stroke::new(1.6, c.focus.gamma_multiply(0.75));
+                if place.slant != 0.0 {
+                    p.add(Shape::closed_line(self.slanted(&place, 3.3), pen));
+                } else {
+                    p.rect_stroke(r.expand(2.5), round + 2.5, pen, StrokeKind::Outside);
+                }
             }
         }
         // Over the rest, or a neighbour would cover them.
@@ -438,7 +469,7 @@ impl Picture<'_> {
                 let wide = inside && place.at.height() < 30.0;
                 if !wide {
                     let up = if inside { place.at.height() * 0.2 } else { 0.0 };
-                    self.words(p, m - vec2(0.0, up * k), Align2::CENTER_CENTER, place.cap, 13.0, fg, place.at.width());
+                    self.words(p, m - vec2(place.slant * 0.25, up) * k, Align2::CENTER_CENTER, place.cap, 13.0, fg, place.at.width());
                 }
             }
             (Look::Keys, _) => {
@@ -534,9 +565,10 @@ impl Picture<'_> {
             p.circle_filled(self.pos(at), (plan.stick + 4.0) * k, dark);
         }
         p.circle(self.pos(plan.guide), 11.0 * k, GONE, thin);
-        // The edge with the bumpers on it, and the triggers hanging off.
-        let lid = whole(&[(0.0, 16.0), (40.0, 14.0), (90.0, 8.0), (122.0, 12.0), (137.0, 28.0), (141.0, 46.0)]);
-        let floor = whole(&[(141.0, 46.0), (136.0, 64.0), (120.0, 76.0), (88.0, 79.0), (40.0, 78.0), (0.0, 78.0)]);
+        // The edge with the bumpers on it, and the triggers behind it; its
+        // sides are theirs.
+        let lid = whole(&[(0.0, 40.0), (40.0, 38.0), (90.0, 34.0), (143.0, 34.0)]);
+        let floor = whole(&[(143.0, 86.0), (140.0, 95.0), (131.0, 102.0), (116.0, 104.0), (40.0, 104.0), (0.0, 104.0)]);
         self.between(p, &lid, &floor, |q| pos2(ASIDE + q.x, q.y), BODY);
         // From behind: the same, smaller.
         self.between(p, &top, &low, |q| pos2(ASIDE + q.x * 0.5, 142.0 + (q.y - 44.0) * 0.5), BODY);
@@ -609,7 +641,7 @@ mod tests {
         let (pad, keys) = (live(Look::Pad(Style::Xbox)), live(Look::Keys));
         let to = |all: &[(String, Rect)], from: &str, way| toward(all, from, way).unwrap_or_default();
         for (from, way, want) in [("y", Btn::Down, "a"), ("x", Btn::Right, "b"), ("a", Btn::Up, "y"), ("up", Btn::Down, "down"), ("left", Btn::Right, "right"),
-            ("lb", Btn::Down, "lt"), ("lb", Btn::Right, "rb"), ("pl", Btn::Right, "pr"), ("l3", Btn::Left, ""), ("a", Btn::Right, "b")] {
+            ("lt", Btn::Down, "lb"), ("lb", Btn::Right, "rb"), ("pl", Btn::Right, "pr"), ("l3", Btn::Left, ""), ("a", Btn::Right, "b")] {
             assert_eq!(to(&pad, from, way), want, "{from} {way:?}");
         }
         for (from, way, want) in [("KEY_W", Btn::Down, "KEY_S"), ("KEY_A", Btn::Right, "KEY_S"), ("KEY_D", Btn::Up, "KEY_E"), ("KEY_V", Btn::Down, "KEY_SPACE"),

@@ -529,6 +529,13 @@ impl Fingers {
         let _ = self.mouse.emit(&[key(b, down as i32)]);
     }
 
+    /// The mouse moved, by something else than a finger.
+    pub fn shift(&mut self, (x, y): (i32, i32)) {
+        if (x, y) != (0, 0) {
+            let _ = self.mouse.emit(&[rel(RelativeAxisCode::REL_X, x), rel(RelativeAxisCode::REL_Y, y)]);
+        }
+    }
+
     /// Fingers that move: the stick is off the middle.
     pub fn moving(&self) -> bool {
         self.active() && self.f.iter().any(|f| f.mode != Mode::None && f.menu.is_none() && f.sx.hypot(f.sy) > DEADZONE)

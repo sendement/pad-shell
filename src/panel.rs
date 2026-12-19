@@ -3374,11 +3374,23 @@ fn board(d: &mut Draw, s: &mut Shown, l: &Line, r: Rect, clip: Rect) {
         let whose = if spots.iter().any(|s| !s.page.is_empty()) { l.label.clone() } else { format!("Сейчас: {}", l.label) };
         line(&d.p, pos2(right, y), Align2::RIGHT_CENTER, &whose, 12.0, DIM, right - end - 16.0);
     }
-    for (i, at, round) in pic.spots() {
+    for (i, at, round, outline) in pic.spots() {
         let key = format!("{}={}", l.key, spots[i].id);
         s.spots.push((key.clone(), at));
         if at.intersects(clip) {
-            d.hit(at, W::Line(key), round);
+            let w = W::Line(key);
+            match outline {
+                // A ring of its own shape.
+                Some(line) => {
+                    if d.focus == Some(&w) {
+                        d.p.add(egui::Shape::closed_line(line, Stroke::new(2.5, FOCUS)));
+                    }
+                    let focus = d.focus.take();
+                    d.hit(at, w, round);
+                    d.focus = focus;
+                }
+                None => d.hit(at, w, round),
+            }
         }
     }
     if matches!(look, Drawn::Pad(_)) {
@@ -4245,6 +4257,20 @@ fn profile_icon(p: &Painter, c: Pos2, s: f32, col: Color32, id: &str) {
         }
         "fast" => bolt_icon(p, c, s * 1.05, col),
         "same" | "xbox" | "ps" | "steam" => crate::bar::pad_icon(p, c, s, col),
+        "wasd" | "arrows" => crate::start::keyboard_icon(p, c, s, col),
+        "mouse" => mouse_icon(p, c, s, col),
+        "cross" => {
+            for d in [vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(-1.0, 0.0), vec2(0.0, -1.0)] {
+                p.rect_stroke(Rect::from_center_size(c + d * s * 0.3, Vec2::splat(s * 0.26)), 2.0, pen(s, col), StrokeKind::Middle);
+            }
+        }
+        "other" => {
+            for (y, d) in [(-0.16, 1.0), (0.16, -1.0)] {
+                let (a, b) = (c + vec2(-0.4 * d, y) * s, c + vec2(0.4 * d, y) * s);
+                p.line_segment([a, b], pen(s, col));
+                p.add(egui::Shape::line(vec![b + vec2(-0.16 * d, -0.13) * s, b, b + vec2(-0.16 * d, 0.13) * s], pen(s, col)));
+            }
+        }
         "none" => {
             p.circle_stroke(c, s * 0.4, pen(s, col));
             p.line_segment([c + vec2(-s, s) * 0.28, c + vec2(s, -s) * 0.28], pen(s, col));

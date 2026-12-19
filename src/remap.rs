@@ -169,6 +169,15 @@ impl std::ops::Deref for Say {
 }
 
 impl Say {
+    /// Of a place on the pad: a stick is more than its press.
+    fn place(&self, b: Btn) -> String {
+        match b {
+            Btn::L3 => self.t("Left stick", "Левый стик").to_owned(),
+            Btn::R3 => self.t("Right stick", "Правый стик").to_owned(),
+            b => self.button(b),
+        }
+    }
+
     fn button(&self, b: Btn) -> String {
         let other = match (self.style, b) {
             (Style::Xbox, _) => None,
@@ -202,6 +211,48 @@ pub enum Target {
 }
 
 pub type Map = HashMap<Btn, Target>;
+
+/// What a stick is instead of itself.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum Mode {
+    #[default]
+    Same,
+    Other,
+    Cross,
+    /// Up, left, down, right.
+    Keys([KeyCode; 4]),
+    Mouse,
+}
+
+/// `speed`: the pointer's at the edge, a second; `dead`: how far it is to be
+/// pushed to count (of 1).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Stick {
+    mode: Mode,
+    speed: f32,
+    dead: f32,
+}
+
+/// Everything that holds for a window.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Rules {
+    pub buttons: Map,
+    pub sticks: [Stick; 2],
+}
+
+const WASD: [KeyCode; 4] = [KeyCode::KEY_W, KeyCode::KEY_A, KeyCode::KEY_S, KeyCode::KEY_D];
+const ARROWS: [KeyCode; 4] = [KeyCode::KEY_UP, KeyCode::KEY_LEFT, KeyCode::KEY_DOWN, KeyCode::KEY_RIGHT];
+
+/// Id, name, the dead zone (percent) it starts with.
+const MODES: [(&str, Mode, &str, &str, f64); 6] = [
+    ("same", Mode::Same, "As it is", "Как есть", 0.0),
+    ("wasd", Mode::Keys(WASD), "WASD", "WASD", 40.0),
+    ("arrows", Mode::Keys(ARROWS), "Arrows", "Стрелки", 40.0),
+    ("mouse", Mode::Mouse, "Mouse", "Мышь", 10.0),
+    ("cross", Mode::Cross, "D-pad", "Крестовина", 40.0),
+    ("other", Mode::Other, "Other stick", "Другой стик", 0.0),
+];
+const SPEED: f64 = 40.0;
 
 fn button(id: &str) -> Option<Btn> {
     BUTTONS.iter().find(|b| b.1 == id).map(|b| b.0)
@@ -312,6 +363,7 @@ struct Shown {
     /// LT, RT: 0..255.
     trig: [i32; 2],
     hat: [i32; 2],
+    sticks: [[i32; 2]; 2],
     keys: Vec<KeyCode>,
     mouse: BTreeSet<u16>,
 }
@@ -324,6 +376,8 @@ pub enum Act {
     Trig(usize, i32),
     /// The d-pad, across (0) and down (1).
     Hat(usize, i32),
+    /// A stick's axis: the left one's two, the right one's.
+    Stick(usize, i32),
     Key(KeyCode, bool),
     Mouse(KeyCode, bool),
 }
@@ -331,6 +385,12 @@ pub enum Act {
 #[derive(Debug, Default)]
 pub struct Engine {
     map: Map,
+    sticks: [Stick; 2],
+    /// Where the sticks are, and which ways they count as pushed.
+    tilt: [[i32; 2]; 2],
+    lean: [[i32; 2]; 2],
+    /// Of the pointer's way, what is less than a step.
+    rest_of: [f32; 2],
     /// Held, in the order pressed.
     down: Vec<Btn>,
     trig: [i32; 2],
@@ -356,12 +416,12 @@ fn code(b: Btn) -> Option<KeyCode> {
 
 impl Engine {
     /// Another map. What is held is let go of: it would mean something else.
-    pub fn set(&mut self, map: Map) -> Vec<Act> {
-        if map == self.map {
+    pub fn set(&mut self, rules: Rules) -> Vec<Act> {
+        if rules.buttons == self.map && rules.sticks == self.sticks {
             return Vec::new();
         }
         let acts = self.rest();
-        self.map = map;
+        (self.map, self.sticks) = (rules.buttons, rules.sticks);
         acts
     }
 
@@ -409,9 +469,54 @@ impl Engine {
         self.show()
     }
 
+    /// A stick's axis (0, 1: the left one's; 2, 3), -32768..32767.
+    pub fn stick(&mut self, axis: usize, v: i32) -> Vec<Act> {
+        let i = axis / 2;
+        self.tilt[i][axis % 2] = v;
+        let (x, y, mag) = self.at(i);
+        let was = self.lean[i];
+        // Some give, both in how far and in which of the eight ways.
+        let dead = self.sticks[i].dead.max(0.05) * if was == [0, 0] { 1.0 } else { 0.8 };
+        let way = |v: f32, was: i32| {
+            let share = if was == v.signum() as i32 { 0.33 } else { 0.43 };
+            if mag >= dead && v.abs() > mag * share { v.signum() as i32 } else { 0 }
+        };
+        self.lean[i] = [way(x, was[0]), way(y, was[1])];
+        self.show()
+    }
+
+    /// A stick of 1, and how far from the middle.
+    fn at(&self, i: usize) -> (f32, f32, f32) {
+        let [x, y] = self.tilt[i].map(|v| (v as f32 / 32767.0).clamp(-1.0, 1.0));
+        (x, y, x.hypot(y))
+    }
+
+    /// Is the pointer on its way?
+    pub fn moves(&self) -> bool {
+        (0..2).any(|i| self.sticks[i].mode == Mode::Mouse && self.at(i).2 > self.sticks[i].dead)
+    }
+
+    /// How far it went in so many seconds.
+    pub fn moved(&mut self, dt: f32) -> (i32, i32) {
+        for i in (0..2).filter(|i| self.sticks[*i].mode == Mode::Mouse) {
+            let (s, (x, y, mag)) = (self.sticks[i], self.at(i));
+            if mag <= s.dead || mag == 0.0 {
+                continue;
+            }
+            // Slow near the middle, to aim.
+            let t = ((mag - s.dead) / (1.0 - s.dead)).clamp(0.0, 1.0).powf(1.8) * s.speed * dt;
+            self.rest_of[0] += x / mag * t;
+            self.rest_of[1] += y / mag * t;
+        }
+        let whole = self.rest_of.map(f32::trunc);
+        self.rest_of = [self.rest_of[0] - whole[0], self.rest_of[1] - whole[1]];
+        (whole[0] as i32, whole[1] as i32)
+    }
+
     /// Nothing is held any more.
     pub fn rest(&mut self) -> Vec<Act> {
         self.down.clear();
+        (self.tilt, self.lean, self.rest_of) = ([[0; 2]; 2], [[0; 2]; 2], [0.0; 2]);
         self.trig = [0; 2];
         self.show()
     }
@@ -427,6 +532,39 @@ impl Engine {
                 _ => continue,
             };
             s.trig[to] = s.trig[to].max(self.trig[i]);
+        }
+        for i in 0..2 {
+            let [x, y] = self.lean[i];
+            match self.sticks[i].mode {
+                Mode::Same | Mode::Other => {
+                    let to = if self.sticks[i].mode == Mode::Same { i } else { 1 - i };
+                    let dead = self.sticks[i].dead;
+                    let k = match self.at(i).2 {
+                        _ if dead <= 0.0 => 1.0,
+                        mag if mag <= dead => 0.0,
+                        // From nothing at the dead zone's edge.
+                        mag => ((mag - dead) / (1.0 - dead)).min(1.0) / mag,
+                    };
+                    for a in 0..2 {
+                        let v = if k == 1.0 { self.tilt[i][a] } else { (self.tilt[i][a] as f32 * k) as i32 };
+                        s.sticks[to][a] = (s.sticks[to][a] + v).clamp(-32768, 32767);
+                    }
+                }
+                Mode::Cross => {
+                    for (a, v) in [x, y].into_iter().enumerate() {
+                        s.hat[a] = (s.hat[a] + v).clamp(-1, 1);
+                    }
+                }
+                Mode::Keys([up, left, down, right]) => {
+                    for (on, k) in [(y < 0, up), (x < 0, left), (y > 0, down), (x > 0, right)] {
+                        // Both sticks may be the same keys.
+                        if on && !s.keys.contains(&k) {
+                            s.keys.push(k);
+                        }
+                    }
+                }
+                Mode::Mouse => {}
+            }
         }
         for b in &self.down {
             match self.map.get(b) {
@@ -464,6 +602,11 @@ impl Engine {
             if was.hat[i] != want.hat[i] {
                 acts.push(Act::Hat(i, want.hat[i]));
             }
+            for a in 0..2 {
+                if was.sticks[i][a] != want.sticks[i][a] {
+                    acts.push(Act::Stick(i * 2 + a, want.sticks[i][a]));
+                }
+            }
         }
         acts.extend(want.pad.difference(&was.pad).map(|k| Act::Pad(KeyCode(*k), true)));
         acts.extend(want.keys.iter().filter(|k| !was.keys.contains(k)).map(|k| Act::Key(*k, true)));
@@ -497,6 +640,31 @@ struct Layout {
     who: String,
     /// By a button's id, see `Target::parse`.
     buttons: BTreeMap<String, String>,
+    /// By the button a stick's press is ("l3", "r3").
+    sticks: BTreeMap<String, Tilt>,
+}
+
+/// A stick, as it is kept: percents; none: the mode's usual.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Tilt {
+    mode: String,
+    speed: Option<f64>,
+    dead: Option<f64>,
+}
+
+impl Tilt {
+    fn mode(&self) -> &'static (&'static str, Mode, &'static str, &'static str, f64) {
+        MODES.iter().find(|m| m.0 == self.mode).unwrap_or(&MODES[0])
+    }
+
+    fn speed(&self) -> f64 {
+        self.speed.unwrap_or(SPEED).clamp(5.0, 100.0)
+    }
+
+    fn dead(&self) -> f64 {
+        self.dead.unwrap_or(self.mode().4).clamp(0.0, 80.0)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -551,6 +719,11 @@ impl Layout {
     fn map(&self) -> Map {
         self.buttons.iter().filter_map(|(b, t)| Some((button(b)?, Target::parse(t)?))).collect()
     }
+
+    fn rules(&self) -> Rules {
+        let stick = |id: &str| self.sticks.get(id).map(|t| Stick { mode: t.mode().1, speed: t.speed() as f32 * 30.0, dead: t.dead() as f32 / 100.0 }).unwrap_or_default();
+        Rules { buttons: self.map(), sticks: ["l3", "r3"].map(stick) }
+    }
 }
 
 /// The window in front.
@@ -581,23 +754,26 @@ fn front() -> Option<Front> {
 }
 
 /// The map that holds now. Only games have one, and what was given its own.
-fn now(store: &Store, front: Option<&Front>) -> Map {
-    let Some(f) = front else { return Map::new() };
+fn now(store: &Store, front: Option<&Front>) -> Rules {
+    let Some(f) = front else { return Rules::default() };
     let layout = match store.apps.get(&f.class) {
         Some(a) => &a.layout,
         None if f.game => &store.all,
-        None => return Map::new(),
+        None => return Rules::default(),
     };
-    let mut map = layout.map();
+    let mut rules = layout.rules();
     match layout.who.as_str() {
         "shell" => {}
-        "steam" => map.clear(),
+        "steam" => rules = Rules::default(),
         // Steam's, with what it does not see.
-        "both" => map.retain(|b, _| paddle(*b)),
-        _ if f.steam => map.clear(),
+        "both" => {
+            rules.buttons.retain(|b, _| paddle(*b));
+            rules.sticks = Default::default();
+        }
+        _ if f.steam => rules = Rules::default(),
         _ => {}
     }
-    map
+    rules
 }
 
 static WAKE: Mutex<Option<Sender<()>>> = Mutex::new(None);
@@ -633,7 +809,7 @@ pub fn spawn(pad: crate::pad::Handle) {
         }
     };
     let follow = move || {
-        let mut held = Map::new();
+        let mut held = Rules::default();
         let mut store = Store::default();
         let mut read = None;
         loop {
@@ -650,7 +826,7 @@ pub fn spawn(pad: crate::pad::Handle) {
             }
             let map = now(&store, front().as_ref());
             if map != held {
-                log::info!("buttons changed for the window in front: {}", map.len());
+                log::info!("buttons changed for the window in front: {}, sticks {:?}", map.buttons.len(), map.sticks.map(|s| s.mode));
                 pad.buttons(map.clone());
                 held = map;
             }
@@ -710,7 +886,12 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
     let map = layout.map();
     let spots: Vec<Value> = BUTTONS
         .iter()
-        .map(|(b, id, ..)| json!({ "value": id, "label": l.button(*b), "page": format!("{ONE}{id}"), "now": map.get(b).map(|t| t.short(l)) }))
+        .map(|(b, id, ..)| {
+            let tilt = layout.sticks.get(*id).map(|t| { let m = t.mode(); if m.0 == "same" { l.t("dead zone", "мёртвая зона") } else { l.t(m.2, m.3) }.to_owned() });
+            let press = map.get(b).map(|t| t.short(l));
+            let now = tilt.into_iter().chain(press).collect::<Vec<_>>().join(" / ");
+            json!({ "value": id, "label": l.place(*b), "page": format!("{ONE}{id}"), "now": now })
+        })
         .collect();
     let mut items = vec![json!({ "type": "board", "look": "pad", "style": l.style.id(), "id": "pad", "label": whose, "options": spots })];
     if let Some(f) = &front {
@@ -746,11 +927,18 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
     items.push(json!({ "type": "header", "text": format!("{}: {whose}", l.t("Buttons", "Кнопки")) }));
     for (b, id, ..) in BUTTONS {
         let to = map.get(&b);
-        items.push(json!({ "type": "link", "page": format!("{ONE}{id}"), "label": l.button(b),
-            "value": to.map_or_else(|| as_is(l, b), |t| format!("→ {}", t.name(l))) }));
+        items.push(json!({ "type": "link", "page": format!("{ONE}{id}"), "label": l.place(b),
+            "value": match (layout.sticks.get(id).map(Tilt::mode).filter(|m| m.0 != "same"), to) {
+                (None, None) if layout.sticks.contains_key(id) => l.t("A dead zone", "Мёртвая зона").to_owned(),
+                (None, None) => as_is(l, b),
+                (None, Some(t)) if stick(b) => format!("{} → {}", l.t("press", "нажатие"), t.name(l)),
+                (None, Some(t)) => format!("→ {}", t.name(l)),
+                (Some(m), None) => format!("→ {}", l.t(m.2, m.3)),
+                (Some(m), Some(t)) => format!("→ {}, {} → {}", l.t(m.2, m.3), l.t("press", "нажатие"), t.name(l)),
+            } }));
     }
-    if !layout.buttons.is_empty() {
-        items.push(json!({ "type": "button", "id": "clear", "label": l.t("All buttons as they are", "Вернуть все кнопки"), "text": l.t("Reset", "Сбросить"), "danger": true }));
+    if !layout.buttons.is_empty() || !layout.sticks.is_empty() {
+        items.push(json!({ "type": "button", "id": "clear", "label": l.t("Everything as it was", "Вернуть всё как было"), "text": l.t("Reset", "Сбросить"), "danger": true }));
     }
     if !store.apps.is_empty() {
         items.push(json!({ "type": "header", "text": l.t("With a layout of their own", "Со своей раскладкой") }));
@@ -762,6 +950,33 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
     let looks: Vec<Value> = Style::ALL.iter().map(|s| json!({ "value": s.1, "label": s.2 })).collect();
     items.push(json!({ "type": "choice", "look": "tiles", "id": LOOK, "label": l.t("The pad is drawn as", "Геймпад нарисован как"), "value": l.style.id(), "options": looks }));
     json!({ "title": title(l), "items": items })
+}
+
+fn stick(b: Btn) -> bool {
+    matches!(b, Btn::L3 | Btn::R3)
+}
+
+/// A stick's own lines, over those of its press.
+fn tilt_items(l: &Say, t: &Tilt) -> Vec<Value> {
+    let mode = t.mode();
+    let note = |id: &str| match id {
+        "same" => l.t("not changed", "без замены"),
+        "wasd" => l.t("walking", "ходьба"),
+        "arrows" => l.t("keys", "клавиши"),
+        "mouse" => l.t("the pointer, aiming", "курсор, прицел"),
+        "cross" => l.t("of the pad", "геймпада"),
+        _ => l.t("swapped", "поменять местами"),
+    };
+    let options: Vec<Value> = MODES.iter().map(|m| json!({ "value": m.0, "label": l.t(m.2, m.3), "note": note(m.0) })).collect();
+    let mut items = vec![json!({ "type": "choice", "look": "tiles", "id": "stick", "label": l.t("Tilted", "Наклон"), "value": mode.0, "options": options })];
+    if mode.1 == Mode::Mouse {
+        items.push(json!({ "type": "slider", "id": "speed", "label": l.t("Pointer speed", "Скорость курсора"), "value": t.speed(), "min": 5, "max": 100, "step": 5, "unit": "%",
+            "hint": l.t("With the stick pushed all the way", "Когда стик отклонён до упора") }));
+    }
+    items.push(json!({ "type": "slider", "id": "dead", "label": l.t("Dead zone", "Мёртвая зона"), "value": t.dead(), "min": 0, "max": 80, "step": 5, "unit": "%",
+        "hint": if matches!(mode.1, Mode::Keys(_) | Mode::Cross) { l.t("How far to push for a key to be pressed", "Насколько отклонить, чтобы клавиша нажалась") }
+                else { l.t("Closer to the middle it does nothing: helps against drift", "Ближе к центру стик молчит: помогает от дрейфа") } }));
+    items
 }
 
 fn as_is(l: &Lang, b: Btn) -> String {
@@ -789,7 +1004,12 @@ fn button_page(l: &Say, b: &(Btn, &str, &str, &str), layout: &Layout, whose: &st
         _ => (None, &[][..]),
     };
     let names: Vec<String> = with.iter().map(|m| format!("{m:?}")).collect();
-    let mut items = vec![json!({ "type": "board", "look": "keys", "id": "on_keys", "label": label, "value": only(&["key", "mouse"]), "with": names, "options": keys })];
+    let mut items = Vec::new();
+    if stick(b.0) {
+        items = tilt_items(l, &layout.sticks.get(b.1).cloned().unwrap_or_default());
+        items.push(json!({ "type": "header", "text": format!("{} ({})", l.t("Pressed", "Нажатие"), b.1.to_uppercase()) }));
+    }
+    items.push(json!({ "type": "board", "look": "keys", "id": "on_keys", "label": label, "value": only(&["key", "mouse"]), "with": names, "options": keys }));
     if let Some(key) = key {
         for (m, id, name) in MODS {
             items.push(json!({ "type": "toggle", "id": id, "label": format!("{} {name}", l.t("Together with", "Вместе с")), "value": with.contains(&m), "disabled": key == m }));
@@ -826,7 +1046,7 @@ fn button_page(l: &Say, b: &(Btn, &str, &str, &str), layout: &Layout, whose: &st
     for i in &mut items[lists..] {
         i["instead"] = json!(true);
     }
-    json!({ "title": format!("{}: {whose}", l.button(b.0)), "items": items })
+    json!({ "title": format!("{}: {whose}", l.place(b.0)), "items": items })
 }
 
 /// Another target for a button, as its page was asked.
@@ -877,6 +1097,19 @@ fn change(store: &mut Store, front: Option<Front>, page: &str, id: &str, v: &Val
     if let Some(b) = page.strip_prefix(ONE) {
         let btn = button(b).context("no such button")?;
         let layout = store.layout_mut(class.as_deref());
+        if stick(btn) && matches!(id, "stick" | "speed" | "dead") {
+            let mut t = layout.sticks.remove(b).unwrap_or_default();
+            match id {
+                // Each has a dead zone of its own.
+                "stick" => (t.mode, t.dead) = (v.as_str().filter(|v| MODES.iter().any(|m| m.0 == *v)).context("no such mode")?.to_owned(), None),
+                "speed" => t.speed = v.as_f64(),
+                _ => t.dead = v.as_f64(),
+            }
+            if t.mode().0 != "same" || t.dead() > 0.0 {
+                layout.sticks.insert(b.to_owned(), t);
+            }
+            return Ok(());
+        }
         match changed(btn, layout.map().remove(&btn), id, v)? {
             Some(t) => layout.buttons.insert(b.to_owned(), t.id()),
             None => layout.buttons.remove(b),
@@ -895,7 +1128,11 @@ fn change(store: &mut Store, front: Option<Front>, page: &str, id: &str, v: &Val
             }
         }
         "who" => store.layout_mut(class.as_deref()).who = v.as_str().filter(|v| matches!(*v, "auto" | "shell" | "steam" | "both")).context("no such choice")?.to_owned(),
-        "clear" => store.layout_mut(class.as_deref()).buttons.clear(),
+        "clear" => {
+            let layout = store.layout_mut(class.as_deref());
+            layout.buttons.clear();
+            layout.sticks.clear();
+        }
         id => {
             store.apps.remove(id.strip_prefix("unpin:").context("no such line")?);
         }
@@ -930,7 +1167,7 @@ mod tests {
 
     fn engine(map: &[(Btn, &str)]) -> Engine {
         let mut e = Engine::default();
-        e.set(map.iter().map(|(b, t)| (*b, Target::parse(t).unwrap())).collect());
+        e.set(Rules { buttons: map.iter().map(|(b, t)| (*b, Target::parse(t).unwrap())).collect(), ..Default::default() });
         e
     }
 
@@ -970,7 +1207,62 @@ mod tests {
         assert!(e.press(Btn::A, true).is_empty());
         assert_eq!(e.press(Btn::Y, true), [Act::Hat(1, 1)]);
         // Another map lets go of everything.
-        assert_eq!(e.set(Map::new()), [Act::Trig(0, 0), Act::Trig(1, 0), Act::Hat(1, 0)]);
+        assert_eq!(e.set(Rules::default()), [Act::Trig(0, 0), Act::Trig(1, 0), Act::Hat(1, 0)]);
+    }
+
+    #[test]
+    fn sticks_as_keys_mouse_and_themselves() {
+        let with = |l: &str, r: &str| {
+            let tilt = |m: &str| Tilt { mode: m.into(), ..Default::default() };
+            let mut e = Engine::default();
+            e.set(Layout { sticks: [("l3".to_owned(), tilt(l)), ("r3".to_owned(), tilt(r))].into(), ..Default::default() }.rules());
+            e
+        };
+        let (w, d) = (KeyCode::KEY_W, KeyCode::KEY_D);
+        let mut e = with("wasd", "mouse");
+        assert!(e.stick(1, -9000).is_empty());
+        assert_eq!(e.stick(1, -30000), [Act::Key(w, true)]);
+        // Both at once on the diagonal, and no chatter at its edge.
+        assert_eq!(e.stick(0, 20000), [Act::Key(d, true)]);
+        assert!(e.stick(0, 12000).is_empty());
+        assert_eq!(e.stick(0, 2000), [Act::Key(d, false)]);
+        assert!(e.stick(1, -11500).is_empty());
+        assert_eq!(e.stick(1, -9000), [Act::Key(w, false)]);
+        // The pointer: not by a drift, by parts of a step too, and not after.
+        e.stick(2, 2000);
+        assert!(!e.moves() && e.moved(1.0) == (0, 0));
+        assert!(e.stick(2, 32767).is_empty() && e.moves());
+        assert_eq!(e.moved(0.5), (600, 0));
+        e.stick(2, 12000);
+        assert!((0..100).map(|_| e.moved(0.004).0).sum::<i32>() > 20);
+        e.rest();
+        assert!(!e.moves() && e.moved(1.0) == (0, 0));
+        let mut e = with("other", "cross");
+        assert_eq!(e.stick(0, 1234), [Act::Stick(2, 1234)]);
+        assert_eq!(e.stick(3, 32767), [Act::Hat(1, 1)]);
+        assert_eq!(e.rest(), [Act::Hat(1, 0), Act::Stick(2, 0)]);
+        // As it is: every value as it came; with a dead zone, from nothing.
+        let mut e = Engine::default();
+        assert_eq!(e.stick(1, -32768), [Act::Stick(1, -32768)]);
+        e.set(Rules { sticks: [Stick { dead: 0.5, ..Default::default() }, Stick::default()], ..Default::default() });
+        assert!(e.stick(0, 16000).is_empty());
+        assert!(matches!(e.stick(0, 24575)[..], [Act::Stick(0, v)] if (v - 16383).abs() < 20));
+        assert_eq!(e.stick(0, 32767), [Act::Stick(0, 32767)]);
+    }
+
+    #[test]
+    fn a_stick_is_kept() {
+        let mut s = Store::default();
+        let set = |s: &mut Store, id: &str, v: Value| change(s, None, "buttons:r3", id, &v);
+        set(&mut s, "stick", json!("mouse")).unwrap();
+        set(&mut s, "speed", json!(70)).unwrap();
+        set(&mut s, "dead", json!(20)).unwrap();
+        let back: Store = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(s.all.rules().sticks[1], Stick { mode: Mode::Mouse, speed: 2100.0, dead: 0.2 });
+        assert!(set(&mut s, "stick", json!("wheel")).is_err());
+        set(&mut s, "stick", json!("same")).unwrap();
+        assert!(s.all.sticks.is_empty());
     }
 
     #[test]
@@ -1017,15 +1309,15 @@ mod tests {
     fn whose_layout_it_is() {
         let f = |game, steam| Front { class: "g".into(), name: "G".into(), game, steam };
         let buttons = BTreeMap::from([("a".to_owned(), "pad:b".to_owned()), ("pl".to_owned(), "key:KEY_M".to_owned())]);
-        let mut s = Store { all: Layout { who: String::new(), buttons }, ..Store::default() };
-        assert_eq!(now(&s, Some(&f(true, false))).len(), 2);
-        assert_eq!(now(&s, Some(&f(true, true))).len(), 0);
-        assert_eq!(now(&s, Some(&f(false, false))).len(), 0);
-        assert_eq!(now(&s, None).len(), 0);
+        let mut s = Store { all: Layout { buttons, ..Default::default() }, ..Store::default() };
+        assert_eq!(now(&s, Some(&f(true, false))).buttons.len(), 2);
+        assert_eq!(now(&s, Some(&f(true, true))).buttons.len(), 0);
+        assert_eq!(now(&s, Some(&f(false, false))).buttons.len(), 0);
+        assert_eq!(now(&s, None).buttons.len(), 0);
         s.all.who = "both".into();
-        assert_eq!(now(&s, Some(&f(true, true))).keys().collect::<Vec<_>>(), [&Btn::Paddle1]);
+        assert_eq!(now(&s, Some(&f(true, true))).buttons.keys().collect::<Vec<_>>(), [&Btn::Paddle1]);
         s.all.who = "shell".into();
-        assert_eq!(now(&s, Some(&f(true, true))).len(), 2);
+        assert_eq!(now(&s, Some(&f(true, true))).buttons.len(), 2);
         // Its own, changed apart from the common one; not a game either.
         change(&mut s, Some(f(false, false)), PAGE, "pin", &json!(true)).unwrap();
         change(&mut s, Some(f(false, false)), "buttons:a", "kind", &json!("key")).unwrap();
@@ -1033,7 +1325,7 @@ mod tests {
         change(&mut s, Some(f(false, false)), "buttons:a", "ctrl", &json!(true)).unwrap();
         assert_eq!(s.apps["g"].layout.buttons["a"], "key:ctrl+KEY_C");
         assert_eq!(s.all.buttons["a"], "pad:b");
-        assert_eq!(now(&s, Some(&f(false, false))).len(), 2);
+        assert_eq!(now(&s, Some(&f(false, false))).buttons.len(), 2);
         assert!(page_of(&Say { lang: Lang(true), style: Style::Xbox }, PAGE, &s, Some(f(true, true))).to_string().contains("→ Клавиша Ctrl + C"));
         let back: Store = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
         assert_eq!(back, s);

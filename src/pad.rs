@@ -55,7 +55,7 @@ pub enum FingerCmd {
     /// or take it back.
     Lend(bool),
     /// What the buttons are for the window in front (see `remap`).
-    Buttons(remap::Map),
+    Buttons(remap::Rules),
     /// A surface of the shell came up over the fingers: theirs again on top.
     Raise,
 }
@@ -103,7 +103,7 @@ impl Handle {
     }
 
     /// What the buttons are from now on.
-    pub fn buttons(&self, map: remap::Map) {
+    pub fn buttons(&self, map: remap::Rules) {
         let _ = self.fingers.send(FingerCmd::Buttons(map));
     }
 
@@ -500,11 +500,12 @@ fn rescale(v: i32, from: (i32, i32), to: (i32, i32)) -> i32 {
     (to.0 as f64 + t * (to.1 - to.0) as f64).round() as i32
 }
 
+const STICKS: [AbsoluteAxisCode; 4] = [AbsoluteAxisCode::ABS_X, AbsoluteAxisCode::ABS_Y, AbsoluteAxisCode::ABS_RX, AbsoluteAxisCode::ABS_RY];
+
 /// Everything programs see of the pad: buttons as they are mapped (see
 /// `remap`), and the sticks.
 struct Out {
     buttons: remap::Engine,
-    sticks: HashMap<u16, i32>,
     /// The keyboard: the PC layout's and the mapped buttons'.
     keys: VirtualDevice,
     /// For the mouse, which is the fingers'.
@@ -519,6 +520,7 @@ impl Out {
                 Act::Pad(k, down) => pad.push(InputEvent::new(EventType::KEY.0, k.0, down as i32)),
                 Act::Trig(i, v) => pad.push(InputEvent::new(EventType::ABSOLUTE.0, [AbsoluteAxisCode::ABS_Z, AbsoluteAxisCode::ABS_RZ][i].0, v)),
                 Act::Hat(i, v) => pad.push(InputEvent::new(EventType::ABSOLUTE.0, [AbsoluteAxisCode::ABS_HAT0X, AbsoluteAxisCode::ABS_HAT0Y][i].0, v)),
+                Act::Stick(i, v) => pad.push(InputEvent::new(EventType::ABSOLUTE.0, STICKS[i].0, v)),
                 // One at a time: the modifier is down before its key.
                 Act::Key(k, down) => press(&mut self.keys, &[k], down),
                 Act::Mouse(k, down) => self.clicks.push((k, down)),
@@ -529,20 +531,10 @@ impl Out {
         }
     }
 
-    fn stick(&mut self, virt: &mut VirtualDevice, a: u16, v: i32) {
-        if self.sticks.insert(a, v) != Some(v) {
-            let _ = virt.emit(&[InputEvent::new(EventType::ABSOLUTE.0, a, v)]);
-        }
-    }
-
     /// Lets go of everything programs see as held (the shell took the pad).
     fn rest(&mut self, virt: &mut VirtualDevice) {
         let acts = self.buttons.rest();
         self.act(virt, acts);
-        let off: Vec<u16> = self.sticks.iter().filter(|(_, v)| **v != 0).map(|(a, _)| *a).collect();
-        for a in off {
-            self.stick(virt, a, 0);
-        }
     }
 }
 
@@ -590,7 +582,7 @@ async fn run(
 ) -> Result<()> {
     let mut virt = virt.into_event_stream()?;
     let mut src: Option<Source> = None;
-    let mut out = Out { buttons: Default::default(), sticks: HashMap::new(), keys: make_keys().context("virtual keyboard")?, clicks: Vec::new() };
+    let mut out = Out { buttons: Default::default(), keys: make_keys().context("virtual keyboard")?, clicks: Vec::new() };
     let mut stick = StickDirs::default();
     let mut hat = (0, 0);
     // Lower triggers pressed, as the shell sees them.
@@ -830,10 +822,17 @@ async fn run(
                                 AbsoluteAxisCode::ABS_HAT0Y => out.buttons.hat(1, nv),
                                 AbsoluteAxisCode::ABS_Z => out.buttons.trigger(0, nv),
                                 AbsoluteAxisCode::ABS_RZ => out.buttons.trigger(1, nv),
-                                _ => {
-                                    out.stick(virt.device_mut(), a.0, nv);
-                                    Vec::new()
-                                }
+                                _ => match STICKS.iter().position(|s| *s == a) {
+                                    Some(i) => {
+                                        let was = out.buttons.moves();
+                                        let acts = out.buttons.stick(i, nv);
+                                        if !was && out.buttons.moves() && !fingers.moving() {
+                                            last_frame = std::time::Instant::now();
+                                        }
+                                        acts
+                                    }
+                                    None => Vec::new(),
+                                },
                             };
                             out.act(virt.device_mut(), acts);
                         }
@@ -976,11 +975,15 @@ async fn run(
                 raise_at = None;
                 fingers.raise();
             }
-            _ = frame.tick(), if fingers.moving() && fingers_ok(h.held.load(Ordering::SeqCst), ui, guide_down) => {
+            _ = frame.tick(), if out.buttons.moves() || fingers.moving() && fingers_ok(h.held.load(Ordering::SeqCst), ui, guide_down) => {
                 let now = std::time::Instant::now();
                 let dt = (now - last_frame).as_secs_f32().min(0.05);
                 last_frame = now;
-                fingers.tick(dt);
+                if fingers.moving() && fingers_ok(h.held.load(Ordering::SeqCst), ui, guide_down) {
+                    fingers.tick(dt);
+                }
+                // A game's pointer, by a stick.
+                fingers.shift(out.buttons.moved(dt));
             }
             _ = settings.tick(), if fingers.active() => fingers.reload(),
             ev = async { paddles.as_mut().unwrap().next_event().await }, if paddles.is_some() => {

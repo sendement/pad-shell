@@ -1051,8 +1051,8 @@ fn finger_page(l: &Lang) -> Value {
         json!({ "type": "link", "page": crate::presets::PAGE, "label": l.t("Presets", "Пресеты"), "value": l.t("Xbox + L3: the next one", "Xbox + L3 — следующий") }),
         json!({ "type": "header", "text": l.t("Finger", "Палец") }),
         json!({ "type": "text", "text": l.t(
-            "A Steam Controller's trackpads are fingers by themselves, with these settings: slide to move, press on the trackpad to touch. Where Steam rules the pad, they are Steam's.",
-            "Трекпады Steam Controller — пальцы сами по себе, с этими же настройками: веди, чтобы двигать, надави на трекпад, чтобы коснуться. Где геймпадом управляет Steam, трекпады остаются ему.") }),
+            "A Steam Controller's trackpads are fingers by themselves, with these settings: slide to move, press on the trackpad to touch. A DualSense's touchpad too, each half a finger. For games they can be a mouse or a wheel: Gamepad in games. Where Steam rules the pad, they are Steam's.",
+            "Трекпады Steam Controller — пальцы сами по себе, с этими же настройками: веди, чтобы двигать, надави на трекпад, чтобы коснуться. Тачпад DualSense тоже: каждая половина — свой палец. Для игр их можно сделать мышью или прокруткой: «Геймпад в играх». Где геймпадом управляет Steam, трекпады остаются ему.") }),
         json!({
             "type": "slider", "id": "finger_speed",
             "label": l.t("Speed", "Скорость"),

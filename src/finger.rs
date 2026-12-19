@@ -14,6 +14,9 @@
 //! A pad's trackpads (`steampad`) are fingers without any mode: the thumb
 //! moves the circle as a laptop's touchpad does, pressing on the trackpad
 //! (how hard is a setting) touches there. Speed, size, look and the lower trigger are the same.
+//! For a game a trackpad can be something else (`Pad`, chosen in `remap`):
+//! the mouse, pressed it clicks; a wheel, pressed it is the middle button;
+//! or nothing.
 
 use crate::config::Config;
 use crate::cursor::{self, FINGERS};
@@ -217,6 +220,99 @@ impl Thumb {
     }
 }
 
+/// What a trackpad is for the window in front.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pad {
+    pub mode: Mode,
+    pub sens: f32,
+    /// Scrolling the other way: as a wheel, not as paper under the thumb.
+    pub turned: bool,
+}
+
+impl Default for Pad {
+    fn default() -> Pad {
+        Pad { mode: Mode::Finger, sens: 1.0, turned: false }
+    }
+}
+
+/// The pointer's way for half of a trackpad, and the wheel's steps.
+const RUB: f32 = 800.0;
+const STEPS: f32 = 8.0;
+/// So far it is not clear which way one scrolls.
+const UNSURE: f32 = 0.04;
+
+/// A thumb on a trackpad that is the mouse or a wheel.
+#[derive(Clone, Copy)]
+struct Rub {
+    t: Thumb,
+    pad: Pad,
+    down: bool,
+    came: (f32, f32),
+    /// Scrolling goes one way till the thumb leaves: aside or not.
+    aside: Option<bool>,
+    /// Parts of a pixel or a wheel step not sent yet.
+    rest: (f32, f32),
+    steps: (f32, f32),
+}
+
+impl Rub {
+    fn new(at: (f32, f32), pad: Pad) -> Rub {
+        Rub { t: Thumb::new(at), pad, down: false, came: at, aside: None, rest: (0.0, 0.0), steps: (0.0, 0.0) }
+    }
+
+    fn button(&self) -> KeyCode {
+        if self.pad.mode == Mode::Scroll { KeyCode::BTN_MIDDLE } else { KeyCode::BTN_LEFT }
+    }
+
+    /// The thumb is at `at` after `dt` seconds: what the mouse does.
+    fn go(&mut self, at: (f32, f32), dt: f32, curve: f32) -> Vec<InputEvent> {
+        let whole = |rest: &mut (f32, f32), x: f32, y: f32| {
+            let (x, y) = (rest.0 + x, rest.1 + y);
+            *rest = (x.fract(), y.fract());
+            (x.trunc(), y.trunc())
+        };
+        if self.pad.mode == Mode::Scroll {
+            if self.aside.is_none() {
+                let (dx, dy) = ((at.0 - self.came.0).abs(), (at.1 - self.came.1).abs());
+                if dx.hypot(dy) < UNSURE {
+                    return Vec::new();
+                }
+                self.aside = Some(dx > dy);
+            }
+            // Evenly: what is under the thumb goes with it.
+            let (gx, gy) = self.t.go(at, dt, 1.0);
+            let k = STEPS * 120.0 * self.pad.sens * if self.pad.turned { -1.0 } else { 1.0 };
+            let (x, y) = if self.aside == Some(true) { (-gx * k, 0.0) } else { (0.0, gy * k) };
+            let (x, y) = whole(&mut self.rest, x, y);
+            return wheel(x, y, &mut self.steps);
+        }
+        let (gx, gy) = self.t.go(at, dt, curve);
+        let k = RUB * self.pad.sens;
+        let (x, y) = whole(&mut self.rest, gx * k, gy * k);
+        if (x, y) == (0.0, 0.0) { Vec::new() } else { vec![rel(RelativeAxisCode::REL_X, x as i32), rel(RelativeAxisCode::REL_Y, y as i32)] }
+    }
+}
+
+/// The wheel turned by so many high-resolution units (right, up), with whole
+/// steps for programs that read only those; `rest`: of a step.
+fn wheel(x: f32, y: f32, rest: &mut (f32, f32)) -> Vec<InputEvent> {
+    let mut ev = Vec::new();
+    let mut add = |v: f32, rest: &mut f32, fine, coarse| {
+        if v != 0.0 {
+            ev.push(rel(fine, v as i32));
+        }
+        let new = *rest + v;
+        let n = (new / 120.0).trunc();
+        *rest = new - n * 120.0;
+        if n != 0.0 {
+            ev.push(rel(coarse, n as i32));
+        }
+    };
+    add(y, &mut rest.1, RelativeAxisCode::REL_WHEEL_HI_RES, RelativeAxisCode::REL_WHEEL);
+    add(x, &mut rest.0, RelativeAxisCode::REL_HWHEEL_HI_RES, RelativeAxisCode::REL_HWHEEL);
+    ev
+}
+
 pub struct Fingers {
     setup: Option<Setup>,
     f: [F; FINGERS],
@@ -242,6 +338,7 @@ pub struct Fingers {
     /// The trackpads' thumbs; the fingers are here for them alone; since
     /// when they are idle; where they were, on which monitor.
     thumbs: [Option<Thumb>; FINGERS],
+    rubs: [Option<Rub>; FINGERS],
     /// Pressed so hard (1: till the trackpad clicks) it is a touch.
     press: f32,
     pads_only: bool,
@@ -336,6 +433,7 @@ impl Fingers {
             desk: false,
             aim: Aim::No,
             thumbs: [None; FINGERS],
+            rubs: [None; FINGERS],
             press: 0.5,
             pads_only: false,
             idle: None,
@@ -455,9 +553,60 @@ impl Fingers {
         if down { self.touch_down(i) } else { self.lift(i) }
     }
 
+    /// Is the thumb on trackpad `i`, or the one coming to it, a mouse or a
+    /// wheel (or nothing)? What it came as it stays.
+    pub fn rubs(&self, i: usize, pad: &Pad) -> bool {
+        self.rubs[i].is_some() || self.thumbs[i].is_none() && pad.mode != Mode::Finger
+    }
+
+    /// As `thumb`, for a trackpad that is something else for this game.
+    pub fn rub(&mut self, i: usize, at: Option<(f32, f32, f32)>, pad: Pad) -> bool {
+        let Some((x, y, press)) = at else {
+            if let Some(r) = self.rubs[i].take() {
+                if r.down {
+                    self.click(r.button(), false);
+                }
+                if r.pad.mode == Mode::Scroll {
+                    self.aim = Aim::No;
+                }
+            }
+            return false;
+        };
+        let Some(mut r) = self.rubs[i] else {
+            let cfg = Config::load();
+            self.curve = cfg.finger_curve.clamp(0.5, 4.0);
+            self.press = (cfg.finger_press / 100.0).clamp(0.1, 1.0);
+            if pad.mode == Mode::Scroll {
+                self.aim = Aim::Wanted;
+            }
+            self.rubs[i] = Some(Rub::new((x, y), pad));
+            return pad.mode != Mode::None;
+        };
+        // Nothing, or the pointer is not where it is to scroll yet.
+        if r.pad.mode == Mode::None || r.pad.mode == Mode::Scroll && matches!(self.aim, Aim::Wanted | Aim::Asked) {
+            return false;
+        }
+        let dt = r.t.when.elapsed().as_secs_f32().clamp(0.002, 0.05);
+        r.t.when = Instant::now();
+        let ev = r.go((x, y), dt, self.curve);
+        if !ev.is_empty() {
+            let _ = self.mouse.emit(&ev);
+        }
+        let down = press >= self.press * if r.down { 0.6 } else { 1.0 };
+        if down != r.down {
+            r.down = down;
+            // The thumb shifts as it presses: the pointer stays.
+            (r.t.from, r.t.slack) = (r.t.at, if down { PRESSED } else { STILL });
+            self.click(r.button(), down);
+        }
+        self.rubs[i] = Some(r);
+        false
+    }
+
     /// The trackpads are not ours now.
     pub fn thumbs_off(&mut self) {
         for i in 0..FINGERS {
+            self.rub(i, None, Pad::default());
             self.thumb(i, None);
         }
     }
@@ -769,7 +918,8 @@ impl Fingers {
             return None;
         }
         self.aim = Aim::Asked;
-        let s = self.setup.as_ref()?;
+        // A trackpad scrolls with no finger anywhere.
+        let Some(s) = self.setup.as_ref() else { return Some((String::new(), None)) };
         Some((s.output.clone(), self.f.iter().find(|f| f.finger()).map(|f| (f.x, f.y))))
     }
 
@@ -825,24 +975,7 @@ impl Fingers {
                     let hy = f.wheel.1 - uy * v * dt;
                     let (sx, sy) = (hx.trunc(), hy.trunc());
                     self.f[i].wheel = (hx - sx, hy - sy);
-                    let mut ev = Vec::new();
-                    if sy != 0.0 {
-                        ev.push(rel(RelativeAxisCode::REL_WHEEL_HI_RES, sy as i32));
-                    }
-                    if sx != 0.0 {
-                        ev.push(rel(RelativeAxisCode::REL_HWHEEL_HI_RES, sx as i32));
-                    }
-                    // Whole steps for programs that read only those.
-                    let (old, new) = (self.f[i].rest, (f.rest.0 + sx, f.rest.1 + sy));
-                    let steps = |a: f32, b: f32| (b / 120.0).trunc() as i32 - (a / 120.0).trunc() as i32;
-                    let (wx, wy) = (steps(old.0, new.0), steps(old.1, new.1));
-                    self.f[i].rest = (new.0 % 120.0, new.1 % 120.0);
-                    if wy != 0 {
-                        ev.push(rel(RelativeAxisCode::REL_WHEEL, wy));
-                    }
-                    if wx != 0 {
-                        ev.push(rel(RelativeAxisCode::REL_HWHEEL, wx));
-                    }
+                    let ev = wheel(sx, sy, &mut self.f[i].rest);
                     if !ev.is_empty() {
                         let _ = self.mouse.emit(&ev);
                     }
@@ -949,6 +1082,30 @@ impl Fingers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trackpad_as_mouse_and_wheel() {
+        let sum = |ev: &[InputEvent], c: RelativeAxisCode| ev.iter().filter(|e| e.code() == c.0).map(|e| e.value()).sum::<i32>();
+        let slide = |pad: Pad, to: (f32, f32)| {
+            let mut r = Rub::new((0.0, 0.0), pad);
+            (1..=50).flat_map(|n| { let t = n as f32 / 50.0; r.go((to.0 * t, to.1 * t), 0.01, 1.0) }).collect::<Vec<_>>()
+        };
+        let mouse = Pad { mode: Mode::Mouse, ..Default::default() };
+        let ev = slide(mouse, (0.5, -0.25));
+        let (x, y) = (sum(&ev, RelativeAxisCode::REL_X), sum(&ev, RelativeAxisCode::REL_Y));
+        assert!((390..=400).contains(&x) && (-200..=-194).contains(&y), "{x} {y}");
+        let x2 = sum(&slide(Pad { sens: 2.0, ..mouse }, (0.5, 0.0)), RelativeAxisCode::REL_X);
+        assert!((780..=800).contains(&x2), "{x2}");
+        // Down: what is above comes, as paper under the thumb; one way only.
+        let scroll = Pad { mode: Mode::Scroll, ..Default::default() };
+        let ev = slide(scroll, (0.1, 0.5));
+        let (fine, steps) = (sum(&ev, RelativeAxisCode::REL_WHEEL_HI_RES), sum(&ev, RelativeAxisCode::REL_WHEEL));
+        assert!((460..=480).contains(&fine) && steps == fine / 120 && sum(&ev, RelativeAxisCode::REL_HWHEEL_HI_RES) == 0, "{fine} {steps}");
+        let ev = slide(Pad { turned: true, ..scroll }, (0.5, 0.1));
+        assert!(sum(&ev, RelativeAxisCode::REL_HWHEEL_HI_RES) > 400 && sum(&ev, RelativeAxisCode::REL_WHEEL_HI_RES) == 0);
+        // A thumb that only rests there.
+        assert!(slide(scroll, (0.02, 0.02)).is_empty());
+    }
 
     #[test]
     fn scrolls_in_the_window_in_front() {

@@ -552,6 +552,22 @@ impl Out {
     }
 }
 
+/// Scrolling is to begin: the pointer goes where the wheel is to turn.
+fn aim(fingers: &mut Fingers, h: &Handle) {
+    let Some((output, at)) = fingers.aim_wanted() else { return };
+    if h.held.load(Ordering::SeqCst) {
+        // Over the shell's own screen.
+        return fingers.aimed();
+    }
+    let tx = h.fingers.clone();
+    tokio::spawn(async move {
+        if let Err(e) = crate::actions::pointer_to_front(&mut crate::hypr::Hypr::new(), &output, at).await {
+            log::debug!("scrolling: {e:#}");
+        }
+        let _ = tx.send(FingerCmd::Aimed);
+    });
+}
+
 /// The shell's UI moves with the left stick too: it reads as the d-pad.
 #[derive(Default)]
 struct StickDirs {
@@ -707,7 +723,14 @@ async fn run(
                     // A program that gets Steam's copy has them from Steam.
                     let held = h.held.load(Ordering::SeqCst);
                     let ours = !lent && fingers_ok(held, ui, guide_down) && (held || !out.buttons.steams());
-                    if fingers.thumb(i, at.filter(|_| ours)) {
+                    // Over the shell's own screen it is a finger always.
+                    let pad = if held { Default::default() } else { out.buttons.pad(i) };
+                    if fingers.rubs(i, &pad) {
+                        if fingers.rub(i, at.filter(|_| ours), pad) {
+                            used();
+                        }
+                        aim(&mut fingers, &h);
+                    } else if fingers.thumb(i, at.filter(|_| ours)) {
                         used();
                         if !fingers.active() {
                             // The monitor in front may be another by now.
@@ -881,20 +904,7 @@ async fn run(
                 last_frame = now;
                 if fingers.moving() && fingers_ok(h.held.load(Ordering::SeqCst), ui, guide_down) {
                     fingers.tick(dt);
-                    if let Some((output, at)) = fingers.aim_wanted() {
-                        if h.held.load(Ordering::SeqCst) {
-                            // Over the shell's own screen.
-                            fingers.aimed();
-                        } else {
-                            let tx = h.fingers.clone();
-                            tokio::spawn(async move {
-                                if let Err(e) = crate::actions::pointer_to_front(&mut crate::hypr::Hypr::new(), &output, at).await {
-                                    log::debug!("scrolling: {e:#}");
-                                }
-                                let _ = tx.send(FingerCmd::Aimed);
-                            });
-                        }
-                    }
+                    aim(&mut fingers, &h);
                 }
                 // A game's pointer, by a stick.
                 fingers.shift(out.buttons.moved(dt));

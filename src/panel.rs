@@ -4259,6 +4259,17 @@ fn profile_icon(p: &Painter, c: Pos2, s: f32, col: Color32, id: &str) {
         "same" | "xbox" | "ps" | "steam" => crate::bar::pad_icon(p, c, s, col),
         "wasd" | "arrows" => crate::start::keyboard_icon(p, c, s, col),
         "mouse" => mouse_icon(p, c, s, col),
+        "finger" => {
+            p.circle_stroke(c, s * 0.42, pen(s, col));
+            p.circle_filled(c, s * 0.16, col);
+        }
+        "scroll" => {
+            for d in [-1.0, 1.0] {
+                let tip = c + vec2(0.0, 0.46 * d) * s;
+                p.add(egui::Shape::line(vec![tip + vec2(-0.2, -0.2 * d) * s, tip, tip + vec2(0.2, -0.2 * d) * s], pen(s, col)));
+            }
+            p.circle_filled(c, s * 0.1, col);
+        }
         "cross" => {
             for d in [vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(-1.0, 0.0), vec2(0.0, -1.0)] {
                 p.rect_stroke(Rect::from_center_size(c + d * s * 0.3, Vec2::splat(s * 0.26)), 2.0, pen(s, col), StrokeKind::Middle);

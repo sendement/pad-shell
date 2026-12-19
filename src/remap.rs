@@ -10,6 +10,7 @@
 
 use crate::chord::Btn;
 use crate::dummy::Style;
+use crate::finger::{Mode as Use, Pad};
 use crate::lenta::Lang;
 use anyhow::{Context, Result};
 use evdev::KeyCode;
@@ -255,6 +256,8 @@ impl Default for Stick {
 pub struct Rules {
     pub buttons: Map,
     pub sticks: [Stick; 2],
+    /// The trackpads: the right one, the left one.
+    pub pads: [Pad; 2],
     /// Steam gives the program in front the pads it reads itself.
     pub steams: bool,
     /// It is a window of Steam's where it goes by the pads itself.
@@ -275,6 +278,16 @@ const MODES: [(&str, Mode, &str, &str, f64); 6] = [
 ];
 /// The pointer, a second, with the stick at the edge and the usual `sens`.
 const SPEED: f32 = 1200.0;
+
+/// The trackpads' ids, as `finger` counts them.
+const PADS: [&str; 2] = ["padr", "padl"];
+/// Id, name, a few words of it.
+const USES: [(&str, Use, &str, &str, &str, &str); 4] = [
+    ("finger", Use::Finger, "Finger", "Палец", "a press touches", "нажатие касается"),
+    ("mouse", Use::Mouse, "Mouse", "Мышь", "a press clicks", "нажатие кликает"),
+    ("scroll", Use::Scroll, "Scroll", "Прокрутка", "a press: the wheel", "нажатие: колёсико"),
+    ("none", Use::None, "Nothing", "Ничего", "turned off", "отключён"),
+];
 
 fn button(id: &str) -> Option<Btn> {
     BUTTONS.iter().find(|b| b.1 == id).map(|b| b.0)
@@ -410,6 +423,7 @@ pub struct Engine {
     steams: bool,
     steam_ui: bool,
     sticks: [Stick; 2],
+    pads: [Pad; 2],
     /// Where the sticks are, and which ways they count as pushed.
     tilt: [[i32; 2]; 2],
     lean: [[i32; 2]; 2],
@@ -441,6 +455,7 @@ fn code(b: Btn) -> Option<KeyCode> {
 impl Engine {
     /// Another map. What is held is let go of: it would mean something else.
     pub fn set(&mut self, rules: Rules) -> Vec<Act> {
+        self.pads = rules.pads;
         if rules.buttons == self.map && rules.sticks == self.sticks && (rules.steams, rules.steam_ui) == (self.steams, self.steam_ui) {
             return Vec::new();
         }
@@ -453,6 +468,10 @@ impl Engine {
     /// The program in front hears Steam's copy of a pad Steam reads too.
     pub fn steams(&self) -> bool {
         self.steams
+    }
+
+    pub fn pad(&self, i: usize) -> Pad {
+        self.pads[i]
     }
 
     pub fn steam_ui(&self) -> bool {
@@ -676,6 +695,27 @@ struct Layout {
     buttons: BTreeMap<String, String>,
     /// By the button a stick's press is ("l3", "r3").
     sticks: BTreeMap<String, Tilt>,
+    /// The trackpads, see `PADS`.
+    pads: BTreeMap<String, Rub>,
+}
+
+/// A trackpad, as it is kept.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Rub {
+    mode: String,
+    sens: Option<f64>,
+    turned: bool,
+}
+
+impl Rub {
+    fn of(&self) -> &'static (&'static str, Use, &'static str, &'static str, &'static str, &'static str) {
+        USES.iter().find(|u| u.0 == self.mode).unwrap_or(&USES[0])
+    }
+
+    fn sens(&self) -> f64 {
+        self.sens.unwrap_or(100.0).clamp(10.0, 400.0)
+    }
 }
 
 /// A stick, as it is kept: percents; none: the mode's usual.
@@ -756,7 +796,8 @@ impl Layout {
 
     fn rules(&self) -> Rules {
         let stick = |id: &str| self.sticks.get(id).map(|t| Stick { mode: t.mode().1, sens: t.sens() as f32 / 100.0, dead: t.dead() as f32 / 100.0 }).unwrap_or_default();
-        Rules { buttons: self.map(), sticks: ["l3", "r3"].map(stick), ..Default::default() }
+        let pad = |id: &str| self.pads.get(id).map(|r| Pad { mode: r.of().1, sens: r.sens() as f32 / 100.0, turned: r.turned }).unwrap_or_default();
+        Rules { buttons: self.map(), sticks: ["l3", "r3"].map(stick), pads: PADS.map(pad), ..Default::default() }
     }
 }
 
@@ -834,6 +875,7 @@ fn now(store: &Store, front: Option<&Front>) -> Rules {
         "both" => {
             rules.buttons.retain(|b, _| paddle(*b));
             rules.sticks = Default::default();
+            rules.pads = Default::default();
         }
         _ if f.steam => rules = Rules::default(),
         _ => {}
@@ -899,7 +941,7 @@ pub fn spawn(pad: crate::pad::Handle) {
                 log::info!("sony pads are {}", if sony { "the game's" } else { "ours" });
             }
             if map != held {
-                log::info!("buttons changed for the window in front: {}, sticks {:?}", map.buttons.len(), map.sticks.map(|s| s.mode));
+                log::info!("buttons changed for the window in front: {}, sticks {:?}, pads {:?}", map.buttons.len(), map.sticks.map(|s| s.mode), map.pads.map(|p| p.mode));
                 pad.buttons(map.clone());
                 held = map;
             }
@@ -966,8 +1008,17 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
     if let Some(b) = page.strip_prefix(ONE).and_then(|id| BUTTONS.iter().find(|b| b.1 == id)) {
         return button_page(l, b, layout, &whose);
     }
+    if let Some(id) = page.strip_prefix(ONE).filter(|id| PADS.contains(id)) {
+        let mut p = pad_page(l, id, layout, &whose);
+        if front.as_ref().is_some_and(|f| f.sony)
+            && let Some(items) = p["items"].as_array_mut()
+        {
+            items.insert(1, json!({ "type": "text", "text": native_note(l) }));
+        }
+        return p;
+    }
     let map = layout.map();
-    let spots: Vec<Value> = BUTTONS
+    let mut spots: Vec<Value> = BUTTONS
         .iter()
         .filter(|b| has(l, b.0))
         .map(|(b, id, ..)| {
@@ -977,6 +1028,12 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
             json!({ "value": id, "label": l.place(*b), "page": format!("{ONE}{id}"), "now": now })
         })
         .collect();
+    if l.style != Style::Xbox {
+        spots.extend(PADS.iter().rev().map(|id| {
+            let now = layout.pads.get(*id).map_or("", |r| l.t(r.of().2, r.of().3));
+            json!({ "value": id, "label": pad_name(l, id), "page": format!("{ONE}{id}"), "now": now })
+        }));
+    }
     let mut items = vec![json!({ "type": "board", "look": "pad", "style": l.style.id(), "id": "pad", "label": whose, "options": spots })];
     if let Some(f) = &front {
         let on = own.is_some();
@@ -1008,6 +1065,9 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
     } else if who == "both" {
         items.push(json!({ "type": "text", "text": l.t("Of the changes below only the paddles' hold.", "Из замен ниже действуют только лепестки.") }));
     }
+    if front.as_ref().is_some_and(|f| f.sony) {
+        items.push(json!({ "type": "text", "text": native_note(l) }));
+    }
     items.push(json!({ "type": "header", "text": format!("{}: {whose}", l.t("Buttons", "Кнопки")) }));
     for (b, id, ..) in BUTTONS {
         let to = map.get(&b);
@@ -1024,7 +1084,14 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
                 (Some(m), Some(t)) => format!("→ {}, {} → {}", l.t(m.2, m.3), l.t("press", "нажатие"), t.name(l)),
             } }));
     }
-    if !layout.buttons.is_empty() || !layout.sticks.is_empty() {
+    if l.style != Style::Xbox || !layout.pads.is_empty() {
+        items.push(json!({ "type": "header", "text": format!("{}: {whose}", l.t("Trackpads", "Трекпады")) }));
+        for id in PADS.iter().rev() {
+            let r = layout.pads.get(*id).cloned().unwrap_or_default();
+            items.push(json!({ "type": "link", "page": format!("{ONE}{id}"), "label": pad_name(l, id), "value": l.t(r.of().2, r.of().3) }));
+        }
+    }
+    if !layout.buttons.is_empty() || !layout.sticks.is_empty() || !layout.pads.is_empty() {
         items.push(json!({ "type": "button", "id": "clear", "label": l.t("Everything as it was", "Вернуть всё как было"), "text": l.t("Reset", "Сбросить"), "danger": true }));
     }
     if !store.apps.is_empty() {
@@ -1047,6 +1114,46 @@ fn has(l: &Say, b: Btn) -> bool {
 
 fn stick(b: Btn) -> bool {
     matches!(b, Btn::L3 | Btn::R3)
+}
+
+/// The game was started to see a Sony pad itself (see `native`).
+fn native_note(l: &Lang) -> &'static str {
+    l.t(
+        "This game was started with the real DualSense: nothing here holds for that pad. To change it, choose \"Through the shell\" on the Gamepad tab of the game's page in lenta and start the game again.",
+        "Игра запущена с настоящим DualSense: замены отсюда на нём не действуют. Чтобы действовали, выбери «Ведёт шелл» на вкладке «Геймпад» страницы игры в Lenta и запусти игру заново.",
+    )
+}
+
+fn pad_name(l: &Say, id: &str) -> &'static str {
+    match (l.style == Style::Ps, id == "padl") {
+        (true, true) => l.t("Touchpad, its left half", "Левая половина тачпада"),
+        (true, false) => l.t("Touchpad, its right half", "Правая половина тачпада"),
+        (_, true) => l.t("Left trackpad", "Левый трекпад"),
+        (_, false) => l.t("Right trackpad", "Правый трекпад"),
+    }
+}
+
+fn pad_page(l: &Say, id: &str, layout: &Layout, whose: &str) -> Value {
+    let r = layout.pads.get(id).cloned().unwrap_or_default();
+    let options: Vec<Value> = USES.iter().map(|u| json!({ "value": u.0, "label": l.t(u.2, u.3), "note": l.t(u.4, u.5) })).collect();
+    let mut items = vec![json!({ "type": "choice", "look": "tiles", "id": "use", "label": l.t("Works as", "Работает как"), "value": r.of().0, "options": options })];
+    if matches!(r.of().1, Use::Mouse | Use::Scroll) {
+        items.push(json!({ "type": "slider", "id": "sens", "label": l.t("Sensitivity", "Чувствительность"), "value": r.sens(), "min": 10, "max": 400, "step": 10, "unit": "%",
+            "hint": if r.of().1 == Use::Mouse { l.t("How far the pointer goes", "Насколько далеко идёт курсор") } else { l.t("How much it scrolls", "Насколько много прокручивает") } }));
+    }
+    match r.of().1 {
+        Use::Scroll => items.push(json!({ "type": "toggle", "id": "turned", "label": l.t("The other way", "В обратную сторону"), "value": r.turned,
+            "hint": l.t("Off: the page goes with the thumb, as on a phone", "Выключено: страница едет за пальцем, как на телефоне") })),
+        Use::Finger => items.push(json!({ "type": "link", "page": "finger", "label": l.t("Speed, size and look of the circle", "Скорость, размер и вид кружка"), "value": "" })),
+        _ => {}
+    }
+    // A DualSense's touchpad only clicks.
+    if r.of().1 != Use::None && l.style != Style::Ps {
+        items.push(json!({ "type": "text", "text": l.t(
+            "How hard to press is set in Sticks.",
+            "Сила нажатия настраивается на странице «Стики».") }));
+    }
+    json!({ "title": format!("{}: {whose}", pad_name(l, id)), "items": items })
 }
 
 /// A stick's own lines, over those of its press.
@@ -1189,6 +1296,20 @@ fn changed(b: Btn, now: Option<Target>, id: &str, v: &Value) -> Result<Option<Ta
 
 fn change(store: &mut Store, front: Option<Front>, page: &str, id: &str, v: &Value) -> Result<()> {
     let class = front.as_ref().map(|f| f.class.clone());
+    if let Some(p) = page.strip_prefix(ONE).filter(|p| PADS.contains(p)) {
+        let layout = store.layout_mut(class.as_deref());
+        let mut r = layout.pads.remove(p).unwrap_or_default();
+        match id {
+            "use" => (r.mode, r.sens) = (v.as_str().filter(|v| USES.iter().any(|u| u.0 == *v)).context("no such use")?.to_owned(), None),
+            "sens" => r.sens = v.as_f64(),
+            "turned" => r.turned = v.as_bool() == Some(true),
+            _ => anyhow::bail!("no such line"),
+        }
+        if r.of().1 != Use::Finger {
+            layout.pads.insert(p.to_owned(), r);
+        }
+        return Ok(());
+    }
     if let Some(b) = page.strip_prefix(ONE) {
         let btn = button(b).context("no such button")?;
         let layout = store.layout_mut(class.as_deref());
@@ -1227,6 +1348,7 @@ fn change(store: &mut Store, front: Option<Front>, page: &str, id: &str, v: &Val
             let layout = store.layout_mut(class.as_deref());
             layout.buttons.clear();
             layout.sticks.clear();
+            layout.pads.clear();
         }
         id => {
             store.apps.remove(id.strip_prefix("unpin:").context("no such line")?);
@@ -1368,6 +1490,32 @@ mod tests {
     }
 
     #[test]
+    fn a_trackpad_is_kept() {
+        let mut s = Store::default();
+        let set = |s: &mut Store, id: &str, v: Value| change(s, None, "buttons:padl", id, &v);
+        set(&mut s, "use", json!("scroll")).unwrap();
+        set(&mut s, "sens", json!(150)).unwrap();
+        set(&mut s, "turned", json!(true)).unwrap();
+        let back: Store = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(s.all.rules().pads, [Pad::default(), Pad { mode: Use::Scroll, sens: 1.5, turned: true }]);
+        assert!(set(&mut s, "use", json!("wheel")).is_err());
+        set(&mut s, "use", json!("finger")).unwrap();
+        assert!(s.all.pads.is_empty());
+        // Said where none of it holds.
+        let l = Say { lang: Lang(true), style: Style::Ps, auto: false };
+        for (sony, page) in [(true, PAGE), (true, "buttons:padr"), (false, PAGE), (false, "buttons:padr")] {
+            let f = Front { class: "g".into(), name: "G".into(), game: true, steam: false, sony };
+            assert_eq!(page_of(&l, page, &s, Some(f)).to_string().contains(native_note(&l)), sony, "{page}");
+        }
+        // Where Steam rules, and in what is not a game, they are fingers.
+        s.all.pads.insert("padr".into(), Rub { mode: "mouse".into(), ..Default::default() });
+        let f = |game, steam| Front { class: "g".into(), name: "G".into(), game, steam, sony: false };
+        let mode = |s: &Store, f: Front| now(s, Some(&f)).pads[0].mode;
+        assert_eq!((mode(&s, f(true, false)), mode(&s, f(true, true)), mode(&s, f(false, false))), (Use::Mouse, Use::Finger, Use::Finger));
+    }
+
+    #[test]
     fn targets_are_kept_as_they_are_read() {
         for t in ["none", "pad:menu", "mouse:back", "key:KEY_SPACE", "key:ctrl+shift+KEY_F5", "key:KEY_LEFTCTRL"] {
             assert_eq!(Target::parse(t).unwrap().id(), t);
@@ -1444,7 +1592,7 @@ mod tests {
             (p["items"][0]["options"].as_array().unwrap().len(), links.contains(&"buttons:pl2".to_owned()))
         };
         assert_eq!(ids(&s, Style::Xbox), (18, false));
-        assert_eq!(ids(&s, Style::Steam), (20, true));
+        assert_eq!(ids(&s, Style::Steam), (22, true));
         // One that was given something can still be found.
         change(&mut s, None, "buttons:pl2", "kind", &json!("none")).unwrap();
         assert_eq!(ids(&s, Style::Xbox), (18, true));

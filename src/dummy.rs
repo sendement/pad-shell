@@ -167,6 +167,14 @@ fn pad(s: Style) -> Vec<Place> {
         paddle("pl", caps[4], -1.0),
         paddle("pr", caps[5], 1.0),
     ];
+    // The trackpads; the touchpad is one, its halves are two fingers'.
+    let track = |id, side: f32| match s {
+        Style::Ps => Place { id, cap: "", at: Rect::from_center_size(pos2(FRONT + side * 34.0, 86.0), vec2(66.0, 70.0)), round: 13.0, slant: 0.0, tag: mid(pos2(FRONT + side * 34.0, 85.0), 60.0) },
+        _ => Place { id, cap: "", at: Rect::from_center_size(pos2(FRONT + side * 82.0, 202.0), Vec2::splat(62.0)), round: 12.0, slant: 0.0, tag: mid(pos2(FRONT + side * 82.0, 202.0), 58.0) },
+    };
+    if s != Style::Xbox {
+        all.extend([track("padl", -1.0), track("padr", 1.0)]);
+    }
     if s == Style::Steam {
         all.extend([paddle("pl2", "L5", -1.0), paddle("pr2", "R5", 1.0)]);
     }
@@ -327,11 +335,11 @@ impl Picture<'_> {
     /// and its outline so far from it, if it is not a plain rect.
     pub fn spots(&self) -> Vec<(usize, Rect, f32, Option<Vec<Pos2>>)> {
         let places = places(self.look);
-        let at = |s: &Spot| places.iter().find(|p| p.id == bare(&s.id)).map(|p| (self.rect(p.at), p.round * self.k, (p.slant != 0.0).then(|| self.slanted(p, 3.0))));
+        let at = |s: &Spot| places.iter().find(|p| p.id == bare(&s.id)).map(|p| (self.rect(p.at), p.round * self.k, self.outline(p, 3.0)));
         self.spots.iter().enumerate().filter_map(|(i, s)| at(s).map(|(r, round, line)| (i, r, round, line))).collect()
     }
 
-    /// The outline of one with a slant, so many points out of it.
+    /// With a slant.
     fn slanted(&self, place: &Place, out: f32) -> Vec<Pos2> {
         let (r, cut) = (self.rect(place.at).expand(out), place.slant * self.k);
         let round = place.round * self.k + out;
@@ -389,8 +397,8 @@ impl Picture<'_> {
             let edge = Stroke::new(1.0, Color32::from_white_alpha(if spot.is_some() { 46 } else { 16 }));
             // What is under it does not show through.
             for fill in [GONE, fill] {
-                if place.slant != 0.0 {
-                    p.add(Shape::convex_polygon(self.slanted(&place, 0.0), fill, edge));
+                if let Some(line) = self.outline(&place, 0.0) {
+                    p.add(Shape::convex_polygon(line, fill, edge));
                 } else if round * 2.0 > r.width() - 0.5 && (r.width() - r.height()).abs() < 0.5 {
                     p.circle(r.center(), round, fill, edge);
                 } else {
@@ -403,8 +411,8 @@ impl Picture<'_> {
             self.mark(p, &place, r, fg);
             if spot.is_some() && self.near == Some(place.id) {
                 let pen = Stroke::new(1.6, c.focus.gamma_multiply(0.75));
-                if place.slant != 0.0 {
-                    p.add(Shape::closed_line(self.slanted(&place, 3.3), pen));
+                if let Some(line) = self.outline(&place, 3.3) {
+                    p.add(Shape::closed_line(line, pen));
                 } else {
                     p.rect_stroke(r.expand(2.5), round + 2.5, pen, StrokeKind::Outside);
                 }
@@ -559,9 +567,6 @@ impl Picture<'_> {
                 for size in [vec2(26.0, 72.0), vec2(72.0, 26.0)] {
                     p.rect_filled(self.rect(Rect::from_center_size(plan.cross, size)), 6.0 * k, dark);
                 }
-                for side in [-1.0, 1.0] {
-                    p.add(self.tilted(pos2(FRONT + side * 82.0, 202.0), 62.0, 12.0, side * -0.17, dark, thin));
-                }
                 p.rect_filled(self.rect(Rect::from_center_size(pos2(FRONT, 208.0), vec2(28.0, 13.0))), 6.5 * k, GONE);
             }
         }
@@ -581,18 +586,28 @@ impl Picture<'_> {
         }
     }
 
-    /// A square with round corners, turned.
-    fn tilted(&self, c: Pos2, side: f32, round: f32, turn: f32, fill: Color32, edge: Stroke) -> Shape {
-        let rot = egui::emath::Rot2::from_angle(turn);
-        let in_ = side / 2.0 - round;
-        let mut out = Vec::new();
-        for (n, (x, y)) in [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)].into_iter().enumerate() {
-            for i in 0..=6 {
-                let a = (n as f32 + i as f32 / 6.0) * std::f32::consts::FRAC_PI_2;
-                out.push(self.pos(c + rot * (vec2(x, y) * in_ + Vec2::angled(a) * round)));
-            }
+    /// Of one that is not a plain rect, so many points out of it.
+    fn outline(&self, place: &Place, out: f32) -> Option<Vec<Pos2>> {
+        if place.slant != 0.0 {
+            return Some(self.slanted(place, out));
         }
-        Shape::convex_polygon(out, fill, edge)
+        // A Steam Controller's trackpads lie at an angle.
+        let turn = match (self.look, place.id) {
+            (Look::Pad(Style::Steam), "padl") => 0.17,
+            (Look::Pad(Style::Steam), "padr") => -0.17,
+            _ => return None,
+        };
+        let rot = egui::emath::Rot2::from_angle(turn);
+        let (c, round) = (self.pos(place.at.center()), place.round * self.k + out);
+        let flat = place.at.width() / 2.0 * self.k + out - round;
+        let corners = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)];
+        let line = corners.into_iter().enumerate().flat_map(|(n, (x, y))| {
+            (0..=6).map(move |i| {
+                let a = (n as f32 + i as f32 / 6.0) * std::f32::consts::FRAC_PI_2;
+                c + rot * (vec2(x, y) * flat + Vec2::angled(a) * round)
+            })
+        });
+        Some(line.collect())
     }
 
     fn mouse_body(&self, p: &Painter) {

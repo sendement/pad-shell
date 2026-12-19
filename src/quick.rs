@@ -58,6 +58,10 @@ pub struct Flips {
     pub vrr: Option<bool>,
     pub lights: Option<bool>,
     pub saver: bool,
+    /// The keyboard comes up by itself.
+    pub keyboard: bool,
+    /// Swipes from the edges.
+    pub gestures: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +70,8 @@ pub enum Flip {
     Vrr,
     Lights,
     Saver,
+    Keyboard,
+    Gestures,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -197,6 +203,8 @@ fn flips() -> Flips {
         vrr: m.map(|_| screen::vrr() > 0),
         lights: lights::find().map(|_| lights::wanted(&cfg, saver) != lights::Want::Dark),
         saver,
+        keyboard: cfg.osk_auto,
+        gestures: cfg.gestures,
     }
 }
 
@@ -205,6 +213,8 @@ fn flip(f: Flip, on: bool) -> Result<(), String> {
     let (cfg, saver) = (Config::load(), crate::saver::on());
     let done = match f {
         Flip::Saver => crate::saver::set(on).map_err(Into::into),
+        Flip::Keyboard => config::set("osk_auto", toml_edit::value(on)),
+        Flip::Gestures => config::set("gestures", toml_edit::value(on)),
         Flip::Vrr => config::set("vrr", toml_edit::value(if on { "full" } else { "off" })),
         Flip::Hz if saver && cfg.saver_hz => return Err("Частоту сейчас держит экономия".into()),
         Flip::Hz => {

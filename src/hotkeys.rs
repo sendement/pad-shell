@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 pub const PAGE: &str = "hotkeys";
+const GROUP: &str = "hotkeys:";
 const APPS: &str = "hotkey_apps";
 const OWN: &str = "hotkey_own";
 
@@ -524,7 +525,7 @@ fn link(cfg: &Config, target: &str) -> Value {
 
 /// Is this page one of these?
 pub fn ours(page: &str) -> bool {
-    page == PAGE || page == APPS || page == OWN || page.starts_with("hotkey:")
+    page == PAGE || page == APPS || page == OWN || page.starts_with("hotkey:") || page.starts_with(GROUP)
 }
 
 pub fn page(l: &Lang, page: &str) -> Value {
@@ -533,9 +534,32 @@ pub fn page(l: &Lang, page: &str) -> Value {
         OWN => own_page(l),
         _ => match page.strip_prefix("hotkey:") {
             Some(t) => target_page(l, t, None),
-            None => main_page(l),
+            None => match page.strip_prefix(GROUP) {
+                Some(g) => group_page(l, g),
+                None => main_page(l),
+            },
         },
     }
+}
+
+/// What the first page leads to: "hotkeys:shell", …
+const GROUPS: [(&str, &str, &str); 5] =
+    [("shell", "Shell", "Шелл"), ("windows", "Windows", "Окна"), ("desks", "Workspaces", "Рабочие столы"), ("apps", "Programs", "Приложения"), ("scripts", "Scripts", "Скрипты")];
+
+/// Everything of a group that can have a chord.
+fn group(cfg: &Config, of: &str) -> Vec<String> {
+    let mut all: Vec<String> = ACTS.iter().filter(|a| a.1 == of).map(|a| a.0.to_owned()).collect();
+    match of {
+        "apps" => {
+            let mut had: Vec<String> = cfg.hotkeys.values().chain(cfg.pad_keys.values()).chain([&cfg.paddle1, &cfg.paddle2]).filter(|t| t.starts_with("app:")).cloned().collect();
+            had.sort_by_key(|t| name(cfg, t).to_lowercase());
+            had.dedup();
+            all.extend(had);
+        }
+        "scripts" => all.extend(cfg.scripts.iter().map(|s| format!("run:{}", s.id))),
+        _ => {}
+    }
+    all
 }
 
 fn main_page(l: &Lang) -> Value {
@@ -544,31 +568,43 @@ fn main_page(l: &Lang) -> Value {
     let mut items = vec![json!({ "type": "text", "text": l.t(
         "Choose an action and press its chord: Xbox and a button of the pad, a paddle, or keys.",
         "Выберите действие и нажмите для него сочетание: Xbox и кнопку геймпада, лепесток или клавиши.") })];
-    for (group, en, ru) in [("shell", "Shell", "Шелл"), ("windows", "Windows", "Окна"), ("desks", "Workspaces", "Рабочие столы")] {
-        items.push(json!({ "type": "header", "text": l.t(en, ru) }));
-        if group == "desks" {
-            items.push(json!({ "type": "toggle", "id": "keys_desks", "label": l.t("Super + 1–9: to the workspace", "Super + 1–9: на рабочий стол"), "value": cfg.keys_desks,
-                "hint": if own.iter().any(|f| f.0 == "SUPER + 1") { l.t("Set in hyprland.lua already: those work", "Уже заданы в hyprland.lua: работают они") } else { "" } }));
-            items.push(json!({ "type": "toggle", "id": "keys_send", "label": l.t("Super + Alt + 1–9: the window there", "Super + Alt + 1–9: окно на рабочий стол"), "value": cfg.keys_send,
-                "hint": l.t("The window in focus goes, you stay", "Окно в фокусе уходит туда, вы остаётесь") }));
-        }
-        items.extend(ACTS.iter().filter(|a| a.1 == group).map(|a| link(&cfg, a.0)));
+    for (id, en, ru) in GROUPS {
+        let all = group(&cfg, id);
+        let set = all.iter().filter(|t| !pads_of(&cfg, t).is_empty() || !keys_of(&cfg, t).is_empty()).count();
+        // A taste of what is in there.
+        let some = all.iter().take(3).map(|t| name(&cfg, t)).collect::<Vec<_>>().join(", ");
+        let hint = match (id, all.len()) {
+            ("scripts", 0) => l.t("Commands of your own", "Свои команды").to_owned(),
+            (_, n) if n > 3 => format!("{some}…"),
+            _ => some,
+        };
+        items.push(json!({ "type": "link", "page": format!("{GROUP}{id}"), "label": l.t(en, ru), "hint": hint,
+            "value": if all.is_empty() { String::new() } else { format!("{set} {} {}", l.t("of", "из"), all.len()) } }));
     }
-    items.push(json!({ "type": "header", "text": l.t("Programs", "Приложения") }));
-    items.extend(ACTS.iter().filter(|a| a.1 == "apps").map(|a| link(&cfg, a.0)));
-    let mut had: Vec<String> = cfg.hotkeys.values().chain(cfg.pad_keys.values()).chain([&cfg.paddle1, &cfg.paddle2]).filter(|t| t.starts_with("app:")).cloned().collect();
-    had.sort_by_key(|t| name(&cfg, t).to_lowercase());
-    had.dedup();
-    items.extend(had.iter().map(|t| link(&cfg, t)));
-    items.push(json!({ "type": "link", "page": APPS, "label": l.t("Add a program", "Добавить приложение"), "value": "" }));
-    items.push(json!({ "type": "header", "text": l.t("Scripts", "Скрипты") }));
-    items.extend(cfg.scripts.iter().map(|s| link(&cfg, &format!("run:{}", s.id))));
-    items.push(json!({ "type": "button", "id": "add_script", "label": l.t("A command of your own", "Своя команда"), "text": l.t("Add", "Добавить") }));
     if !own.is_empty() {
-        items.push(json!({ "type": "header", "text": "Hyprland" }));
         items.push(json!({ "type": "link", "page": OWN, "label": l.t("Chords of hyprland.lua", "Сочетания из hyprland.lua"), "value": own.len().to_string() }));
     }
     json!({ "title": l.t("Hotkeys", "Горячие клавиши"), "items": items })
+}
+
+fn group_page(l: &Lang, id: &str) -> Value {
+    let Some((_, en, ru)) = GROUPS.iter().find(|g| g.0 == id) else { return main_page(l) };
+    let cfg = Config::load();
+    let mut items = Vec::new();
+    if id == "desks" {
+        let own = foreign_now();
+        items.push(json!({ "type": "toggle", "id": "keys_desks", "label": l.t("Super + 1–9: to the workspace", "Super + 1–9: на рабочий стол"), "value": cfg.keys_desks,
+            "hint": if own.iter().any(|f| f.0 == "SUPER + 1") { l.t("Set in hyprland.lua already: those work", "Уже заданы в hyprland.lua: работают они") } else { "" } }));
+        items.push(json!({ "type": "toggle", "id": "keys_send", "label": l.t("Super + Alt + 1–9: the window there", "Super + Alt + 1–9: окно на рабочий стол"), "value": cfg.keys_send,
+            "hint": l.t("The window in focus goes, you stay", "Окно в фокусе уходит туда, вы остаётесь") }));
+    }
+    items.extend(group(&cfg, id).iter().map(|t| link(&cfg, t)));
+    match id {
+        "apps" => items.push(json!({ "type": "link", "page": APPS, "label": l.t("Add a program", "Добавить приложение"), "value": "" })),
+        "scripts" => items.push(json!({ "type": "button", "id": "add_script", "label": l.t("A command of your own", "Своя команда"), "text": l.t("Add", "Добавить") })),
+        _ => {}
+    }
+    json!({ "title": l.t(en, ru), "items": items })
 }
 
 fn own_page(l: &Lang) -> Value {

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 pub const PAGE: &str = "off";
+pub const SHELLS: &str = "shells";
 const LOGIND: [&str; 3] = ["org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager"];
 
 /// For tests: everything but the deed.
@@ -92,15 +93,28 @@ pub fn page(l: &Lang) -> Value {
     json!({ "title": l.t("Power", "Питание"), "items": items })
 }
 
-/// The other shells, once the chooser is installed: going there, and which
-/// starts and which asks for a password.
-pub fn shells(l: &Lang, items: &mut Vec<Value>) {
-    if !Path::new("/usr/share/wayland-sessions").join(format!("{}.desktop", crate::select::SESSION)).exists() {
+/// Is the chooser of shells installed?
+pub fn has_shells() -> bool {
+    Path::new("/usr/share/wayland-sessions").join(format!("{}.desktop", crate::select::SESSION)).exists()
+}
+
+/// Which shells start without a password.
+pub fn free_items(l: &Lang, items: &mut Vec<Value>) {
+    if !has_shells() {
         return;
     }
+    let prefs = crate::select::Prefs::load();
+    items.push(json!({ "type": "header", "text": l.t("Start without a password", "Запуск без пароля") }));
+    for s in &crate::select::shells() {
+        items.push(json!({ "type": "toggle", "id": format!("shell_free:{}", s.id), "label": s.name, "value": prefs.free(&s.id) }));
+    }
+}
+
+/// The other shells: going there, which starts and which are offered.
+pub fn shells_page(l: &Lang) -> Value {
     let all = crate::select::shells();
     let prefs = crate::select::Prefs::load();
-    items.push(json!({ "type": "header", "text": l.t("Shells", "Оболочки") }));
+    let mut items = Vec::new();
     for s in all.iter().filter(|s| !s.ours() && !prefs.hidden(s)) {
         items.push(json!({ "type": "button", "id": format!("shell:{}", s.id), "label": format!("{} {}", l.t("Go to", "Перейти в"), s.name),
             "text": l.t("Go", "Перейти"), "hint": l.t("This shell closes; unsaved is lost", "Эта оболочка закроется, несохранённое пропадёт") }));
@@ -110,16 +124,14 @@ pub fn shells(l: &Lang, items: &mut Vec<Value>) {
     items.push(json!({ "type": "choice", "id": "shell_default", "label": l.t("Starts by itself", "Запускается сама"), "value": prefs.default,
         "options": all.iter().filter(|s| !prefs.hidden(s)).map(|s| json!({ "value": s.id, "label": s.name })).collect::<Vec<_>>(),
         "hint": l.t("Xbox held at start: the choice", "С зажатой Xbox при включении: выбор") }));
-    for s in &all {
-        items.push(json!({ "type": "toggle", "id": format!("shell_free:{}", s.id), "label": format!("{}: {}", s.name, l.t("no password", "без пароля")),
-            "value": prefs.free(&s.id) }));
-    }
+    items.push(json!({ "type": "header", "text": l.t("Offered in the choice", "Предлагать в выборе") }));
     for s in all.iter().filter(|s| !s.ours()) {
         let fixed = s.id == prefs.default;
-        items.push(json!({ "type": "toggle", "id": format!("shell_shown:{}", s.id), "label": format!("{}: {}", s.name, l.t("in the choice", "в выборе")),
+        items.push(json!({ "type": "toggle", "id": format!("shell_shown:{}", s.id), "label": s.name,
             "value": !prefs.hidden(s), "disabled": fixed,
             "hint": if fixed { l.t("It starts by itself, so it stays", "Запускается сама, поэтому остаётся") } else { l.t("Hidden: not offered anywhere", "Скрытая нигде не предлагается") } }));
     }
+    json!({ "title": l.t("Shells", "Оболочки"), "items": items })
 }
 
 /// When the device locks by itself.

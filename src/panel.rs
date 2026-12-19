@@ -113,6 +113,8 @@ enum W {
     Output,
     Do(Action),
     Flip(Flip),
+    /// To a section of the window.
+    Jump(&'static str),
     /// The switch at the top of an unfolded list.
     Switch(List),
     Row(String),
@@ -693,6 +695,36 @@ impl Shown {
     }
 }
 
+/// Where what a tile does is set up: the section, a page of it.
+fn settings_of(w: &W) -> Option<(&'static str, Option<&'static str>)> {
+    Some(match w {
+        W::Wifi => ("wifi", None),
+        W::Bluetooth => ("bluetooth", None),
+        W::Slider(Level::Brightness) | W::Flip(Flip::Hz | Flip::Vrr) => ("screen", None),
+        W::Do(Action::PointerMode) | W::Flip(Flip::Gestures) => ("finger", None),
+        W::Do(Action::Desk) => ("finger", Some("desk")),
+        W::Do(Action::ProfileToggle) => ("windows", None),
+        W::Flip(Flip::Lights) => (crate::lights::PAGE, None),
+        W::Flip(Flip::Saver) => (crate::saver::PAGE, None),
+        W::Flip(Flip::Keyboard) => ("keyboard", None),
+        W::Jump(page) => (page, None),
+        _ => return None,
+    })
+}
+
+/// What the buttons do on the first section's tiles.
+fn tile_words(w: &W) -> &'static str {
+    match w {
+        W::Wifi | W::Bluetooth => "A вкл/выкл    Y раскрыть    X настройки",
+        W::Output => "A раскрыть",
+        W::Slider(Level::Brightness) => "◀ ▶ изменить    X настройки",
+        W::Slider(_) => "◀ ▶ изменить    A без звука",
+        W::Jump(_) => "A открыть",
+        w if settings_of(w).is_some() => "A вкл/выкл    X настройки",
+        _ => "A выбрать",
+    }
+}
+
 /// Can the pad walk onto it? (Sections are LB/RB's, and the window's are
 /// walked by `steer`.)
 fn reachable(w: &W, win: bool) -> bool {
@@ -990,6 +1022,7 @@ impl Panel {
                 let board = board.to_owned();
                 self.seek(&board);
             }
+            Btn::X if s.open_list().is_none() && let Some((page, sub)) = settings_of(&s.focus) => self.jump(page, sub),
             Btn::Y | Btn::X => {
                 let w = s.focus.clone();
                 self.unfold_or(w);
@@ -1064,6 +1097,18 @@ impl Panel {
             s.focus = W::Line(f.key);
             s.chase = true;
         }
+        self.pressed = true;
+    }
+
+    /// Out to the window, into this section (and a page of it).
+    fn jump(&mut self, page: &str, sub: Option<&str>) {
+        self.window(true);
+        self.go(page);
+        if let (Some(sub), Some(s)) = (sub, &mut self.shown) {
+            s.stack.push(sub.to_owned());
+            self.fresh();
+        }
+        self.enter();
         self.pressed = true;
     }
 
@@ -1155,6 +1200,8 @@ impl Panel {
     fn unfolds(&self, w: &W) -> bool {
         match w {
             W::Wifi | W::Bluetooth | W::Output => true,
+            // To its settings.
+            W::Do(_) | W::Flip(_) => settings_of(w).is_some(),
             W::Line(k) => self.lines().iter().any(|l| l.key == *k && matches!(l.kind, Kind::Note { .. } | Kind::Item { menu: true, .. })),
             _ => false,
         }
@@ -1185,7 +1232,11 @@ impl Panel {
             W::Output => self.unfold(List::Output),
             W::Slider(l) => self.mute(l),
             W::Line(k) => self.turn_line(&k),
-            _ => {}
+            w => {
+                if let Some((page, sub)) = settings_of(&w) {
+                    self.jump(page, sub);
+                }
+            }
         }
     }
 
@@ -1325,6 +1376,7 @@ impl Panel {
             W::Switch(List::Output) => self.fold(),
             W::Do(a) => self.close(Some(a)),
             W::Flip(f) => self.flip(f),
+            W::Jump(page) => self.jump(page, None),
             W::Expand => self.window(!self.shown.as_ref().is_some_and(|s| s.win)),
             W::Shut => self.close(None),
             W::Back => self.back(),
@@ -1351,6 +1403,14 @@ impl Panel {
             Flip::Saver => {
                 flips.saver = !flips.saver;
                 flips.saver
+            }
+            Flip::Keyboard => {
+                flips.keyboard = !flips.keyboard;
+                flips.keyboard
+            }
+            Flip::Gestures => {
+                flips.gestures = !flips.gestures;
+                flips.gestures
             }
         };
         self.ours_flip = Some(Instant::now());
@@ -2872,10 +2932,13 @@ fn side(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     let b = Rect::from_center_size(pos2(c.right() - 17.0, c.top() + 11.0), vec2(34.0, 34.0));
     expand_icon(&p, b.center(), 17.0, DIM, true);
     d.hit(b, W::Expand, 10.0);
+    let quick = tile_words(&s.focus);
+    // There is no room for all of it.
+    let quick = format!("{quick}{}    B закрыть", if quick.contains("X ") { "" } else { "    Menu в окно" });
     let words = match (s.section, s.open_list()) {
         (0, Some(List::Output)) => "A выбрать    B свернуть",
         (0, Some(_)) => "A подключить    B свернуть",
-        (0, None) => "A вкл/выкл    Y раскрыть    Menu в окно    B закрыть",
+        (0, None) => quick.as_str(),
         _ => match focused(s, &all.lines) {
             Some(Kind::Note { .. } | Kind::Item { .. }) if !s.pad => BY_HAND,
             Some(Kind::Note { .. }) => "A открыть    X убрать    Y раскрыть    B закрыть",
@@ -3193,6 +3256,7 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     let b = b.translate(vec2(-42.0, 0.0));
     expand_icon(&p, b.center(), 17.0, DIM, false);
     d.hit(b, W::Expand, 10.0);
+    let quick = format!("{}    B к разделам", tile_words(&s.focus));
     let words = match &s.focus {
         W::Section(_) => "A открыть    LB/RB разделы    B или Menu сбоку",
         W::Search => "A искать    B или Menu сбоку",
@@ -3220,7 +3284,7 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
             None => "B к разделам",
         },
         _ if s.list.is_some() => "A выбрать    B свернуть",
-        _ => "A вкл/выкл    Y раскрыть    B к разделам",
+        _ => quick.as_str(),
     };
     // B goes a page back first, and to what was found while searching.
     let back = match () {
@@ -3919,7 +3983,11 @@ fn quick_section(d: &mut Draw, s: &mut Shown, levels: &Levels, net: &Net, body: 
     // The window is a little lower than the sheet: the big tiles give way.
     // The window is wide: all the small ones in one line.
     let wide = body.width() > 560.0;
-    let tile_h = TILE_H.min(body.height() - if wide { 296.0 } else { 364.0 }).max(84.0);
+    let rest = if wide { 366.0 } else { 434.0 };
+    // On a small screen everything is a little lower.
+    let k = ((rest + 84.0 - body.height()) / 66.0).clamp(0.0, 1.0);
+    let (small_h, line_h, between) = (SMALL_H - 10.0 * k, LINE_H - 6.0 * k, 10.0 - 2.0 * k);
+    let tile_h = TILE_H.min(body.height() - rest).max(84.0 - 8.0 * k);
     let wifi = Rect::from_min_size(body.min, vec2(half, tile_h));
     let bt = wifi.translate(vec2(half + gap(), 0.0));
     let kept = d.hits.len();
@@ -3932,11 +4000,11 @@ fn quick_section(d: &mut Draw, s: &mut Shown, levels: &Levels, net: &Net, body: 
         (Level::Mic, levels.mic),
     ] {
         let Some((v, muted)) = v else { continue };
-        let r = Rect::from_min_size(pos2(body.left(), y), vec2(body.width(), LINE_H - 8.0));
+        let r = Rect::from_min_size(pos2(body.left(), y), vec2(body.width(), line_h - 8.0));
         slider(d, r, l, v, muted);
-        y += LINE_H;
+        y += line_h;
     }
-    let out = Rect::from_min_size(pos2(body.left(), y), vec2(body.width(), LINE_H - 6.0));
+    let out = Rect::from_min_size(pos2(body.left(), y), vec2(body.width(), line_h - 6.0));
     if !levels.outputs.is_empty() {
         d.p.rect_filled(out, 12.0, boxed());
         headphones_icon(&d.p, pos2(out.left() + 24.0, out.center().y), 18.0, DIM);
@@ -3944,7 +4012,7 @@ fn quick_section(d: &mut Draw, s: &mut Shown, levels: &Levels, net: &Net, body: 
         line(&d.p, pos2(out.left() + 46.0, out.center().y), Align2::LEFT_CENTER, name, 14.0, FG, out.width() - 80.0);
         chevron(&d.p, pos2(out.right() - 20.0, out.center().y), DIM);
         d.hit(out, W::Output, 12.0);
-        y += LINE_H + 6.0;
+        y += line_h + 6.0;
     }
     let (mode, console) = bar::state();
     let small: [(Action, &str, bool, fn(&Painter, Pos2, f32, Color32)); 4] = [
@@ -3954,12 +4022,12 @@ fn quick_section(d: &mut Draw, s: &mut Shown, levels: &Levels, net: &Net, body: 
         (Action::Screenshot, "Снимок", false, camera_icon),
     ];
     let w = if wide { (body.width() - gap() * 7.0) / 8.0 } else { (body.width() - gap() * 3.0) / 4.0 };
-    let place = |i: usize, y: f32| Rect::from_min_size(pos2(body.left() + i as f32 * (w + gap()), y), vec2(w, SMALL_H));
+    let place = |i: usize, y: f32| Rect::from_min_size(pos2(body.left() + i as f32 * (w + gap()), y), vec2(w, small_h));
     for (i, (a, name, on, icon)) in small.into_iter().enumerate() {
         small_tile(d, place(i, y), W::Do(a), name, on, icon);
     }
     if !wide {
-        y += SMALL_H + 10.0;
+        y += small_h + between;
     }
     let f = levels.flips;
     let rate = f.hz.map(|(hz, _)| format!("{hz} Гц")).unwrap_or_default();
@@ -3971,6 +4039,24 @@ fn quick_section(d: &mut Draw, s: &mut Shown, levels: &Levels, net: &Net, body: 
     ];
     for (i, (f, name, on, icon)) in flips.into_iter().filter_map(|f| Some((f.0, f.1, f.2?, f.3))).enumerate() {
         small_tile(d, place(i + if wide { 4 } else { 0 }, y), W::Flip(f), name, on, icon);
+    }
+    // Of the section "Управление": on and off here, or straight there.
+    y += small_h + between;
+    let w = (body.width() - gap() * 3.0) / 4.0;
+    let last: [(W, &str, bool, fn(&Painter, Pos2, f32, Color32)); 4] = [
+        (W::Jump(crate::remap::PAGE), "Геймпад", false, crate::bar::pad_icon),
+        (W::Jump(crate::hotkeys::PAGE), "Клавиши", false, |p, c, s, col| part_icon(p, c, s, col, crate::hotkeys::PAGE)),
+        (W::Flip(Flip::Keyboard), "Клавиатура", f.keyboard, |p, c, s, col| part_icon(p, c, s, col, "keyboard")),
+        (W::Flip(Flip::Gestures), "Жесты", f.gestures, |p, c, s, col| part_icon(p, c, s, col, "touch")),
+    ];
+    for (i, (what, name, on, icon)) in last.into_iter().enumerate() {
+        let r = Rect::from_min_size(pos2(body.left() + i as f32 * (w + gap()), y), vec2(w, small_h));
+        let there = matches!(what, W::Jump(_));
+        small_tile(d, r, what, name, on, icon);
+        if there {
+            let at = pos2(r.right() - 12.0, r.top() + 13.0);
+            d.p.add(egui::Shape::line(vec![at + vec2(-2.0, -4.0), at + vec2(2.0, 0.0), at + vec2(-2.0, 4.0)], Stroke::new(1.6, DIM)));
+        }
     }
     d.p = base;
     if !live {
@@ -4080,7 +4166,7 @@ fn tile(d: &mut Draw, r: Rect, w: W, name: &str, on: Option<bool>, to: &str, ico
 
 fn small_tile(d: &mut Draw, r: Rect, w: W, name: &str, on: bool, icon: fn(&Painter, Pos2, f32, Color32)) {
     d.p.rect_filled(r, 14.0, if on { ACCENT } else { boxed() });
-    icon(&d.p, pos2(r.center().x, r.top() + 22.0), 20.0, if on { Color32::WHITE } else { FG });
+    icon(&d.p, pos2(r.center().x, r.top() + r.height() * 0.37), 20.0, if on { Color32::WHITE } else { FG });
     line(&d.p, pos2(r.center().x, r.bottom() - 7.0), Align2::CENTER_BOTTOM, name, 11.5, if on { Color32::WHITE } else { DIM }, r.width() - 6.0);
     d.hit(r, w, 14.0);
 }
@@ -4197,6 +4283,11 @@ pub fn part_icon(p: &Painter, c: Pos2, s: f32, col: Color32, page: &str) {
                 p.circle_filled(c + vec2((i as f32 - 1.5) * s * 0.19, -s * 0.1), s * 0.05, col);
             }
             p.line_segment([c + vec2(-s * 0.2, s * 0.12), c + vec2(s * 0.2, s * 0.12)], pen(s, col));
+        }
+        off::SHELLS => {
+            // One behind another.
+            p.rect_stroke(Rect::from_center_size(c + vec2(-s * 0.1, s * 0.1), vec2(s * 0.68, s * 0.56)), s * 0.1, pen(s, col), StrokeKind::Inside);
+            p.add(egui::Shape::line(vec![c + vec2(-s * 0.2, -s * 0.36), c + vec2(s * 0.42, -s * 0.36), c + vec2(s * 0.42, s * 0.16)], pen(s, col)));
         }
         "paddles" => {
             for x in [-1.0, 1.0] {

@@ -28,6 +28,8 @@ mod kept;
 pub const PAGE: &str = "buttons";
 const ONE: &str = "buttons:";
 const GYRO: &str = "buttons:gyro";
+/// The pad's picture, the games with layouts of their own.
+const MORE: &str = "buttons:apps";
 const RING: &str = "buttons:ring";
 /// Its lines: "buttons:ring:0".
 const HOT: &str = "buttons:ring:";
@@ -1590,6 +1592,9 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
     if kept::ours(page) {
         return kept::page(l, page, store, front.as_ref());
     }
+    if page == MORE {
+        return more_page(l, store);
+    }
     let own = front.as_ref().and_then(|f| store.apps.get(&f.class));
     let layout = own.map_or(&store.all, |a| &a.layout);
     let whose = own.map_or_else(|| l.t("All games", "Все игры").to_owned(), |a| a.name.clone());
@@ -1683,35 +1688,38 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
         None => l.t("Off", "Выключено").to_owned(),
         Some((id, _)) => format!("{}, {}: {}", button(id).map(|b| l.button(b)).unwrap_or_default(), l.t("lines", "пунктов"), layout.ring.items.len()),
     } }));
-    items.push(json!({ "type": "header", "text": format!("{}: {whose}", l.t("Buttons", "Кнопки")) }));
+    // Those in the picture are gone to from it; lenta has only the list.
+    items.push(json!({ "type": "header", "instead": true, "text": format!("{}: {whose}", l.t("Buttons", "Кнопки")) }));
+    let mut unseen = Vec::new();
     for (b, id, ..) in BUTTONS {
         let does = does(l, layout, b, id);
-        if !has(l, b) && does.is_none() {
+        let there = has(l, b);
+        if !there && does.is_none() {
             continue;
         }
-        let value = does.unwrap_or_else(|| as_is(l, b));
-        items.push(json!({ "type": "link", "page": format!("{ONE}{id}"), "label": l.place(b), "value": value }));
+        let i = json!({ "type": "link", "page": format!("{ONE}{id}"), "label": l.place(b), "value": does.unwrap_or_else(|| as_is(l, b)), "instead": there });
+        if there { items.push(i) } else { unseen.push(i) }
     }
-    if l.style != Style::Xbox || !layout.pads.is_empty() {
-        items.push(json!({ "type": "header", "text": format!("{}: {whose}", l.t("Trackpads", "Трекпады")) }));
-        for id in PADS.iter().rev() {
-            let r = layout.pads.get(*id).cloned().unwrap_or_default();
-            items.push(json!({ "type": "link", "page": format!("{ONE}{id}"), "label": pad_name(l, id), "value": l.t(r.of().2, r.of().3) }));
+    if l.style != Style::Xbox {
+        items.push(json!({ "type": "header", "instead": true, "text": format!("{}: {whose}", l.t("Trackpads", "Трекпады")) }));
+    }
+    for id in PADS.iter().rev() {
+        let r = layout.pads.get(*id);
+        let i = |there: bool| json!({ "type": "link", "page": format!("{ONE}{id}"), "label": pad_name(l, id), "value": r.map_or(l.t("Finger", "Палец"), |r| l.t(r.of().2, r.of().3)), "instead": there });
+        if l.style != Style::Xbox {
+            items.push(i(true));
+        } else if r.is_some() {
+            unseen.push(i(false));
         }
+    }
+    if !unseen.is_empty() {
+        items.push(json!({ "type": "header", "text": l.t("Not on this pad", "Нет на этом геймпаде") }));
+        items.extend(unseen);
     }
     if layout.bare() != Layout::default() {
         items.push(json!({ "type": "button", "id": "clear", "label": l.t("Everything as it was", "Вернуть всё как было"), "hint": l.t("Can be brought back in the presets", "Отменить можно в пресетах раскладок"), "text": l.t("Reset", "Сбросить"), "danger": true }));
     }
-    if !store.apps.is_empty() {
-        items.push(json!({ "type": "header", "text": l.t("With a layout of their own", "Со своей раскладкой") }));
-        for (class, a) in &store.apps {
-            items.push(json!({ "type": "button", "id": format!("unpin:{class}"), "label": a.name, "text": l.t("Forget", "Забыть") }));
-        }
-    }
-    items.push(json!({ "type": "header", "text": l.t("The picture and the names", "Картинка и названия кнопок") }));
-    let auto = json!({ "value": "auto", "label": l.t("Auto", "Авто"), "note": l.t("by what is plugged in", "по подключённому") });
-    let looks: Vec<Value> = std::iter::once(auto).chain(Style::ALL.iter().map(|s| json!({ "value": s.1, "label": s.2 }))).collect();
-    items.push(json!({ "type": "choice", "look": "tiles", "id": LOOK, "label": l.t("The pad is drawn as", "Геймпад нарисован как"), "value": if l.auto { "auto" } else { l.style.id() }, "options": looks }));
+    items.push(json!({ "type": "link", "page": MORE, "label": l.t("The pad's picture, games' own layouts", "Вид геймпада и раскладки игр"), "value": if store.apps.is_empty() { String::new() } else { format!("{}: {}", l.t("games", "игр"), store.apps.len()) } }));
     json!({ "title": title(l), "items": items })
 }
 
@@ -1789,6 +1797,22 @@ fn hot_page(l: &Say, layout: &Layout, i: usize, whose: &str) -> Value {
     items.push(json!({ "type": "choice", "id": "place", "label": l.t("Its place", "Место по кругу"), "value": i, "options": places }));
     items.push(json!({ "type": "button", "id": "delete", "label": l.t("Take it out", "Убрать пункт"), "text": l.t("Delete", "Удалить"), "danger": true }));
     json!({ "title": format!("{}: {whose}", h.title(l)), "items": items })
+}
+
+/// How the pad is drawn, and who has a layout of their own.
+fn more_page(l: &Say, store: &Store) -> Value {
+    let mut items = Vec::new();
+    items.push(json!({ "type": "header", "text": l.t("The picture and the names", "Картинка и названия кнопок") }));
+    let auto = json!({ "value": "auto", "label": l.t("Auto", "Авто"), "note": l.t("by what is plugged in", "по подключённому") });
+    let looks: Vec<Value> = std::iter::once(auto).chain(Style::ALL.iter().map(|s| json!({ "value": s.1, "label": s.2 }))).collect();
+    items.push(json!({ "type": "choice", "look": "tiles", "id": LOOK, "label": l.t("The pad is drawn as", "Геймпад нарисован как"), "value": if l.auto { "auto" } else { l.style.id() }, "options": looks }));
+    if !store.apps.is_empty() {
+        items.push(json!({ "type": "header", "text": l.t("With a layout of their own", "Со своей раскладкой") }));
+        for (class, a) in &store.apps {
+            items.push(json!({ "type": "button", "id": format!("unpin:{class}"), "label": a.name, "text": l.t("Forget", "Забыть") }));
+        }
+    }
+    json!({ "title": l.t("The pad's picture, games' own layouts", "Вид геймпада и раскладки игр"), "items": items })
 }
 
 /// What a button, and the stick it is, does other than usual.
@@ -1871,7 +1895,7 @@ fn pad_page(l: &Say, id: &str, layout: &Layout, whose: &str) -> Value {
     match r.of().1 {
         Use::Scroll => items.push(json!({ "type": "toggle", "id": "turned", "label": l.t("The other way", "В обратную сторону"), "value": r.turned,
             "hint": l.t("Off: the page goes with the thumb, as on a phone", "Выключено: страница едет за пальцем, как на телефоне") })),
-        Use::Finger => items.push(json!({ "type": "link", "page": "finger", "label": l.t("Speed, size and look of the circle", "Скорость, размер и вид кружка"), "value": "" })),
+        Use::Finger => items.push(json!({ "type": "link", "page": "finger_set", "label": l.t("Speed, size and look of the circle", "Скорость, размер и вид кружка"), "value": "" })),
         _ => {}
     }
     // A DualSense's touchpad only clicks.
@@ -2100,6 +2124,7 @@ fn change(store: &mut Store, front: Option<Front>, page: &str, id: &str, v: &Val
     if kept::ours(page) {
         return kept::change(store, front.as_ref(), page, id, v);
     }
+    let page = if page == MORE { PAGE } else { page };
     let class = front.as_ref().map(|f| f.class.clone());
     if let Some(p) = page.strip_prefix(ONE).filter(|p| PADS.contains(p)) {
         let layout = store.layout_mut(class.as_deref());

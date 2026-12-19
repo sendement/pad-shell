@@ -3957,6 +3957,16 @@ pub fn part_icon(p: &Painter, c: Pos2, s: f32, col: Color32, page: &str) {
             p.line_segment([c + vec2(-s * 0.22, s * 0.13), c + vec2(s * 0.22, s * 0.13)], pen(s, col));
         }
         "finger" => target_icon(p, c, s, col),
+        crate::storage::PAGE => {
+            // A chip with its legs.
+            p.rect_stroke(Rect::from_center_size(c, vec2(s * 0.58, s * 0.58)), s * 0.1, pen(s, col), StrokeKind::Inside);
+            for k in [-0.16, 0.16] {
+                for side in [-1.0, 1.0] {
+                    p.line_segment([c + vec2(k * s, side * s * 0.3), c + vec2(k * s, side * s * 0.46)], pen(s, col));
+                    p.line_segment([c + vec2(side * s * 0.3, k * s), c + vec2(side * s * 0.46, k * s)], pen(s, col));
+                }
+            }
+        }
         "code" => {
             // A padlock.
             let body = Rect::from_center_size(c + vec2(0.0, s * 0.14), vec2(s * 0.72, s * 0.5));

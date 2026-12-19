@@ -128,6 +128,12 @@ pub struct Config {
     pub scripts: Vec<Script>,
     /// Pairs of stick modes to walk through (Xbox + L3). Unset: ours.
     pub stick_presets: Option<Vec<Preset>>,
+    /// Chosen in "Memory and disk" (see `storage`); unset: as the system has it.
+    pub zram_size: Option<u32>,
+    pub zram_algo: Option<String>,
+    pub disk_compress: Option<String>,
+    /// Screenshots in the PC profile: "kadr" (when there is one) or "own".
+    pub pc_shot: String,
     /// What the back paddles do (Ally: KEY_F14 = paddle1, KEY_F15 =
     /// paddle2): "desk" (PC layout on/off), "previous" (the app before),
     /// "menu" (switcher), "home", "keyboard", "screenshot" or "none".
@@ -287,6 +293,10 @@ impl Default for Config {
             keys_send: true,
             scripts: Vec::new(),
             stick_presets: None,
+            zram_size: None,
+            zram_algo: None,
+            disk_compress: None,
+            pc_shot: "kadr".into(),
             paddle1: "desk".into(),
             paddle2: "previous".into(),
             power_button: "sleep".into(),

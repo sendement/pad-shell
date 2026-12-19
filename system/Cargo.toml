@@ -1,0 +1,5 @@
+[package]
+name = "pad-shell-system"
+version = "0.1.0"
+edition = "2024"
+description = "Compressed memory and disk compression, set as root through pkexec"

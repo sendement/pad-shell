@@ -91,10 +91,19 @@ const ROUND: f32 = 22.0;
 /// Read the programs again after so long.
 const STALE: Duration = Duration::from_secs(60);
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Place {
+    Top,
+    List,
+    Tiles,
+}
+
 /// What can be pointed at and chosen.
 #[derive(Debug, Clone, PartialEq)]
 enum Key {
-    App(usize),
+    /// A program, and which of the menu's lists it is in: the same one may
+    /// be in several, and only one of them is chosen.
+    App(usize, Place),
     All,
     Back,
     Kind(usize),
@@ -401,7 +410,7 @@ impl Start {
     fn choose(&mut self, k: Key) {
         let Some(s) = &mut self.shown else { return };
         match k {
-            Key::App(i) => {
+            Key::App(i, _) => {
                 if let Some(a) = self.apps.get(i) {
                     let a = a.clone();
                     std::thread::spawn(move || apps::launch(&a));
@@ -717,7 +726,7 @@ fn first_found(s: &Shown, apps: &[App]) -> Option<Key> {
     if s.query.trim().is_empty() {
         return None;
     }
-    apps::search(apps, &s.query).first().map(|&i| Key::App(i))
+    apps::search(apps, &s.query).first().map(|&i| Key::App(i, Place::List))
 }
 
 /// The focus that way (or the next with Tab): the nearest thing there,
@@ -806,15 +815,15 @@ impl Pen<'_> {
 
     /// A program as an icon over its name.
     fn tile(&mut self, r: Rect, a: &App, i: usize, icon: f32) {
-        self.spot(r, Key::App(i), 12.0);
+        self.spot(r, Key::App(i, Place::List), 12.0);
         self.icon(a, pos2(r.center().x, r.top() + 10.0 + icon / 2.0), icon);
         let fg = self.fg();
         self.text(pos2(r.center().x, r.top() + 18.0 + icon), Align2::CENTER_TOP, &a.name, 12.5, fg, r.width() - 8.0);
     }
 
     /// A program as a line: icon, name (and what it is).
-    fn row(&mut self, r: Rect, a: &App, i: usize, icon: f32, more: bool) {
-        self.spot(r, Key::App(i), 10.0);
+    fn row(&mut self, r: Rect, a: &App, k: Key, icon: f32, more: bool) {
+        self.spot(r, k, 10.0);
         self.icon(a, pos2(r.left() + 8.0 + icon / 2.0, r.center().y), icon);
         let x = r.left() + icon + 18.0;
         let (fg, dim) = (self.fg(), self.dim());
@@ -907,7 +916,7 @@ fn keyboard_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
 /// A list of lines that scrolls inside `r`: programs, or a heading.
 enum Item {
     Head(String),
-    App(usize),
+    App(usize, Place),
 }
 
 fn list(pen: &mut Pen, s: &mut Shown, apps: &[App], r: Rect, items: &[Item], row_h: f32, icon: f32, more: bool) {
@@ -915,12 +924,12 @@ fn list(pen: &mut Pen, s: &mut Shown, apps: &[App], r: Rect, items: &[Item], row
     let tall: f32 = items.iter().map(|i| if matches!(i, Item::Head(_)) { 30.0 } else { row_h }).sum();
     // The focus kept in sight.
     if s.chase
-        && let Some(Key::App(f)) = &s.focus
+        && let Some(Key::App(f, at)) = &s.focus
     {
         let mut y = 0.0;
         for it in items {
             let h = if matches!(it, Item::Head(_)) { 30.0 } else { row_h };
-            if matches!(it, Item::App(i) if i == f) {
+            if matches!(it, Item::App(i, p) if i == f && p == at) {
                 s.scroll = s.scroll.clamp(y + h - r.height(), y);
             }
             y += h;
@@ -940,12 +949,12 @@ fn list(pen: &mut Pen, s: &mut Shown, apps: &[App], r: Rect, items: &[Item], row
                 }
                 y += 30.0;
             }
-            Item::App(i) => {
+            Item::App(i, place) => {
                 let b = Rect::from_min_size(pos2(r.left(), y), vec2(r.width(), row_h - 2.0));
                 if b.bottom() > r.top() && b.top() < r.bottom()
                     && let Some(a) = apps.get(*i)
                 {
-                    pen.row(b, a, *i, icon, more);
+                    pen.row(b, a, Key::App(*i, *place), icon, more);
                 }
                 y += row_h;
             }
@@ -964,7 +973,7 @@ fn by_letter(apps: &[App]) -> Vec<Item> {
             out.push(Item::Head(l.clone()));
             last = l;
         }
-        out.push(Item::App(i));
+        out.push(Item::App(i, Place::List));
     }
     out
 }
@@ -974,7 +983,7 @@ fn found(apps: &[App], q: &str) -> Vec<Item> {
     if hits.is_empty() {
         return vec![Item::Head("Ничего не нашлось".into())];
     }
-    hits.into_iter().map(Item::App).collect()
+    hits.into_iter().map(|i| Item::App(i, Place::List)).collect()
 }
 
 fn user() -> String {
@@ -1025,7 +1034,7 @@ fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], screen: R
                 found(apps, &s.query)
             } else {
                 let mut v = vec![Item::Head("Часто используемые".into())];
-                v.extend(top.iter().take(6).map(|&i| Item::App(i)));
+                v.extend(top.iter().take(6).map(|&i| Item::App(i, Place::Top)));
                 v.extend(by_letter(apps));
                 v
             };
@@ -1043,7 +1052,7 @@ fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], screen: R
                 }
                 pen.p.rect_filled(t, 8.0, ACCENT.gamma_multiply(0.55));
                 if let Some(a) = apps.get(i) {
-                    pen.spot(t, Key::App(i), 8.0);
+                    pen.spot(t, Key::App(i, Place::Tiles), 8.0);
                     pen.icon(a, t.center() - vec2(0.0, 10.0), side * 0.38);
                     pen.text(pos2(t.left() + 8.0, t.bottom() - 8.0), Align2::LEFT_BOTTOM, &a.name, 11.5, Color32::WHITE, side - 12.0);
                 }
@@ -1063,7 +1072,7 @@ fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], screen: R
             let items: Vec<Item> = match (typing, s.view) {
                 (true, _) => found(apps, &s.query),
                 (false, View::All) => by_letter(apps),
-                _ => top.iter().map(|&i| Item::App(i)).collect(),
+                _ => top.iter().map(|&i| Item::App(i, Place::Top)).collect(),
             };
             list(&mut pen, s, apps, area, &items, 44.0, 32.0, false);
             pen.p.line_segment([pos2(left.left() + 12.0, all.top() - 3.0), pos2(left.right() - 12.0, all.top() - 3.0)], Stroke::new(1.0, Color32::from_rgb(210, 214, 222)));
@@ -1117,8 +1126,8 @@ fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], screen: R
             let items: Vec<Item> = match (typing, s.view) {
                 (true, _) => found(apps, &s.query),
                 (false, View::All) => by_letter(apps),
-                (false, View::Kind(n)) => (0..apps.len()).filter(|&i| apps[i].kind == KINDS[n].0).map(Item::App).collect(),
-                _ => top.iter().map(|&i| Item::App(i)).collect(),
+                (false, View::Kind(n)) => (0..apps.len()).filter(|&i| apps[i].kind == KINDS[n].0).map(|i| Item::App(i, Place::List)).collect(),
+                _ => top.iter().map(|&i| Item::App(i, Place::Top)).collect(),
             };
             list(&mut pen, s, apps, area, &items, 46.0, 30.0, true);
             pen.p.line_segment([pos2(body.left() + 8.0, body.bottom() - 46.0), pos2(body.right() - 8.0, body.bottom() - 46.0)], Stroke::new(1.0, Color32::from_white_alpha(20)));
@@ -1139,7 +1148,7 @@ fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], screen: R
             let rows = list_of.len().div_ceil(cols);
             let tall = rows as f32 * cell.y;
             if s.chase
-                && let Some(Key::App(f)) = &s.focus
+                && let Some(Key::App(f, _)) = &s.focus
                 && let Some(n) = list_of.iter().position(|i| i == f)
             {
                 let y = (n / cols) as f32 * cell.y;
@@ -1171,7 +1180,7 @@ fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], screen: R
                 found(apps, &s.query)
             } else {
                 let mut v = vec![Item::Head("Часто используемые".into())];
-                v.extend(top.iter().map(|&i| Item::App(i)));
+                v.extend(top.iter().map(|&i| Item::App(i, Place::Top)));
                 v
             };
             let tall: f32 = items.iter().map(|i| if matches!(i, Item::Head(_)) { 30.0 } else { 52.0 }).sum::<f32>().min(screen.bottom() - f.bottom() - 60.0);

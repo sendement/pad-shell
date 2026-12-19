@@ -49,6 +49,7 @@ mod select;
 mod select_ui;
 mod sfx;
 mod start;
+mod storage;
 mod switcher;
 mod tune;
 
@@ -191,6 +192,9 @@ async fn main() -> anyhow::Result<()> {
             tokio::time::sleep(Duration::from_millis(16)).await;
         }
         return capture::save_png(&all, std::path::Path::new(&path));
+    }
+    if std::env::args().nth(1).as_deref() == Some("storage") {
+        return storage::run(&std::env::args().nth(2).unwrap_or_default()).await;
     }
     if std::env::args().nth(1).as_deref() == Some("screenshot") {
         let mut hypr = hypr::Hypr::new();
@@ -414,6 +418,8 @@ async fn main() -> anyhow::Result<()> {
     let mut fingers_on = false;
     // PC layout is on (a paddle).
     let mut desk_on = false;
+    // When the pad was last pressed: who asks, it or the desk.
+    let mut pad_at = Instant::now();
     // The panel waits for a chord; Xbox is held meanwhile.
     let (mut catching, mut caught_guide) = (false, false);
     let mut term = signal(SignalKind::terminate())?;
@@ -594,6 +600,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                     continue;
                 }
+                pad_at = Instant::now();
                 // Back paddles: their own actions, anywhere.
                 if matches!(b, Btn::Paddle1 | Btn::Paddle2) {
                     if !pressed {
@@ -1062,6 +1069,17 @@ async fn main() -> anyhow::Result<()> {
                             }
                             Err(e) => log::warn!("fingers: {e:#}"),
                         }
+                    }
+                }
+                // kadr wants a pointer: not for a pad that has none.
+                Out::Do(Action::Screenshot)
+                    if profile::current() == "pc"
+                        && (desk_on || fingers_on || pad_at.elapsed() > Duration::from_secs(2))
+                        && config::Config::load().pc_shot == "kadr"
+                        && let Some(kadr) = actions::kadr() =>
+                {
+                    if let Err(e) = actions::shot_by_kadr(&mut hypr, &kadr).await {
+                        log::warn!("kadr: {e:#}");
                     }
                 }
                 Out::Do(Action::PresetNext) => {

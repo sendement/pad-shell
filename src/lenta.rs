@@ -87,6 +87,8 @@ pub async fn serve() -> Result<()> {
         "press" if page == "code" && id.starts_with("shell:") => crate::off::press(&l, id),
         "press" if page == "code" => code_press(&l, id),
         "press" if page == "notes_set" && id == "sample" => notes_sample(&l),
+        "set" if page == crate::storage::PAGE => crate::storage::set(&l, id, &req["value"]),
+        "press" if page == crate::storage::PAGE => crate::storage::press(&l, id),
         "set" if crate::presets::ours(page) => crate::presets::set(&l, page, id, &req["value"]),
         "press" if crate::presets::ours(page) => crate::presets::press(page, id),
         "set" if crate::hotkeys::ours(page) => crate::hotkeys::set(&l, page, id, &req["value"]),
@@ -139,6 +141,7 @@ async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
             crate::lights::PAGE => crate::lights::page(l),
             crate::sfx::PAGE => crate::sfx::page(l),
             "keyboard" => keyboard_page(l),
+            crate::storage::PAGE => crate::storage::page(l),
             p if crate::presets::ours(p) => crate::presets::page(l, p),
             p if crate::hotkeys::ours(p) => crate::hotkeys::page(l, p),
             p => match crate::lenta_net::page(l, p) {
@@ -224,6 +227,7 @@ fn nav(l: &Lang) -> Value {
         Some(json!({ "page": "notes_set", "label": l.t("Notifications", "Уведомления"), "icon": "about", "group": look })),
         Some(json!({ "page": "sound", "label": l.t("Sounds", "Звуки"), "icon": "settings", "group": look })),
         Some(json!({ "page": "windows", "label": l.t("Windows", "Окна"), "icon": "sliders", "group": system })),
+        Some(json!({ "page": crate::storage::PAGE, "label": l.t("Memory and disk", "Память и диск"), "icon": "settings", "group": system })),
         Some(json!({ "page": "code", "label": l.t("Security", "Безопасность"), "icon": "about", "group": system })),
         Some(json!({ "page": "system", "label": l.t("About", "Об устройстве"), "icon": "about", "group": system })),
     ];
@@ -321,6 +325,18 @@ fn windows_page(l: &Lang) -> Value {
                 "options": crate::start::STYLES.iter().map(|(v, n)| json!({ "value": v, "label": n })).collect::<Vec<_>>() }),
         json!({ "type": "slider", "id": "start_top", "label": l.t("Most used in it", "Часто используемых в нём"),
                 "value": cfg.start_top, "min": 4, "max": 18, "step": 1 }),
+        json!({ "type": "choice", "id": "pc_shot", "label": l.t("Screenshots", "Скриншоты"),
+                "value": if crate::actions::kadr().is_some() { cfg.pc_shot.as_str() } else { "own" },
+                "disabled": crate::actions::kadr().is_none(),
+                "hint": if crate::actions::kadr().is_some() {
+                    l.t("From the pad with the sticks left to games: always the whole screen at once", "С пада, пока стики у игр, — всегда сразу весь экран")
+                } else {
+                    l.t("kadr is not installed", "Программа kadr не установлена")
+                },
+                "options": [
+                    { "value": "kadr", "label": l.t("kadr: an area, notes on it", "kadr: область и пометки") },
+                    { "value": "own", "label": l.t("The whole screen at once", "Сразу весь экран") },
+                ] }),
         json!({ "type": "slider", "id": "bar_spaces_size", "label": l.t("Workspace dots", "Точки рабочих столов"),
                 "value": (cfg.bar_spaces_size * 100.0).round(), "min": 50, "max": 200, "step": 10, "unit": "%" }),
     ]);
@@ -414,6 +430,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "bar_spaces_size" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0)),
         "start_style" => config::set(id, toml_edit::value(v.as_str().unwrap_or("win11"))),
         "start_top" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(8.0).round() as i64)),
+        "pc_shot" => config::set(id, toml_edit::value(v.as_str().unwrap_or("kadr"))),
         "pc_close_launcher" => {
             let r = config::set(id, toml_edit::value(v.as_bool().unwrap_or(true)));
             crate::theme::apply_hypr();

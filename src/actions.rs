@@ -222,6 +222,19 @@ async fn other_monitor(h: &mut Hypr) -> Result<Option<(String, i64, bool)>> {
     Ok(Some((m["name"].as_str().unwrap_or_default().to_owned(), m["activeWorkspace"]["id"].as_i64().unwrap_or(1), crate::profile::of_monitor(m) != "pc")))
 }
 
+/// The screenshot program of the same author, if it is here.
+pub fn kadr() -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let home = std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".local/bin"));
+    std::env::split_paths(&path).chain(home).map(|d| d.join("kadr")).find(|p| p.is_file())
+}
+
+/// kadr over the screen: an area, a window, notes on it.
+pub async fn shot_by_kadr(h: &mut Hypr, kadr: &std::path::Path) -> Result<()> {
+    let cmd = format!("'{}' capture", kadr.display().to_string().replace('\'', "'\\''"));
+    h.dispatch(&format!("hl.dsp.exec_cmd({})", crate::hypr::lua_str(&cmd))).await
+}
+
 /// The monitor into Pictures/Screenshots (the user's own pictures folder).
 fn screenshot(output: &str) -> Result<std::path::PathBuf> {
     let pics = std::process::Command::new("xdg-user-dir")

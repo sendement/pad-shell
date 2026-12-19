@@ -2,3 +2,6 @@
 # shortcuts (the Xbox button, Xbox + A), so the shell cannot tell them from
 # the real Xbox button. 0: they report keys of their own.
 ACTION=="add|change|bind", SUBSYSTEM=="hid", KERNEL=="0003:0B05:1B4C*", DRIVER=="asus_rog_ally", TEST=="qam_mode", ATTR{qam_mode}="0"
+# The gyroscope measures 25 times a second by default: too seldom to aim by it.
+# The shell asks for more while a game needs it, and puts it back after.
+ACTION=="add|change|bind", SUBSYSTEM=="iio", ATTR{name}=="bmi323-imu", RUN+="/usr/bin/chgrp input /sys%p/in_anglvel_sampling_frequency /sys%p/in_accel_sampling_frequency", RUN+="/usr/bin/chmod g+w /sys%p/in_anglvel_sampling_frequency /sys%p/in_accel_sampling_frequency"

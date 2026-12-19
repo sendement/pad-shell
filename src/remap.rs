@@ -1405,7 +1405,7 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
         return p;
     }
     if page == GYRO {
-        let mut p = gyro_page(l, layout, &whose);
+        let mut p = gyro_page(l, layout, &whose, (crate::iio::here(), crate::iio::fast()));
         if front.as_ref().is_some_and(|f| f.sony)
             && let Some(items) = p["items"].as_array_mut()
         {
@@ -1533,7 +1533,8 @@ fn pad_name(l: &Say, id: &str) -> &'static str {
     }
 }
 
-fn gyro_page(l: &Say, layout: &Layout, whose: &str) -> Value {
+/// `own`: the handheld has a gyroscope too, `fast`: a good one.
+fn gyro_page(l: &Say, layout: &Layout, whose: &str, (own, fast): (bool, bool)) -> Value {
     let g = &layout.gyro;
     let when = g.when();
     let held: Vec<(&str, String)> = BUTTONS
@@ -1572,7 +1573,16 @@ fn gyro_page(l: &Say, layout: &Layout, whose: &str) -> Value {
             "If it creeps by itself, put the pad on a table for two seconds: its gyroscope finds its nought.",
             "Если прицел ползёт сам, положи геймпад на стол на пару секунд: гироскоп найдёт свой ноль.") }));
     }
-    items.push(json!({ "type": "text", "text": l.t("For now only DualSense and DualShock 4.", "Пока работает только с DualSense и DualShock 4.") }));
+    items.push(json!({ "type": "text", "text": if own {
+        l.t("Works with DualSense, DualShock 4 and this handheld itself.", "Работает с DualSense, DualShock 4 и самой приставкой.")
+    } else {
+        l.t("For now only DualSense and DualShock 4.", "Пока работает только с DualSense и DualShock 4.")
+    } }));
+    if own && !fast {
+        items.push(json!({ "type": "text", "text": l.t(
+            "The handheld's own gyroscope measures too seldom, aiming goes by steps: the shell may not change that without its udev rule.",
+            "Гироскоп самой приставки измеряет слишком редко, и прицел идёт рывками: без правила udev оболочке не разрешено это изменить.") }));
+    }
     json!({ "title": format!("{}: {whose}", l.t("Gyroscope", "Гироскоп")), "items": items })
 }
 

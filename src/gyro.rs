@@ -11,6 +11,8 @@ use std::sync::atomic::AtomicBool;
 /// The game in front has a use for it; it is being used right now.
 pub static WANTED: AtomicBool = AtomicBool::new(false);
 pub static AIM: AtomicBool = AtomicBool::new(false);
+/// The built-in pad is in hand, not one beside it.
+pub static OWN: AtomicBool = AtomicBool::new(true);
 
 type V3 = [f32; 3];
 

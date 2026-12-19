@@ -19,6 +19,7 @@ mod hypr;
 mod lock;
 mod icons;
 mod idle;
+mod iio;
 mod theme;
 mod today;
 mod lenta;

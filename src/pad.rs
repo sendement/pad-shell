@@ -637,6 +637,7 @@ async fn run(
     let mut paddles = find_paddles();
     // A pad beside the built-in one; which of them was used last.
     let (ext_tx, mut ext_rx) = mpsc::unbounded_channel();
+    crate::iio::spawn(ext_tx.clone());
     let shakers = [steampad::spawn(ext_tx.clone()), crate::sonypad::spawn(ext_tx, h.held.clone())];
     // Each knows whether it is the one in hand.
     let shake = |r: steampad::Rumble| shakers.iter().for_each(|s| {
@@ -677,7 +678,8 @@ async fn run(
         }
         // The shell took the pad (or gave it back): nothing stays held.
         let held = h.held.load(Ordering::SeqCst);
-        let aims = by_ext && !held && !lent && desk.is_none() && !out.buttons.steams() && out.buttons.aims();
+        let aims = !held && !lent && desk.is_none() && !(by_ext && out.buttons.steams()) && out.buttons.aims();
+        gyro::OWN.store(!by_ext, Ordering::SeqCst);
         gyro::AIM.store(aims, Ordering::SeqCst);
         if held != was_held {
             if held {

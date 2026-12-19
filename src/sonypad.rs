@@ -293,7 +293,7 @@ impl Motion {
                     };
                     (self.stamp, self.at) = (stamp.take(), Some(now));
                     let of = |i: usize| self.now[i] as f32 / self.unit[i / 3];
-                    let aims = gyro::AIM.load(Ordering::SeqCst);
+                    let aims = gyro::AIM.load(Ordering::SeqCst) && !gyro::OWN.load(Ordering::SeqCst);
                     let (x, y) = self.sense.read([of(0), of(1), of(2)], [of(3), of(4), of(5)], dt, aims);
                     if aims {
                         turned(x, y, dt);

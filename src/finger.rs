@@ -157,6 +157,29 @@ impl F {
     }
 }
 
+/// The wheel turns what is under the pointer, and without a stick for that
+/// the pointer is wherever it was left: it is put right as scrolling starts.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Aim {
+    #[default]
+    No,
+    Wanted,
+    Asked,
+    Done,
+}
+
+/// Where to scroll in a window in front (`at`, `size`): where the finger is,
+/// if it is over it; where the pointer is, if it is (None: it stays); else
+/// in the middle.
+pub fn scroll_at(at: (f32, f32), size: (f32, f32), finger: Option<(f32, f32)>, pointer: (f32, f32)) -> Option<(f32, f32)> {
+    let over = |p: &(f32, f32)| p.0 >= at.0 && p.1 >= at.1 && p.0 < at.0 + size.0 && p.1 < at.1 + size.1;
+    match finger.filter(over) {
+        None if over(&pointer) => None,
+        None => Some((at.0 + size.0 / 2.0, at.1 + size.1 / 2.0)),
+        f => f,
+    }
+}
+
 /// A thumb on a trackpad.
 #[derive(Clone, Copy)]
 struct Thumb {
@@ -215,6 +238,7 @@ pub struct Fingers {
     chosen: Option<Chosen>,
     /// PC layout: right stick the mouse, left the wheel, buttons not ours.
     desk: bool,
+    aim: Aim,
     /// The trackpads' thumbs; the fingers are here for them alone; since
     /// when they are idle; where they were, on which monitor.
     thumbs: [Option<Thumb>; FINGERS],
@@ -310,6 +334,7 @@ impl Fingers {
             radial: None,
             chosen: None,
             desk: false,
+            aim: Aim::No,
             thumbs: [None; FINGERS],
             press: 0.5,
             pads_only: false,
@@ -594,6 +619,9 @@ impl Fingers {
         }
         let f = (v as f32 / 32767.0).clamp(-1.0, 1.0);
         if is_x { self.f[i].sx = f } else { self.f[i].sy = f }
+        if self.f[i].mode == Mode::Scroll && self.f[i].sx.hypot(self.f[i].sy) <= DEADZONE {
+            self.aim = Aim::No;
+        }
         self.point(i);
         true
     }
@@ -734,6 +762,21 @@ impl Fingers {
         }
     }
 
+    /// Scrolling waits for the pointer to be put right: on which monitor, and
+    /// where a finger is there. Asked once, then `aimed`.
+    pub fn aim_wanted(&mut self) -> Option<(String, Option<(f32, f32)>)> {
+        if self.aim != Aim::Wanted {
+            return None;
+        }
+        self.aim = Aim::Asked;
+        let s = self.setup.as_ref()?;
+        Some((s.output.clone(), self.f.iter().find(|f| f.finger()).map(|f| (f.x, f.y))))
+    }
+
+    pub fn aimed(&mut self) {
+        self.aim = Aim::Done;
+    }
+
     /// Fingers that move: the stick is off the middle.
     pub fn moving(&self) -> bool {
         self.active() && self.f.iter().any(|f| f.mode != Mode::None && f.menu.is_none() && f.sx.hypot(f.sy) > DEADZONE)
@@ -765,6 +808,13 @@ impl Fingers {
                             rel(RelativeAxisCode::REL_X, px as i32),
                             rel(RelativeAxisCode::REL_Y, py as i32),
                         ]);
+                    }
+                    continue;
+                }
+                // A stick that is the mouse puts the pointer itself.
+                Mode::Scroll if self.aim != Aim::Done && !self.f.iter().any(|f| f.mode == Mode::Mouse) => {
+                    if self.aim == Aim::No {
+                        self.aim = Aim::Wanted;
                     }
                     continue;
                 }
@@ -899,6 +949,17 @@ impl Fingers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrolls_in_the_window_in_front() {
+        let (at, size) = ((1000.0, 40.0), (800.0, 600.0));
+        // The pointer was left in another window.
+        assert_eq!(scroll_at(at, size, None, (10.0, 100.0)), Some((1400.0, 340.0)));
+        assert_eq!(scroll_at(at, size, Some((20.0, 100.0)), (10.0, 100.0)), Some((1400.0, 340.0)));
+        // Under the finger first, then where the pointer is.
+        assert_eq!(scroll_at(at, size, Some((1010.0, 100.0)), (1100.0, 100.0)), Some((1010.0, 100.0)));
+        assert_eq!(scroll_at(at, size, Some((20.0, 100.0)), (1100.0, 100.0)), None);
+    }
 
     #[test]
     fn a_thumb_moves_the_circle_as_a_touchpad_does() {

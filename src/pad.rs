@@ -50,6 +50,8 @@ pub enum FingerCmd {
     Click(KeyCode),
     /// PC layout on (on this monitor) or off.
     Desk(Option<finger::Setup>),
+    /// The pointer is where the wheel is to turn.
+    Aimed,
     /// Where a thumb on a trackpad is a finger.
     Pads(finger::Setup),
     /// Press Guide on the virtual pad, with A or alone.
@@ -800,6 +802,7 @@ async fn run(
                         out.rest(virt.device_mut());
                     }
                 }
+                Some(FingerCmd::Aimed) => fingers.aimed(),
                 Some(FingerCmd::Pads(setup)) => fingers.set_pads(setup),
                 Some(FingerCmd::Set(setup)) => {
                     want = setup.clone();
@@ -878,6 +881,20 @@ async fn run(
                 last_frame = now;
                 if fingers.moving() && fingers_ok(h.held.load(Ordering::SeqCst), ui, guide_down) {
                     fingers.tick(dt);
+                    if let Some((output, at)) = fingers.aim_wanted() {
+                        if h.held.load(Ordering::SeqCst) {
+                            // Over the shell's own screen.
+                            fingers.aimed();
+                        } else {
+                            let tx = h.fingers.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) = crate::actions::pointer_to_front(&mut crate::hypr::Hypr::new(), &output, at).await {
+                                    log::debug!("scrolling: {e:#}");
+                                }
+                                let _ = tx.send(FingerCmd::Aimed);
+                            });
+                        }
+                    }
                 }
                 // A game's pointer, by a stick.
                 fingers.shift(out.buttons.moved(dt));

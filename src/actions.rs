@@ -342,6 +342,26 @@ pub async fn finger_setup(h: &mut Hypr) -> Result<crate::finger::Setup> {
     })
 }
 
+/// The pointer into the window in front, for the wheel to turn there.
+/// `finger`: where one is on monitor `output`.
+pub async fn pointer_to_front(h: &mut Hypr, output: &str, finger: Option<(f32, f32)>) -> Result<()> {
+    let w = h.json("activewindow").await?;
+    let two = |v: &serde_json::Value| Some((v[0].as_f64()? as f32, v[1].as_f64()? as f32));
+    let (at, size) = (two(&w["at"]).context("no window in front")?, two(&w["size"]).context("no size")?);
+    let p = h.json("cursorpos").await?;
+    let pointer = (p["x"].as_f64().unwrap_or(-1.0) as f32, p["y"].as_f64().unwrap_or(-1.0) as f32);
+    let mons = h.json("monitors").await?;
+    let m = mons.as_array().and_then(|a| a.iter().find(|m| m["name"].as_str() == Some(output)));
+    let corner = m.and_then(|m| Some((m["x"].as_f64()? as f32, m["y"].as_f64()? as f32)));
+    let finger = finger.zip(corner).map(|(f, c)| (f.0 + c.0, f.1 + c.1));
+    if let Some((x, y)) = crate::finger::scroll_at(at, size, finger, pointer) {
+        h.dispatch(&format!("hl.dsp.cursor.move({{ x = {}, y = {} }})", x.round(), y.round())).await?;
+        // For the window to learn of it before the wheel turns.
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
 /// A workspace's windows as they lie on the screen, the topmost last, and
 /// whether a full-screen one is in front.
 fn windows_seen(clients: &[serde_json::Value], ws: i64, (mx, my): (f64, f64)) -> (Vec<Win>, bool) {

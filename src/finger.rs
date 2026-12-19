@@ -37,6 +37,8 @@ pub struct Setup {
     pub screen: (f32, f32),
     /// The shell's zoom there (the circle grows with it).
     pub ui: f32,
+    /// And that of the panel, the apps menu and the windows.
+    pub menu: f32,
 }
 
 impl Setup {

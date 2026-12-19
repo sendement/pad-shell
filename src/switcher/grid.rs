@@ -223,7 +223,7 @@ pub(super) struct Lay {
 pub(super) fn lay(s: &Shown, g: &Grid) -> Lay {
     let (sw, sh) = s.screen_size;
     let z = s.ui.max(0.1);
-    let strip = crate::bar::strip(s.ui);
+    let strip = crate::bar::strip();
     let hint_y = sh - strip.1 - 12.0 * z;
     let label = 18.0 * z;
     let row_bottom = hint_y - HINT * z - 14.0 * z - label;
@@ -1015,7 +1015,7 @@ pub(super) fn draw(
         (_, Some(q)) if chosen.and_then(|i| s.cards.get(i)).is_some_and(|c| c.fullscreen) => 1.0 - q,
         _ => 1.0,
     };
-    crate::bar::paint_over(ui, s.ui, z, full);
+    crate::bar::paint_over(ui, z, full);
     if k > 0.0 {
         let hint = if g.carry.is_some() {
             "←→ стол    A положить сюда    B отмена"

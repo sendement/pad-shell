@@ -2225,7 +2225,7 @@ fn sheet(size: (u32, u32), ui: f32, left: bool, k: f32) -> Rect {
 /// The screen but for the dock, points.
 fn free(size: (u32, u32), ui: f32) -> Rect {
     let (w, h) = (size.0 as f32 / ui, size.1 as f32 / ui);
-    let (top, bottom) = crate::bar::strip(ui);
+    let (top, bottom) = crate::bar::strip();
     Rect::from_min_max(pos2(0.0, top / ui), pos2(w, h - bottom / ui))
 }
 
@@ -2313,7 +2313,7 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown, all: &All, size: (u32, u32), pics: &mu
     let p = ui.painter().clone();
     p.rect_filled(ui.max_rect(), 0.0, Color32::from_black_alpha((70.0 * k + 60.0 * m) as u8));
     // The dock over the dim and the blur, as it is under them.
-    crate::bar::paint_over(ui, s.zoom, s.ui, crate::bar::full_on(&s.output));
+    crate::bar::paint_over(ui, s.ui, crate::bar::full_on(&s.output));
     // Off the edges it is a card: round all the way.
     let round = if margin() > 0.0 { ROUND } else { ROUND * m };
     p.rect_filled(r, round, panel_back(18, 20, 27, 246));
@@ -3740,7 +3740,7 @@ impl LayerShellHandler for Panel {
         self.size = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
         if let Some(s) = &mut self.shown {
             // All of it fits beside the dock and off the edges.
-            let (top, bottom) = crate::bar::strip(s.zoom);
+            let (top, bottom) = crate::bar::strip();
             let room = self.size.1 as f32 - top - bottom;
             s.ui = s.zoom.min(room / (HEIGHT + margin() * 2.0)).max(0.1);
         }

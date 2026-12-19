@@ -109,6 +109,8 @@ local function save()
     local m = hl.get_active_monitor()
     if m then P.profile = P.profiles[key(m)] or P.profile end
     local lines = {}
+    -- Hyprland's own stand-in while no monitor is there.
+    P.profiles.FALLBACK = nil
     for k, p in pairs(P.profiles) do lines[#lines + 1] = p .. "\t" .. k .. "\n" end
     table.sort(lines)
     write(all_file, table.concat(lines))

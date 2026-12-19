@@ -149,6 +149,11 @@ impl Data {
         Data { game_profile: m.game, ..self.clone() }
     }
 
+    /// The dock's zoom on the monitor looked at: the menus have their own.
+    fn zoom(&self) -> f32 {
+        self.monitors.get(self.focused).map_or(1.0, |m| m.ui)
+    }
+
     /// Off the edge, points of the bar's own zoom.
     fn off(&self) -> f32 {
         if self.bubble { self.margin.max(6.0) } else { 0.0 }
@@ -207,24 +212,25 @@ pub fn gather_once() {
 }
 
 /// What the bar takes of the top and the bottom of a monitor, logical px.
-pub fn strip(ui_scale: f32) -> (f32, f32) {
+pub fn strip() -> (f32, f32) {
     match &*NOW.lock().unwrap_or_else(|e| e.into_inner()) {
-        Some((d, _)) if d.on && d.bottom => (0.0, height(d, ui_scale) as f32),
-        Some((d, _)) if d.on => (height(d, ui_scale) as f32, 0.0),
+        Some((d, _)) if d.on && d.bottom => (0.0, height(d, d.zoom()) as f32),
+        Some((d, _)) if d.on => (height(d, d.zoom()) as f32, 0.0),
         _ => (0.0, 0.0),
     }
 }
 
 /// The bar's picture over something full-screen that hides the bar itself.
-/// `ui_scale` is the monitor's, `z` logical pixels to a point of `ui`;
+/// `z`: logical pixels to a point of `ui`;
 /// `full`: 1 = the bar, 0 = islands, between = one turning into the other.
 /// Returns how much of the bottom edge it takes, in points.
-pub fn paint_over(ui: &mut egui::Ui, ui_scale: f32, z: f32, full: f32) -> f32 {
+pub fn paint_over(ui: &mut egui::Ui, z: f32, full: f32) -> f32 {
     let Some((data, mode)) = NOW.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return 0.0 };
     if !data.on {
         return 0.0;
     }
     let screen = ui.max_rect();
+    let ui_scale = data.zoom();
     let bar = height(&data, ui_scale);
     let lk = Look { ui: ui_scale * data.size / z, big: if data.game_profile { 1.0 } else { 0.0 }, mon: data.focused };
     let edge = if data.bottom { screen.bottom() } else { screen.top() };

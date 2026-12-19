@@ -254,7 +254,8 @@ async fn scale_items(h: &mut Hypr, l: &Lang) -> Vec<Value> {
             "type": "slider", "id": "ui_zoom",
             "label": l.t("Shell screens", "Экраны шелла"),
             "value": (cfg.ui_zoom * 100.0).round(), "min": 70, "max": 200, "step": 5, "unit": "%",
-            "hint": l.t("On top of what suits this screen", "Поверх того, что подходит этому экрану")
+            "hint": l.t("The dock, notifications, menus of the built-in screen. Menus of another: in \"Screen\"",
+                        "Док, уведомления и меню встроенного экрана. Меню внешнего — в разделе «Экран»")
         }),
     ];
     if let (Some(a), Some(t)) = (auto, total) {
@@ -331,7 +332,17 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         }
         "gesture_edge" => config::set("gesture_edge", toml_edit::value(v.as_f64().unwrap_or(6.0).round())),
         "gestures" => config::set("gestures", toml_edit::value(v.as_bool().unwrap_or(true))),
-        "osk_width" => config::set("osk_width", toml_edit::value(v.as_f64().unwrap_or(70.0).round() / 100.0)),
+        id if id == "osk_width" || id.starts_with("osk_width:") => {
+            let of = id.strip_prefix("osk_width:").unwrap_or_default();
+            match crate::screen::named(of) {
+                Some(m) => {
+                    let [_, x, y] = m.osk(&Config::load());
+                    m.set_osk([v.as_f64().unwrap_or(70.0).round() as f32 / 100.0, x, y])
+                }
+                None => Ok(()),
+            }
+        }
+        id if id.starts_with("menu_zoom:") => config::set_menu_zoom(&id["menu_zoom:".len()..], v.as_f64().unwrap_or(100.0) / 100.0),
         "osk_theme" => config::set("osk_theme", toml_edit::value(v.as_str().unwrap_or("dark"))),
         "osk_snap" => config::set("osk_snap", toml_edit::value(v.as_str().unwrap_or("grid"))),
         "osk_grid" => config::set("osk_grid", toml_edit::value(v.as_i64().or(v.as_f64().map(|f| f as i64)).unwrap_or(3))),
@@ -489,8 +500,8 @@ fn keyboard_page(l: &Lang) -> Value {
         json!({
             "type": "slider", "id": "osk_width",
             "label": l.t("Width", "Ширина"),
-            "value": (cfg.osk_width * 100.0).round(), "min": 30, "max": 100, "step": 5, "unit": "%",
-            "hint": l.t("Of the screen's width", "От ширины экрана")
+            "value": (crate::screen::named("").map_or(cfg.osk_width, |m| m.osk(&cfg)[0]) * 100.0).round(), "min": 30, "max": 100, "step": 5, "unit": "%",
+            "hint": l.t("Of the screen's width; each screen has its own", "От ширины экрана; у каждого экрана своя")
         }),
         json!({
             "type": "choice", "id": "osk_theme",
@@ -657,6 +668,12 @@ fn screen_page(l: &Lang) -> Value {
             let value = m.chosen(&cfg, pc).map_or("auto".into(), |_| format!("{:.4}", m.wanted(&cfg, pc)));
             own.push(json!({ "type": "choice", "id": format!("{key}:{}", m.id), "label": label, "value": value, "options": options }));
         }
+        own.push(json!({ "type": "slider", "id": format!("menu_zoom:{}", m.id), "label": l.t("Shell menus", "Меню шелла"),
+            "value": (m.menu_zoom(&cfg) * 100.0).round(), "min": 50, "max": 200, "step": 5, "unit": "%",
+            "hint": l.t("The panel, settings and the apps menu; seen when opened again", "Боковая панель, настройки и меню приложений; видно при новом открытии") }));
+        own.push(json!({ "type": "slider", "id": format!("osk_width:{}", m.name), "label": l.t("Screen keyboard", "Экранная клавиатура"),
+            "value": (m.osk(&cfg)[0] * 100.0).round(), "min": 30, "max": 100, "step": 5, "unit": "%",
+            "hint": l.t("Of the screen's width", "От ширины экрана") }));
         for mut i in own {
             i["for"] = json!(m.id);
             items.push(i);

@@ -318,7 +318,7 @@ pub fn draw(ui: &mut egui::Ui, bg: Option<&egui::TextureHandle>, zoom: f32, aski
             p.rect_filled(screen, 0.0, Color32::from_rgb(14, 16, 22));
         }
     }
-    let below = crate::bar::paint_over(ui, zoom, zoom, 1.0);
+    let below = crate::bar::paint_over(ui, zoom, 1.0);
     if asking {
         return;
     }

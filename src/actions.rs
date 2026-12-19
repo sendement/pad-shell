@@ -238,7 +238,8 @@ pub async fn finger_setup(h: &mut Hypr) -> Result<crate::finger::Setup> {
         .context("no focused monitor")?;
     let f = |k: &str| m[k].as_f64().unwrap_or(0.0);
     let scale = f("scale").max(0.1);
-    let ui = crate::config::Config::load().ui_scale(
+    let cfg = crate::config::Config::load();
+    let ui = cfg.ui_scale(
         (f("width"), f("height")),
         scale,
         (f("physicalWidth"), f("physicalHeight")),
@@ -250,6 +251,7 @@ pub async fn finger_setup(h: &mut Hypr) -> Result<crate::finger::Setup> {
         output: m["name"].as_str().unwrap_or_default().to_owned(),
         screen: ((w / scale) as f32, (h / scale) as f32),
         ui,
+        menu: crate::screen::read(m).map_or(ui, |m| m.menu(&cfg)),
     })
 }
 

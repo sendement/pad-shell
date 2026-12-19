@@ -25,6 +25,12 @@ pub struct Config {
     pub scale_pc: std::collections::BTreeMap<String, f64>,
     /// On top of "auto": bigger (1.2) or smaller (0.9).
     pub ui_zoom: f32,
+    /// The size of the panel, the apps menu and the windows on a monitor
+    /// (by its description), and the shell's keyboard there: width, x, y.
+    /// One not here: `ui_zoom` and `osk_*` on the device's own screen, what
+    /// suits it on another.
+    pub menu_zoom: std::collections::BTreeMap<String, f64>,
+    pub osk_on: std::collections::BTreeMap<String, [f64; 3]>,
     /// Stick modes (Xbox + R3): "none", "finger", "mouse" or "scroll" for
     /// each stick. Unset: as the older finger_stick says.
     pub stick_right: Option<String>,
@@ -214,6 +220,8 @@ impl Default for Config {
             scale_game: Default::default(),
             scale_pc: Default::default(),
             ui_zoom: 1.0,
+            menu_zoom: Default::default(),
+            osk_on: Default::default(),
             stick_right: None,
             stick_left: None,
             finger_stick: "right".into(),
@@ -412,6 +420,11 @@ impl Config {
     /// The shell's own zoom on a monitor of `px` pixels (as Hyprland lays
     /// them out, its scale included) and `mm` millimetres.
     pub fn ui_scale(&self, px: (f64, f64), hypr_scale: f64, mm: (f64, f64)) -> f32 {
+        self.scale_by(self.ui_zoom, 1.0, px, hypr_scale, mm)
+    }
+
+    /// The same with another size of the user's, `zoom`, and down to `least`.
+    pub fn scale_by(&self, zoom: f32, least: f64, px: (f64, f64), hypr_scale: f64, mm: (f64, f64)) -> f32 {
         let fixed = match &self.ui_scale {
             toml::Value::Float(f) => Some(*f),
             toml::Value::Integer(i) => Some(*i as f64),
@@ -423,7 +436,7 @@ impl Config {
         let (mut pw, mut ph) = mm;
         // Unknown size (projectors, some TVs): as laid out.
         if pw <= 0.0 || ph <= 0.0 || px.0 <= 0.0 {
-            return self.ui_zoom.clamp(0.5, 4.0);
+            return zoom.clamp(0.5, 4.0);
         }
         // A rotated panel reports its size as mounted.
         if (px.0 > px.1) != (pw > ph) {
@@ -432,8 +445,8 @@ impl Config {
         let diag = (pw * pw + ph * ph).sqrt() / 25.4;
         let ppi = px.0 / (pw / 25.4);
         // Hyprland's own scale already made things this much bigger.
-        let z = ppi / target_ppi(diag) / hypr_scale.max(0.1) * self.ui_zoom as f64;
-        ((z * 20.0).round() / 20.0).clamp(1.0, 4.0) as f32
+        let z = ppi / target_ppi(diag) / hypr_scale.max(0.1) * zoom as f64;
+        ((z * 20.0).round() / 20.0).clamp(least, 4.0) as f32
     }
 }
 
@@ -446,6 +459,23 @@ pub fn set_hz(id: &str, hz: Option<f64>) -> anyhow::Result<()> {
     };
     let table: toml_edit::InlineTable = map.iter().map(|(k, v)| (k.as_str(), toml_edit::Value::from(*v))).collect();
     set("hz", toml_edit::value(table))
+}
+
+/// The size of the shell's menus on a monitor.
+pub fn set_menu_zoom(id: &str, zoom: f64) -> anyhow::Result<()> {
+    let mut map = Config::load().menu_zoom;
+    map.insert(id.to_owned(), (zoom * 100.0).round() / 100.0);
+    let table: toml_edit::InlineTable = map.iter().map(|(k, v)| (k.as_str(), toml_edit::Value::from(*v))).collect();
+    set("menu_zoom", toml_edit::value(table))
+}
+
+/// Where and how wide the keyboard is on a monitor.
+pub fn set_osk_on(id: &str, at: [f64; 3]) -> anyhow::Result<()> {
+    let mut map = Config::load().osk_on;
+    map.insert(id.to_owned(), at);
+    let list = |v: &[f64; 3]| v.iter().map(|x| (x * 1000.0).round() / 1000.0).collect::<toml_edit::Array>();
+    let table: toml_edit::InlineTable = map.iter().map(|(k, v)| (k.as_str(), toml_edit::Value::from(list(v)))).collect();
+    set("osk_on", toml_edit::value(table))
 }
 
 /// Where a monitor is to the first one.

@@ -1019,7 +1019,7 @@ fn draw(
     };
     backdrop(ui, screen, wall, k, k);
     let p = ui.painter().clone();
-    let strip = crate::bar::strip(s.ui);
+    let strip = crate::bar::strip();
     let others = k * (1.0 - zoom.map_or(0.0, |(_, z)| z));
     for (i, card) in s.cards.iter().enumerate() {
         let mut r = card_rect(i);
@@ -1134,7 +1134,7 @@ fn draw(
         (_, Some((i, z))) if fs(Some(i)) => 1.0 - z,
         _ => 1.0,
     };
-    let below = crate::bar::paint_over(ui, s.ui, z, full);
+    let below = crate::bar::paint_over(ui, z, full);
     if k > 0.0 && zoom.is_none() {
         p.text(
             pos2(sw / 2.0, sh - 14.0 - below),

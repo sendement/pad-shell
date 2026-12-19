@@ -10,7 +10,7 @@ pub mod keys;
 pub mod vk;
 
 use crate::chord::Btn;
-use crate::config::{self, Config};
+use crate::config::Config;
 use crate::switcher::{Gl, init_egl};
 use egui::{Color32, FontId, Rect, Stroke, pos2, vec2};
 use keys::{OskKey, Slot};
@@ -658,12 +658,13 @@ impl Osk {
         } else {
             first
         };
+        let [width, x, y] = crate::screen::named(&p.output).map_or([cfg.osk_width, cfg.osk_x, cfg.osk_y], |m| m.osk(&cfg));
         let s = Shown {
             output: p.output,
             screen: p.screen,
-            width: cfg.osk_width.clamp(MIN_W, MAX_W),
-            x: cfg.osk_x.clamp(0.0, 1.0),
-            y: cfg.osk_y.clamp(0.0, 1.0),
+            width: width.clamp(MIN_W, MAX_W),
+            x: x.clamp(0.0, 1.0),
+            y: y.clamp(0.0, 1.0),
             theme: cfg.osk_theme,
             hints: cfg.osk_hints,
             snap: cfg.osk_snap,
@@ -763,11 +764,9 @@ impl Osk {
     /// Keep where and how big it is for next time.
     fn save_place(&self) {
         let Some(s) = &self.shown else { return };
-        let r = |v: f32| ((v * 1000.0).round() / 1000.0) as f64;
-        for (k, v) in [("osk_width", s.width), ("osk_x", s.x), ("osk_y", s.y)] {
-            if let Err(e) = config::set(k, toml_edit::value(r(v))) {
-                log::warn!("osk: save {k}: {e:#}");
-            }
+        let Some(m) = crate::screen::named(&s.output).filter(|m| m.name == s.output) else { return };
+        if let Err(e) = m.set_osk([s.width, s.x, s.y]) {
+            log::warn!("osk: save its place: {e:#}");
         }
     }
 
@@ -838,9 +837,7 @@ impl Osk {
                 }
                 Btn::Y => {
                     let d = Config::default();
-                    s.width = d.osk_width;
-                    s.x = d.osk_x;
-                    s.y = d.osk_y;
+                    [s.width, s.x, s.y] = crate::screen::named(&s.output).map_or([d.osk_width, d.osk_x, d.osk_y], |m| m.osk_default());
                     self.place();
                 }
                 _ => {
@@ -1311,7 +1308,7 @@ impl Embedded {
         Embedded(Shown {
             output: String::new(),
             screen,
-            width: cfg.osk_width.clamp(MIN_W, MAX_W),
+            width: crate::screen::named("").map_or(cfg.osk_width, |m| m.osk(&cfg)[0]).clamp(MIN_W, MAX_W),
             x: 0.5,
             y: 0.0,
             theme: cfg.osk_theme,

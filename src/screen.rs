@@ -103,6 +103,46 @@ impl Mon {
         ["eDP", "LVDS", "DSI"].iter().any(|p| self.name.starts_with(p))
     }
 
+    /// The size of the shell's menus on it, before what suits it.
+    pub fn menu_zoom(&self, cfg: &Config) -> f32 {
+        let own = if self.built_in() { cfg.ui_zoom } else { 1.0 };
+        cfg.menu_zoom.get(&self.id).map_or(own, |z| *z as f32)
+    }
+
+    /// The shell's zoom for its panel, apps menu and windows here.
+    pub fn menu(&self, cfg: &Config) -> f32 {
+        let zoom = self.menu_zoom(cfg);
+        // What suits the screen is never less than 1; the user may want it.
+        let least = (zoom as f64).clamp(0.5, 1.0);
+        cfg.scale_by(zoom, least, (self.px.0 as f64, self.px.1 as f64), self.scale, self.mm)
+    }
+
+    /// The keyboard here: its width, middle and gap below, of the screen.
+    pub fn osk(&self, cfg: &Config) -> [f32; 3] {
+        if let Some(v) = cfg.osk_on.get(&self.id) {
+            return v.map(|x| x as f32);
+        }
+        if self.built_in() { [cfg.osk_width, cfg.osk_x, cfg.osk_y] } else { self.osk_default() }
+    }
+
+    /// As wide as a handheld's whole screen: on a big one a part of it.
+    pub fn osk_default(&self) -> [f32; 3] {
+        let d = Config::default();
+        let ui = d.scale_by(1.0, 1.0, (self.px.0 as f64, self.px.1 as f64), self.scale, self.mm);
+        let w = 1100.0 * ui / self.logical().0.max(1.0) as f32;
+        [if self.built_in() { d.osk_width } else { w.clamp(0.3, d.osk_width) }, d.osk_x, d.osk_y]
+    }
+
+    pub fn set_osk(&self, at: [f32; 3]) -> anyhow::Result<()> {
+        if !self.built_in() || Config::load().osk_on.contains_key(&self.id) {
+            return crate::config::set_osk_on(&self.id, at.map(|x| x as f64));
+        }
+        for (k, v) in ["osk_width", "osk_x", "osk_y"].into_iter().zip(at) {
+            crate::config::set(k, toml_edit::value(((v * 1000.0).round() / 1000.0) as f64))?;
+        }
+        Ok(())
+    }
+
     /// How wide and tall it stands: in logical px, and in mm (as well as it
     /// tells, else as an ordinary screen of so many px).
     fn logical(&self) -> (f64, f64) {
@@ -267,6 +307,18 @@ pub fn own_off() -> Option<(String, (f64, f64))> {
             (id.to_owned(), (m["physicalWidth"].as_f64().unwrap_or(0.0), m["physicalHeight"].as_f64().unwrap_or(0.0)))
         })
     })
+}
+
+/// This one, or the one looked at.
+pub fn named(output: &str) -> Option<Mon> {
+    let mut all = monitors();
+    let i = all.iter().position(|m| m.name == output).or_else(|| all.iter().position(|m| m.focused))?;
+    Some(all.swap_remove(i))
+}
+
+/// As Hyprland reports it.
+pub fn read(m: &Value) -> Option<Mon> {
+    Mon::read(m)
 }
 
 pub fn monitors() -> Vec<Mon> {
@@ -513,5 +565,19 @@ mod tests {
         cfg.place.insert("a".into(), "left".into());
         assert_eq!(m.position(&cfg, false, false), "auto-left");
         assert_eq!(own.position(&cfg, true, false), "0x0");
+    }
+
+    #[test]
+    fn menus_and_keyboard_by_monitor() {
+        let mut own = mon("eDP-1", (1920, 1080), (150.0, 90.0));
+        own.scale = 1.5;
+        let big = mon("DP-2", (3440, 1440), (810.0, 350.0));
+        // Made bigger for the handheld: the big one stays as suits it.
+        let mut cfg = Config { ui_zoom: 1.5, osk_width: 0.87, ..Config::default() };
+        assert_eq!((own.menu(&cfg), big.menu(&cfg)), (1.55, 1.05));
+        assert_eq!(own.osk(&cfg)[0], 0.87);
+        assert!((0.3..0.4).contains(&big.osk(&cfg)[0]));
+        cfg.menu_zoom.insert("a".into(), 0.8);
+        assert_eq!(big.menu(&cfg), 0.8);
     }
 }

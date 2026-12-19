@@ -640,7 +640,7 @@ impl Ui {
         if let Some((b, at)) = s.held
             && now >= at
         {
-            s.held = Some((b, at + REPEAT));
+            s.held = Some((b, now + REPEAT));
             s.nudge(b);
         }
         if s.drag.as_ref().is_none_or(|d| d.kind != DragKind::Scroll) {

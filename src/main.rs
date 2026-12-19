@@ -1893,7 +1893,7 @@ fn demo_ms(ms: u64) -> u64 {
     (ms as f32 * 1200.0 / speed) as u64
 }
 
-/// `pad-shell osk-demo`: show the keyboard, walk it with pad buttons and
+/// `pad-shell osk-demo [hold]`: show the keyboard, walk it with pad buttons and
 /// save the screen (types nothing: no A).
 async fn osk_demo() -> anyhow::Result<()> {
     let mut hypr = hypr::Hypr::new();
@@ -1902,6 +1902,25 @@ async fn osk_demo() -> anyhow::Result<()> {
     let k = osk::spawn(tx)?;
     k.send(osk::Cmd::Open(osk::Place { output: s.output.clone(), screen: s.screen, auto: false, own: false }))?;
     tokio::time::sleep(Duration::from_millis(400)).await;
+    // `osk-demo hold`: right held, with pictures on the way.
+    if std::env::args().nth(2).as_deref() == Some("hold") {
+        let mut c = capture::Capture::connect()?;
+        k.send(osk::Cmd::Input(Btn::Right, true))?;
+        let t = std::time::Instant::now();
+        let mut shots = Vec::new();
+        for i in 0..6 {
+            tokio::time::sleep(Duration::from_millis(220 * i + 60).saturating_sub(t.elapsed())).await;
+            shots.push((t.elapsed().as_millis(), c.output(&s.output)?));
+        }
+        k.send(osk::Cmd::Input(Btn::Right, false))?;
+        k.send(osk::Cmd::Close)?;
+        for (i, (ms, img)) in shots.iter().enumerate() {
+            println!("osk-hold{i}.png at {ms} ms");
+            let path = std::path::PathBuf::from(std::env::var("HOME")?).join(format!(".cache/pad-shell/osk-hold{i}.png"));
+            capture::save_png(img, &path)?;
+        }
+        return Ok(());
+    }
     for b in [Btn::Right, Btn::Right, Btn::Up, Btn::L2, Btn::Select] {
         k.send(osk::Cmd::Input(b, true))?;
         k.send(osk::Cmd::Input(b, false))?;

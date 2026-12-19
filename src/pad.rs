@@ -499,9 +499,15 @@ impl StickDirs {
     fn update(&mut self) -> Option<(Option<Btn>, Option<Btn>)> {
         let mag = self.x.abs().max(self.y.abs());
         let on = if self.dir.is_some() { STICK_OFF } else { STICK_ON };
+        // Held near a diagonal it keeps its way: a turn starts the repeat anew.
+        let aside = match self.dir {
+            Some(Btn::Left | Btn::Right) => 1.4,
+            Some(_) => 1.0 / 1.4,
+            None => 1.0,
+        };
         let want = if mag < on {
             None
-        } else if self.x.abs() > self.y.abs() {
+        } else if self.x.abs() * aside > self.y.abs() {
             Some(if self.x > 0.0 { Btn::Right } else { Btn::Left })
         } else {
             // evdev: down is positive.
@@ -939,5 +945,25 @@ async fn run(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_held_stick_keeps_its_way_near_a_diagonal() {
+        let mut s = StickDirs { x: 0.8, y: 0.1, dir: None };
+        assert_eq!(s.update(), Some((None, Some(Btn::Right))));
+        // Wobbling about the diagonal: still right.
+        for (x, y) in [(0.7, 0.75), (0.75, 0.7), (0.65, 0.8)] {
+            (s.x, s.y) = (x, y);
+            assert_eq!(s.update(), None);
+        }
+        (s.x, s.y) = (0.3, 0.9);
+        assert_eq!(s.update(), Some((Some(Btn::Right), Some(Btn::Down))));
+        (s.x, s.y) = (0.1, 0.1);
+        assert_eq!(s.update(), Some((Some(Btn::Down), None)));
     }
 }

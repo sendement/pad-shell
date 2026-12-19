@@ -117,6 +117,8 @@ const FIELD_GONE: Duration = Duration::from_millis(700);
 
 const REPEAT_FIRST: Duration = Duration::from_millis(400);
 const REPEAT: Duration = Duration::from_millis(70);
+/// From key to key with the stick held: slow enough to stop where wanted.
+const REPEAT_MOVE: Duration = Duration::from_millis(110);
 /// Touch id the mouse plays.
 const MOUSE: i32 = i32::MIN;
 /// Sizes the keyboard may take (of the screen's width).
@@ -936,15 +938,18 @@ impl Osk {
         if let Some((b, at)) = s.held
             && now >= at
         {
-            s.held = Some((b, at + REPEAT));
+            // From now: those missed while busy are not made up for at once.
+            let aside = !s.moving && matches!(b, Btn::Up | Btn::Down | Btn::Left | Btn::Right);
+            s.held = Some((b, now + if aside { REPEAT_MOVE } else { REPEAT }));
             self.act(b);
+            self.dirty = true;
         }
         let Some(s) = &mut self.shown else { return };
         if let Some(t) = &mut s.touch
             && let (Grab::Key(r, i), Some(at)) = (t.grab, t.next_repeat)
             && now >= at
         {
-            t.next_repeat = Some(at + REPEAT);
+            t.next_repeat = Some(now + REPEAT);
             self.press((r, i));
         }
     }

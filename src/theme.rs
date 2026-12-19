@@ -191,7 +191,7 @@ pub fn apply_hypr() {
     let [a, ..] = t.colors;
     let rgba = |alpha: u8| format!("rgba({:02x}{:02x}{:02x}{alpha:02x})", a.r(), a.g(), a.b());
     let border = rgba(0xee);
-    // In the PC profile: a frame of one pixel, a soft shadow of the accent
+    // Where the PC profile is: a frame of one pixel, a soft shadow of the accent
     // around the windows (stronger round the focused one).
     let shadow = format!(
         "{{ enabled = true, range = 9, render_power = 3, color = \"{}\", color_inactive = \"{}\" }}",
@@ -209,8 +209,7 @@ pub fn apply_hypr() {
          if padshell then padshell.pc_close_launcher = {close} end; \
          if padshell and padshell.pc_look then \
          padshell.pc_look.rounding = {rounding}; padshell.pc_look.border_size = 1; padshell.pc_look.shadow = {shadow}; \
-         if padshell.profile ~= \"game\" then hl.config({{ general = {{ border_size = 1 }}, \
-         decoration = {{ rounding = {rounding}, shadow = padshell.pc_look.shadow }} }}) end end",
+         if padshell.look then padshell.look() end end",
         close = crate::config::Config::load().pc_close_launcher,
         blur = t.blur,
         panel = t.blur || backdrop,

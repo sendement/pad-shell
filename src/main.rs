@@ -611,7 +611,7 @@ async fn main() -> anyhow::Result<()> {
                 let Some(r) = r else { break };
                 log::debug!("switcher: {r:?}");
                 match r {
-                    Reply::Choose { ws, window } => {
+                    Reply::Choose { ws, window, monitor } => {
                         // Switch under the full-screen card with no workspace
                         // animation, then drop the overlay.
                         let anim = hypr
@@ -621,6 +621,12 @@ async fn main() -> anyhow::Result<()> {
                             .and_then(|v| v["bool"].as_bool().or(v["int"].as_i64().map(|i| i != 0)))
                             .unwrap_or(true);
                         let _ = hypr.eval("hl.config({ animations = { enabled = false } })").await;
+                        // A new workspace is made on the monitor in focus.
+                        if let Some(m) = monitor
+                            && let Err(e) = hypr.dispatch(&format!("hl.dsp.focus({{ monitor = {} }})", hypr::lua_str(&m))).await
+                        {
+                            log::warn!("focus {m}: {e:#}");
+                        }
                         if let Err(e) = hypr.dispatch(&format!("hl.dsp.focus({{ workspace = {ws} }})")).await {
                             log::warn!("switch to {ws}: {e:#}");
                         }
@@ -644,7 +650,13 @@ async fn main() -> anyhow::Result<()> {
                             input.pass().await;
                         }
                     }
-                    Reply::MoveTo { address, ws } => {
+                    Reply::MoveTo { address, ws, monitor: Some(m) } => {
+                        let lua = format!("padshell.new_desk({}, {ws}, {})", hypr::lua_str(&address), hypr::lua_str(&m));
+                        if let Err(e) = hypr.eval(&lua).await {
+                            log::warn!("move {address} to a new {ws} on {m}: {e:#}");
+                        }
+                    }
+                    Reply::MoveTo { address, ws, .. } => {
                         let lua = format!("hl.dsp.window.move({{ workspace = {ws}, window = {}, follow = false }})", hypr::lua_str(&format!("address:{address}")));
                         if let Err(e) = hypr.dispatch(&lua).await {
                             log::warn!("move {address} to {ws}: {e:#}");
@@ -1336,7 +1348,7 @@ async fn demo() -> anyhow::Result<()> {
             "shot" => {
                 let path = format!("{}/.cache/pad-shell/demo-{v}.png", std::env::var("HOME")?);
                 let mut c = capture::Capture::connect()?;
-                capture::save_png(&c.output("eDP-1")?, std::path::Path::new(&path))?;
+                capture::save_png(&c.output(&actions::finger_setup(&mut hypr).await?.output)?, std::path::Path::new(&path))?;
                 println!("shot {path}");
             }
             "l" => press(Btn::Left),

@@ -300,7 +300,7 @@ fn windows_page(l: &Lang) -> Value {
             { "value": "game", "label": l.t("Game: one app per screen", "Игровой: приложение на весь экран") },
             { "value": "pc", "label": l.t("PC: tiling", "ПК: плитка") },
         ],
-        "hint": l.t("Also Xbox + View", "Также Xbox + View")
+        "hint": l.t("Of the screen this is on: each has its own. Also Xbox + View", "Для экрана, где открыты настройки: у каждого свой. Также Xbox + View")
     })];
     items.extend([
         json!({ "type": "header", "text": l.t("PC profile", "Профиль ПК") }),

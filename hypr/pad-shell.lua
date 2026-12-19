@@ -6,7 +6,8 @@
 --
 -- Game profile: one app = one workspace, filling it (no gaps, borders,
 -- rounding); dialogs float over their app where it puts them; workspace 1 belongs to
--- the launcher. PC profile: plain Hyprland tiling.
+-- the launcher. PC profile: plain Hyprland tiling. Each monitor has its own
+-- profile; the launcher's workspace is on one with the game profile.
 
 padshell = padshell or {}
 local P = padshell
@@ -29,7 +30,10 @@ end
 P.pc_look = P.pc_look or current_look()
 
 local state_dir = (os.getenv("XDG_STATE_HOME") or (os.getenv("HOME") .. "/.local/state")) .. "/pad-shell"
+-- The profile of the monitor in focus (also what a monitor not seen before
+-- gets), and each monitor's: "game<tab>its description" a line.
 local state_file = state_dir .. "/profile"
+local all_file = state_dir .. "/profiles"
 
 local function read_profile()
     local f = io.open(state_file, "r")
@@ -39,13 +43,93 @@ local function read_profile()
     return (p == "pc") and "pc" or "game"
 end
 
-local function save_profile(p)
-    os.execute("mkdir -p '" .. state_dir .. "'")
-    local f = io.open(state_file, "w")
-    if f then
-        f:write(p, "\n")
-        f:close()
+local function read_profiles()
+    local all = {}
+    local f = io.open(all_file, "r")
+    if not f then return all end
+    for line in f:lines() do
+        local p, k = line:match("^(%a+)\t(.+)$")
+        if k then all[k] = (p == "pc") and "pc" or "game" end
     end
+    f:close()
+    return all
+end
+
+-- Only what changed: the shell hears of every write.
+local written = {}
+local function write(path, text)
+    if written[path] == text then return end
+    local f = io.open(path, "w")
+    if not f then
+        os.execute("mkdir -p '" .. state_dir .. "'")
+        f = io.open(path, "w")
+    end
+    if f then
+        f:write(text)
+        f:close()
+        written[path] = text
+    end
+end
+
+-- A monitor by what it is, not by its port (as Mon::id in src/screen.rs).
+local function key(m)
+    local d = (m.description or ""):match("^%s*(.-)%s*$")
+    return d ~= "" and d or m.name
+end
+
+local function is_game(m)
+    return m ~= nil and (P.profiles[key(m)] or P.profile) == "game"
+end
+
+local function built_in(m)
+    return m.name:match("^eDP") or m.name:match("^LVDS") or m.name:match("^DSI")
+end
+
+-- The monitor for the launcher: one with the game profile, the device's own
+-- first.
+local function game_monitor()
+    local best
+    for _, m in ipairs(hl.get_monitors()) do
+        if is_game(m) and (not best or (built_in(m) and not built_in(best))) then best = m end
+    end
+    return best
+end
+
+function P.any_game() return game_monitor() ~= nil end
+
+-- Monitors seen for the first time get the profile in use.
+local function assign()
+    for _, m in ipairs(hl.get_monitors()) do
+        if not P.profiles[key(m)] then P.profiles[key(m)] = P.profile end
+    end
+end
+
+local function save()
+    if P.busy then return end
+    local m = hl.get_active_monitor()
+    if m then P.profile = P.profiles[key(m)] or P.profile end
+    local lines = {}
+    for k, p in pairs(P.profiles) do lines[#lines + 1] = p .. "\t" .. k .. "\n" end
+    table.sort(lines)
+    write(all_file, table.concat(lines))
+    write(state_file, P.profile .. "\n")
+end
+
+-- Do `f` (with monitor `on` in focus: new workspaces are made there) and
+-- leave the focus and the mouse where they were.
+local function keep_focus(f, on)
+    local was, at = hl.get_active_monitor(), hl.get_cursor_pos()
+    P.busy = true
+    if on and was and was.name ~= on then hl.dispatch(hl.dsp.focus({ monitor = on })) end
+    local ok, err = pcall(f)
+    local now = hl.get_active_monitor()
+    if was and now and was.name ~= now.name then
+        hl.dispatch(hl.dsp.focus({ monitor = was.name }))
+        if at then hl.dispatch(hl.dsp.cursor.move({ x = at.x, y = at.y })) end
+    end
+    P.busy = false
+    save()
+    if not ok then error(err, 0) end
 end
 
 local function is_launcher(w)
@@ -63,9 +147,12 @@ local function tiled(ws, except)
     return n
 end
 
--- The lowest workspace from 2 up with no windows.
+-- The lowest workspace from 2 up with no windows, not on a screen.
 local function free_workspace()
     local used = {}
+    for _, o in ipairs(hl.get_workspaces()) do
+        if o.visible and o.id then used[o.id] = true end
+    end
     for _, w in ipairs(hl.get_windows()) do
         if w.workspace then used[w.workspace.id] = true end
     end
@@ -76,11 +163,38 @@ end
 
 local function sel(w) return "address:" .. w.address end
 
--- Put a window on its own workspace and show it.
+-- Put a window on its own workspace on the same monitor, and show it there.
 local function own_workspace(w, focus)
-    local id = free_workspace()
-    hl.dispatch(hl.dsp.window.move({ workspace = id, window = sel(w) }))
-    if focus then hl.dispatch(hl.dsp.focus({ workspace = id })) end
+    local id, mon = free_workspace(), w.workspace and w.workspace.monitor
+    keep_focus(function()
+        hl.dispatch(hl.dsp.window.move({ workspace = id, window = sel(w), follow = false }))
+        if focus then hl.dispatch(hl.dsp.focus({ workspace = id })) end
+    end, mon and mon.name)
+end
+
+-- Workspace 1 is the launcher's: to a monitor with the game profile, if
+-- there is one. What else is on it stays where it was, on another.
+local function home()
+    local to, one = game_monitor(), hl.get_workspace(1)
+    if not to or not one or is_game(one.monitor) then return end
+    keep_focus(function()
+        local shown, id = one.visible, nil
+        for _, o in ipairs(hl.get_workspace_windows(1)) do
+            if not is_launcher(o) then
+                id = id or free_workspace()
+                hl.dispatch(hl.dsp.window.move({ workspace = id, window = sel(o), follow = false }))
+            end
+        end
+        if id and shown then hl.dispatch(hl.dsp.focus({ workspace = id })) end
+        hl.dispatch(hl.dsp.workspace.move({ workspace = 1, monitor = to.name }))
+    end, one.monitor and one.monitor.name)
+end
+
+-- A window to a workspace not there yet, on this monitor (the task view).
+function P.new_desk(address, id, monitor)
+    keep_focus(function()
+        hl.dispatch(hl.dsp.window.move({ workspace = id, window = "address:" .. address, follow = false }))
+    end, monitor)
 end
 
 -- A dialog bigger than the screen (they grow with the scale) has buttons out
@@ -118,13 +232,15 @@ local function fit_soon(w)
 end
 
 local function on_open(w)
-    if P.profile ~= "game" or not w then return end
+    if not w or not P.any_game() then return end
     if is_launcher(w) then
         if not (w.workspace and w.workspace.id == 1) then
             hl.dispatch(hl.dsp.window.move({ workspace = 1, window = sel(w) }))
         end
+        home()
         return
     end
+    if not is_game(w.monitor) then return end
     if w.floating then
         -- A dialog, menu or popup: over its app, where the app put it
         -- (centring moved menus away from what opened them).
@@ -164,7 +280,7 @@ local function on_close(w)
     if is_launcher(w) then
         if launcher_running(w.address) then return end
         -- Closed for the PC profile: it stays so.
-        if P.profile == "pc" and P.pc_close_launcher then return end
+        if not P.any_game() and P.pc_close_launcher then return end
         -- Closed or crashed: back in a moment (not at once: a crash loop
         -- should not hammer the machine), shown again if it was on screen.
         local active = hl.get_active_workspace()
@@ -173,9 +289,10 @@ local function on_close(w)
         P.relaunch = hl.timer(function() P.ensure_launcher(shown) end, { timeout = 2000, type = "oneshot" })
         return
     end
-    if P.profile ~= "game" or not w.workspace then return end
+    local mon = w.workspace and w.workspace.monitor
+    if not mon or not is_game(mon) then return end
     local id = w.workspace.id
-    local active = hl.get_active_workspace()
+    local active = hl.get_active_workspace(mon.name)
     if not active or active.id ~= id then return end
     for _, o in ipairs(hl.get_workspace_windows(id)) do
         if o.address ~= w.address then return end
@@ -183,7 +300,8 @@ local function on_close(w)
     local best
     for _, o in ipairs(hl.get_windows()) do
         local oid = o.workspace and o.workspace.id
-        if o.address ~= w.address and oid and oid > 0 and oid ~= id then
+        local here = o.workspace and o.workspace.monitor and o.workspace.monitor.name == mon.name
+        if o.address ~= w.address and here and oid and oid > 0 and oid ~= id then
             if not best
                 or (oid < id and (best > id or oid > best))
                 or (oid > id and best > id and oid < best) then
@@ -191,23 +309,28 @@ local function on_close(w)
             end
         end
     end
-    if best then hl.dispatch(hl.dsp.focus({ workspace = best })) end
+    if best then keep_focus(function() hl.dispatch(hl.dsp.focus({ workspace = best })) end) end
 end
 
-local function look(game)
-    if game then
-        hl.config({
-            general = { gaps_in = 0, gaps_out = 0, border_size = 0 },
-            decoration = { rounding = 0, shadow = { enabled = false } },
-        })
-    else
-        -- The shell's theme may set the frame, the corners and the shadow
-        -- (src/theme.rs).
-        local l = P.pc_look
-        hl.config({
-            general = { gaps_in = l.gaps_in, gaps_out = l.gaps_out, border_size = l.border_size },
-            decoration = { rounding = l.rounding, shadow = l.shadow or { enabled = true } },
-        })
+-- The PC look for all (the shell's theme may set the frame, the corners and
+-- the shadow, src/theme.rs); the monitors with the game profile without it.
+function P.look()
+    local l = P.pc_look
+    hl.config({
+        general = { gaps_in = l.gaps_in, gaps_out = l.gaps_out, border_size = l.border_size },
+        decoration = { rounding = l.rounding, shadow = l.shadow or { enabled = true } },
+    })
+    P.rules = P.rules or {}
+    for _, m in ipairs(hl.get_monitors()) do
+        local game, rule = is_game(m), P.rules[m.name]
+        if rule then
+            rule:set_enabled(game)
+        elseif game then
+            P.rules[m.name] = hl.workspace_rule({
+                workspace = "m[" .. m.name .. "]",
+                gaps_in = 0, gaps_out = 0, border_size = 0, no_rounding = true, no_shadow = true,
+            })
+        end
     end
 end
 
@@ -216,9 +339,9 @@ end
 function P.spread()
     for _, w in ipairs(hl.get_windows()) do
         local ws = w.workspace
-        if ws and ws.id > 0 and not w.floating then
+        if ws and ws.id and ws.id > 0 and not w.floating and is_game(ws.monitor) then
             if is_launcher(w) then
-                if ws.id ~= 1 then hl.dispatch(hl.dsp.window.move({ workspace = 1, window = sel(w) })) end
+                if ws.id ~= 1 then hl.dispatch(hl.dsp.window.move({ workspace = 1, window = sel(w), follow = false })) end
             else
                 local others = tiled(ws, w.address)
                 if ws.id == 1 or (#others > 0 and others[1].address < w.address) then
@@ -229,23 +352,58 @@ function P.spread()
     end
 end
 
-function P.set_profile(p)
-    P.profile = (p == "pc") and "pc" or "game"
-    look(P.profile == "game")
-    if P.profile == "game" then
+-- The profile of a monitor (by name; the one in focus if not told).
+function P.set_profile(p, which)
+    local m = which and hl.get_monitor(which) or hl.get_active_monitor()
+    if not m then return P.profile end
+    p = (p == "pc") and "pc" or "game"
+    P.profiles[key(m)] = p
+    P.look()
+    home()
+    if p == "game" then
         -- The launcher back on workspace 1: moved there, or started.
         P.spread()
         if P.relaunch then P.relaunch:set_enabled(false) end
         P.ensure_launcher(false)
-    elseif P.pc_close_launcher then
+    elseif not P.any_game() and P.pc_close_launcher then
         close_launcher()
     end
-    save_profile(P.profile)
-    return P.profile
+    save()
+    return p
 end
 
 function P.toggle_profile()
-    return P.set_profile(P.profile == "game" and "pc" or "game")
+    return P.set_profile(is_game(hl.get_active_monitor()) and "pc" or "game")
+end
+
+-- The device's own touchscreen touches its own screen, wherever the focus is.
+local function bind_touch()
+    local own, n = nil, 0
+    for _, m in ipairs(hl.get_monitors()) do
+        if built_in(m) then own = m.name end
+    end
+    local name
+    for _, d in ipairs(hl.get_devices()) do
+        if d.type == "touch" and d.name ~= "pad-shell-finger" then
+            name, n = d.name, n + 1
+        end
+    end
+    if own and n == 1 then hl.device({ name = name, output = own }) end
+end
+
+-- Monitors came or went.
+local function settle()
+    assign()
+    P.look()
+    home()
+    if P.any_game() then P.ensure_launcher(false) end
+    save()
+    bind_touch()
+end
+-- Once they are all there and have their workspaces.
+local function settle_soon()
+    if P.settling then P.settling:set_enabled(false) end
+    P.settling = hl.timer(settle, { timeout = 700, type = "oneshot" })
 end
 
 -- (Re)install hooks: a reload must not leave the old ones behind.
@@ -255,6 +413,9 @@ P.subs = {
     hl.on("window.open", fit_soon),
     hl.on("window.active", fit_soon),
     hl.on("window.close", on_close),
+    hl.on("monitor.focused", save),
+    hl.on("monitor.added", settle_soon),
+    hl.on("monitor.removed", settle_soon),
 }
 
 -- The finger circles, magnifiers and the radial menu come and go and move:
@@ -280,5 +441,10 @@ P.bar_rule = hl.layer_rule({
 hl.config({ xwayland = { force_zero_scaling = true, use_nearest_neighbor = false } })
 
 P.profile = P.profile or read_profile()
-look(P.profile == "game")
-if P.profile == "game" then P.spread() end
+P.profiles = P.profiles or read_profiles()
+assign()
+P.look()
+home()
+P.spread()
+save()
+bind_touch()

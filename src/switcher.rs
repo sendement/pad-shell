@@ -93,6 +93,24 @@ pub struct GridOpen {
     pub cur: i64,
     /// Every workspace id in use, on any monitor.
     pub taken: Vec<i64>,
+    /// The monitors, the one this opens on first.
+    pub mons: Vec<DeskMon>,
+    /// Which of them each workspace is on.
+    pub on: HashMap<i64, usize>,
+}
+
+/// A monitor as the task view needs it.
+#[derive(Debug, Clone)]
+pub struct DeskMon {
+    pub name: String,
+    /// What people call it.
+    pub label: String,
+    /// Its logical size.
+    pub screen: (f32, f32),
+    /// The game profile: one app to a desk.
+    pub game: bool,
+    /// The workspace on it now.
+    pub active: i64,
 }
 
 #[derive(Debug)]
@@ -109,11 +127,12 @@ pub enum Cmd {
 pub enum Reply {
     /// The chosen card fills the screen: switch to its workspace (and to
     /// the window, for a window's card), then Hide.
-    Choose { ws: i64, window: Option<String> },
+    /// `monitor`: where to make the workspace, if it is a new one.
+    Choose { ws: i64, window: Option<String>, monitor: Option<String> },
     /// A card was thrown away: close its window.
     CloseApp { address: String },
     /// A window was carried to another workspace.
-    MoveTo { address: String, ws: i64 },
+    MoveTo { address: String, ws: i64, monitor: Option<String> },
     /// Back where we were; the overlay is already gone.
     Cancelled,
 }
@@ -408,7 +427,7 @@ impl Ui {
         log::debug!("switcher: first picture in {:?}", t.elapsed());
         let n = o.cards.len();
         let current = (o.current < n).then_some(o.current);
-        let grid = o.grid.map(|go| grid::Grid::new(&o.cards, go.cur, go.taken, current));
+        let grid = o.grid.map(|go| grid::Grid::new(&o.cards, go, current));
         self.shown = Some(Shown {
             grid,
             pics: (0..n).map(|_| Vec::new()).collect(),
@@ -650,7 +669,7 @@ impl Ui {
                 } else {
                     let (ws, window) = (s.cards[i].ws, s.cards[i].one.then(|| s.cards[i].address.clone()));
                     s.phase = Phase::Held(i);
-                    let _ = self.reply.send(Reply::Choose { ws, window });
+                    let _ = self.reply.send(Reply::Choose { ws, window, monitor: None });
                 }
             }
             _ => {}

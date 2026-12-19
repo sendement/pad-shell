@@ -41,7 +41,7 @@ pub async fn install(h: &mut Hypr) {
                 log::warn!("Super for the apps menu: {e:#}");
             }
             // Not in a PC profile that keeps it closed.
-            let lua = "if padshell.profile ~= \"pc\" or not padshell.pc_close_launcher then padshell.ensure_launcher(true) end";
+            let lua = "if padshell.any_game() or not padshell.pc_close_launcher then padshell.ensure_launcher(true) end";
             if let Err(e) = h.eval(lua).await {
                 log::warn!("launcher: {e:#}");
             }
@@ -58,9 +58,36 @@ pub fn state_dir() -> PathBuf {
     state.join("pad-shell")
 }
 
-/// "game" or "pc", as the module saved it.
+/// The profile of the monitor with this description (or name, if it has
+/// none): "game" or "pc".
+pub fn of(monitor: &str) -> String {
+    std::fs::read_to_string(state_dir().join("profiles")).ok().and_then(|t| find(&t, monitor)).unwrap_or_else(current)
+}
+
+fn find(all: &str, monitor: &str) -> Option<String> {
+    all.lines().filter_map(|l| l.split_once('\t')).find(|(_, m)| *m == monitor).map(|(p, _)| p.to_owned())
+}
+
+/// The same of a monitor as `hyprctl monitors` tells of it.
+pub fn of_monitor(m: &serde_json::Value) -> String {
+    let d = m["description"].as_str().map(str::trim).filter(|d| !d.is_empty());
+    of(d.or(m["name"].as_str()).unwrap_or_default())
+}
+
+/// The profile of the monitor in focus, as the module saved it.
 pub fn current() -> String {
     std::fs::read_to_string(state_dir().join("profile"))
         .map(|s| s.trim().to_owned())
         .unwrap_or_else(|_| "game".into())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn each_monitor_its_own() {
+        let all = "game\tBOE 0x0C33\npc\tXiaomi Corporation Mi monitor 7094\n";
+        assert_eq!(super::find(all, "BOE 0x0C33").as_deref(), Some("game"));
+        assert_eq!(super::find(all, "Xiaomi Corporation Mi monitor 7094").as_deref(), Some("pc"));
+        assert_eq!(super::find(all, "BOE"), None);
+    }
 }

@@ -11,11 +11,16 @@ use super::*;
 pub(super) enum Spot {
     Win(usize),
     Desk(usize),
-    New,
+    /// A new desk on this monitor.
+    New(usize),
 }
 
 pub(super) struct Grid {
-    /// The desks in the row: occupied workspaces, and the one on screen.
+    /// The monitors, ours first, and which each desk is on.
+    pub mons: Vec<DeskMon>,
+    pub on: HashMap<i64, usize>,
+    /// The desks in the row, by monitor: occupied workspaces, and those on
+    /// screen.
     pub desks: Vec<i64>,
     /// The desk on screen when opened.
     pub cur: i64,
@@ -69,13 +74,16 @@ const MOST: f32 = 0.72;
 const HINT: f32 = 13.0;
 
 impl Grid {
-    pub fn new(cards: &[Card], cur: i64, taken: Vec<i64>, focus: Option<usize>) -> Grid {
+    pub fn new(cards: &[Card], open: GridOpen, focus: Option<usize>) -> Grid {
+        let GridOpen { cur, taken, mons, on } = open;
         let mut g = Grid {
+            mons,
+            on,
             desks: Vec::new(),
             cur,
             taken,
             view: cur,
-            focus: Spot::New,
+            focus: Spot::New(0),
             shown: HashMap::new(),
             born: HashMap::new(),
             carry: None,
@@ -100,11 +108,32 @@ impl Grid {
         g
     }
 
-    /// The desks with windows, and the one on screen; in order.
+    /// The monitor a desk is on.
+    pub fn mon_of(&self, ws: i64) -> usize {
+        self.on.get(&ws).copied().filter(|&m| m < self.mons.len()).unwrap_or(0)
+    }
+
+    /// The desk a window is to go to when dropped on `ws`: where the game
+    /// profile is, each app has its own (and 1 is the launcher's).
+    fn landing(&mut self, cards: &[Card], ws: i64) -> i64 {
+        let m = self.mon_of(ws);
+        let full = ws == 1 || cards.iter().any(|c| c.ws == ws);
+        if self.mons.get(m).is_some_and(|m| m.game) && full { self.new_on(m) } else { ws }
+    }
+
+    /// A new desk on monitor `m`.
+    fn new_on(&mut self, m: usize) -> i64 {
+        let ws = self.free();
+        self.on.insert(ws, m);
+        ws
+    }
+
+    /// The desks with windows, and those on screen; in order.
     pub fn prune(&mut self, cards: &[Card]) {
         let mut d: Vec<i64> = cards.iter().map(|c| c.ws).collect();
         d.push(self.cur);
-        d.sort();
+        d.extend(self.mons.iter().map(|m| m.active).filter(|&a| a > 0));
+        d.sort_by_key(|&ws| (self.mon_of(ws), ws));
         d.dedup();
         self.desks = d;
         if !self.desks.contains(&self.view) {
@@ -181,6 +210,8 @@ pub(super) struct Lay {
     pub area: Rect,
     /// The desks' thumbs, then the new desk's.
     pub row: Vec<(Spot, Rect)>,
+    /// Over each monitor's desks, with more than one: its name.
+    pub heads: Vec<(usize, egui::Pos2)>,
     /// Card index → its rect in the grid.
     pub cards: Vec<(usize, Rect)>,
     /// The hint line's baseline.
@@ -195,25 +226,37 @@ pub(super) fn lay(s: &Shown, g: &Grid) -> Lay {
     let strip = crate::bar::strip(s.ui);
     let hint_y = sh - strip.1 - 12.0 * z;
     let label = 18.0 * z;
-    let th = (sh * THUMB).max(40.0);
-    let tw = th * sw / sh.max(1.0);
     let row_bottom = hint_y - HINT * z - 14.0 * z - label;
-    let row_top = row_bottom - th;
-    let gap = 18.0 * z;
-    let n = g.desks.len() + 1;
-    let total = n as f32 * tw + (n - 1) as f32 * gap;
-    let x0 = (sw - total) / 2.0;
-    let row = g
-        .desks
-        .iter()
-        .enumerate()
-        .map(|(d, _)| Spot::Desk(d))
-        .chain([Spot::New])
-        .enumerate()
-        .map(|(k, spot)| (spot, Rect::from_min_size(pos2(x0 + k as f32 * (tw + gap), row_top), vec2(tw, th))))
+    // Each monitor's desks, then a new one there.
+    let many = g.mons.len() > 1;
+    let shapes: Vec<(Spot, usize, f32)> = (0..g.mons.len().max(1))
+        .flat_map(|m| {
+            let (w, h) = g.mons.get(m).map_or((sw, sh), |m| m.screen);
+            let own = (0..g.desks.len()).filter(move |&d| g.mon_of(g.desks[d]) == m).map(Spot::Desk);
+            own.chain([Spot::New(m)]).map(move |sp| (sp, m, w / h.max(1.0)))
+        })
         .collect();
+    let (gap, between) = (18.0 * z, 44.0 * z);
+    let gaps: f32 = shapes.windows(2).map(|w| if w[0].1 == w[1].1 { gap } else { between }).sum();
+    let wide: f32 = shapes.iter().map(|s| s.2).sum();
+    // Smaller if they do not fit side by side.
+    let th = (sh * THUMB).max(40.0).min((sw * 0.96 - gaps) / wide.max(0.1)).max(12.0);
+    let row_top = row_bottom - th;
+    let mut x = (sw - wide * th - gaps) / 2.0;
+    let (mut row, mut heads) = (Vec::new(), Vec::new());
+    for (k, &(sp, m, shape)) in shapes.iter().enumerate() {
+        let next = k == 0 || shapes[k - 1].1 != m;
+        if k > 0 {
+            x += if next { between } else { gap };
+        }
+        if next && many {
+            heads.push((m, pos2(x, row_top - 7.0 * z)));
+        }
+        row.push((sp, Rect::from_min_size(pos2(x, row_top), vec2(shape * th, th))));
+        x += shape * th;
+    }
     let title = (ICON + 12.0) * z;
-    let area = Rect::from_min_max(pos2(sw * 0.05, strip.0 + 14.0 * z), pos2(sw * 0.95, row_top - 26.0 * z));
+    let area = Rect::from_min_max(pos2(sw * 0.05, strip.0 + 14.0 * z), pos2(sw * 0.95, row_top - if many { 40.0 } else { 26.0 } * z));
     let list: Vec<usize> = g
         .in_view(&s.cards)
         .into_iter()
@@ -221,7 +264,7 @@ pub(super) fn lay(s: &Shown, g: &Grid) -> Lay {
         .filter(|&i| !matches!(g.drag.as_ref().map(|d| d.kind), Some(GKind::Carry(c, _)) if c == i))
         .collect();
     let sizes: Vec<(f32, f32)> = list.iter().map(|&i| s.cards[i].windows.first().map_or((sw, sh), |w| w.size)).collect();
-    Lay { area, row, cards: grid(&list, &sizes, area, title, 22.0 * z), hint_y, head: title }
+    Lay { area, row, heads, cards: grid(&list, &sizes, area, title, 22.0 * z), hint_y, head: title }
 }
 
 /// Windows of `sizes` in rows over `area`, each under a `title`: as many
@@ -368,7 +411,7 @@ impl Ui {
         s.sel = match g.focus {
             Spot::Win(i) => i,
             Spot::Desk(d) => 1000 + d,
-            Spot::New => 2000,
+            Spot::New(m) => 2000 + m,
         };
         match s.phase {
             Phase::Opening(t) if t.elapsed().as_secs_f32() >= OPEN => s.phase = Phase::Browsing,
@@ -380,7 +423,8 @@ impl Ui {
                 } else {
                     s.phase = Phase::Held(window.unwrap_or(usize::MAX));
                     let window = window.map(|i| s.cards[i].address.clone());
-                    let _ = self.reply.send(Reply::Choose { ws, window });
+                    let monitor = (!g.desks.contains(&ws)).then(|| g.mons.get(g.mon_of(ws)).map(|m| m.name.clone())).flatten();
+                    let _ = self.reply.send(Reply::Choose { ws, window, monitor });
                 }
             }
             _ => {}
@@ -425,7 +469,9 @@ impl Ui {
         if s.cards[i].ws == ws || s.cards[i].launcher {
             return;
         }
-        let _ = self.reply.send(Reply::MoveTo { address: s.cards[i].address.clone(), ws });
+        let ws = g.landing(&s.cards, ws);
+        let monitor = (!g.desks.contains(&ws)).then(|| g.mons.get(g.mon_of(ws)).map(|m| m.name.clone())).flatten();
+        let _ = self.reply.send(Reply::MoveTo { address: s.cards[i].address.clone(), ws, monitor });
         crate::sfx::play(crate::sfx::Sound::Activate);
         s.cards[i].ws = ws;
         g.taken.retain(|&t| t != ws);
@@ -481,7 +527,8 @@ impl Ui {
                 Btn::A | Btn::X => {
                     let ws = match g.focus {
                         Spot::Desk(d) => g.desks[d],
-                        _ => g.free(),
+                        Spot::New(m) => g.new_on(m),
+                        Spot::Win(_) => return,
                     };
                     if s.cards[c].ws == ws {
                         g.carry = None;
@@ -555,8 +602,8 @@ impl Ui {
                     let ws = g.desks[d];
                     self.grid_leave(ws, None, false);
                 }
-                Spot::New => {
-                    let ws = g.free();
+                Spot::New(m) => {
+                    let ws = g.new_on(m);
                     self.grid_leave(ws, None, false);
                 }
             },
@@ -647,8 +694,8 @@ impl Ui {
                             g.focus = Spot::Desk(k);
                         }
                     }
-                    Some(Spot::New) => {
-                        let ws = g.free();
+                    Some(Spot::New(m)) => {
+                        let ws = g.new_on(m);
                         self.grid_leave(ws, None, false);
                     }
                     None => self.grid_cancel(),
@@ -662,8 +709,8 @@ impl Ui {
                         let ws = g.desks[k];
                         self.grid_move(i, ws, false);
                     }
-                    Some(Spot::New) => {
-                        let ws = g.free();
+                    Some(Spot::New(m)) => {
+                        let ws = g.new_on(m);
                         self.grid_move(i, ws, false);
                     }
                     _ if d.at.1 < l.area.top() + 30.0 * z || (d.v.1 < -1400.0 && d.at.1 < d.start.1 - 60.0) => self.grid_throw(i),
@@ -742,7 +789,9 @@ pub(super) fn draw(
     };
     // Into another desk: what is on screen now is not it, so the wallpaper
     // stays and only its dimming goes.
-    let elsewhere = matches!(s.phase, Phase::Zooming(_, _, false) | Phase::Held(_)) && g.leave.as_ref().is_some_and(|(_, ws, _)| *ws != g.cur);
+    // (One on another monitor changes nothing here.)
+    let elsewhere = matches!(s.phase, Phase::Zooming(_, _, false) | Phase::Held(_))
+        && g.leave.as_ref().is_some_and(|(_, ws, _)| *ws != g.cur && g.mon_of(*ws) == 0);
     backdrop(ui, screen, wall, if elsewhere { 1.0 } else { k }, k);
     let p = ui.painter().clone();
     let accent = Color32::from_rgb(150, 190, 255);
@@ -763,7 +812,7 @@ pub(super) fn draw(
             Spot::Desk(d) => {
                 let ws = g.desks[d];
                 wall_in(ui, &p, rp, wall, round, a);
-                let (sw, sh) = s.screen_size;
+                let (sw, sh) = g.mons.get(g.mon_of(ws)).map_or(s.screen_size, |m| m.screen);
                 let f = vec2(r.width() / sw.max(1.0), r.height() / sh.max(1.0));
                 let clip = ui.clip_rect();
                 ui.set_clip_rect(clip.intersect(rp));
@@ -795,7 +844,7 @@ pub(super) fn draw(
                     Color32::from_white_alpha((200.0 * a) as u8),
                 );
             }
-            Spot::New => {
+            Spot::New(_) => {
                 p.rect_filled(rp, round, Color32::from_rgba_unmultiplied(255, 255, 255, (18.0 * a) as u8));
                 let c = rp.center();
                 let arm = rp.height() * 0.16;
@@ -821,6 +870,16 @@ pub(super) fn draw(
             (1.0, Color32::from_white_alpha((50.0 * a) as u8))
         };
         p.rect_stroke(rp.expand(if g.focus == *sp { 2.0 } else { 0.0 }), round + 2.0, Stroke::new(w, col), egui::StrokeKind::Outside);
+    }
+
+    for (m, at) in &l.heads {
+        p.text(
+            pos2(at.x / z, (at.y + slide) / z),
+            egui::Align2::LEFT_BOTTOM,
+            &g.mons[*m].label,
+            FontId::proportional(12.0),
+            Color32::from_white_alpha((if *m == 0 { 200.0 } else { 140.0 } * k) as u8),
+        );
     }
 
     // The grid's cards: those settled first, a thrown one, a carried one on top.
@@ -866,6 +925,7 @@ pub(super) fn draw(
             // Back into their places.
             if let (Some((from, ws, _)), Some(to)) = (&g.leave, place(card))
                 && card.ws == *ws
+                && g.mon_of(*ws) == 0
             {
                 let a = from.get(&card.address).copied().unwrap_or(r);
                 r = lerp_rect(a, to, q);

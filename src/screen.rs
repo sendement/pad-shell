@@ -278,7 +278,8 @@ fn follow(rx: &Receiver<Why>, resized: &tokio::sync::mpsc::UnboundedSender<()>) 
         if anew {
             asked.clear();
         }
-        let (cfg, pc) = (Config::load(), crate::profile::current() == "pc");
+        let cfg = Config::load();
+        let pc = |m: &Mon| crate::profile::of(&m.id) == "pc";
         let mons = monitors();
         let saver = crate::saver::on();
         let vrr_to = match cfg.vrr.as_str() {
@@ -295,7 +296,7 @@ fn follow(rx: &Receiver<Why>, resized: &tokio::sync::mpsc::UnboundedSender<()>) 
             ours.extend(mons.iter().filter(|m| m.built_in()).map(|m| m.name.clone()));
         }
         for m in &mons {
-            let want = m.wanted(&cfg, pc);
+            let want = m.wanted(&cfg, pc(m));
             let hz = m.rate(&cfg, saver, ours.contains(&m.name)).unwrap_or(m.hz);
             let other = (hz - m.hz).abs() > 0.5;
             if ((want - m.scale).abs() < 0.005 && !other) || asked.get(&m.name) == Some(&(want, hz)) {
@@ -308,15 +309,16 @@ fn follow(rx: &Receiver<Why>, resized: &tokio::sync::mpsc::UnboundedSender<()>) 
             asked.insert(m.name.clone(), (want, hz));
             eval(&m.rule(want, hz));
         }
-        // As they are now, whoever changed them.
-        let now: Vec<_> = monitors().into_iter().map(|m| (m.name, m.px, m.scale)).collect();
+        // As they are now, whoever changed them, and which is looked at:
+        // the fingers go there too.
+        let now: Vec<_> = monitors().into_iter().map(|m| (m.name, m.px, m.scale, m.focused)).collect();
         if now != sizes {
             sizes = now;
             let _ = resized.send(());
             crate::bar::nudge();
         }
         let Some(at) = mons.iter().find(|m| m.focused).or(mons.first()) else { continue };
-        let now = (96.0 * at.wanted(&cfg, pc)).round() as u32;
+        let now = (96.0 * at.wanted(&cfg, pc(at))).round() as u32;
         if dpi != Some(now) {
             dpi = Some(now);
             // From Hyprland: it knows its own X server.

@@ -106,6 +106,8 @@ pub struct Mon {
     /// Its workspaces with windows (and the one shown), and that one.
     pub spaces: Vec<i64>,
     pub active: i64,
+    /// Its profile is the game one.
+    pub game: bool,
 }
 
 /// Everything shown, gathered.
@@ -120,8 +122,11 @@ pub struct Data {
     /// The saver is on.
     pub saver: bool,
     pub devices: Vec<Device>,
+    /// Of the monitor in focus; a dock draws its own (see `at`).
     pub game_profile: bool,
     pub monitors: Vec<Mon>,
+    /// The one in focus.
+    pub focused: usize,
     /// The settings that shape the bar.
     pub on: bool,
     pub bottom: bool,
@@ -139,6 +144,11 @@ pub struct Data {
 }
 
 impl Data {
+    /// As this monitor has it: the profile is its own.
+    fn at(&self, m: &Mon) -> Data {
+        Data { game_profile: m.game, ..self.clone() }
+    }
+
     /// Off the edge, points of the bar's own zoom.
     fn off(&self) -> f32 {
         if self.bubble { self.margin.max(6.0) } else { 0.0 }
@@ -216,7 +226,7 @@ pub fn paint_over(ui: &mut egui::Ui, ui_scale: f32, z: f32, full: f32) -> f32 {
     }
     let screen = ui.max_rect();
     let bar = height(&data, ui_scale);
-    let lk = Look { ui: ui_scale * data.size / z, big: if data.game_profile { 1.0 } else { 0.0 }, mon: 0 };
+    let lk = Look { ui: ui_scale * data.size / z, big: if data.game_profile { 1.0 } else { 0.0 }, mon: data.focused };
     let edge = if data.bottom { screen.bottom() } else { screen.top() };
     let how = How { full, show: 1.0, seen: None };
     draw(ui.painter(), &data, mode, &clock(), lk, screen.width(), edge, &how, &mut Vec::new());
@@ -433,15 +443,18 @@ fn parse_devices(text: &str) -> Vec<(Device, String)> {
     list
 }
 
-/// Monitors and whether a full-screen window is in front on each.
-fn monitors(cfg: &Config) -> Vec<Mon> {
+/// Monitors and whether a full-screen window is in front on each; which of
+/// them is in focus.
+fn monitors(cfg: &Config) -> (Vec<Mon>, usize) {
     let get = |what: &str| -> Option<serde_json::Value> {
         serde_json::from_str(&crate::hypr::request_blocking(&format!("j/{what}")).ok()?).ok()
     };
-    let (Some(mons), Some(clients)) = (get("monitors"), get("clients")) else { return Vec::new() };
+    let (Some(mons), Some(clients)) = (get("monitors"), get("clients")) else { return (Vec::new(), 0) };
     let clients = clients.as_array().cloned().unwrap_or_default();
     let spaces = get("workspaces").and_then(|w| w.as_array().cloned()).unwrap_or_default();
-    mons.as_array()
+    let focused = mons.as_array().and_then(|a| a.iter().position(|m| m["focused"] == true)).unwrap_or(0);
+    let all = mons
+        .as_array()
         .map(|a| {
             a.iter()
                 .map(|m| {
@@ -470,24 +483,28 @@ fn monitors(cfg: &Config) -> Vec<Mon> {
                         fullscreen,
                         spaces: ids,
                         active: ws.unwrap_or(0),
+                        game: crate::profile::of_monitor(m) != "pc",
                     }
                 })
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    (all, focused)
 }
 
 fn gather(devices: Vec<Device>) -> Data {
     let cfg = Config::load();
     let draw = if cfg.bar_tdp == "limit" { None } else { drawn() };
+    let (monitors, focused) = monitors(&cfg);
     Data {
         battery: battery(),
         tdp: tdp().filter(|_| cfg.bar_tdp != "draw" || draw.is_none()),
         draw,
         saver: crate::saver::on(),
         devices,
-        game_profile: crate::profile::current() != "pc",
-        monitors: monitors(&cfg),
+        game_profile: monitors.get(focused).is_none_or(|m| m.game),
+        monitors,
+        focused,
         on: cfg.bar,
         bottom: cfg.bar_edge == "bottom",
         size: cfg.bar_size.clamp(0.5, 2.0),
@@ -849,7 +866,7 @@ impl Bar {
             // To the other edge: out here first, then in there (see `step`).
             let stays = d.on && s.bottom == d.bottom;
             s.show.go(if stays { 1.0 } else { 0.0 });
-            s.big.go(if d.game_profile { 1.0 } else { 0.0 });
+            s.big.go(if m.game { 1.0 } else { 0.0 });
             s.zoom.go(d.size);
             s.covered = m.fullscreen;
             s.full.go(if m.fullscreen { 0.0 } else { 1.0 });
@@ -862,7 +879,7 @@ impl Bar {
             }
             // Windows move to their new place by themselves, in their own
             // time: told once, not at every step.
-            let zone = if stays { height(d, m.ui) } else { 0 };
+            let zone = if stays { height(&d.at(m), m.ui) } else { 0 };
             let tall = room(m.ui, s.zoom.now().max(d.size), d.off());
             if zone != s.zone || tall > s.tall {
                 s.zone = zone;
@@ -895,7 +912,7 @@ impl Bar {
             let layer = self.layer_shell.create_layer_surface(qh, surface, kind, Some("pad-shell-bar".to_owned()), Some(&out));
             let edge = if self.data.bottom { Anchor::BOTTOM } else { Anchor::TOP };
             layer.set_anchor(edge | Anchor::LEFT | Anchor::RIGHT);
-            let (zone, tall) = (height(&self.data, m.ui), room(m.ui, self.data.size, self.data.off()));
+            let (zone, tall) = (height(&self.data.at(m), m.ui), room(m.ui, self.data.size, self.data.off()));
             layer.set_size(0, tall);
             // Windows keep clear of the bar, also while it is islands: its
             // place stays taken, or they would be resized there and back.
@@ -920,7 +937,7 @@ impl Bar {
                 dirty: true,
                 hits: Vec::new(),
                 full: Flow::at(if m.fullscreen { 0.0 } else { 1.0 }),
-                big: Flow::at(if self.data.game_profile { 1.0 } else { 0.0 }),
+                big: Flow::at(if m.game { 1.0 } else { 0.0 }),
                 zoom: Flow::at(self.data.size),
                 show,
                 seen: HashMap::new(),
@@ -983,8 +1000,9 @@ impl Bar {
                 ..Default::default()
             };
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
-            let (data, mode) = (&self.data, self.mode);
-            let mon = data.monitors.iter().position(|m| m.name == s.output).unwrap_or(0);
+            let mon = self.data.monitors.iter().position(|m| m.name == s.output).unwrap_or(0);
+            let own = self.data.monitors.get(mon).map(|m| self.data.at(m));
+            let (data, mode) = (own.as_ref().unwrap_or(&self.data), self.mode);
             let lk = Look { ui: s.ui * s.zoom.now(), big: s.big.now(), mon };
             let mut hits = Vec::new();
             let (edge, full, show) = (if s.bottom { h as f32 } else { 0.0 }, s.full.now(), s.show.now());
@@ -1550,8 +1568,16 @@ impl Bar {
     }
 
     /// A click or a tap on it.
-    fn click(&self, h: Hit) {
+    fn click(&self, h: Hit, output: &str) {
         use crate::chord::Action;
+        // A tap leaves the focus where it was: what opens is to open here.
+        if matches!(h, Hit::Start | Hit::Panel) {
+            let lua = format!("hl.dsp.focus({{ monitor = {} }})", crate::hypr::lua_str(output));
+            let there = self.data.monitors.get(self.data.focused).is_some_and(|m| m.name == output);
+            if !there && let Err(e) = crate::hypr::request_blocking(&format!("dispatch {lua}")) {
+                log::warn!("dock: focus {output}: {e:#}");
+            }
+        }
         let a = match h {
             Hit::Start => Action::StartMenu,
             Hit::Panel => Action::QuickSettings,
@@ -1591,7 +1617,7 @@ impl TouchHandler for Bar {
     ) {
         match self.icon_at(&surface, p.0) {
             Some((Hit::Pop(which), at)) => popup::send(popup::Cmd::Dock { which, at, tap: true }),
-            Some((h, _)) => self.click(h),
+            Some((h, at)) => self.click(h, &at.output),
             None => {}
         }
     }
@@ -1609,8 +1635,8 @@ impl PointerHandler for Bar {
             let at = self.icon_at(&e.surface, e.position.0);
             match e.kind {
                 PointerEventKind::Press { button: LEFT, .. } => {
-                    if let Some((h, _)) = at {
-                        self.click(h);
+                    if let Some((h, at)) = at {
+                        self.click(h, &at.output);
                     }
                     continue;
                 }

@@ -285,6 +285,30 @@ fn windows_seen(clients: &[serde_json::Value], ws: i64, (mx, my): (f64, f64)) ->
     (wins, fullscreen)
 }
 
+fn desk_mon(m: &serde_json::Value) -> crate::switcher::DeskMon {
+    let f = |k: &str| m[k].as_f64().unwrap_or(0.0);
+    let scale = f("scale").max(0.1);
+    let (w, h) = ((f("width") / scale) as f32, (f("height") / scale) as f32);
+    let name = m["name"].as_str().unwrap_or_default().to_owned();
+    let label = if ["eDP", "LVDS", "DSI"].iter().any(|p| name.starts_with(p)) {
+        "Экран устройства".into()
+    } else {
+        // The maker's first word and the model, as far as there are any.
+        let word = |k: &str| m[k].as_str().unwrap_or_default().trim().to_owned();
+        let (make, model) = (word("make"), word("model"));
+        let make = make.split(' ').next().unwrap_or_default();
+        let both = if model.starts_with(make) { model } else { format!("{make} {model}") };
+        if both.trim().is_empty() { name.clone() } else { both.trim().to_owned() }
+    };
+    crate::switcher::DeskMon {
+        screen: if m["transform"].as_i64().unwrap_or(0) % 2 == 1 { (h, w) } else { (w, h) },
+        label,
+        game: crate::profile::of_monitor(m) != "pc",
+        active: m["activeWorkspace"]["id"].as_i64().unwrap_or(0),
+        name,
+    }
+}
+
 /// One card per occupied workspace of the focused monitor, in workspace
 /// order; each shows the workspace's last focused window.
 pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
@@ -305,6 +329,7 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
     let clients = clients.as_array().cloned().unwrap_or_default();
     let all = h.json("workspaces").await?.as_array().cloned().unwrap_or_default();
     let taken: Vec<i64> = all.iter().filter_map(|w| w["id"].as_i64()).collect();
+    let spaces = all.clone();
     let mut wss: Vec<serde_json::Value> = all
         .into_iter()
         .filter(|w| w["monitor"].as_str() == Some(output.as_str()))
@@ -314,26 +339,33 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
     wss.sort_by_key(|w| w["id"].as_i64());
     let mut cards = Vec::new();
     let mut current = usize::MAX;
-    // The PC profile: windows share workspaces, so each has its own card.
+    // The PC profile: windows share workspaces, so each has its own card;
+    // those on the other monitors too, after ours.
     if crate::profile::current() == "pc" {
         let active = h.json("activewindow").await.ok().and_then(|a| a["address"].as_str().map(str::to_owned));
-        let ids: Vec<i64> = wss.iter().filter_map(|w| w["id"].as_i64()).collect();
+        let mut order: Vec<&serde_json::Value> =
+            mons.as_array().into_iter().flatten().filter(|m| m["mirrorOf"].as_str().is_none_or(|s| s == "none")).collect();
+        order.sort_by_key(|m| (m["focused"].as_bool() != Some(true), m["x"].as_i64(), m["y"].as_i64()));
+        let desk_mons: Vec<crate::switcher::DeskMon> = order.iter().map(|m| desk_mon(m)).collect();
+        let on: std::collections::HashMap<i64, usize> = spaces
+            .iter()
+            .filter_map(|w| Some((w["id"].as_i64()?, order.iter().position(|m| m["name"] == w["monitor"])?)))
+            .chain(desk_mons.iter().enumerate().map(|(i, m)| (m.active, i)))
+            .filter(|(id, _)| *id > 0)
+            .collect();
+        let at = |c: &serde_json::Value| c["workspace"]["id"].as_i64().and_then(|ws| on.get(&ws).copied());
         let mut wins: Vec<&serde_json::Value> = clients
             .iter()
-            .filter(|c| c["workspace"]["id"].as_i64().is_some_and(|ws| ids.contains(&ws)))
+            .filter(|c| at(c).is_some())
             .filter(|c| c["hidden"].as_bool() != Some(true) && c["mapped"].as_bool() != Some(false))
             .collect();
         // By workspace, then as they lie: top to bottom, left to right.
         let num = |c: &serde_json::Value, k: &str, i: usize| c[k][i].as_f64().unwrap_or(0.0);
-        wins.sort_by(|a, b| {
-            (a["workspace"]["id"].as_i64(), num(a, "at", 1) as i64, num(a, "at", 0) as i64).cmp(&(
-                b["workspace"]["id"].as_i64(),
-                num(b, "at", 1) as i64,
-                num(b, "at", 0) as i64,
-            ))
-        });
+        wins.sort_by_key(|c| (at(c), c["workspace"]["id"].as_i64(), num(c, "at", 1) as i64, num(c, "at", 0) as i64));
         for c in wins {
             let s = |k: &str| c[k].as_str().unwrap_or_default().to_owned();
+            let m = order[at(c).unwrap_or(0)];
+            let (mx, my) = (m["x"].as_f64().unwrap_or(0.0), m["y"].as_f64().unwrap_or(0.0));
             if active.as_deref() == Some(c["address"].as_str().unwrap_or_default()) {
                 current = cards.len();
             }
@@ -360,7 +392,7 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
             mscale,
             (mon["physicalWidth"].as_f64().unwrap_or(0.0), mon["physicalHeight"].as_f64().unwrap_or(0.0)),
         );
-        return Ok(Open { output, screen, cards, current, ui, grid: Some(crate::switcher::GridOpen { cur, taken }) });
+        return Ok(Open { output, screen, cards, current, ui, grid: Some(crate::switcher::GridOpen { cur, taken, mons: desk_mons, on }) });
     }
     for w in wss {
         let ws = w["id"].as_i64().unwrap_or(0);

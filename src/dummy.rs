@@ -143,11 +143,11 @@ fn pad(s: Style) -> Vec<Place> {
     let caps = if s == Style::Xbox { ["LB", "RB", "LT", "RT", "L", "R"] } else { ["L1", "R1", "L2", "R2", if s == Style::Ps { "L" } else { "L4" }, if s == Style::Ps { "R" } else { "R4" }] };
     // With the words of what it does under it: it is not high.
     let paddle = |id, cap, side: f32| {
-        let (y, size) = if s == Style::Steam { (174.0, vec2(48.0, 18.0)) } else { (184.0, vec2(48.0, 27.0)) };
+        let (y, size) = if id == "pl2" || id == "pr2" { (212.0, vec2(48.0, 18.0)) } else if s == Style::Steam { (174.0, vec2(48.0, 18.0)) } else { (184.0, vec2(48.0, 27.0)) };
         let c = pos2(ASIDE + side * 46.0, y);
         Place { id, cap, at: Rect::from_center_size(c, size), round: 8.0, slant: 0.0, tag: mid(c + vec2(0.0, size.y / 2.0 + 10.0), 72.0) }
     };
-    vec![
+    let mut all = vec![
         round("a", "A", f + vec2(0.0, d), 14.0, mid(f + vec2(0.0, d + 24.0), 54.0)),
         round("b", "B", f + vec2(d, 0.0), 14.0, (f + vec2(d + 20.0, 0.0), A::LEFT_CENTER, 62.0)),
         round("x", "X", f + vec2(-d, 0.0), 14.0, face_x),
@@ -166,7 +166,11 @@ fn pad(s: Style) -> Vec<Place> {
         small("menu", vm[1], menu),
         paddle("pl", caps[4], -1.0),
         paddle("pr", caps[5], 1.0),
-    ]
+    ];
+    if s == Style::Steam {
+        all.extend([paddle("pl2", "L5", -1.0), paddle("pr2", "R5", 1.0)]);
+    }
+    all
 }
 
 /// A smooth line through these, left to right or back.
@@ -572,13 +576,6 @@ impl Picture<'_> {
         self.between(p, &lid, &floor, |q| pos2(ASIDE + q.x, q.y), BODY);
         // From behind: the same, smaller.
         self.between(p, &top, &low, |q| pos2(ASIDE + q.x * 0.5, 142.0 + (q.y - 44.0) * 0.5), BODY);
-        if s == Style::Steam {
-            for (side, t) in [(-1.0, "L5"), (1.0, "R5")] {
-                let r = self.rect(Rect::from_center_size(pos2(ASIDE + side * 46.0, 212.0), vec2(48.0, 18.0)));
-                p.rect_filled(r, 8.0 * k, GONE);
-                self.words(p, r.center(), Align2::CENTER_CENTER, t, 13.0, c.dim.gamma_multiply(0.45), 40.0);
-            }
-        }
         for (y, t) in [(122.0, "бамперы и курки"), (286.0, "лепестки сзади")] {
             self.words(p, self.pos(pos2(ASIDE, y)), Align2::CENTER_CENTER, t, 11.0, c.dim.gamma_multiply(0.8), 200.0);
         }

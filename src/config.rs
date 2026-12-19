@@ -81,7 +81,8 @@ pub struct Config {
     /// The look (theme.rs): accent colour id, corners and room (times the
     /// built-in ones), how much the panels cover, blur under them.
     pub theme_accent: String,
-    /// How a pad is drawn: "xbox", "ps", "steam".
+    /// How a pad is drawn: "auto" (by what is plugged in), "xbox", "ps",
+    /// "steam".
     pub pad_look: String,
     pub theme_round: f32,
     pub theme_space: f32,
@@ -198,6 +199,9 @@ pub struct Config {
     pub finger_curve: f32,
     /// The circle's size, × the shell's zoom.
     pub finger_size: f32,
+    /// A trackpad pressed so hard is a finger's touch, % of what makes it
+    /// click.
+    pub finger_press: f32,
     /// Swipes from the bottom and top edges.
     pub gestures: bool,
     /// How tall the edges that take swipes are (logical px). They take every
@@ -268,7 +272,7 @@ impl Default for Config {
             notes_stack: true,
             notes_by_app: true,
             theme_accent: "blue".into(),
-            pad_look: "xbox".into(),
+            pad_look: "auto".into(),
             theme_round: 1.0,
             theme_space: 1.0,
             theme_glass: 1.0,
@@ -332,6 +336,7 @@ impl Default for Config {
             finger_speed: 1200.0,
             finger_curve: 2.0,
             finger_size: 1.0,
+            finger_press: 50.0,
             gestures: true,
             gesture_edge: 6.0,
             osk_layouts: vec!["EN".into(), "RU".into()],

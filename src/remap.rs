@@ -28,7 +28,7 @@ const ONE: &str = "buttons:";
 const LOOK: &str = "pad_look";
 
 /// Buttons that can be something else: id, name.
-const BUTTONS: [(Btn, &str, &str, &str); 18] = [
+const BUTTONS: [(Btn, &str, &str, &str); 20] = [
     (Btn::A, "a", "A", "A"),
     (Btn::B, "b", "B", "B"),
     (Btn::X, "x", "X", "X"),
@@ -47,10 +47,17 @@ const BUTTONS: [(Btn, &str, &str, &str); 18] = [
     (Btn::Start, "menu", "Menu", "Menu"),
     (Btn::Paddle1, "pl", "Left paddle", "Левый лепесток"),
     (Btn::Paddle2, "pr", "Right paddle", "Правый лепесток"),
+    (Btn::Paddle3, "pl2", "Lower left paddle", "Нижний левый лепесток"),
+    (Btn::Paddle4, "pr2", "Lower right paddle", "Нижний правый лепесток"),
 ];
 
 fn paddle(b: Btn) -> bool {
-    matches!(b, Btn::Paddle1 | Btn::Paddle2)
+    matches!(b, Btn::Paddle1 | Btn::Paddle2) || lower(b)
+}
+
+/// Only a pad with four paddles has these.
+fn lower(b: Btn) -> bool {
+    matches!(b, Btn::Paddle3 | Btn::Paddle4)
 }
 
 /// Keys a button can press, as they are named on the page.
@@ -159,6 +166,8 @@ const MOUSE: [(KeyCode, &str, &str, &str); 5] = [
 struct Say {
     lang: Lang,
     style: Style,
+    /// The style is by what is plugged in.
+    auto: bool,
 }
 
 impl std::ops::Deref for Say {
@@ -189,6 +198,8 @@ impl Say {
             (Style::Ps, Btn::Start) => Some("Options"),
             (Style::Steam, Btn::Paddle1) => Some(self.t("L4 (left paddle)", "L4 (левый лепесток)")),
             (Style::Steam, Btn::Paddle2) => Some(self.t("R4 (right paddle)", "R4 (правый лепесток)")),
+            (Style::Steam, Btn::Paddle3) => Some(self.t("L5 (lower left paddle)", "L5 (нижний левый лепесток)")),
+            (Style::Steam, Btn::Paddle4) => Some(self.t("R5 (lower right paddle)", "R5 (нижний правый лепесток)")),
             (_, Btn::L1) => Some("L1"),
             (_, Btn::R1) => Some("R1"),
             (_, Btn::L2) => Some("L2"),
@@ -244,6 +255,8 @@ impl Default for Stick {
 pub struct Rules {
     pub buttons: Map,
     pub sticks: [Stick; 2],
+    /// Steam gives the program in front the pads it reads itself.
+    pub steams: bool,
 }
 
 const WASD: [KeyCode; 4] = [KeyCode::KEY_W, KeyCode::KEY_A, KeyCode::KEY_S, KeyCode::KEY_D];
@@ -392,6 +405,7 @@ pub enum Act {
 #[derive(Debug, Default)]
 pub struct Engine {
     map: Map,
+    steams: bool,
     sticks: [Stick; 2],
     /// Where the sticks are, and which ways they count as pushed.
     tilt: [[i32; 2]; 2],
@@ -424,12 +438,17 @@ fn code(b: Btn) -> Option<KeyCode> {
 impl Engine {
     /// Another map. What is held is let go of: it would mean something else.
     pub fn set(&mut self, rules: Rules) -> Vec<Act> {
-        if rules.buttons == self.map && rules.sticks == self.sticks {
+        if rules.buttons == self.map && rules.sticks == self.sticks && rules.steams == self.steams {
             return Vec::new();
         }
         let acts = self.rest();
-        (self.map, self.sticks) = (rules.buttons, rules.sticks);
+        (self.map, self.sticks, self.steams) = (rules.buttons, rules.sticks, rules.steams);
         acts
+    }
+
+    /// The program in front hears Steam's copy of a pad Steam reads too.
+    pub fn steams(&self) -> bool {
+        self.steams
     }
 
     pub fn maps(&self, b: Btn) -> bool {
@@ -729,7 +748,7 @@ impl Layout {
 
     fn rules(&self) -> Rules {
         let stick = |id: &str| self.sticks.get(id).map(|t| Stick { mode: t.mode().1, sens: t.sens() as f32 / 100.0, dead: t.dead() as f32 / 100.0 }).unwrap_or_default();
-        Rules { buttons: self.map(), sticks: ["l3", "r3"].map(stick) }
+        Rules { buttons: self.map(), sticks: ["l3", "r3"].map(stick), ..Default::default() }
     }
 }
 
@@ -758,6 +777,12 @@ fn front() -> Option<Front> {
     let name = crate::icons::name_of(&class).or_else(title).unwrap_or_else(|| class.clone());
     let env = w["pid"].as_i64().and_then(|p| std::fs::read(format!("/proc/{p}/environ")).ok()).unwrap_or_default();
     Some(Front { game: crate::game::is_game(&w), steam: hidden_by_steam(&env), class, name })
+}
+
+/// Steam's own window: it hears the pads it reads by itself.
+fn steam_in_front() -> bool {
+    let w = crate::hypr::request_blocking("j/activewindow").ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    w.is_some_and(|w| w["class"].as_str() == Some("steam"))
 }
 
 /// The map that holds now. Only games have one, and what was given its own.
@@ -831,7 +856,9 @@ pub fn spawn(pad: crate::pad::Handle) {
                     Err(e) => log::warn!("buttons: {e:#}"),
                 }
             }
-            let map = now(&store, front().as_ref());
+            let front = front();
+            let mut map = now(&store, front.as_ref());
+            map.steams = front.as_ref().map_or_else(steam_in_front, |f| f.steam);
             if map != held {
                 log::info!("buttons changed for the window in front: {}, sticks {:?}", map.buttons.len(), map.sticks.map(|s| s.mode));
                 pad.buttons(map.clone());
@@ -873,7 +900,13 @@ fn title(l: &Lang) -> &'static str {
 }
 
 fn say(l: &Lang) -> Say {
-    Say { lang: Lang(l.0), style: Style::named(&crate::config::Config::load().pad_look) }
+    let look = crate::config::Config::load().pad_look;
+    let style = match look.as_str() {
+        "auto" if crate::steampad::here() => Style::Steam,
+        "auto" => Style::Xbox,
+        id => Style::named(id),
+    };
+    Say { lang: Lang(l.0), style, auto: look == "auto" }
 }
 
 pub fn page(l: &Lang, page: &str) -> Value {
@@ -893,6 +926,7 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
     let map = layout.map();
     let spots: Vec<Value> = BUTTONS
         .iter()
+        .filter(|b| has(l, b.0))
         .map(|(b, id, ..)| {
             let tilt = layout.sticks.get(*id).map(|t| { let m = t.mode(); if m.0 == "same" { l.t("tuned", "настроен") } else { l.t(m.2, m.3) }.to_owned() });
             let press = map.get(b).map(|t| t.short(l));
@@ -934,6 +968,9 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
     items.push(json!({ "type": "header", "text": format!("{}: {whose}", l.t("Buttons", "Кнопки")) }));
     for (b, id, ..) in BUTTONS {
         let to = map.get(&b);
+        if !has(l, b) && to.is_none() {
+            continue;
+        }
         items.push(json!({ "type": "link", "page": format!("{ONE}{id}"), "label": l.place(b),
             "value": match (layout.sticks.get(id).map(Tilt::mode).filter(|m| m.0 != "same"), to) {
                 (None, None) if layout.sticks.contains_key(id) => l.t("Tuned", "Настроен").to_owned(),
@@ -954,9 +991,15 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
         }
     }
     items.push(json!({ "type": "header", "text": l.t("The picture and the names", "Картинка и названия кнопок") }));
-    let looks: Vec<Value> = Style::ALL.iter().map(|s| json!({ "value": s.1, "label": s.2 })).collect();
-    items.push(json!({ "type": "choice", "look": "tiles", "id": LOOK, "label": l.t("The pad is drawn as", "Геймпад нарисован как"), "value": l.style.id(), "options": looks }));
+    let auto = json!({ "value": "auto", "label": l.t("Auto", "Авто"), "note": l.t("by what is plugged in", "по подключённому") });
+    let looks: Vec<Value> = std::iter::once(auto).chain(Style::ALL.iter().map(|s| json!({ "value": s.1, "label": s.2 }))).collect();
+    items.push(json!({ "type": "choice", "look": "tiles", "id": LOOK, "label": l.t("The pad is drawn as", "Геймпад нарисован как"), "value": if l.auto { "auto" } else { l.style.id() }, "options": looks }));
     json!({ "title": title(l), "items": items })
+}
+
+/// Does the pad as it is drawn have it?
+fn has(l: &Say, b: Btn) -> bool {
+    !lower(b) || l.style == Style::Steam
 }
 
 fn stick(b: Btn) -> bool {
@@ -989,7 +1032,7 @@ fn tilt_items(l: &Say, t: &Tilt) -> Vec<Value> {
 }
 
 fn as_is(l: &Lang, b: Btn) -> String {
-    if paddle(b) { l.t("Its usual action", "Обычное действие") } else { l.t("As it is", "Как есть") }.to_owned()
+    if lower(b) { l.t("Nothing", "Ничего") } else if paddle(b) { l.t("Its usual action", "Обычное действие") } else { l.t("As it is", "Как есть") }.to_owned()
 }
 
 fn button_page(l: &Say, b: &(Btn, &str, &str, &str), layout: &Layout, whose: &str) -> Value {
@@ -1025,7 +1068,7 @@ fn button_page(l: &Say, b: &(Btn, &str, &str, &str), layout: &Layout, whose: &st
         }
     }
     items.push(json!({ "type": "choice", "look": "tiles", "id": "plain", "value": only(&["none"]).to_owned() + if to.is_none() { "same" } else { "" }, "options": [
-        { "value": "same", "label": l.t("As it is", "Как есть"), "note": if paddle(b.0) { l.t("its usual action", "обычное действие") } else { l.t("not changed", "без замены") } },
+        { "value": "same", "label": l.t("As it is", "Как есть"), "note": if lower(b.0) { l.t("does nothing", "ничего не делает") } else if paddle(b.0) { l.t("its usual action", "обычное действие") } else { l.t("not changed", "без замены") } },
         { "value": "none", "label": l.t("Nothing", "Ничего"), "note": l.t("turned off", "отключена") },
     ] }));
     items.push(json!({ "type": "header", "text": l.t("Or another button of the pad", "Или другая кнопка геймпада") }));
@@ -1153,7 +1196,10 @@ pub fn set(l: &Lang, on: &str, id: &str, v: &Value) -> Value {
     let front = front();
     let done = Store::load().and_then(|mut store| {
         if id == LOOK {
-            crate::config::set(LOOK, toml_edit::value(Style::named(v.as_str().unwrap_or_default()).id()))?;
+            crate::config::set(LOOK, toml_edit::value(match v.as_str() {
+                Some("auto") => "auto",
+                v => Style::named(v.unwrap_or_default()).id(),
+            }))?;
             return Ok(store);
         }
         change(&mut store, front.clone(), on, id, v)?;
@@ -1294,8 +1340,8 @@ mod tests {
     #[test]
     fn every_target_has_a_place_in_the_pictures() {
         use crate::dummy::{Look, bare, places};
-        assert_eq!(Target::Pad(Btn::A).short(&Say { lang: Lang(true), style: Style::Ps }), "Крестик");
-        let l = Say { lang: Lang(true), style: Style::Xbox };
+        assert_eq!(Target::Pad(Btn::A).short(&Say { lang: Lang(true), style: Style::Ps, auto: false }), "Крестик");
+        let l = Say { lang: Lang(true), style: Style::Xbox, auto: false };
         let map = Layout { buttons: [("x".to_owned(), "key:ctrl+KEY_C".to_owned())].into(), ..Default::default() };
         let page = button_page(&l, &BUTTONS[2], &map, "");
         for (id, look) in [("on_keys", Look::Keys), ("on_pad", Look::Pad(Style::Xbox))] {
@@ -1339,11 +1385,26 @@ mod tests {
         assert_eq!(s.apps["g"].layout.buttons["a"], "key:ctrl+KEY_C");
         assert_eq!(s.all.buttons["a"], "pad:b");
         assert_eq!(now(&s, Some(&f(false, false))).buttons.len(), 2);
-        assert!(page_of(&Say { lang: Lang(true), style: Style::Xbox }, PAGE, &s, Some(f(true, true))).to_string().contains("→ Клавиша Ctrl + C"));
+        assert!(page_of(&Say { lang: Lang(true), style: Style::Xbox, auto: false }, PAGE, &s, Some(f(true, true))).to_string().contains("→ Клавиша Ctrl + C"));
         let back: Store = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
         assert_eq!(back, s);
         change(&mut s, None, PAGE, "unpin:g", &Value::Null).unwrap();
         assert!(s.apps.is_empty());
+    }
+
+    #[test]
+    fn four_paddles_only_where_there_are() {
+        let mut s = Store::default();
+        let ids = |s: &Store, style| {
+            let p = page_of(&Say { lang: Lang(true), style, auto: true }, PAGE, s, None);
+            let links: Vec<String> = p["items"].as_array().unwrap().iter().filter_map(|i| i["page"].as_str()).map(str::to_owned).collect();
+            (p["items"][0]["options"].as_array().unwrap().len(), links.contains(&"buttons:pl2".to_owned()))
+        };
+        assert_eq!(ids(&s, Style::Xbox), (18, false));
+        assert_eq!(ids(&s, Style::Steam), (20, true));
+        // One that was given something can still be found.
+        change(&mut s, None, "buttons:pl2", "kind", &json!("none")).unwrap();
+        assert_eq!(ids(&s, Style::Xbox), (18, true));
     }
 
     #[test]

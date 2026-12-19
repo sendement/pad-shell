@@ -51,6 +51,7 @@ mod select;
 mod select_ui;
 mod sfx;
 mod start;
+mod steampad;
 mod storage;
 mod switcher;
 mod tune;
@@ -605,6 +606,10 @@ async fn main() -> anyhow::Result<()> {
                 }
                 pad_at = Instant::now();
                 // Back paddles: their own actions, anywhere.
+                if matches!(b, Btn::Paddle3 | Btn::Paddle4) {
+                    // Nothing by themselves: only what a game's layout gives them.
+                    continue;
+                }
                 if matches!(b, Btn::Paddle1 | Btn::Paddle2) {
                     if !pressed {
                         continue;

@@ -32,6 +32,9 @@ pub enum Btn {
     /// The back paddles (Ally: KEY_F14, KEY_F15 on its keyboard device).
     Paddle1,
     Paddle2,
+    /// The lower two of a pad that has four.
+    Paddle3,
+    Paddle4,
 }
 
 impl Btn {

@@ -499,6 +499,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "scroll_speed" => config::set("scroll_speed", toml_edit::value(v.as_f64().unwrap_or(15.0).round())),
         "finger_speed" => config::set("finger_speed", toml_edit::value(v.as_f64().unwrap_or(1200.0).round())),
         "finger_curve" => config::set("finger_curve", toml_edit::value((v.as_f64().unwrap_or(20.0)).round() / 10.0)),
+        "finger_press" => config::set("finger_press", toml_edit::value(v.as_f64().unwrap_or(50.0).round())),
         "finger_size" => config::set("finger_size", toml_edit::value(v.as_f64().unwrap_or(100.0).round() / 100.0)),
         "profile" => {
             let p = if v.as_str() == Some("pc") { "pc" } else { "game" };
@@ -1045,6 +1046,9 @@ fn finger_page(l: &Lang) -> Value {
         json!({ "type": "choice", "id": "stick_right", "label": l.t("Right stick", "Правый стик"), "value": right, "options": modes("RB") }),
         json!({ "type": "link", "page": crate::presets::PAGE, "label": l.t("Presets", "Пресеты"), "value": l.t("Xbox + L3: the next one", "Xbox + L3 — следующий") }),
         json!({ "type": "header", "text": l.t("Finger", "Палец") }),
+        json!({ "type": "text", "text": l.t(
+            "A Steam Controller's trackpads are fingers by themselves, with these settings: slide to move, press on the trackpad to touch. Where Steam rules the pad, they are Steam's.",
+            "Трекпады Steam Controller — пальцы сами по себе, с этими же настройками: веди, чтобы двигать, надави на трекпад, чтобы коснуться. Где геймпадом управляет Steam, трекпады остаются ему.") }),
         json!({
             "type": "slider", "id": "finger_speed",
             "label": l.t("Speed", "Скорость"),
@@ -1056,6 +1060,12 @@ fn finger_page(l: &Lang) -> Value {
             "type": "slider", "id": "finger_size",
             "label": l.t("Circle size", "Размер кружка"),
             "value": (cfg.finger_size * 100.0).round(), "min": 50, "max": 250, "step": 10, "unit": "%"
+        }),
+        json!({
+            "type": "slider", "id": "finger_press",
+            "label": l.t("Press on a trackpad", "Сила нажатия на трекпад"),
+            "value": cfg.finger_press.round(), "min": 20, "max": 100, "step": 5, "unit": "%",
+            "hint": l.t("Less: a lighter press touches. 100: till it clicks", "Меньше — касание от лёгкого нажатия. 100 — до щелчка")
         }),
         json!({ "type": "link", "page": "finger_look", "label": l.t("Circle look", "Вид кружков"), "value": "" }),
         json!({ "type": "header", "text": l.t("Lower trigger", "Нижний курок") }),

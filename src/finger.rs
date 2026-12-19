@@ -10,6 +10,10 @@
 //!
 //! Movement follows the stick's tilt (a joystick, not a trackpad): the
 //! further out, the faster, slow and precise near the middle.
+//!
+//! A pad's trackpads (`steampad`) are fingers without any mode: the thumb
+//! moves the circle as a laptop's touchpad does, pressing on the trackpad
+//! (how hard is a setting) touches there. Speed, size, look and the lower trigger are the same.
 
 use crate::config::Config;
 use crate::cursor::{self, FINGERS};
@@ -21,13 +25,20 @@ use evdev::{
 };
 use crate::radial;
 use smithay_client_toolkit::reexports::calloop::channel;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::time::SystemTime;
 
 /// The touch screen's coordinate range; Hyprland maps it onto the monitor.
 const RANGE: i32 = 32767;
 /// Stick tilt (of 1) that does nothing: worn sticks rest a little off.
 const DEADZONE: f32 = 0.12;
+
+/// How far a thumb goes on a trackpad (of its half) before that is a move: it
+/// is never quite still, and shifts as it presses.
+const STILL: f32 = 0.006;
+const PRESSED: f32 = 0.08;
+/// A circle nobody moves goes away.
+const IDLE: Duration = Duration::from_secs(2);
 
 /// Which monitor, and how the fingers behave there.
 #[derive(Debug, Clone)]
@@ -136,6 +147,51 @@ struct F {
     /// Parts of a pixel or a wheel step not sent yet.
     rest: (f32, f32),
     wheel: (f32, f32),
+    /// Moved by a trackpad, whatever the stick does.
+    by_pad: bool,
+}
+
+impl F {
+    fn finger(&self) -> bool {
+        self.mode == Mode::Finger || self.by_pad
+    }
+}
+
+/// A thumb on a trackpad.
+#[derive(Clone, Copy)]
+struct Thumb {
+    at: (f32, f32),
+    /// The circle follows this, which lags `slack` behind the thumb.
+    from: (f32, f32),
+    slack: f32,
+    when: Instant,
+    /// Of the half a second, smoothed.
+    pace: f32,
+}
+
+impl Thumb {
+    fn new(at: (f32, f32)) -> Thumb {
+        Thumb { at, from: at, slack: STILL, when: Instant::now(), pace: 0.0 }
+    }
+
+    /// It is at `at` after `dt` seconds: how far the circle goes, of what
+    /// it would at an even pace.
+    fn go(&mut self, at: (f32, f32), dt: f32, curve: f32) -> (f32, f32) {
+        let way = (at.0 - self.at.0).hypot(at.1 - self.at.1);
+        self.at = at;
+        self.pace += (way / dt - self.pace) * 0.3;
+        let (dx, dy) = (at.0 - self.from.0, at.1 - self.from.1);
+        let d = dx.hypot(dy);
+        if d <= self.slack {
+            return (0.0, 0.0);
+        }
+        let k = (d - self.slack) / d;
+        self.from = if self.slack > STILL { at } else { (self.from.0 + dx * k, self.from.1 + dy * k) };
+        self.slack = STILL;
+        // Slow is precise, fast goes far: as much as the sticks' curve says.
+        let g = (self.pace / 3.0).clamp(0.05, 4.0).powf((curve - 1.0) * 0.5).clamp(0.3, 2.0);
+        (dx * k * g, dy * k * g)
+    }
 }
 
 pub struct Fingers {
@@ -159,6 +215,14 @@ pub struct Fingers {
     chosen: Option<Chosen>,
     /// PC layout: right stick the mouse, left the wheel, buttons not ours.
     desk: bool,
+    /// The trackpads' thumbs; the fingers are here for them alone; since
+    /// when they are idle; where they were, on which monitor.
+    thumbs: [Option<Thumb>; FINGERS],
+    /// Pressed so hard (1: till the trackpad clicks) it is a touch.
+    press: f32,
+    pads_only: bool,
+    idle: Option<Instant>,
+    were: Option<(String, [(f32, f32); FINGERS])>,
     /// config.toml as last read, to follow changes made in lenta.
     seen: Option<SystemTime>,
 }
@@ -246,17 +310,140 @@ impl Fingers {
             radial: None,
             chosen: None,
             desk: false,
+            thumbs: [None; FINGERS],
+            press: 0.5,
+            pads_only: false,
+            idle: None,
+            were: None,
             seen: None,
         })
     }
 
+    /// The sticks do something (and not only a trackpad).
     pub fn active(&self) -> bool {
+        self.setup.is_some() && !self.pads_only
+    }
+
+    /// There are circles, whoever moves them.
+    pub fn shown(&self) -> bool {
         self.setup.is_some()
+    }
+
+    /// Fingers for the trackpads alone, on this monitor.
+    pub fn set_pads(&mut self, s: Setup) {
+        // Let go of while this was on its way, or the sticks have them.
+        if self.active() || self.thumbs.iter().all(Option::is_none) {
+            return;
+        }
+        if self.setup.as_ref().is_some_and(|o| o.output == s.output && o.screen == s.screen && o.ui == s.ui) {
+            return self.reload();
+        }
+        let output = s.output.clone();
+        let (w, h) = s.screen;
+        self.set(Some(s));
+        self.pads_only = true;
+        for i in 0..FINGERS {
+            self.f[i].mode = Mode::None;
+            if let Some((_, at)) = self.were.as_ref().filter(|w| w.0 == output) {
+                (self.f[i].x, self.f[i].y) = (at[i].0.clamp(0.0, w - 1.0), at[i].1.clamp(0.0, h - 1.0));
+            }
+            self.f[i].by_pad = self.thumbs[i].is_some();
+            self.show(i);
+        }
+    }
+
+    /// When the circles of the trackpads are to go.
+    pub fn idle_till(&self) -> Option<Instant> {
+        self.idle.map(|t| t + IDLE)
+    }
+
+    /// Nobody touched a trackpad for a while.
+    pub fn pads_idle(&mut self) {
+        self.idle = None;
+        if self.pads_only {
+            // Gone altogether: nothing of ours over a game.
+            self.set(None);
+        } else {
+            for i in 0..FINGERS {
+                self.f[i].by_pad = false;
+                self.show(i);
+            }
+        }
+    }
+
+    /// A thumb came to trackpad `i`, moved on it, left it, pressing
+    /// so hard. True: it came.
+    pub fn thumb(&mut self, i: usize, at: Option<(f32, f32, f32)>) -> bool {
+        let Some((x, y, press)) = at else {
+            if self.thumbs[i].take().is_some() {
+                if self.f[i].down && self.f[i].by_pad {
+                    self.lift(i);
+                }
+                if self.thumbs.iter().all(Option::is_none) && self.shown() {
+                    self.idle = Some(Instant::now());
+                }
+            }
+            return false;
+        };
+        let at = (x, y);
+        let Some(mut t) = self.thumbs[i] else {
+            self.thumbs[i] = Some(Thumb::new(at));
+            self.idle = None;
+            if self.shown() {
+                self.f[i].by_pad = true;
+                self.show(i);
+            }
+            return true;
+        };
+        let dt = t.when.elapsed().as_secs_f32().clamp(0.002, 0.05);
+        t.when = Instant::now();
+        let (gx, gy) = t.go(at, dt, self.curve);
+        self.thumbs[i] = Some(t);
+        if !self.f[i].by_pad {
+            return false;
+        }
+        // The thumb points at a menu's items, the finger stays.
+        if self.f[i].menu.is_some() {
+            (self.f[i].sx, self.f[i].sy) = at;
+            self.point(i);
+            return false;
+        }
+        let Some((w, h)) = self.setup.as_ref().map(|s| s.screen) else { return false };
+        // From side to side (2) is as far as a stick goes in a second.
+        let (nx, ny) = ((self.f[i].x + gx * self.speed / 2.0).clamp(0.0, w - 1.0), (self.f[i].y + gy * self.speed / 2.0).clamp(0.0, h - 1.0));
+        if (nx, ny) != (self.f[i].x, self.f[i].y) {
+            self.place(i, nx, ny);
+        }
+        // With some give: a drag does not break off.
+        self.thumb_press(i, press >= self.press * if self.f[i].down { 0.6 } else { 1.0 });
+        false
+    }
+
+    /// Trackpad `i` is pressed, or let go: a touch.
+    fn thumb_press(&mut self, i: usize, down: bool) {
+        if !self.f[i].by_pad || down == self.f[i].down {
+            return;
+        }
+        if let Some(t) = &mut self.thumbs[i] {
+            (t.from, t.slack) = (t.at, if down { PRESSED } else { STILL });
+        }
+        if down { self.touch_down(i) } else { self.lift(i) }
+    }
+
+    /// The trackpads are not ours now.
+    pub fn thumbs_off(&mut self) {
+        for i in 0..FINGERS {
+            self.thumb(i, None);
+        }
     }
 
     /// Turn the fingers on (on this monitor) or off.
     pub fn set(&mut self, setup: Option<Setup>) {
         self.lift_all();
+        if let Some(s) = self.setup.as_ref().filter(|_| self.pads_only) {
+            self.were = Some((s.output.clone(), self.f.map(|f| (f.x, f.y))));
+        }
+        self.pads_only = false;
         match setup {
             None => {
                 self.setup = None;
@@ -288,6 +475,7 @@ impl Fingers {
         let cfg = Config::load();
         self.speed = cfg.finger_speed.clamp(100.0, 10000.0) * s.pace();
         self.curve = cfg.finger_curve.clamp(0.5, 4.0);
+        self.press = (cfg.finger_press / 100.0).clamp(0.1, 1.0);
         self.mouse_speed = cfg.mouse_speed.clamp(100.0, 10000.0) * s.pace();
         self.scroll_speed = cfg.scroll_speed.clamp(1.0, 200.0);
         let (right, left) = cfg.stick_modes();
@@ -324,7 +512,8 @@ impl Fingers {
         }
         self.lens = lens;
         self.lift_all();
-        if self.desk {
+        if self.pads_only {
+        } else if self.desk {
             // A finger keeps its lower trigger (magnifier, menu); other
             // sticks leave theirs as clicks (see pad.rs).
             self.f[0].mode = Mode::parse(&cfg.desk_right);
@@ -375,7 +564,8 @@ impl Fingers {
             AbsoluteAxisCode::ABS_Z => Some(1),
             _ => None,
         } {
-            if !self.active() || self.f[i].mode != Mode::Finger || self.trigger == Trigger::None {
+            let has = self.f[i].trig || self.active() && self.f[i].mode == Mode::Finger || self.f[i].by_pad && self.thumbs[i].is_some();
+            if !has || self.trigger == Trigger::None {
                 return false;
             }
             let on = if self.f[i].trig { v > 64 } else { v > 160 };
@@ -404,7 +594,12 @@ impl Fingers {
         }
         let f = (v as f32 / 32767.0).clamp(-1.0, 1.0);
         if is_x { self.f[i].sx = f } else { self.f[i].sy = f }
-        // A menu open: the stick points at its items, the finger stays.
+        self.point(i);
+        true
+    }
+
+    /// A menu open: the stick points at its items, the finger stays.
+    fn point(&mut self, i: usize) {
         if let Some(mut m) = self.f[i].menu {
             let (x, y) = (self.f[i].sx, self.f[i].sy);
             let mag = x.hypot(y);
@@ -423,7 +618,6 @@ impl Fingers {
                 let _ = r.send(radial::Cmd::Select(shown));
             }
         }
-        true
     }
 
     fn open_menu(&mut self, i: usize) {
@@ -461,6 +655,10 @@ impl Fingers {
             let _ = r.send(radial::Cmd::Close);
         }
         let f = self.f[i];
+        if f.by_pad {
+            // That was the thumb, not the stick.
+            (self.f[i].sx, self.f[i].sy) = (0.0, 0.0);
+        }
         let pointing = f.sx.hypot(f.sy) > 0.3 || m.out_at.is_some_and(|t| t.elapsed().as_millis() < 200);
         if choose
             && pointing
@@ -693,7 +891,36 @@ impl Fingers {
 
     fn show(&self, i: usize) {
         let f = &self.f[i];
-        let at = (self.active() && f.mode == Mode::Finger).then_some((f.x, f.y));
+        let at = (self.shown() && f.finger()).then_some((f.x, f.y));
         let _ = self.cursor.send(cursor::Cmd::Move { i, at, down: f.down });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thumb_moves_the_circle_as_a_touchpad_does() {
+        // Trembling in place: nothing.
+        let mut t = Thumb::new((0.2, 0.2));
+        for i in 0..50 {
+            let d = if i % 2 == 0 { 0.004 } else { -0.001 };
+            assert_eq!(t.go((0.2 + d, 0.2), 0.004, 2.0), (0.0, 0.0));
+        }
+        let swipe = |secs: f32, curve: f32| {
+            let (mut t, n) = (Thumb::new((-0.8, 0.0)), (secs / 0.004) as i32);
+            (1..=n).map(|i| t.go((-0.8 + 1.6 * i as f32 / n as f32, 0.0), 0.004, curve).0).sum::<f32>()
+        };
+        // The faster, the further; all the same with an even curve.
+        assert!(swipe(0.2, 2.0) > 1.5 * swipe(1.5, 2.0), "{} {}", swipe(0.2, 2.0), swipe(1.5, 2.0));
+        assert!((swipe(0.2, 1.0) - swipe(1.5, 1.0)).abs() < 0.02);
+        assert!((swipe(0.5, 1.0) - 1.6).abs() < 0.02);
+        // Pressing shifts the thumb a little: the touch stays a tap.
+        let mut t = Thumb::new((0.0, 0.0));
+        t.slack = PRESSED;
+        assert_eq!(t.go((0.05, 0.03), 0.02, 2.0), (0.0, 0.0));
+        let (x, _) = t.go((0.1, 0.0), 0.02, 1.0);
+        assert!(x > 0.0 && x < 0.03, "no jump: {x}");
     }
 }

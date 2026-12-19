@@ -21,7 +21,7 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::mpsc::{Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const PAGE: &str = "buttons";
 const ONE: &str = "buttons:";
@@ -251,10 +251,22 @@ impl Default for Stick {
     }
 }
 
+/// What a button does besides by a plain press, each with how long it
+/// takes to tell; `turbo`: what is held is let go of and pressed again,
+/// that long each.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Timing {
+    hold: Option<(Target, Duration)>,
+    double: Option<(Target, Duration)>,
+    turbo: Option<Duration>,
+}
+
 /// Everything that holds for a window.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Rules {
     pub buttons: Map,
+    /// Buttons that do more than one thing. The others wait for nothing.
+    pub more: BTreeMap<Btn, Timing>,
     pub sticks: [Stick; 2],
     /// The trackpads: the right one, the left one.
     pub pads: [Pad; 2],
@@ -401,6 +413,8 @@ struct Shown {
     sticks: [[i32; 2]; 2],
     keys: Vec<KeyCode>,
     mouse: BTreeSet<u16>,
+    /// Paddles that do here what they do anywhere.
+    usual: BTreeSet<Btn>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -415,11 +429,107 @@ pub enum Act {
     Stick(usize, i32),
     Key(KeyCode, bool),
     Mouse(KeyCode, bool),
+    /// A paddle's own action, the shell's.
+    Usual(Btn, bool),
+}
+
+/// A short press is known to be one when the button is up again: the
+/// program gets one this long. Games look some thirty times a second.
+const TAP: Duration = Duration::from_millis(60);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum What {
+    Plain,
+    Hold,
+    Double,
+}
+
+/// Where a button that does more than one thing is.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum Phase {
+    #[default]
+    Idle,
+    /// Down; held for real if it still is by then.
+    Down(Instant),
+    /// Up after a short press; another may follow till then.
+    Up(Instant),
+    Held(What),
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Go {
+    phase: Phase,
+    /// A short press, shown till then.
+    tap: Option<Instant>,
+    /// Turbo: when it turns, and whether it is the half without a press.
+    beat: Option<Instant>,
+    off: bool,
+}
+
+impl Go {
+    /// This is held from now on.
+    fn hold(&mut self, what: What, t: &Timing, now: Instant) {
+        self.phase = Phase::Held(what);
+        // It repeats what comes of holding the button.
+        let held = if t.hold.is_some() { What::Hold } else { What::Plain };
+        self.beat = t.turbo.filter(|_| what == held).map(|d| now + d);
+        self.off = false;
+    }
+
+    fn turn(&mut self, on: bool, t: &Timing, now: Instant) {
+        self.step(t, now);
+        match (on, self.phase) {
+            (true, Phase::Up(_)) => self.hold(What::Double, t, now),
+            (true, _) => match t.hold.as_ref().or(t.double.as_ref()) {
+                Some((_, long)) => self.phase = Phase::Down(now + *long),
+                None => self.hold(What::Plain, t, now),
+            },
+            (false, phase) => {
+                self.phase = Phase::Idle;
+                self.beat = None;
+                match (phase, &t.double) {
+                    (Phase::Down(_), Some((_, long))) => self.phase = Phase::Up(now + *long),
+                    (Phase::Down(_), None) => self.tap = Some(now + TAP),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// What became of it by now.
+    fn step(&mut self, t: &Timing, now: Instant) {
+        match self.phase {
+            Phase::Down(at) if at <= now => self.hold(if t.hold.is_some() { What::Hold } else { What::Plain }, t, now),
+            Phase::Up(at) if at <= now => {
+                self.phase = Phase::Idle;
+                self.tap = Some(now + TAP);
+            }
+            _ => {}
+        }
+        self.tap = self.tap.filter(|at| *at > now);
+        if let (Some(at), Some(half)) = (self.beat, t.turbo)
+            && at <= now
+        {
+            self.off = !self.off;
+            // In step, unless it is far behind.
+            self.beat = Some(if at + half > now { at + half } else { now + half });
+        }
+    }
+
+    fn due(&self) -> Option<Instant> {
+        let phase = match self.phase {
+            Phase::Down(at) | Phase::Up(at) => Some(at),
+            _ => None,
+        };
+        [phase, self.tap, self.beat].into_iter().flatten().min()
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct Engine {
     map: Map,
+    more: BTreeMap<Btn, Timing>,
+    go: BTreeMap<Btn, Go>,
     steams: bool,
     steam_ui: bool,
     sticks: [Stick; 2],
@@ -456,11 +566,11 @@ impl Engine {
     /// Another map. What is held is let go of: it would mean something else.
     pub fn set(&mut self, rules: Rules) -> Vec<Act> {
         self.pads = rules.pads;
-        if rules.buttons == self.map && rules.sticks == self.sticks && (rules.steams, rules.steam_ui) == (self.steams, self.steam_ui) {
+        if rules.buttons == self.map && rules.more == self.more && rules.sticks == self.sticks && (rules.steams, rules.steam_ui) == (self.steams, self.steam_ui) {
             return Vec::new();
         }
         let acts = self.rest();
-        (self.map, self.sticks) = (rules.buttons, rules.sticks);
+        (self.map, self.more, self.sticks) = (rules.buttons, rules.more, rules.sticks);
         (self.steams, self.steam_ui) = (rules.steams, rules.steam_ui);
         acts
     }
@@ -479,7 +589,7 @@ impl Engine {
     }
 
     pub fn maps(&self, b: Btn) -> bool {
-        self.map.contains_key(&b)
+        self.map.contains_key(&b) || self.more.contains_key(&b)
     }
 
     pub fn holds(&self, b: Btn) -> bool {
@@ -487,9 +597,33 @@ impl Engine {
     }
 
     pub fn press(&mut self, b: Btn, down: bool) -> Vec<Act> {
+        self.turn(b, down);
+        self.show()
+    }
+
+    fn turn(&mut self, b: Btn, down: bool) {
+        if down == self.holds(b) {
+            return;
+        }
         self.down.retain(|x| *x != b);
         if down {
             self.down.push(b);
+        }
+        if let Some(t) = self.more.get(&b) {
+            self.go.entry(b).or_default().turn(down, t, Instant::now());
+        }
+    }
+
+    /// When something comes of the time alone (see `tick`).
+    pub fn due(&self) -> Option<Instant> {
+        self.go.values().filter_map(Go::due).min()
+    }
+
+    pub fn tick(&mut self, now: Instant) -> Vec<Act> {
+        for (b, g) in &mut self.go {
+            if let Some(t) = self.more.get(b) {
+                g.step(t, now);
+            }
         }
         self.show()
     }
@@ -498,12 +632,7 @@ impl Engine {
     pub fn hat(&mut self, i: usize, v: i32) -> Vec<Act> {
         let (neg, pos) = if i == 0 { (Btn::Left, Btn::Right) } else { (Btn::Up, Btn::Down) };
         for (b, on) in [(neg, v < 0), (pos, v > 0)] {
-            if on != self.holds(b) {
-                self.down.retain(|x| *x != b);
-                if on {
-                    self.down.push(b);
-                }
-            }
+            self.turn(b, on);
         }
         self.show()
     }
@@ -513,12 +642,7 @@ impl Engine {
         let b = [Btn::L2, Btn::R2][i];
         self.trig[i] = v;
         let on = if self.holds(b) { v > 64 } else { v > 160 };
-        if on != self.holds(b) {
-            self.down.retain(|x| *x != b);
-            if on {
-                self.down.push(b);
-            }
-        }
+        self.turn(b, on);
         self.show()
     }
 
@@ -569,6 +693,7 @@ impl Engine {
     /// Nothing is held any more.
     pub fn rest(&mut self) -> Vec<Act> {
         self.down.clear();
+        self.go.clear();
         (self.tilt, self.lean, self.rest_of) = ([[0; 2]; 2], [[0; 2]; 2], [0.0; 2]);
         self.trig = [0; 2];
         self.show()
@@ -579,6 +704,8 @@ impl Engine {
         // Triggers go through by how far they are pulled.
         for (i, b) in [Btn::L2, Btn::R2].into_iter().enumerate() {
             let to = match self.map.get(&b) {
+                // Not by how far: that has to be told first.
+                _ if self.more.contains_key(&b) => continue,
                 None => i,
                 Some(Target::Pad(Btn::L2)) => 0,
                 Some(Target::Pad(Btn::R2)) => 1,
@@ -620,21 +747,17 @@ impl Engine {
             }
         }
         for b in &self.down {
-            match self.map.get(b) {
-                None => s.pad(*b, matches!(b, Btn::L2 | Btn::R2)),
-                Some(Target::Pad(to)) => s.pad(*to, matches!(b, Btn::L2 | Btn::R2)),
-                Some(Target::Nothing) => {}
-                Some(Target::Keys(all)) => {
-                    for k in all {
-                        if !s.keys.contains(k) {
-                            s.keys.push(*k);
-                        }
-                    }
-                }
-                Some(Target::Mouse(k)) => {
-                    s.mouse.insert(k.0);
-                }
+            match (self.more.get(b), self.go.get(b)) {
+                (None, _) => s.hold(*b, self.map.get(b), matches!(b, Btn::L2 | Btn::R2)),
+                (Some(t), Some(Go { phase: Phase::Held(what), off: false, .. })) => match (what, &t.hold, &t.double) {
+                    (What::Hold, Some((to, _)), _) | (What::Double, _, Some((to, _))) => s.hold(*b, Some(to), false),
+                    _ => s.hold(*b, self.map.get(b), false),
+                },
+                _ => {}
             }
+        }
+        for (b, _) in self.go.iter().filter(|g| g.1.tap.is_some()) {
+            s.hold(*b, self.map.get(b), false);
         }
         s
     }
@@ -648,6 +771,7 @@ impl Engine {
         acts.extend(was.keys.iter().rev().filter(|k| !want.keys.contains(k)).map(|k| Act::Key(*k, false)));
         acts.extend(was.mouse.difference(&want.mouse).map(|k| Act::Mouse(KeyCode(*k), false)));
         acts.extend(was.pad.difference(&want.pad).map(|k| Act::Pad(KeyCode(*k), false)));
+        acts.extend(was.usual.difference(&want.usual).map(|b| Act::Usual(*b, false)));
         for i in 0..2 {
             if was.trig[i] != want.trig[i] {
                 acts.push(Act::Trig(i, want.trig[i]));
@@ -664,11 +788,30 @@ impl Engine {
         acts.extend(want.pad.difference(&was.pad).map(|k| Act::Pad(KeyCode(*k), true)));
         acts.extend(want.keys.iter().filter(|k| !was.keys.contains(k)).map(|k| Act::Key(*k, true)));
         acts.extend(want.mouse.difference(&was.mouse).map(|k| Act::Mouse(KeyCode(*k), true)));
+        acts.extend(want.usual.difference(&was.usual).map(|b| Act::Usual(*b, true)));
         acts
     }
 }
 
 impl Shown {
+    /// What comes of this button, held.
+    fn hold(&mut self, b: Btn, to: Option<&Target>, analog: bool) {
+        match to {
+            None if paddle(b) => _ = self.usual.insert(b),
+            None => self.pad(b, analog),
+            Some(Target::Pad(to)) => self.pad(*to, analog),
+            Some(Target::Nothing) => {}
+            Some(Target::Keys(all)) => {
+                for k in all {
+                    if !self.keys.contains(k) {
+                        self.keys.push(*k);
+                    }
+                }
+            }
+            Some(Target::Mouse(k)) => _ = self.mouse.insert(k.0),
+        }
+    }
+
     /// This button held. `analog`: from a trigger, whose pull is in already.
     fn pad(&mut self, b: Btn, analog: bool) {
         match b {
@@ -693,10 +836,83 @@ struct Layout {
     who: String,
     /// By a button's id, see `Target::parse`.
     buttons: BTreeMap<String, String>,
+    /// What else they do.
+    more: BTreeMap<String, More>,
     /// By the button a stick's press is ("l3", "r3").
     sticks: BTreeMap<String, Tilt>,
     /// The trackpads, see `PADS`.
     pads: BTreeMap<String, Rub>,
+}
+
+/// What else a button does, as it is kept: targets, times in ms, presses a
+/// second.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct More {
+    hold: Option<String>,
+    hold_ms: Option<f64>,
+    double: Option<String>,
+    double_ms: Option<f64>,
+    turbo: Option<f64>,
+}
+
+/// One of the two ways of pressing that are told by the time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Way {
+    Hold,
+    Double,
+}
+
+impl Way {
+    const ALL: [(Way, &str); 2] = [(Way::Hold, "hold"), (Way::Double, "double")];
+
+    /// "x:hold": the button's id and this.
+    fn of(page: &str) -> Option<(&str, Way)> {
+        let (b, way) = page.split_once(':')?;
+        Some((b, Way::ALL.iter().find(|w| w.1 == way)?.0))
+    }
+
+    fn name(self, l: &Lang) -> &'static str {
+        match self {
+            Way::Hold => l.t("Held", "Удержание"),
+            Way::Double => l.t("Pressed twice", "Двойное нажатие"),
+        }
+    }
+
+    /// The longest that can be chosen.
+    fn most(self) -> f64 {
+        if self == Way::Hold { 1000.0 } else { 600.0 }
+    }
+}
+
+impl More {
+    fn way(&self, w: Way) -> Option<Target> {
+        Target::parse(match w { Way::Hold => &self.hold, Way::Double => &self.double }.as_deref()?)
+    }
+
+    fn slot(&mut self, w: Way) -> (&mut Option<String>, &mut Option<f64>) {
+        match w {
+            Way::Hold => (&mut self.hold, &mut self.hold_ms),
+            Way::Double => (&mut self.double, &mut self.double_ms),
+        }
+    }
+
+    fn ms(&self, w: Way) -> f64 {
+        let (ms, usual) = if w == Way::Hold { (self.hold_ms, 300.0) } else { (self.double_ms, 250.0) };
+        ms.unwrap_or(usual).clamp(100.0, w.most())
+    }
+
+    fn timing(&self) -> Timing {
+        let way = |w| self.way(w).map(|t| (t, Duration::from_millis(self.ms(w) as u64)));
+        Timing { hold: way(Way::Hold), double: way(Way::Double), turbo: self.turbo.map(|n| Duration::from_secs_f64(0.5 / n.clamp(1.0, 20.0))) }
+    }
+
+    /// In a few words, after the plain press's.
+    fn words(&self, l: &Say, name: impl Fn(&Target) -> String) -> Vec<String> {
+        let hold = self.way(Way::Hold).map(|t| format!("{} {}", l.t("held:", "держать:"), name(&t)));
+        let double = self.way(Way::Double).map(|t| format!("2×: {}", name(&t)));
+        hold.into_iter().chain(double).chain(self.turbo.map(|_| l.t("turbo", "турбо").to_owned())).collect()
+    }
 }
 
 /// A trackpad, as it is kept.
@@ -794,10 +1010,33 @@ impl Layout {
         self.buttons.iter().filter_map(|(b, t)| Some((button(b)?, Target::parse(t)?))).collect()
     }
 
+    /// Changes what else a button does; nothing more: forgotten.
+    fn other(&mut self, id: &str, f: impl FnOnce(&mut More) -> Result<()>) -> Result<()> {
+        let mut m = self.more.get(id).cloned().unwrap_or_default();
+        f(&mut m)?;
+        if m.hold.is_none() && m.double.is_none() && m.turbo.is_none() {
+            self.more.remove(id);
+        } else {
+            self.more.insert(id.to_owned(), m);
+        }
+        Ok(())
+    }
+
+    /// A paddle's usual action is not for repeating.
+    fn turbos(&self, b: Btn, id: &str) -> bool {
+        !paddle(b) || self.buttons.contains_key(id) || self.more.get(id).is_some_and(|m| m.hold.is_some())
+    }
+
     fn rules(&self) -> Rules {
+        let more = self.more.iter().filter_map(|(id, m)| {
+            let b = button(id)?;
+            let mut t = m.timing();
+            t.turbo = t.turbo.filter(|_| self.turbos(b, id));
+            (t != Timing::default()).then_some((b, t))
+        });
         let stick = |id: &str| self.sticks.get(id).map(|t| Stick { mode: t.mode().1, sens: t.sens() as f32 / 100.0, dead: t.dead() as f32 / 100.0 }).unwrap_or_default();
         let pad = |id: &str| self.pads.get(id).map(|r| Pad { mode: r.of().1, sens: r.sens() as f32 / 100.0, turned: r.turned }).unwrap_or_default();
-        Rules { buttons: self.map(), sticks: ["l3", "r3"].map(stick), pads: PADS.map(pad), ..Default::default() }
+        Rules { buttons: self.map(), more: more.collect(), sticks: ["l3", "r3"].map(stick), pads: PADS.map(pad), ..Default::default() }
     }
 }
 
@@ -874,6 +1113,7 @@ fn now(store: &Store, front: Option<&Front>) -> Rules {
         // Steam's, with what it does not see.
         "both" => {
             rules.buttons.retain(|b, _| paddle(*b));
+            rules.more.retain(|b, _| paddle(*b));
             rules.sticks = Default::default();
             rules.pads = Default::default();
         }
@@ -941,7 +1181,7 @@ pub fn spawn(pad: crate::pad::Handle) {
                 log::info!("sony pads are {}", if sony { "the game's" } else { "ours" });
             }
             if map != held {
-                log::info!("buttons changed for the window in front: {}, sticks {:?}, pads {:?}", map.buttons.len(), map.sticks.map(|s| s.mode), map.pads.map(|p| p.mode));
+                log::info!("buttons changed for the window in front: {}, more {}, sticks {:?}, pads {:?}", map.buttons.len(), map.more.len(), map.sticks.map(|s| s.mode), map.pads.map(|p| p.mode));
                 pad.buttons(map.clone());
                 held = map;
             }
@@ -1006,7 +1246,12 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
     let layout = own.map_or(&store.all, |a| &a.layout);
     let whose = own.map_or_else(|| l.t("All games", "Все игры").to_owned(), |a| a.name.clone());
     if let Some(b) = page.strip_prefix(ONE).and_then(|id| BUTTONS.iter().find(|b| b.1 == id)) {
-        return button_page(l, b, layout, &whose);
+        return button_page(l, b, None, layout, &whose);
+    }
+    if let Some((id, way)) = page.strip_prefix(ONE).and_then(Way::of)
+        && let Some(b) = BUTTONS.iter().find(|b| b.1 == id)
+    {
+        return button_page(l, b, Some(way), layout, &whose);
     }
     if let Some(id) = page.strip_prefix(ONE).filter(|id| PADS.contains(id)) {
         let mut p = pad_page(l, id, layout, &whose);
@@ -1024,7 +1269,8 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
         .map(|(b, id, ..)| {
             let tilt = layout.sticks.get(*id).map(|t| { let m = t.mode(); if m.0 == "same" { l.t("tuned", "настроен") } else { l.t(m.2, m.3) }.to_owned() });
             let press = map.get(b).map(|t| t.short(l));
-            let now = tilt.into_iter().chain(press).collect::<Vec<_>>().join(" / ");
+            let more = layout.more.get(*id).map(|m| m.words(l, |t| t.short(l))).unwrap_or_default();
+            let now = tilt.into_iter().chain(press).chain(more).collect::<Vec<_>>().join(" / ");
             json!({ "value": id, "label": l.place(*b), "page": format!("{ONE}{id}"), "now": now })
         })
         .collect();
@@ -1071,18 +1317,20 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
     items.push(json!({ "type": "header", "text": format!("{}: {whose}", l.t("Buttons", "Кнопки")) }));
     for (b, id, ..) in BUTTONS {
         let to = map.get(&b);
-        if !has(l, b) && to.is_none() {
+        let more = layout.more.get(id).map(|m| m.words(l, |t| t.name(l))).unwrap_or_default();
+        if !has(l, b) && to.is_none() && more.is_empty() {
             continue;
         }
-        items.push(json!({ "type": "link", "page": format!("{ONE}{id}"), "label": l.place(b),
-            "value": match (layout.sticks.get(id).map(Tilt::mode).filter(|m| m.0 != "same"), to) {
+        let plain = match (layout.sticks.get(id).map(Tilt::mode).filter(|m| m.0 != "same"), to) {
                 (None, None) if layout.sticks.contains_key(id) => l.t("Tuned", "Настроен").to_owned(),
                 (None, None) => as_is(l, b),
                 (None, Some(t)) if stick(b) => format!("{} → {}", l.t("press", "нажатие"), t.name(l)),
                 (None, Some(t)) => format!("→ {}", t.name(l)),
                 (Some(m), None) => format!("→ {}", l.t(m.2, m.3)),
                 (Some(m), Some(t)) => format!("→ {}, {} → {}", l.t(m.2, m.3), l.t("press", "нажатие"), t.name(l)),
-            } }));
+            };
+        let value = std::iter::once(plain).chain(more).collect::<Vec<_>>().join(", ");
+        items.push(json!({ "type": "link", "page": format!("{ONE}{id}"), "label": l.place(b), "value": value }));
     }
     if l.style != Style::Xbox || !layout.pads.is_empty() {
         items.push(json!({ "type": "header", "text": format!("{}: {whose}", l.t("Trackpads", "Трекпады")) }));
@@ -1091,7 +1339,7 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
             items.push(json!({ "type": "link", "page": format!("{ONE}{id}"), "label": pad_name(l, id), "value": l.t(r.of().2, r.of().3) }));
         }
     }
-    if !layout.buttons.is_empty() || !layout.sticks.is_empty() || !layout.pads.is_empty() {
+    if !layout.buttons.is_empty() || !layout.more.is_empty() || !layout.sticks.is_empty() || !layout.pads.is_empty() {
         items.push(json!({ "type": "button", "id": "clear", "label": l.t("Everything as it was", "Вернуть всё как было"), "text": l.t("Reset", "Сбросить"), "danger": true }));
     }
     if !store.apps.is_empty() {
@@ -1185,8 +1433,39 @@ fn as_is(l: &Lang, b: Btn) -> String {
     if lower(b) { l.t("Nothing", "Ничего") } else if paddle(b) { l.t("Its usual action", "Обычное действие") } else { l.t("As it is", "Как есть") }.to_owned()
 }
 
-fn button_page(l: &Say, b: &(Btn, &str, &str, &str), layout: &Layout, whose: &str) -> Value {
-    let to = layout.map().remove(&b.0);
+/// What else a button does: the lines over the choice of what it is.
+fn more_items(l: &Say, b: &(Btn, &str, &str, &str), layout: &Layout) -> Vec<Value> {
+    let m = layout.more.get(b.1).cloned().unwrap_or_default();
+    let mut items = Vec::new();
+    for (way, id) in Way::ALL {
+        items.push(json!({ "type": "link", "page": format!("{ONE}{}:{id}", b.1), "label": way.name(l), "value": m.way(way).map_or_else(|| l.t("Nothing more", "Не задано").to_owned(), |t| format!("→ {}", t.name(l))) }));
+    }
+    if layout.turbos(b.0, b.1) {
+        items.push(json!({ "type": "toggle", "id": "turbo", "label": l.t("Turbo", "Турбо"), "value": m.turbo.is_some(),
+            "hint": if m.hold.is_some() { l.t("What it does when held is pressed again and again", "Действие удержания нажимается снова и снова") }
+                    else { l.t("Held, it is pressed again and again", "Пока держишь, нажимается снова и снова") } }));
+        if let Some(n) = m.turbo {
+            items.push(json!({ "type": "slider", "id": "rate", "label": l.t("Presses a second", "Нажатий в секунду"), "value": n, "min": 2, "max": 20, "step": 1 }));
+        }
+    }
+    items.push(json!({ "type": "header", "text": l.t("A plain press", "Обычное нажатие") }));
+    if m.double.is_some() || m.hold.is_some() {
+        items.push(json!({ "type": "text", "text": if m.double.is_some() {
+            l.t("It comes a little late: first it has to be clear that no second press follows.", "Срабатывает с небольшой задержкой: сначала нужно понять, что второго нажатия не будет.")
+        } else {
+            l.t("It comes when the button is let go of.", "Срабатывает, когда кнопка отпущена.")
+        } }));
+    }
+    items
+}
+
+fn button_page(l: &Say, b: &(Btn, &str, &str, &str), way: Option<Way>, layout: &Layout, whose: &str) -> Value {
+    let more = layout.more.get(b.1).cloned().unwrap_or_default();
+    let to = match way {
+        None => layout.map().remove(&b.0),
+        Some(w) => more.way(w),
+    };
+    let same = || if way.is_some() { l.t("Nothing more", "Не задано").to_owned() } else { as_is(l, b.0) };
     let kind = match &to {
         None => "same",
         Some(Target::Nothing) => "none",
@@ -1195,7 +1474,7 @@ fn button_page(l: &Say, b: &(Btn, &str, &str, &str), layout: &Layout, whose: &st
         Some(Target::Mouse(_)) => "mouse",
     };
     // The pictures; then the same as lists, for lenta.
-    let label = to.as_ref().map_or_else(|| as_is(l, b.0), |t| t.name(l));
+    let label = to.as_ref().map_or_else(same, |t| t.name(l));
     let value = to.as_ref().map(Target::id).unwrap_or_default();
     let only = |kinds: &[&str]| if kinds.contains(&kind) { value.as_str() } else { "" };
     let mut keys: Vec<Value> = KEYS.iter().map(|k| json!({ "value": format!("key:{:?}", k.0), "label": l.t(k.1, k.2) })).collect();
@@ -1207,9 +1486,17 @@ fn button_page(l: &Say, b: &(Btn, &str, &str, &str), layout: &Layout, whose: &st
     };
     let names: Vec<String> = with.iter().map(|m| format!("{m:?}")).collect();
     let mut items = Vec::new();
-    if stick(b.0) {
+    if let Some(w) = way {
+        if to.is_some() {
+            items.push(json!({ "type": "slider", "id": "ms", "label": if w == Way::Hold { l.t("Held for", "Сколько держать") } else { l.t("The second press within", "Второе нажатие не позже чем через") },
+                "value": more.ms(w), "min": 100, "max": w.most(), "step": 50, "unit": l.t(" ms", " мс") }));
+        }
+    } else if stick(b.0) {
         items = tilt_items(l, &layout.sticks.get(b.1).cloned().unwrap_or_default());
         items.push(json!({ "type": "header", "text": format!("{} ({})", l.t("Pressed", "Нажатие"), b.1.to_uppercase()) }));
+    }
+    if way.is_none() {
+        items.extend(more_items(l, b, layout));
     }
     items.push(json!({ "type": "board", "look": "keys", "id": "on_keys", "label": label, "value": only(&["key", "mouse"]), "with": names, "options": keys }));
     if let Some(key) = key {
@@ -1217,20 +1504,27 @@ fn button_page(l: &Say, b: &(Btn, &str, &str, &str), layout: &Layout, whose: &st
             items.push(json!({ "type": "toggle", "id": id, "label": format!("{} {name}", l.t("Together with", "Вместе с")), "value": with.contains(&m), "disabled": key == m }));
         }
     }
-    items.push(json!({ "type": "choice", "look": "tiles", "id": "plain", "value": only(&["none"]).to_owned() + if to.is_none() { "same" } else { "" }, "options": [
-        { "value": "same", "label": l.t("As it is", "Как есть"), "note": if lower(b.0) { l.t("does nothing", "ничего не делает") } else if paddle(b.0) { l.t("its usual action", "обычное действие") } else { l.t("not changed", "без замены") } },
-        { "value": "none", "label": l.t("Nothing", "Ничего"), "note": l.t("turned off", "отключена") },
-    ] }));
+    let mut plain = vec![match way {
+        Some(_) => json!({ "value": "same", "label": same(), "note": l.t("only the plain press", "только обычное нажатие") }),
+        None => json!({ "value": "same", "label": l.t("As it is", "Как есть"), "note": if lower(b.0) { l.t("does nothing", "ничего не делает") } else if paddle(b.0) { l.t("its usual action", "обычное действие") } else { l.t("not changed", "без замены") } }),
+    }];
+    if way.is_none() {
+        plain.push(json!({ "value": "none", "label": l.t("Nothing", "Ничего"), "note": l.t("turned off", "отключена") }));
+    }
+    items.push(json!({ "type": "choice", "look": "tiles", "id": "plain", "value": only(&["none"]).to_owned() + if to.is_none() { "same" } else { "" }, "options": plain }));
     items.push(json!({ "type": "header", "text": l.t("Or another button of the pad", "Или другая кнопка геймпада") }));
     items.push(json!({ "type": "board", "look": "pad", "style": l.style.id(), "id": "on_pad", "label": label, "value": only(&["pad"]), "options": pads }));
     let lists = items.len();
-    items.push(json!({ "type": "choice", "id": "kind", "label": l.t("Works as", "Работает как"), "value": kind, "options": [
-        { "value": "same", "label": as_is(l, b.0) },
-        { "value": "pad", "label": l.t("Another pad button", "Другая кнопка геймпада") },
-        { "value": "key", "label": l.t("A key", "Клавиша") },
-        { "value": "mouse", "label": l.t("A mouse button", "Кнопка мыши") },
-        { "value": "none", "label": l.t("Nothing", "Ничего") },
-    ] }));
+    let mut kinds = vec![
+        json!({ "value": "same", "label": same() }),
+        json!({ "value": "pad", "label": l.t("Another pad button", "Другая кнопка геймпада") }),
+        json!({ "value": "key", "label": l.t("A key", "Клавиша") }),
+        json!({ "value": "mouse", "label": l.t("A mouse button", "Кнопка мыши") }),
+    ];
+    if way.is_none() {
+        kinds.push(json!({ "value": "none", "label": l.t("Nothing", "Ничего") }));
+    }
+    items.push(json!({ "type": "choice", "id": "kind", "label": l.t("Works as", "Работает как"), "value": kind, "options": kinds }));
     match &to {
         Some(Target::Pad(_)) => {
             items.push(json!({ "type": "choice", "id": "to", "label": l.t("Button", "Кнопка"), "value": value, "options": pads }));
@@ -1248,7 +1542,11 @@ fn button_page(l: &Say, b: &(Btn, &str, &str, &str), layout: &Layout, whose: &st
     for i in &mut items[lists..] {
         i["instead"] = json!(true);
     }
-    json!({ "title": format!("{}: {whose}", l.place(b.0)), "items": items })
+    let title = match way {
+        None => l.place(b.0),
+        Some(w) => format!("{}, {}", l.button(b.0), w.name(l).to_lowercase()),
+    };
+    json!({ "title": format!("{title}: {whose}"), "items": items })
 }
 
 /// Another target for a button, as its page was asked.
@@ -1310,9 +1608,26 @@ fn change(store: &mut Store, front: Option<Front>, page: &str, id: &str, v: &Val
         }
         return Ok(());
     }
+    if let Some((b, way)) = page.strip_prefix(ONE).and_then(Way::of) {
+        let btn = button(b).context("no such button")?;
+        return store.layout_mut(class.as_deref()).other(b, |m| {
+            if id == "ms" {
+                *m.slot(way).1 = v.as_f64();
+            } else {
+                *m.slot(way).0 = changed(btn, m.way(way), id, v)?.map(|t| t.id());
+            }
+            Ok(())
+        });
+    }
     if let Some(b) = page.strip_prefix(ONE) {
         let btn = button(b).context("no such button")?;
         let layout = store.layout_mut(class.as_deref());
+        if matches!(id, "turbo" | "rate") {
+            return layout.other(b, |m| {
+                m.turbo = if id == "rate" { v.as_f64() } else { (v.as_bool() == Some(true)).then_some(10.0) };
+                Ok(())
+            });
+        }
         if stick(btn) && matches!(id, "stick" | "sens" | "dead") {
             let mut t = layout.sticks.remove(b).unwrap_or_default();
             match id {
@@ -1347,6 +1662,7 @@ fn change(store: &mut Store, front: Option<Front>, page: &str, id: &str, v: &Val
         "clear" => {
             let layout = store.layout_mut(class.as_deref());
             layout.buttons.clear();
+            layout.more.clear();
             layout.sticks.clear();
             layout.pads.clear();
         }
@@ -1474,6 +1790,128 @@ mod tests {
         assert!(matches!(e.stick(0, 30000)[..], [Act::Stick(0, v)] if v > 32700));
     }
 
+    fn timed(b: Btn, plain: Option<&str>, m: More) -> Engine {
+        let mut e = Engine::default();
+        let id = BUTTONS.iter().find(|x| x.0 == b).unwrap().1.to_owned();
+        let buttons = plain.map(|t| (id.clone(), t.to_owned())).into_iter().collect();
+        e.set(Layout { buttons, more: [(id, m)].into(), ..Default::default() }.rules());
+        e
+    }
+
+    fn after(ms: u64) -> Instant {
+        Instant::now() + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn short_or_held() {
+        let (a, k) = (|on| Act::Pad(KeyCode::BTN_SOUTH, on), |on| Act::Key(KeyCode::KEY_E, on));
+        let mut e = timed(Btn::A, None, More { hold: Some("key:KEY_E".into()), ..Default::default() });
+        assert!(e.press(Btn::A, true).is_empty() && e.due().is_some());
+        // Too early yet; then held as long as the button is.
+        assert!(e.tick(after(200)).is_empty());
+        assert_eq!(e.tick(after(310)), [k(true)]);
+        assert!(e.due().is_none() && e.tick(after(5000)).is_empty());
+        assert_eq!(e.press(Btn::A, false), [k(false)]);
+        // Short: known when it is up, and long enough to be seen.
+        e.press(Btn::A, true);
+        assert_eq!(e.press(Btn::A, false), [a(true)]);
+        assert!(e.tick(after(20)).is_empty());
+        assert_eq!(e.tick(after(70)), [a(false)]);
+        assert!(e.due().is_none());
+        // Taken away meanwhile: nothing comes of it later.
+        e.press(Btn::A, true);
+        assert!(e.rest().is_empty() && e.due().is_none() && e.tick(after(1000)).is_empty());
+        // Other buttons wait for nothing.
+        assert_eq!(e.press(Btn::X, true), [Act::Pad(KeyCode::BTN_NORTH, true)]);
+    }
+
+    #[test]
+    fn once_or_twice() {
+        let (b, k) = (|on| Act::Pad(KeyCode::BTN_EAST, on), |on| Act::Key(KeyCode::KEY_Q, on));
+        let double = More { double: Some("key:KEY_Q".into()), ..Default::default() };
+        let mut e = timed(Btn::B, None, double.clone());
+        e.press(Btn::B, true);
+        assert!(e.press(Btn::B, false).is_empty());
+        assert_eq!(e.press(Btn::B, true), [k(true)]);
+        assert_eq!(e.press(Btn::B, false), [k(false)]);
+        assert!(e.due().is_none());
+        // Once, and no other came.
+        e.press(Btn::B, true);
+        e.press(Btn::B, false);
+        assert_eq!(e.tick(after(260)), [b(true)]);
+        assert_eq!(e.tick(after(330)), [b(false)]);
+        // Held: the plain one, as long as it is.
+        e.press(Btn::B, true);
+        assert_eq!(e.tick(after(260)), [b(true)]);
+        assert_eq!(e.press(Btn::B, false), [b(false)]);
+        // With something for holding too.
+        let mut e = timed(Btn::B, None, More { hold: Some("mouse:left".into()), ..double });
+        e.press(Btn::B, true);
+        assert_eq!(e.tick(after(310)), [Act::Mouse(KeyCode::BTN_LEFT, true)]);
+        assert_eq!(e.press(Btn::B, false), [Act::Mouse(KeyCode::BTN_LEFT, false)]);
+        assert!(e.due().is_none());
+    }
+
+    #[test]
+    fn again_and_again() {
+        let turbo = More { turbo: Some(10.0), ..Default::default() };
+        let mut e = timed(Btn::R2, None, turbo.clone());
+        // A trigger is all the way or not at all then.
+        assert!(e.trigger(1, 100).is_empty());
+        assert_eq!(e.trigger(1, 200), [Act::Trig(1, 255)]);
+        assert_eq!(e.tick(after(51)), [Act::Trig(1, 0)]);
+        assert!(e.tick(after(90)).is_empty());
+        assert_eq!(e.tick(after(101)), [Act::Trig(1, 255)]);
+        assert_eq!(e.trigger(1, 0), [Act::Trig(1, 0)]);
+        assert!(e.due().is_none());
+        // Only what comes of holding it.
+        let mut e = timed(Btn::A, None, More { hold: Some("pad:x".into()), ..turbo.clone() });
+        e.press(Btn::A, true);
+        assert_eq!(e.tick(after(310)), [Act::Pad(KeyCode::BTN_NORTH, true)]);
+        assert_eq!(e.tick(after(365)), [Act::Pad(KeyCode::BTN_NORTH, false)]);
+        // The shell's own actions are not repeated, but come of a short press.
+        let mut e = timed(Btn::Paddle1, None, turbo.clone());
+        assert!(!e.maps(Btn::Paddle1));
+        e = timed(Btn::Paddle1, None, More { hold: Some("key:KEY_M".into()), ..Default::default() });
+        assert!(e.maps(Btn::Paddle1));
+        e.press(Btn::Paddle1, true);
+        assert_eq!(e.press(Btn::Paddle1, false), [Act::Usual(Btn::Paddle1, true)]);
+        assert_eq!(e.tick(after(70)), [Act::Usual(Btn::Paddle1, false)]);
+    }
+
+    #[test]
+    fn what_else_is_kept() {
+        let l = Say { lang: Lang(true), style: Style::Xbox, auto: false };
+        let mut s = Store::default();
+        let set = |s: &mut Store, page: &str, id: &str, v: Value| change(s, None, page, id, &v);
+        set(&mut s, "buttons:b:hold", "on_keys", json!("key:KEY_E")).unwrap();
+        set(&mut s, "buttons:b:hold", "ctrl", json!(true)).unwrap();
+        set(&mut s, "buttons:b:hold", "ms", json!(400)).unwrap();
+        set(&mut s, "buttons:b:double", "on_pad", json!("pad:x")).unwrap();
+        set(&mut s, "buttons:b", "turbo", json!(true)).unwrap();
+        set(&mut s, "buttons:b", "rate", json!(5)).unwrap();
+        let back: Store = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        let t = s.all.rules().more.remove(&Btn::B).unwrap();
+        assert_eq!(t.hold, Some((Target::parse("key:ctrl+KEY_E").unwrap(), Duration::from_millis(400))));
+        assert_eq!((t.double, t.turbo), (Some((Target::Pad(Btn::X), Duration::from_millis(250))), Some(Duration::from_millis(100))));
+        let p = page_of(&l, PAGE, &s, None).to_string();
+        assert!(p.contains("Как есть, держать: Клавиша Ctrl + E, 2×: X, турбо"), "{p}");
+        assert!(page_of(&l, "buttons:b:hold", &s, None)["title"] == "B, удержание: Все игры");
+        assert!(set(&mut s, "buttons:b:thrice", "on_pad", json!("pad:x")).is_err());
+        for (w, id, v) in [("b:hold", "plain", json!("same")), ("b:double", "kind", json!("same")), ("b", "turbo", json!(false))] {
+            set(&mut s, &format!("buttons:{w}"), id, v).unwrap();
+        }
+        assert!(s.all.more.is_empty());
+        // Steam's rules: only the paddles'.
+        for b in ["a:hold", "pl:hold"] {
+            set(&mut s, &format!("buttons:{b}"), "on_keys", json!("key:KEY_M")).unwrap();
+        }
+        s.all.who = "both".into();
+        let f = Front { class: "g".into(), name: "G".into(), game: true, steam: true, sony: false };
+        assert_eq!(now(&s, Some(&f)).more.keys().collect::<Vec<_>>(), [&Btn::Paddle1]);
+    }
+
     #[test]
     fn a_stick_is_kept() {
         let mut s = Store::default();
@@ -1534,7 +1972,7 @@ mod tests {
         assert_eq!(Target::Pad(Btn::A).short(&Say { lang: Lang(true), style: Style::Ps, auto: false }), "Крестик");
         let l = Say { lang: Lang(true), style: Style::Xbox, auto: false };
         let map = Layout { buttons: [("x".to_owned(), "key:ctrl+KEY_C".to_owned())].into(), ..Default::default() };
-        let page = button_page(&l, &BUTTONS[2], &map, "");
+        let page = button_page(&l, &BUTTONS[2], None, &map, "");
         for (id, look) in [("on_keys", Look::Keys), ("on_pad", Look::Pad(Style::Xbox))] {
             let i = page["items"].as_array().unwrap().iter().find(|i| i["id"] == id).unwrap();
             let ids: Vec<&str> = i["options"].as_array().unwrap().iter().map(|o| o["value"].as_str().unwrap()).collect();
@@ -1552,7 +1990,7 @@ mod tests {
         assert_eq!(changed(Btn::X, now, "plain", &json!("same")).unwrap(), None);
         let lines = crate::settings::lines(&page, &[], None);
         assert!(!lines.iter().any(|l| l.key == "kind" || l.key == "key"));
-        assert_eq!(lines[0].stop(), "on_keys=key:KEY_C");
+        assert!(lines.iter().any(|l| l.stop() == "on_keys=key:KEY_C"));
     }
 
     #[test]

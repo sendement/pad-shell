@@ -524,6 +524,8 @@ struct Out {
     keys: VirtualDevice,
     /// For the mouse, which is the fingers'.
     clicks: Vec<(KeyCode, bool)>,
+    /// For the shell: paddles that are what they are anywhere.
+    usual: Vec<(Btn, bool)>,
 }
 
 impl Out {
@@ -538,6 +540,7 @@ impl Out {
                 // One at a time: the modifier is down before its key.
                 Act::Key(k, down) => press(&mut self.keys, &[k], down),
                 Act::Mouse(k, down) => self.clicks.push((k, down)),
+                Act::Usual(b, down) => self.usual.push((b, down)),
             }
         }
         if !pad.is_empty() {
@@ -612,7 +615,7 @@ async fn run(
 ) -> Result<()> {
     let mut virt = virt.into_event_stream()?;
     let mut src: Option<Source> = None;
-    let mut out = Out { buttons: Default::default(), keys: make_keys().context("virtual keyboard")?, clicks: Vec::new() };
+    let mut out = Out { buttons: Default::default(), keys: make_keys().context("virtual keyboard")?, clicks: Vec::new(), usual: Vec::new() };
     let mut stick = StickDirs::default();
     let mut hat = (0, 0);
     // Lower triggers pressed, as the shell sees them.
@@ -663,6 +666,9 @@ async fn run(
     loop {
         for (b, down) in std::mem::take(&mut out.clicks) {
             fingers.click(b, down);
+        }
+        for (b, down) in std::mem::take(&mut out.usual) {
+            let _ = tx.send(Event::Button(b, down)).await;
         }
         // A radial menu chose something: the shell does it.
         if let Some(c) = fingers.take_chosen() {
@@ -889,6 +895,11 @@ async fn run(
                     }
                 }
             },
+            // A button held long enough, or not pressed again in time.
+            _ = async { tokio::time::sleep_until(out.buttons.due().unwrap().into()).await }, if out.buttons.due().is_some() => {
+                let acts = out.buttons.tick(std::time::Instant::now());
+                out.act(virt.device_mut(), acts);
+            }
             _ = async { tokio::time::sleep_until(script[0].0).await }, if !script.is_empty() => {
                 if let Some((_, k, down)) = script.pop_front() {
                     let _ = virt.device_mut().emit(&[InputEvent::new(EventType::KEY.0, k.0, down as i32)]);

@@ -2583,10 +2583,12 @@ impl Panel {
     }
 }
 
-/// Where a page is entered: a notification or a program before the buttons.
+/// Where a page is entered: a notification or a program before the buttons,
+/// a picture to choose from before the lines over it.
 fn first(lines: &[Line]) -> String {
     let card = lines.iter().find(|l| matches!(l.kind, Kind::Note { .. } | Kind::Item { .. }));
-    card.or(lines.iter().find(|l| l.live())).map(|l| l.stop()).unwrap_or_default()
+    let board = lines.iter().find(|l| matches!(l.kind, Kind::Board { .. } | Kind::Tiles { .. })).filter(|l| matches!(l.kind, Kind::Board { .. }));
+    card.or(board).or(lines.iter().find(|l| l.live())).map(|l| l.stop()).unwrap_or_default()
 }
 
 /// What cards do by the mouse and by a finger.

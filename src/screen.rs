@@ -380,6 +380,12 @@ fn events(tx: &Sender<Why>) {
             }
             for line in std::io::BufReader::new(s).lines() {
                 let Ok(line) = line else { break };
+                // Its own chords may be others now, ours make way or not.
+                if line.starts_with("configreloaded")
+                    && let Err(e) = crate::hotkeys::apply(false)
+                {
+                    log::warn!("hotkeys: {e:#}");
+                }
                 let why = match line.split(">>").next().unwrap_or_default() {
                     "configreloaded" | "monitoraddedv2" | "monitorremovedv2" => Why::Anew,
                     "focusedmonv2" => Why::Focus,

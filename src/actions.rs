@@ -28,22 +28,6 @@ fn socket() -> std::path::PathBuf {
     dir.join("pad-shell.sock")
 }
 
-/// The actions the command line (and Hyprland's binds) may ask for.
-fn named(name: &str) -> Option<Action> {
-    Some(match name {
-        "start" => Action::StartMenu,
-        "panel" => Action::QuickSettings,
-        "power" => Action::PowerMenu,
-        "home" => Action::Home,
-        "switcher" => Action::Menu,
-        "keyboard" => Action::Osk,
-        "screenshot" => Action::Screenshot,
-        "lock" => Action::Lock,
-        "profile" => Action::ProfileToggle,
-        _ => return None,
-    })
-}
-
 /// Hear `pad-shell do …` (one word a connection).
 pub fn listen() {
     use std::io::Read;
@@ -56,8 +40,8 @@ pub fn listen() {
     let _ = std::thread::Builder::new().name("ask".into()).spawn(move || {
         for c in l.incoming().flatten() {
             let mut word = String::new();
-            let _ = c.take(64).read_to_string(&mut word);
-            match named(word.trim()) {
+            let _ = c.take(256).read_to_string(&mut word);
+            match crate::hotkeys::action(word.trim()) {
                 Some(a) => ask(a),
                 None => log::warn!("asked for {:?}: no such action", word.trim()),
             }
@@ -68,8 +52,8 @@ pub fn listen() {
 /// `pad-shell do <action>`.
 pub fn tell(word: &str) -> anyhow::Result<()> {
     use std::io::Write;
-    if named(word).is_none() {
-        anyhow::bail!("no such action: {word} (start, panel, power, home, switcher, keyboard, screenshot, lock, profile)");
+    if crate::hotkeys::action(word).is_none() {
+        anyhow::bail!("no such action: {word} (see the hotkeys page: start, panel, switcher, fullscreen…)");
     }
     std::os::unix::net::UnixStream::connect(socket())
         .context("the shell is not running")?
@@ -144,12 +128,66 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
             h.note(&format!("Скриншот: {}", saved.display())).await;
             Ok(())
         }
+        Action::Open(target) => {
+            let cmd = tokio::task::spawn_blocking(move || crate::hotkeys::command(&crate::config::Config::load(), target)).await?;
+            match cmd {
+                Some(c) => h.dispatch(&format!("hl.dsp.exec_cmd({})", crate::hypr::lua_str(&c))).await,
+                None => {
+                    h.note(if target.starts_with("app:") { "Приложение не найдено: возможно, его удалили" } else { "Команда этого скрипта пустая" }).await;
+                    Ok(())
+                }
+            }
+        }
+        Action::OtherMonitor => match other_monitor(h).await? {
+            Some((name, ..)) => h.dispatch(&format!("hl.dsp.focus({{ monitor = {} }})", crate::hypr::lua_str(&name))).await,
+            None => {
+                h.note("Другого экрана нет").await;
+                Ok(())
+            }
+        },
+        Action::SendMonitor => {
+            let w = h.json("activewindow").await?;
+            let Some(address) = w["address"].as_str().map(str::to_owned) else { return Ok(()) };
+            if is_launcher(w["class"].as_str().unwrap_or_default()) {
+                h.note("Лаунчер остаётся на своём столе").await;
+                return Ok(());
+            }
+            let Some((name, ws, game)) = other_monitor(h).await? else {
+                h.note("Другого экрана нет").await;
+                return Ok(());
+            };
+            // In the game profile every program has a workspace of its own.
+            let to = if game {
+                let all = h.json("workspaces").await?;
+                let used: Vec<i64> = all.as_array().into_iter().flatten().filter_map(|w| w["id"].as_i64()).collect();
+                (2..).find(|n| !used.contains(n)).unwrap_or(2)
+            } else {
+                ws
+            };
+            let (a, m) = (crate::hypr::lua_str(&address), crate::hypr::lua_str(&name));
+            h.eval(&format!("padshell.new_desk({a}, {to}, {m})")).await?;
+            h.dispatch(&format!("hl.dsp.focus({{ window = {} }})", crate::hypr::lua_str(&format!("address:{address}")))).await
+        }
         other => {
             h.note(&format!("pad-shell: «{}» пока не готово", label(other)))
                 .await;
             Ok(())
         }
     }
+}
+
+/// The monitor after the one in focus, left to right: its name, the
+/// workspace shown there, and whether its profile is the game one.
+async fn other_monitor(h: &mut Hypr) -> Result<Option<(String, i64, bool)>> {
+    let mons = h.json("monitors").await?;
+    let mut all: Vec<&serde_json::Value> = mons.as_array().into_iter().flatten().filter(|m| m["name"] != "FALLBACK").collect();
+    all.sort_by_key(|m| (m["x"].as_i64(), m["y"].as_i64()));
+    if all.len() < 2 {
+        return Ok(None);
+    }
+    let i = all.iter().position(|m| m["focused"] == true).unwrap_or(0);
+    let m = all[(i + 1) % all.len()];
+    Ok(Some((m["name"].as_str().unwrap_or_default().to_owned(), m["activeWorkspace"]["id"].as_i64().unwrap_or(1), crate::profile::of_monitor(m) != "pc")))
 }
 
 /// The monitor into Pictures/Screenshots (the user's own pictures folder).

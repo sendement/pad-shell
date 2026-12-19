@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Btn {
     Guide,
     A,
@@ -125,6 +125,11 @@ pub enum Action {
     StartMenu,
     /// To this workspace (the dock's dots).
     WsGo(i64),
+    /// The focus, or the window in it, to the next monitor.
+    OtherMonitor,
+    SendMonitor,
+    /// A program or a script of the user's (see `hotkeys`).
+    Open(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,7 +140,7 @@ pub enum Out {
 }
 
 /// Guide + this button. B is not here: it is a hold (see `Chords::hold`).
-fn chord(b: Btn) -> Option<Action> {
+pub fn chord(b: Btn) -> Option<Action> {
     Some(match b {
         Btn::L1 => Action::WsPrev,
         Btn::R1 => Action::WsNext,
@@ -198,6 +203,8 @@ pub struct Chords {
     /// This Guide press opens the menu by holding, not by a tap (a game
     /// is on screen). Set before the press reaches `event`.
     pub menu_by_hold: bool,
+    /// What the user has given to buttons; the rest as built in.
+    pub binds: std::collections::HashMap<Btn, Option<Action>>,
 }
 
 impl Chords {
@@ -224,7 +231,7 @@ impl Chords {
                 self.used = true;
                 if b == Btn::B {
                     self.hold = Some(now);
-                } else if let Some(a) = chord(b).or_else(|| single(b)) {
+                } else if let Some(a) = self.binds.get(&b).copied().unwrap_or_else(|| chord(b)).or_else(|| single(b)) {
                     out.push(Out::Do(a));
                 }
             }

@@ -146,6 +146,8 @@ pub enum Kind {
     /// Text to type; dots instead of it.
     Input { value: String, secret: bool },
     Button { text: String, danger: bool },
+    /// A chord, in words; pressed, it waits for another.
+    Hotkey(String),
     Link { page: String, value: String },
     Progress(f32),
     /// Points on a graph, the bounds of both axes, their units, and a mark
@@ -279,6 +281,7 @@ pub fn lines(page: &Value, set: &[(String, Value)], open: Option<&str>) -> Vec<L
                 let words = options.iter().find(|o| o.0 == *v).map_or_else(|| s(v), |o| o.1.clone());
                 Kind::Choice { value: v.clone(), words, options: options.clone(), open: open == Some(id.as_str()) }
             }
+            "hotkey" => Kind::Hotkey(s(v)),
             "input" => Kind::Input { value: s(v), secret: i["secret"] == true },
             "button" => Kind::Button { text: s(&i["text"]), danger: i["danger"] == true },
             "link" => {

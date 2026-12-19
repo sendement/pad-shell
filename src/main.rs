@@ -12,6 +12,7 @@ mod edges;
 mod fans;
 mod finger;
 mod game;
+mod hotkeys;
 mod hypr;
 mod lock;
 mod icons;
@@ -407,6 +408,8 @@ async fn main() -> anyhow::Result<()> {
     let mut fingers_on = false;
     // PC layout is on (a paddle).
     let mut desk_on = false;
+    // The panel waits for a chord; Xbox is held meanwhile.
+    let (mut catching, mut caught_guide) = (false, false);
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
     let mut hup = signal(SignalKind::hangup())?;
@@ -571,6 +574,20 @@ async fn main() -> anyhow::Result<()> {
                 if !osk_open && !auth_open {
                     log::debug!("{b:?} {}", if pressed { "down" } else { "up" });
                 }
+                // A chord is being chosen: the button is only told of.
+                if catching {
+                    match b {
+                        Btn::Guide => caught_guide = pressed,
+                        Btn::B if pressed => {
+                            let _ = panel.send(panel::Cmd::Caught(caught_guide.then_some(b)));
+                        }
+                        _ if pressed => {
+                            let _ = panel.send(panel::Cmd::Caught(Some(b)));
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
                 // Back paddles: their own actions, anywhere.
                 if matches!(b, Btn::Paddle1 | Btn::Paddle2) {
                     if !pressed {
@@ -578,7 +595,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                     let cfg = config::Config::load();
                     let what = if b == Btn::Paddle1 { cfg.paddle1 } else { cfg.paddle2 };
-                    let Some(a) = paddle_action(&what) else { continue };
+                    let Some(a) = hotkeys::action(&what) else { continue };
                     vec![Out::Do(a)]
                 } else if auth_open && typing != Some(Field::Password) && b != Btn::Guide && !chords.guide_held() {
                     let _ = auth.send(if b == Btn::R3 && pressed { auth::Cmd::Peek } else { auth::Cmd::Input(b, pressed) });
@@ -601,6 +618,7 @@ async fn main() -> anyhow::Result<()> {
                     continue;
                 } else {
                     if b == Btn::Guide && pressed {
+                        chords.binds = hotkeys::pad(&config::Config::load());
                         // In the switcher a tap closes it, as anywhere else.
                         chords.menu_by_hold = !ui_open && game::on_screen(&mut hypr).await;
                     }
@@ -760,9 +778,13 @@ async fn main() -> anyhow::Result<()> {
                         }
                         continue;
                     }
+                    Some(panel::Reply::Catch(on)) => {
+                        (catching, caught_guide) = (on, false);
+                        continue;
+                    }
                     Some(panel::Reply::Closed(then)) => then,
                 };
-                panel_open = false;
+                (panel_open, catching) = (false, false);
                 if typing == Some(Field::Panel) {
                     let _ = osk.send(osk::Cmd::Close);
                 }
@@ -1155,19 +1177,6 @@ enum Input {
     Plumber(Plumber),
 }
 
-/// A paddle's action as set in config.toml.
-fn paddle_action(what: &str) -> Option<Action> {
-    Some(match what {
-        "desk" => Action::Desk,
-        "previous" => Action::Previous,
-        "menu" => Action::Menu,
-        "home" => Action::Home,
-        "keyboard" => Action::Osk,
-        "screenshot" => Action::Screenshot,
-        _ => return None,
-    })
-}
-
 /// Do a radial menu's choice; a shell action is handed back.
 async fn radial_action(
     hypr: &mut hypr::Hypr,
@@ -1444,6 +1453,18 @@ async fn panel_demo() -> anyhow::Result<()> {
             }
             "lb" => Btn::L1,
             "rb" => Btn::R1,
+            // To a settings page by its name, no walking past switches.
+            "at" => {
+                p.send(panel::Cmd::At(v.to_owned().leak()))?;
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                continue;
+            }
+            // A button while a chord is being chosen.
+            "caught" => {
+                p.send(panel::Cmd::Caught(Btn::from_ui(&format!("ui_{v}"))))?;
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                continue;
+            }
             _ => anyhow::bail!("unknown step {step}"),
         };
         for down in [true, false] {

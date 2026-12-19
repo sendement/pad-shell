@@ -502,3 +502,5 @@ home()
 P.spread()
 save()
 bind_touch()
+-- The keyboard's chords, as the shell wrote them last (src/hotkeys.rs).
+pcall(dofile, (state_file:gsub("profile$", "keys.lua")))

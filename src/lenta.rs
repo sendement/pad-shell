@@ -87,6 +87,8 @@ pub async fn serve() -> Result<()> {
         "press" if page == "code" && id.starts_with("shell:") => crate::off::press(&l, id),
         "press" if page == "code" => code_press(&l, id),
         "press" if page == "notes_set" && id == "sample" => notes_sample(&l),
+        "set" if crate::hotkeys::ours(page) => crate::hotkeys::set(&l, page, id, &req["value"]),
+        "press" if crate::hotkeys::ours(page) => crate::hotkeys::press(&l, page, id),
         "set" => match crate::lenta_net::set(&l, page, id, &req["value"]) {
             Some(a) => a,
             None => set(&mut h, &l, id, &req["value"]).await,
@@ -135,6 +137,7 @@ async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
             crate::lights::PAGE => crate::lights::page(l),
             crate::sfx::PAGE => crate::sfx::page(l),
             "keyboard" => keyboard_page(l),
+            p if crate::hotkeys::ours(p) => crate::hotkeys::page(l, p),
             p => match crate::lenta_net::page(l, p) {
                 Some(a) => a,
                 // "main" too: the list of sections is all it is asked for.
@@ -208,6 +211,7 @@ fn nav(l: &Lang) -> Value {
         fans.then(|| json!({ "page": crate::fans::PAGE, "label": l.t("Cooling", "Охлаждение"), "icon": "settings", "value": crate::fans::nav_value(l), "group": device })),
         lights.then(|| json!({ "page": crate::lights::PAGE, "label": l.t("Lights", "Подсветка"), "icon": "settings", "group": device })),
         Some(json!({ "page": "finger", "label": l.t("Sticks", "Стики"), "icon": "play", "group": control })),
+        Some(json!({ "page": crate::hotkeys::PAGE, "label": l.t("Hotkeys", "Горячие клавиши"), "icon": "play", "group": control })),
         Some(json!({ "page": "paddles", "label": l.t("Paddles", "Лепестки"), "icon": "play", "group": control })),
         Some(json!({ "page": "keyboard", "label": l.t("Keyboard", "Клавиатура"), "icon": "settings", "group": control })),
         Some(json!({ "page": "touch", "label": l.t("Touch", "Касания"), "icon": "settings", "group": control })),
@@ -915,9 +919,18 @@ fn paddles_page(l: &Lang) -> Value {
         { "value": "screenshot", "label": l.t("Screenshot", "Скриншот") },
         { "value": "none", "label": l.t("Nothing", "Ничего") },
     ]);
+    // Given something else on the hotkeys page: that too.
+    let with = |now: &str| {
+        let mut o = options.as_array().cloned().unwrap_or_default();
+        if !o.iter().any(|x| x["value"] == now) {
+            o.push(json!({ "value": now, "label": crate::hotkeys::name(&cfg, now) }));
+        }
+        o
+    };
     let items = vec![
-        json!({ "type": "choice", "id": "paddle1", "label": l.t("Left paddle", "Левый лепесток"), "value": cfg.paddle1, "options": options }),
-        json!({ "type": "choice", "id": "paddle2", "label": l.t("Right paddle", "Правый лепесток"), "value": cfg.paddle2, "options": options }),
+        json!({ "type": "choice", "id": "paddle1", "label": l.t("Left paddle", "Левый лепесток"), "value": cfg.paddle1, "options": with(&cfg.paddle1) }),
+        json!({ "type": "choice", "id": "paddle2", "label": l.t("Right paddle", "Правый лепесток"), "value": cfg.paddle2, "options": with(&cfg.paddle2) }),
+        json!({ "type": "text", "text": l.t("Any other action, a program or a script: in \"Hotkeys\".", "Любое другое действие, приложение или скрипт — в «Горячих клавишах».") }),
         json!({ "type": "header", "text": l.t("PC layout", "Режим ПК") }),
         json!({ "type": "choice", "id": "desk_left", "label": l.t("Left stick", "Левый стик"), "value": cfg.desk_left, "options": sticks("LB") }),
         json!({ "type": "choice", "id": "desk_right", "label": l.t("Right stick", "Правый стик"), "value": cfg.desk_right, "options": sticks("RB") }),

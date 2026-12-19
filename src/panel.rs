@@ -27,6 +27,7 @@ use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::{EventLoop, channel};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers};
 use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
 use smithay_client_toolkit::seat::touch::TouchHandler;
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
@@ -35,7 +36,7 @@ use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure,
 };
 use smithay_client_toolkit::{
-    delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry, delegate_seat,
+    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer, delegate_registry, delegate_seat,
     delegate_touch, registry_handlers,
 };
 use serde_json::{Value, json};
@@ -43,7 +44,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
@@ -70,6 +71,8 @@ pub enum Cmd {
     Page(Answer),
     /// The notifications or the tray changed.
     Own,
+    /// The pad's button while a chord is chosen; none: let it be.
+    Caught(Option<Btn>),
     /// From the shell's keyboard, asked for by `Reply::Keyboard`.
     Typed(Typed),
     Pasted(String),
@@ -87,6 +90,9 @@ pub enum Reply {
     Closed(Option<Action>),
     /// Our field wants the keyboard, or is done with it.
     Keyboard(bool),
+    /// A chord is being chosen: the pad's buttons as they are
+    /// (`Cmd::Caught`), or no more.
+    Catch(bool),
 }
 
 /// A thing on the panel that can be chosen.
@@ -360,6 +366,7 @@ struct Shown {
     /// Where the mouse is.
     hover: Option<Pos2>,
     edit: Option<Edit>,
+    catch: Option<Catch>,
     /// Searched for, and found: the one chosen last.
     query: String,
     found: Vec<Found>,
@@ -367,6 +374,20 @@ struct Shown {
     /// What was typed last, to mend rather than type anew: page, id, text.
     tried: Option<(String, String, String)>,
 }
+
+/// A chord waited for: the page and the line it is for, since when.
+struct Catch {
+    page: String,
+    id: String,
+    since: Instant,
+    /// The keyboard's: the keys held, and the chord they made; it counts
+    /// once they are let go, or the release would be another's.
+    keys: Vec<u32>,
+    got: Option<String>,
+}
+
+/// How long a chord is waited for (Hyprland's side lets go a bit later).
+const CATCH: Duration = Duration::from_secs(10);
 
 /// What the panel looks like, for its sounds.
 #[derive(Clone, PartialEq)]
@@ -392,6 +413,7 @@ struct Panel {
     seats: SeatState,
     touch: Option<wl_touch::WlTouch>,
     pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
     compositor: CompositorState,
     layer_shell: LayerShell,
     fractional: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
@@ -484,6 +506,7 @@ fn run(
         seats: SeatState::new(&globals, &qh),
         touch: None,
         pointer: None,
+        keyboard: None,
         compositor: CompositorState::bind(&globals, &qh)?,
         layer_shell: LayerShell::bind(&globals, &qh)?,
         fractional: globals.bind(&qh, 1..=1, ()).ok(),
@@ -661,6 +684,7 @@ impl Panel {
                 self.settle();
             }
             Cmd::Typed(t) => self.typed(t),
+            Cmd::Caught(b) => self.caught(b),
             Cmd::Pasted(t) => {
                 if let Some(s) = &mut self.shown
                     && let Some(e) = &mut s.edit
@@ -797,6 +821,7 @@ impl Panel {
             drag: None,
             hover: None,
             edit: None,
+            catch: None,
             tried: None,
             query: String::new(),
             found: Vec::new(),
@@ -815,6 +840,7 @@ impl Panel {
 
     /// Slide away, then say so (and what to do after).
     fn close(&mut self, then: Option<Action>) {
+        self.uncatch();
         if let Some(s) = &mut self.shown
             && s.closing.is_none()
         {
@@ -830,6 +856,7 @@ impl Panel {
     }
 
     fn gone(&mut self) {
+        self.uncatch();
         notes::watch(false);
         crate::peek::gone("pad-shell-panel");
         let then = self.shown.take().and_then(|s| s.closing).and_then(|c| c.1);
@@ -1168,6 +1195,10 @@ impl Panel {
 
     /// A, or a tap.
     fn press(&mut self, w: W) {
+        // A click or a touch while a chord is waited for: never mind it.
+        if self.uncatch().is_some() {
+            return;
+        }
         self.pressed = true;
         match w {
             W::Section(n) => match &mut self.shown {
@@ -1709,12 +1740,101 @@ impl Panel {
                 s.say = None;
                 self.pages.ask(Ask::Press { page, id: key.to_owned() });
             }
+            Kind::Hotkey(_) if s.busy.is_none() => {
+                s.catch = Some(Catch { page, id: key.to_owned(), since: Instant::now(), keys: Vec::new(), got: None });
+                s.say = None;
+                s.held = None;
+                let _ = self.reply.send(Reply::Catch(true));
+                if key == "key" {
+                    self.grab_keys(true);
+                }
+            }
             Kind::Input { value, secret } => {
                 if s.busy.is_none() {
                     self.type_into(Edit::new(page, key, &l.label, value, secret));
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The keyboard's keys to us, past Hyprland's chords, or no more.
+    fn grab_keys(&mut self, on: bool) {
+        if let Some(l) = &self.layer {
+            l.set_keyboard_interactivity(if on { KeyboardInteractivity::Exclusive } else { KeyboardInteractivity::None });
+            l.commit();
+        }
+        crate::hotkeys::catching(on);
+    }
+
+    /// Enough of waiting for a chord.
+    fn uncatch(&mut self) -> Option<Catch> {
+        let c = self.shown.as_mut()?.catch.take()?;
+        self.dirty = true;
+        let _ = self.reply.send(Reply::Catch(false));
+        if c.id == "key" {
+            self.grab_keys(false);
+        }
+        Some(c)
+    }
+
+    /// The chord is this: to its page.
+    fn chosen(&mut self, what: String) {
+        let Some(c) = self.uncatch() else { return };
+        if let Some(s) = &mut self.shown {
+            s.busy = Some(c.id.clone());
+        }
+        self.pages.ask(Ask::Set { page: c.page, id: c.id, value: json!(what) });
+    }
+
+    fn caught(&mut self, b: Option<Btn>) {
+        let Some(c) = self.shown.as_ref().and_then(|s| s.catch.as_ref()) else { return };
+        let keys = c.id == "key";
+        match b {
+            None => {
+                self.uncatch();
+                self.snd = Some(Sound::Out);
+            }
+            Some(_) if keys => {}
+            Some(b) => match crate::hotkeys::button_id(b) {
+                Some(id) => self.chosen(format!("pad:{id}")),
+                None => self.no_chord("Эту кнопку назначить нельзя"),
+            },
+        }
+    }
+
+    fn no_chord(&mut self, why: &str) {
+        if let Some(s) = &mut self.shown {
+            s.say = Some((why.to_owned(), true, Instant::now()));
+            self.snd = Some(Sound::Bad);
+            self.dirty = true;
+        }
+    }
+
+    /// A key of a keyboard while a chord is chosen (evdev's code).
+    fn key(&mut self, code: u32, down: bool) {
+        let Some(c) = self.shown.as_mut().and_then(|s| s.catch.as_mut()).filter(|c| c.id == "key") else { return };
+        if !down {
+            c.keys.retain(|k| *k != code);
+            if c.keys.is_empty()
+                && let Some(g) = c.got.take()
+            {
+                self.chosen(format!("key:{g}"));
+            }
+            return;
+        }
+        // Esc alone: never mind.
+        if code == 1 && c.keys.is_empty() {
+            self.uncatch();
+            self.snd = Some(Sound::Out);
+            return;
+        }
+        let made = (!crate::hotkeys::is_mod(code)).then(|| crate::hotkeys::combo(&c.keys, code));
+        c.keys.push(code);
+        match made {
+            Some(Ok(g)) => c.got = Some(g),
+            Some(Err(why)) => self.no_chord(why),
+            None => {}
         }
     }
 
@@ -1865,6 +1985,10 @@ impl Panel {
         if here && let Some(ms) = value["refresh"].as_u64() {
             s.refresh = Some(now + Duration::from_millis(ms.max(500)));
         }
+        if here && let Some(k) = value["focus"].as_str() {
+            s.focus = W::Line(k.to_owned());
+            s.chase = true;
+        }
         if value["items"].is_array() {
             self.read.insert(page, value);
         } else if act && here {
@@ -1954,6 +2078,10 @@ impl Panel {
         if s.armed.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(4)) {
             s.armed = None;
             self.dirty = true;
+        }
+        if s.catch.as_ref().is_some_and(|c| c.since.elapsed() > CATCH) {
+            self.uncatch();
+            return;
         }
         if s.refresh.is_some_and(|t| now >= t) {
             s.refresh = None;
@@ -3082,6 +3210,7 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
             Kind::Link { .. } => w * 0.6,
             Kind::Info(_) => w * 0.36,
             Kind::Slider { .. } if narrow => w - 110.0,
+            Kind::Hotkey(_) => w * 0.34,
             _ => w * 0.42,
         };
         let name = text(&l.label, 14.5, fg, share);
@@ -3170,6 +3299,15 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
                 let busy = s.busy.as_deref() == Some(l.key.as_str());
                 let t = if busy { "Подождите…" } else if *secret { "" } else { value.as_str() };
                 line(&d.p, pos2(right - 30.0, mid), Align2::RIGHT_CENTER, t, 13.0, dim, w - share - 60.0);
+            }
+            Kind::Hotkey(v) => {
+                let on = s.catch.as_ref().is_some_and(|c| c.id == l.key);
+                let t = match (on, l.key == "key") {
+                    (true, true) => "Нажмите клавиши…  (Esc — отмена)",
+                    (true, false) => "Нажмите Xbox + кнопку…  (B — отмена)",
+                    _ => v.as_str(),
+                };
+                line(&d.p, pos2(right, mid), Align2::RIGHT_CENTER, t, 13.0, if on { FOCUS } else { dim }, w - share - 30.0);
             }
             // Drawn above.
             Kind::Header | Kind::Text | Kind::Tiles { .. } | Kind::Screens { .. } | Kind::Note { .. } | Kind::Item { .. } | Kind::Act { .. } | Kind::Rule | Kind::Curve { .. } => {}
@@ -3464,6 +3602,14 @@ pub fn part_icon(p: &Painter, c: Pos2, s: f32, col: Color32, page: &str) {
             for x in [-0.22, 0.22] {
                 p.line_segment([c + vec2(x * s, -s * 0.12), c + vec2(x * s, -s * 0.1)], pen(s, col));
             }
+        }
+        "hotkeys" => {
+            // A keyboard: its edge, keys and the space bar.
+            p.rect_stroke(Rect::from_center_size(c, vec2(s * 0.98, s * 0.66)), s * 0.1, pen(s, col), StrokeKind::Inside);
+            for i in 0..4 {
+                p.circle_filled(c + vec2((i as f32 - 1.5) * s * 0.19, -s * 0.1), s * 0.05, col);
+            }
+            p.line_segment([c + vec2(-s * 0.2, s * 0.12), c + vec2(s * 0.2, s * 0.12)], pen(s, col));
         }
         "paddles" => {
             for x in [-1.0, 1.0] {
@@ -3892,6 +4038,20 @@ impl PointerHandler for Panel {
     }
 }
 
+/// Only while a chord is chosen (`grab_keys`).
+impl KeyboardHandler for Panel {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: KeyEvent) {
+        self.key(e.raw_code, true);
+    }
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: KeyEvent) {
+        self.key(e.raw_code, false);
+    }
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: Modifiers, _: RawModifiers, _: u32) {}
+}
+
 impl SeatHandler for Panel {
     fn seat_state(&mut self) -> &mut SeatState {
         &mut self.seats
@@ -3904,6 +4064,9 @@ impl SeatHandler for Panel {
         if cap == Capability::Pointer && self.pointer.is_none() {
             self.pointer = self.seats.get_pointer(qh, &seat).ok();
         }
+        if cap == Capability::Keyboard && self.keyboard.is_none() {
+            self.keyboard = self.seats.get_keyboard(qh, &seat, None).ok();
+        }
     }
     fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
         if cap == Capability::Touch
@@ -3915,6 +4078,11 @@ impl SeatHandler for Panel {
             && let Some(p) = self.pointer.take()
         {
             p.release();
+        }
+        if cap == Capability::Keyboard
+            && let Some(k) = self.keyboard.take()
+        {
+            k.release();
         }
     }
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
@@ -3949,6 +4117,7 @@ delegate_noop!(Panel: ignore wp_viewport::WpViewport);
 delegate_seat!(Panel);
 delegate_touch!(Panel);
 delegate_pointer!(Panel);
+delegate_keyboard!(Panel);
 delegate_compositor!(Panel);
 delegate_output!(Panel);
 delegate_layer!(Panel);

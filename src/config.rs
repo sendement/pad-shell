@@ -116,6 +116,14 @@ pub struct Config {
     pub notes_game_size: f32,
     pub notes_pc_pos: String,
     pub notes_pc_size: f32,
+    /// What Xbox + a button does, where the user changed it: button, target
+    /// (see `hotkeys`; "none" for nothing); the keyboard's chords; whether
+    /// Super + n and Super + Alt + n are the workspaces'; own commands.
+    pub pad_keys: std::collections::BTreeMap<String, String>,
+    pub hotkeys: std::collections::BTreeMap<String, String>,
+    pub keys_desks: bool,
+    pub keys_send: bool,
+    pub scripts: Vec<Script>,
     /// What the back paddles do (Ally: KEY_F14 = paddle1, KEY_F15 =
     /// paddle2): "desk" (PC layout on/off), "previous" (the app before),
     /// "menu" (switcher), "home", "keyboard", "screenshot" or "none".
@@ -268,6 +276,11 @@ impl Default for Config {
             notes_pc_pos: "top-right".into(),
             notes_pc_size: 0.8,
             panel_side: "right".into(),
+            pad_keys: Default::default(),
+            hotkeys: Default::default(),
+            keys_desks: true,
+            keys_send: true,
+            scripts: Vec::new(),
             paddle1: "desk".into(),
             paddle2: "previous".into(),
             power_button: "sleep".into(),
@@ -355,6 +368,15 @@ pub fn set(key: &str, value: toml_edit::Item) -> anyhow::Result<()> {
     std::fs::write(&tmp, doc.to_string())?;
     std::fs::rename(&tmp, &path)?;
     Ok(())
+}
+
+/// A command of the user's own.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Script {
+    pub id: u32,
+    pub name: String,
+    pub cmd: String,
 }
 
 /// Dock items that came after users had their own lists.

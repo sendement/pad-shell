@@ -1,0 +1,895 @@
+//! What the pad's buttons are in games: one map for all of them, or a
+//! game's own. Kept in ~/.config/pad-shell/buttons.toml, chosen on the page
+//! "Gamepad in games", followed by the daemon's thread (`spawn`), which
+//! tells `pad` the map for the window in front.
+//!
+//! Steam may have a layout of its own for the game. It then hides our pad
+//! from it (SDL_GAMECONTROLLER_IGNORE_DEVICES) and gives one it makes from
+//! ours: whatever we change would be changed again. So with "auto" the pad
+//! goes to such games as it is.
+
+use crate::chord::Btn;
+use crate::lenta::Lang;
+use anyhow::{Context, Result};
+use evdev::KeyCode;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::mpsc::{Sender, channel};
+use std::time::Duration;
+
+pub const PAGE: &str = "buttons";
+const ONE: &str = "buttons:";
+
+/// Buttons that can be something else: id, name.
+const BUTTONS: [(Btn, &str, &str, &str); 18] = [
+    (Btn::A, "a", "A", "A"),
+    (Btn::B, "b", "B", "B"),
+    (Btn::X, "x", "X", "X"),
+    (Btn::Y, "y", "Y", "Y"),
+    (Btn::L1, "lb", "LB", "LB"),
+    (Btn::R1, "rb", "RB", "RB"),
+    (Btn::L2, "lt", "LT", "LT"),
+    (Btn::R2, "rt", "RT", "RT"),
+    (Btn::L3, "l3", "L3 (left stick pressed)", "L3 (нажатие левого стика)"),
+    (Btn::R3, "r3", "R3 (right stick pressed)", "R3 (нажатие правого стика)"),
+    (Btn::Up, "up", "D-pad up", "Крестовина вверх"),
+    (Btn::Down, "down", "D-pad down", "Крестовина вниз"),
+    (Btn::Left, "left", "D-pad left", "Крестовина влево"),
+    (Btn::Right, "right", "D-pad right", "Крестовина вправо"),
+    (Btn::Select, "view", "View", "View"),
+    (Btn::Start, "menu", "Menu", "Menu"),
+    (Btn::Paddle1, "pl", "Left paddle", "Левый лепесток"),
+    (Btn::Paddle2, "pr", "Right paddle", "Правый лепесток"),
+];
+
+fn paddle(b: Btn) -> bool {
+    matches!(b, Btn::Paddle1 | Btn::Paddle2)
+}
+
+/// Keys a button can press, as they are named on the page.
+pub const KEYS: &[(KeyCode, &str, &str)] = &[
+    (KeyCode::KEY_SPACE, "Space", "Пробел"),
+    (KeyCode::KEY_ENTER, "Enter", "Enter"),
+    (KeyCode::KEY_ESC, "Esc", "Esc"),
+    (KeyCode::KEY_TAB, "Tab", "Tab"),
+    (KeyCode::KEY_BACKSPACE, "Backspace", "Backspace"),
+    (KeyCode::KEY_LEFTSHIFT, "Shift", "Shift"),
+    (KeyCode::KEY_LEFTCTRL, "Ctrl", "Ctrl"),
+    (KeyCode::KEY_LEFTALT, "Alt", "Alt"),
+    (KeyCode::KEY_CAPSLOCK, "Caps Lock", "Caps Lock"),
+    (KeyCode::KEY_UP, "Arrow up", "Стрелка вверх"),
+    (KeyCode::KEY_DOWN, "Arrow down", "Стрелка вниз"),
+    (KeyCode::KEY_LEFT, "Arrow left", "Стрелка влево"),
+    (KeyCode::KEY_RIGHT, "Arrow right", "Стрелка вправо"),
+    (KeyCode::KEY_A, "A", "A"),
+    (KeyCode::KEY_B, "B", "B"),
+    (KeyCode::KEY_C, "C", "C"),
+    (KeyCode::KEY_D, "D", "D"),
+    (KeyCode::KEY_E, "E", "E"),
+    (KeyCode::KEY_F, "F", "F"),
+    (KeyCode::KEY_G, "G", "G"),
+    (KeyCode::KEY_H, "H", "H"),
+    (KeyCode::KEY_I, "I", "I"),
+    (KeyCode::KEY_J, "J", "J"),
+    (KeyCode::KEY_K, "K", "K"),
+    (KeyCode::KEY_L, "L", "L"),
+    (KeyCode::KEY_M, "M", "M"),
+    (KeyCode::KEY_N, "N", "N"),
+    (KeyCode::KEY_O, "O", "O"),
+    (KeyCode::KEY_P, "P", "P"),
+    (KeyCode::KEY_Q, "Q", "Q"),
+    (KeyCode::KEY_R, "R", "R"),
+    (KeyCode::KEY_S, "S", "S"),
+    (KeyCode::KEY_T, "T", "T"),
+    (KeyCode::KEY_U, "U", "U"),
+    (KeyCode::KEY_V, "V", "V"),
+    (KeyCode::KEY_W, "W", "W"),
+    (KeyCode::KEY_X, "X", "X"),
+    (KeyCode::KEY_Y, "Y", "Y"),
+    (KeyCode::KEY_Z, "Z", "Z"),
+    (KeyCode::KEY_1, "1", "1"),
+    (KeyCode::KEY_2, "2", "2"),
+    (KeyCode::KEY_3, "3", "3"),
+    (KeyCode::KEY_4, "4", "4"),
+    (KeyCode::KEY_5, "5", "5"),
+    (KeyCode::KEY_6, "6", "6"),
+    (KeyCode::KEY_7, "7", "7"),
+    (KeyCode::KEY_8, "8", "8"),
+    (KeyCode::KEY_9, "9", "9"),
+    (KeyCode::KEY_0, "0", "0"),
+    (KeyCode::KEY_MINUS, "-", "-"),
+    (KeyCode::KEY_EQUAL, "=", "="),
+    (KeyCode::KEY_LEFTBRACE, "[", "["),
+    (KeyCode::KEY_RIGHTBRACE, "]", "]"),
+    (KeyCode::KEY_SEMICOLON, ";", ";"),
+    (KeyCode::KEY_APOSTROPHE, "'", "'"),
+    (KeyCode::KEY_GRAVE, "` (tilde)", "` (тильда)"),
+    (KeyCode::KEY_BACKSLASH, "\\", "\\"),
+    (KeyCode::KEY_COMMA, ",", ","),
+    (KeyCode::KEY_DOT, ".", "."),
+    (KeyCode::KEY_SLASH, "/", "/"),
+    (KeyCode::KEY_F1, "F1", "F1"),
+    (KeyCode::KEY_F2, "F2", "F2"),
+    (KeyCode::KEY_F3, "F3", "F3"),
+    (KeyCode::KEY_F4, "F4", "F4"),
+    (KeyCode::KEY_F5, "F5", "F5"),
+    (KeyCode::KEY_F6, "F6", "F6"),
+    (KeyCode::KEY_F7, "F7", "F7"),
+    (KeyCode::KEY_F8, "F8", "F8"),
+    (KeyCode::KEY_F9, "F9", "F9"),
+    (KeyCode::KEY_F10, "F10", "F10"),
+    (KeyCode::KEY_F11, "F11", "F11"),
+    (KeyCode::KEY_F12, "F12", "F12"),
+    (KeyCode::KEY_INSERT, "Insert", "Insert"),
+    (KeyCode::KEY_DELETE, "Delete", "Delete"),
+    (KeyCode::KEY_HOME, "Home", "Home"),
+    (KeyCode::KEY_END, "End", "End"),
+    (KeyCode::KEY_PAGEUP, "Page Up", "Page Up"),
+    (KeyCode::KEY_PAGEDOWN, "Page Down", "Page Down"),
+    (KeyCode::KEY_KP0, "Numpad 0", "Цифровая 0"),
+    (KeyCode::KEY_KP1, "Numpad 1", "Цифровая 1"),
+    (KeyCode::KEY_KP2, "Numpad 2", "Цифровая 2"),
+    (KeyCode::KEY_KP3, "Numpad 3", "Цифровая 3"),
+    (KeyCode::KEY_KP4, "Numpad 4", "Цифровая 4"),
+    (KeyCode::KEY_KP5, "Numpad 5", "Цифровая 5"),
+    (KeyCode::KEY_KP6, "Numpad 6", "Цифровая 6"),
+    (KeyCode::KEY_KP7, "Numpad 7", "Цифровая 7"),
+    (KeyCode::KEY_KP8, "Numpad 8", "Цифровая 8"),
+    (KeyCode::KEY_KP9, "Numpad 9", "Цифровая 9"),
+];
+
+const MODS: [(KeyCode, &str, &str); 3] = [(KeyCode::KEY_LEFTCTRL, "ctrl", "Ctrl"), (KeyCode::KEY_LEFTSHIFT, "shift", "Shift"), (KeyCode::KEY_LEFTALT, "alt", "Alt")];
+
+const MOUSE: [(KeyCode, &str, &str, &str); 5] = [
+    (KeyCode::BTN_LEFT, "left", "Left button", "Левая кнопка мыши"),
+    (KeyCode::BTN_RIGHT, "right", "Right button", "Правая кнопка мыши"),
+    (KeyCode::BTN_MIDDLE, "middle", "Middle button", "Средняя кнопка мыши"),
+    (KeyCode::BTN_SIDE, "back", "Back button", "Боковая кнопка мыши «назад»"),
+    (KeyCode::BTN_EXTRA, "forward", "Forward button", "Боковая кнопка мыши «вперёд»"),
+];
+
+/// What a button is instead of itself.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Target {
+    Nothing,
+    Pad(Btn),
+    /// Modifiers first.
+    Keys(Vec<KeyCode>),
+    Mouse(KeyCode),
+}
+
+pub type Map = HashMap<Btn, Target>;
+
+fn button(id: &str) -> Option<Btn> {
+    BUTTONS.iter().find(|b| b.1 == id).map(|b| b.0)
+}
+
+impl Target {
+    /// "none", "pad:a", "key:ctrl+KEY_C", "mouse:left".
+    fn parse(s: &str) -> Option<Target> {
+        if s == "none" {
+            return Some(Target::Nothing);
+        }
+        let (kind, v) = s.split_once(':')?;
+        match kind {
+            "pad" => button(v).filter(|b| !paddle(*b)).map(Target::Pad),
+            "mouse" => MOUSE.iter().find(|m| m.1 == v).map(|m| Target::Mouse(m.0)),
+            "key" => {
+                let (mods, key) = v.rsplit_once('+').unwrap_or(("", v));
+                let mut all = Vec::new();
+                for m in mods.split('+').filter(|m| !m.is_empty()) {
+                    all.push(MODS.iter().find(|x| x.1 == m)?.0);
+                }
+                let k = KEYS.iter().find(|k| format!("{:?}", k.0) == key)?.0;
+                if !all.contains(&k) {
+                    all.push(k);
+                }
+                Some(Target::Keys(all))
+            }
+            _ => None,
+        }
+    }
+
+    fn id(&self) -> String {
+        match self {
+            Target::Nothing => "none".into(),
+            Target::Pad(b) => format!("pad:{}", BUTTONS.iter().find(|x| x.0 == *b).map_or("", |x| x.1)),
+            Target::Mouse(k) => format!("mouse:{}", MOUSE.iter().find(|x| x.0 == *k).map_or("", |x| x.1)),
+            Target::Keys(all) => {
+                let (key, mods) = all.split_last().expect("a key");
+                let mut s: String = mods.iter().filter_map(|m| MODS.iter().find(|x| x.0 == *m)).map(|m| format!("{}+", m.1)).collect();
+                s.push_str(&format!("{key:?}"));
+                format!("key:{s}")
+            }
+        }
+    }
+
+    fn name(&self, l: &Lang) -> String {
+        match self {
+            Target::Nothing => l.t("Nothing", "Ничего").into(),
+            Target::Pad(b) => BUTTONS.iter().find(|x| x.0 == *b).map(|x| l.t(x.2, x.3).to_owned()).unwrap_or_default(),
+            Target::Mouse(k) => MOUSE.iter().find(|x| x.0 == *k).map(|x| l.t(x.2, x.3).to_owned()).unwrap_or_default(),
+            Target::Keys(all) => {
+                let (key, mods) = all.split_last().expect("a key");
+                let mut s: Vec<&str> = mods.iter().filter_map(|m| MODS.iter().find(|x| x.0 == *m)).map(|m| m.2).collect();
+                s.extend(KEYS.iter().find(|x| x.0 == *key).map(|x| l.t(x.1, x.2)));
+                format!("{} {}", l.t("Key", "Клавиша"), s.join(" + "))
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------- the engine
+
+/// What programs are shown: worked out anew from what is held, so nothing
+/// can stay pressed by itself.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Shown {
+    pad: BTreeSet<u16>,
+    /// LT, RT: 0..255.
+    trig: [i32; 2],
+    hat: [i32; 2],
+    keys: Vec<KeyCode>,
+    mouse: BTreeSet<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Act {
+    /// A button of the virtual pad.
+    Pad(KeyCode, bool),
+    /// LT (0) or RT (1).
+    Trig(usize, i32),
+    /// The d-pad, across (0) and down (1).
+    Hat(usize, i32),
+    Key(KeyCode, bool),
+    Mouse(KeyCode, bool),
+}
+
+#[derive(Debug, Default)]
+pub struct Engine {
+    map: Map,
+    /// Held, in the order pressed.
+    down: Vec<Btn>,
+    trig: [i32; 2],
+    shown: Shown,
+}
+
+/// The virtual pad's code of a button (see `pad::btn_of` for X and Y).
+fn code(b: Btn) -> Option<KeyCode> {
+    Some(match b {
+        Btn::A => KeyCode::BTN_SOUTH,
+        Btn::B => KeyCode::BTN_EAST,
+        Btn::X => KeyCode::BTN_NORTH,
+        Btn::Y => KeyCode::BTN_WEST,
+        Btn::L1 => KeyCode::BTN_TL,
+        Btn::R1 => KeyCode::BTN_TR,
+        Btn::L3 => KeyCode::BTN_THUMBL,
+        Btn::R3 => KeyCode::BTN_THUMBR,
+        Btn::Start => KeyCode::BTN_START,
+        Btn::Select => KeyCode::BTN_SELECT,
+        _ => return None,
+    })
+}
+
+impl Engine {
+    /// Another map. What is held is let go of: it would mean something else.
+    pub fn set(&mut self, map: Map) -> Vec<Act> {
+        if map == self.map {
+            return Vec::new();
+        }
+        let acts = self.rest();
+        self.map = map;
+        acts
+    }
+
+    pub fn maps(&self, b: Btn) -> bool {
+        self.map.contains_key(&b)
+    }
+
+    pub fn holds(&self, b: Btn) -> bool {
+        self.down.contains(&b)
+    }
+
+    pub fn press(&mut self, b: Btn, down: bool) -> Vec<Act> {
+        self.down.retain(|x| *x != b);
+        if down {
+            self.down.push(b);
+        }
+        self.show()
+    }
+
+    /// The d-pad's axis, across (0) or down (1).
+    pub fn hat(&mut self, i: usize, v: i32) -> Vec<Act> {
+        let (neg, pos) = if i == 0 { (Btn::Left, Btn::Right) } else { (Btn::Up, Btn::Down) };
+        for (b, on) in [(neg, v < 0), (pos, v > 0)] {
+            if on != self.holds(b) {
+                self.down.retain(|x| *x != b);
+                if on {
+                    self.down.push(b);
+                }
+            }
+        }
+        self.show()
+    }
+
+    /// A lower trigger, 0..255: as a button it has some give.
+    pub fn trigger(&mut self, i: usize, v: i32) -> Vec<Act> {
+        let b = [Btn::L2, Btn::R2][i];
+        self.trig[i] = v;
+        let on = if self.holds(b) { v > 64 } else { v > 160 };
+        if on != self.holds(b) {
+            self.down.retain(|x| *x != b);
+            if on {
+                self.down.push(b);
+            }
+        }
+        self.show()
+    }
+
+    /// Nothing is held any more.
+    pub fn rest(&mut self) -> Vec<Act> {
+        self.down.clear();
+        self.trig = [0; 2];
+        self.show()
+    }
+
+    fn want(&self) -> Shown {
+        let mut s = Shown::default();
+        // Triggers go through by how far they are pulled.
+        for (i, b) in [Btn::L2, Btn::R2].into_iter().enumerate() {
+            let to = match self.map.get(&b) {
+                None => i,
+                Some(Target::Pad(Btn::L2)) => 0,
+                Some(Target::Pad(Btn::R2)) => 1,
+                _ => continue,
+            };
+            s.trig[to] = s.trig[to].max(self.trig[i]);
+        }
+        for b in &self.down {
+            match self.map.get(b) {
+                None => s.pad(*b, matches!(b, Btn::L2 | Btn::R2)),
+                Some(Target::Pad(to)) => s.pad(*to, matches!(b, Btn::L2 | Btn::R2)),
+                Some(Target::Nothing) => {}
+                Some(Target::Keys(all)) => {
+                    for k in all {
+                        if !s.keys.contains(k) {
+                            s.keys.push(*k);
+                        }
+                    }
+                }
+                Some(Target::Mouse(k)) => {
+                    s.mouse.insert(k.0);
+                }
+            }
+        }
+        s
+    }
+
+    /// From what is shown to what should be.
+    fn show(&mut self) -> Vec<Act> {
+        let want = self.want();
+        let was = std::mem::replace(&mut self.shown, want.clone());
+        let mut acts = Vec::new();
+        // Let go first, in reverse: the modifier last.
+        acts.extend(was.keys.iter().rev().filter(|k| !want.keys.contains(k)).map(|k| Act::Key(*k, false)));
+        acts.extend(was.mouse.difference(&want.mouse).map(|k| Act::Mouse(KeyCode(*k), false)));
+        acts.extend(was.pad.difference(&want.pad).map(|k| Act::Pad(KeyCode(*k), false)));
+        for i in 0..2 {
+            if was.trig[i] != want.trig[i] {
+                acts.push(Act::Trig(i, want.trig[i]));
+            }
+            if was.hat[i] != want.hat[i] {
+                acts.push(Act::Hat(i, want.hat[i]));
+            }
+        }
+        acts.extend(want.pad.difference(&was.pad).map(|k| Act::Pad(KeyCode(*k), true)));
+        acts.extend(want.keys.iter().filter(|k| !was.keys.contains(k)).map(|k| Act::Key(*k, true)));
+        acts.extend(want.mouse.difference(&was.mouse).map(|k| Act::Mouse(KeyCode(*k), true)));
+        acts
+    }
+}
+
+impl Shown {
+    /// This button held. `analog`: from a trigger, whose pull is in already.
+    fn pad(&mut self, b: Btn, analog: bool) {
+        match b {
+            Btn::L2 | Btn::R2 if analog => {}
+            Btn::L2 => self.trig[0] = 255,
+            Btn::R2 => self.trig[1] = 255,
+            Btn::Left => self.hat[0] = (self.hat[0] - 1).max(-1),
+            Btn::Right => self.hat[0] = (self.hat[0] + 1).min(1),
+            Btn::Up => self.hat[1] = (self.hat[1] - 1).max(-1),
+            Btn::Down => self.hat[1] = (self.hat[1] + 1).min(1),
+            b => self.pad.extend(code(b).map(|k| k.0)),
+        }
+    }
+}
+
+// --------------------------------------------------------------- the choices
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Layout {
+    /// Whose the layout is: "auto" (or empty), "shell", "steam", "both".
+    who: String,
+    /// By a button's id, see `Target::parse`.
+    buttons: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct App {
+    name: String,
+    layout: Layout,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Store {
+    all: Layout,
+    /// By window class.
+    apps: BTreeMap<String, App>,
+}
+
+fn file() -> PathBuf {
+    crate::config::path().with_file_name("buttons.toml")
+}
+
+impl Store {
+    fn load() -> Result<Store> {
+        match std::fs::read_to_string(file()) {
+            Ok(t) => toml::from_str(&t).context("buttons.toml"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Store::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn save(&self) -> Result<()> {
+        let f = file();
+        if let Some(d) = f.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        // Whole or not at all: the daemon reads it any moment.
+        let tmp = f.with_extension("toml.new");
+        std::fs::write(&tmp, toml::to_string(self)?)?;
+        std::fs::rename(&tmp, &f)?;
+        Ok(())
+    }
+
+    fn layout_mut(&mut self, class: Option<&str>) -> &mut Layout {
+        match class.filter(|c| self.apps.contains_key(*c)) {
+            Some(c) => &mut self.apps.get_mut(c).expect("just seen").layout,
+            None => &mut self.all,
+        }
+    }
+}
+
+impl Layout {
+    fn map(&self) -> Map {
+        self.buttons.iter().filter_map(|(b, t)| Some((button(b)?, Target::parse(t)?))).collect()
+    }
+}
+
+/// The window in front.
+#[derive(Debug, Clone, PartialEq)]
+struct Front {
+    class: String,
+    name: String,
+    game: bool,
+    /// Steam gives it a pad of its own.
+    steam: bool,
+}
+
+/// Steam hides our pad from a program it has a layout for.
+fn hidden_by_steam(env: &[u8]) -> bool {
+    env.split(|b| *b == 0)
+        .find_map(|kv| kv.strip_prefix(b"SDL_GAMECONTROLLER_IGNORE_DEVICES="))
+        .is_some_and(|v| String::from_utf8_lossy(v).to_lowercase().split(',').any(|d| d.trim() == "0x045e/0x028e"))
+}
+
+fn front() -> Option<Front> {
+    let w: Value = serde_json::from_str(&crate::hypr::request_blocking("j/activewindow").ok()?).ok()?;
+    let class = w["class"].as_str().filter(|c| !c.is_empty() && !crate::actions::is_launcher(c))?.to_owned();
+    // Windows games have no .desktop file of that name: their own title.
+    let title = || w["initialTitle"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned);
+    let name = crate::icons::name_of(&class).or_else(title).unwrap_or_else(|| class.clone());
+    let env = w["pid"].as_i64().and_then(|p| std::fs::read(format!("/proc/{p}/environ")).ok()).unwrap_or_default();
+    Some(Front { game: crate::game::is_game(&w), steam: hidden_by_steam(&env), class, name })
+}
+
+/// The map that holds now. Only games have one, and what was given its own.
+fn now(store: &Store, front: Option<&Front>) -> Map {
+    let Some(f) = front else { return Map::new() };
+    let layout = match store.apps.get(&f.class) {
+        Some(a) => &a.layout,
+        None if f.game => &store.all,
+        None => return Map::new(),
+    };
+    let mut map = layout.map();
+    match layout.who.as_str() {
+        "shell" => {}
+        "steam" => map.clear(),
+        // Steam's, with what it does not see.
+        "both" => map.retain(|b, _| paddle(*b)),
+        _ if f.steam => map.clear(),
+        _ => {}
+    }
+    map
+}
+
+static WAKE: Mutex<Option<Sender<()>>> = Mutex::new(None);
+
+/// The choices changed: look now.
+pub fn poke() {
+    if let Ok(w) = WAKE.lock()
+        && let Some(w) = w.as_ref()
+    {
+        let _ = w.send(());
+    }
+}
+
+pub fn spawn(pad: crate::pad::Handle) {
+    let (tx, rx) = channel();
+    let events = tx.clone();
+    if let Ok(mut w) = WAKE.lock() {
+        *w = Some(tx);
+    }
+    let watch = move || {
+        loop {
+            if let Ok(path) = crate::hypr::event_socket()
+                && let Ok(s) = std::os::unix::net::UnixStream::connect(path)
+            {
+                for line in BufReader::new(s).lines() {
+                    let Ok(line) = line else { break };
+                    if line.starts_with("activewindowv2>>") && events.send(()).is_err() {
+                        return;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    };
+    let follow = move || {
+        let mut held = Map::new();
+        let mut store = Store::default();
+        let mut read = None;
+        loop {
+            // Changed by lenta's copy of the page too, which can't poke.
+            let at = std::fs::metadata(file()).and_then(|m| m.modified()).ok();
+            let changed = at != read;
+            if changed {
+                read = at;
+                match Store::load() {
+                    Ok(s) => store = s,
+                    // The old one holds on.
+                    Err(e) => log::warn!("buttons: {e:#}"),
+                }
+            }
+            let map = now(&store, front().as_ref());
+            if map != held {
+                log::info!("buttons changed for the window in front: {}", map.len());
+                pad.buttons(map.clone());
+                held = map;
+            }
+            // Till the window in front changes or the file does.
+            loop {
+                match rx.recv_timeout(Duration::from_secs(1)) {
+                    Ok(()) => {
+                        while rx.try_recv().is_ok() {}
+                        break;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(_) if std::fs::metadata(file()).and_then(|m| m.modified()).ok() != read => break,
+                    Err(_) => {}
+                }
+            }
+        }
+    };
+    for (name, f) in [("buttons-watch", Box::new(watch) as Box<dyn FnOnce() + Send>), ("buttons", Box::new(follow))] {
+        if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(f) {
+            log::warn!("{name}: {e}");
+        }
+    }
+}
+
+// ------------------------------------------------------------------ the page
+
+pub fn ours(page: &str) -> bool {
+    page == PAGE || page.starts_with(ONE)
+}
+
+fn broken(l: &Lang, e: anyhow::Error) -> Value {
+    json!({ "title": title(l), "items": [{ "type": "text", "text": format!("{e:#}") }] })
+}
+
+fn title(l: &Lang) -> &'static str {
+    l.t("Gamepad in games", "Геймпад в играх")
+}
+
+pub fn page(l: &Lang, page: &str) -> Value {
+    match Store::load() {
+        Ok(s) => page_of(l, page, &s, front()),
+        Err(e) => broken(l, e),
+    }
+}
+
+fn page_of(l: &Lang, page: &str, store: &Store, front: Option<Front>) -> Value {
+    let own = front.as_ref().and_then(|f| store.apps.get(&f.class));
+    let layout = own.map_or(&store.all, |a| &a.layout);
+    let whose = own.map_or_else(|| l.t("All games", "Все игры").to_owned(), |a| a.name.clone());
+    if let Some(b) = page.strip_prefix(ONE).and_then(|id| BUTTONS.iter().find(|b| b.1 == id)) {
+        return button_page(l, b, layout, &whose);
+    }
+    let mut items = Vec::new();
+    if let Some(f) = &front {
+        let on = own.is_some();
+        items.push(json!({ "type": "toggle", "id": "pin", "label": format!("{} {}", l.t("Own layout for", "Своя раскладка для"), f.name), "value": on,
+            "hint": if on { l.t("Changes below are only for it", "Изменения ниже — только для неё") }
+                    else if f.game { l.t("Now the common one holds", "Сейчас действует общая") }
+                    else { l.t("Not a game: the pad goes to it as it is", "Это не игра: геймпад идёт без замен") } }));
+    }
+    let who = if layout.who.is_empty() { "auto" } else { &layout.who };
+    let steam = front.as_ref().is_some_and(|f| f.steam);
+    items.push(json!({ "type": "choice", "id": "who", "label": l.t("Who rules the layout", "Кто управляет раскладкой"), "value": who,
+        "hint": match &front {
+            Some(f) if f.steam => l.t("Steam has a layout of its own for this game", "У Steam для этой игры своя раскладка"),
+            Some(f) if f.game => l.t("Steam leaves this game's pad alone", "Steam не вмешивается в геймпад этой игры"),
+            _ => "",
+        },
+        "options": [
+            { "value": "auto", "label": l.t("Auto: Steam where it has a layout", "Авто: Steam, если у него есть раскладка") },
+            { "value": "shell", "label": l.t("The shell", "Оболочка") },
+            { "value": "steam", "label": l.t("Steam: the pad as it is", "Steam: геймпад без замен") },
+            { "value": "both", "label": l.t("Both: Steam, and our paddles", "Вместе: Steam и наши лепестки") },
+        ] }));
+    if steam && who == "shell" {
+        items.push(json!({ "type": "text", "text": l.t(
+            "Steam's layout goes on top of this one. To have only this one, turn Steam Input off in the game's properties in Steam.",
+            "Раскладка Steam наложится поверх этой. Чтобы осталась только эта, выключи Steam Input в свойствах игры в Steam.") }));
+    } else if who == "steam" || (steam && who == "auto") {
+        items.push(json!({ "type": "text", "text": l.t("Steam rules the layout now: what is changed below does not hold.", "Раскладкой сейчас управляет Steam: замены ниже не действуют.") }));
+    } else if who == "both" {
+        items.push(json!({ "type": "text", "text": l.t("Of the changes below only the paddles' hold.", "Из замен ниже действуют только лепестки.") }));
+    }
+    items.push(json!({ "type": "header", "text": format!("{}: {whose}", l.t("Buttons", "Кнопки")) }));
+    let map = layout.map();
+    for (b, id, en, ru) in BUTTONS {
+        let to = map.get(&b);
+        items.push(json!({ "type": "link", "page": format!("{ONE}{id}"), "label": l.t(en, ru),
+            "value": to.map_or_else(|| as_is(l, b), |t| format!("→ {}", t.name(l))) }));
+    }
+    if !layout.buttons.is_empty() {
+        items.push(json!({ "type": "button", "id": "clear", "label": l.t("All buttons as they are", "Вернуть все кнопки"), "text": l.t("Reset", "Сбросить"), "danger": true }));
+    }
+    if !store.apps.is_empty() {
+        items.push(json!({ "type": "header", "text": l.t("With a layout of their own", "Со своей раскладкой") }));
+        for (class, a) in &store.apps {
+            items.push(json!({ "type": "button", "id": format!("unpin:{class}"), "label": a.name, "text": l.t("Forget", "Забыть") }));
+        }
+    }
+    json!({ "title": title(l), "items": items })
+}
+
+fn as_is(l: &Lang, b: Btn) -> String {
+    if paddle(b) { l.t("Its usual action", "Обычное действие") } else { l.t("As it is", "Как есть") }.to_owned()
+}
+
+fn button_page(l: &Lang, b: &(Btn, &str, &str, &str), layout: &Layout, whose: &str) -> Value {
+    let to = layout.map().remove(&b.0);
+    let kind = match &to {
+        None => "same",
+        Some(Target::Nothing) => "none",
+        Some(Target::Pad(_)) => "pad",
+        Some(Target::Keys(_)) => "key",
+        Some(Target::Mouse(_)) => "mouse",
+    };
+    let mut items = vec![json!({ "type": "choice", "id": "kind", "label": l.t("Works as", "Работает как"), "value": kind, "options": [
+        { "value": "same", "label": as_is(l, b.0) },
+        { "value": "pad", "label": l.t("Another pad button", "Другая кнопка геймпада") },
+        { "value": "key", "label": l.t("A key", "Клавиша") },
+        { "value": "mouse", "label": l.t("A mouse button", "Кнопка мыши") },
+        { "value": "none", "label": l.t("Nothing", "Ничего") },
+    ] })];
+    match &to {
+        Some(Target::Pad(_)) => {
+            let options: Vec<Value> = BUTTONS.iter().filter(|x| !paddle(x.0)).map(|x| json!({ "value": format!("pad:{}", x.1), "label": l.t(x.2, x.3) })).collect();
+            items.push(json!({ "type": "choice", "id": "to", "label": l.t("Button", "Кнопка"), "value": to.as_ref().map(Target::id), "options": options }));
+        }
+        Some(Target::Mouse(_)) => {
+            let options: Vec<Value> = MOUSE.iter().map(|x| json!({ "value": format!("mouse:{}", x.1), "label": l.t(x.2, x.3) })).collect();
+            items.push(json!({ "type": "choice", "id": "to", "label": l.t("Button", "Кнопка"), "value": to.as_ref().map(Target::id), "options": options }));
+        }
+        Some(Target::Keys(all)) => {
+            let (key, mods) = all.split_last().expect("a key");
+            let options: Vec<Value> = KEYS.iter().map(|k| json!({ "value": format!("{:?}", k.0), "label": l.t(k.1, k.2) })).collect();
+            items.push(json!({ "type": "choice", "id": "key", "label": l.t("Key", "Клавиша"), "value": format!("{key:?}"), "options": options }));
+            for (m, id, name) in MODS {
+                items.push(json!({ "type": "toggle", "id": id, "label": format!("{} {name}", l.t("Together with", "Вместе с")), "value": mods.contains(&m), "disabled": *key == m }));
+            }
+        }
+        _ => {}
+    }
+    json!({ "title": format!("{}: {whose}", l.t(b.2, b.3)), "items": items })
+}
+
+/// Another target for a button, as its page was asked.
+fn changed(b: Btn, now: Option<Target>, id: &str, v: &Value) -> Result<Option<Target>> {
+    let s = v.as_str().unwrap_or_default();
+    Ok(match id {
+        "kind" => match s {
+            "same" => None,
+            "none" => Some(Target::Nothing),
+            "pad" => Some(Target::Pad(if paddle(b) { Btn::A } else { b })),
+            "key" => Some(Target::Keys(vec![KeyCode::KEY_SPACE])),
+            "mouse" => Some(Target::Mouse(KeyCode::BTN_LEFT)),
+            _ => anyhow::bail!("no such kind"),
+        },
+        "to" => Some(Target::parse(s).context("no such button")?),
+        _ => {
+            let Some(Target::Keys(mut all)) = now else { anyhow::bail!("not a key") };
+            let key = all.pop().context("a key")?;
+            if id == "key" {
+                let k = KEYS.iter().find(|k| format!("{:?}", k.0) == s).context("no such key")?.0;
+                all.retain(|m| *m != k);
+                all.push(k);
+            } else {
+                let m = MODS.iter().find(|m| m.1 == id).context("no such line")?.0;
+                let on = |x: KeyCode| if x == m { v.as_bool() == Some(true) } else { all.contains(&x) };
+                all = MODS.iter().map(|m| m.0).filter(|x| *x != key && on(*x)).collect();
+                all.push(key);
+            }
+            Some(Target::Keys(all))
+        }
+    })
+}
+
+fn change(store: &mut Store, front: Option<Front>, page: &str, id: &str, v: &Value) -> Result<()> {
+    let class = front.as_ref().map(|f| f.class.clone());
+    if let Some(b) = page.strip_prefix(ONE) {
+        let btn = button(b).context("no such button")?;
+        let layout = store.layout_mut(class.as_deref());
+        match changed(btn, layout.map().remove(&btn), id, v)? {
+            Some(t) => layout.buttons.insert(b.to_owned(), t.id()),
+            None => layout.buttons.remove(b),
+        };
+        return Ok(());
+    }
+    match id {
+        "pin" => {
+            let f = front.context("no app in front")?;
+            if v.as_bool() == Some(true) {
+                // It starts as what holds now.
+                let layout = store.all.clone();
+                store.apps.entry(f.class).or_insert(App { name: f.name, layout });
+            } else {
+                store.apps.remove(&f.class);
+            }
+        }
+        "who" => store.layout_mut(class.as_deref()).who = v.as_str().filter(|v| matches!(*v, "auto" | "shell" | "steam" | "both")).context("no such choice")?.to_owned(),
+        "clear" => store.layout_mut(class.as_deref()).buttons.clear(),
+        id => {
+            store.apps.remove(id.strip_prefix("unpin:").context("no such line")?);
+        }
+    }
+    Ok(())
+}
+
+pub fn set(l: &Lang, on: &str, id: &str, v: &Value) -> Value {
+    let front = front();
+    let done = Store::load().and_then(|mut store| {
+        change(&mut store, front.clone(), on, id, v)?;
+        store.save()?;
+        Ok(store)
+    });
+    match done {
+        Ok(store) => page_of(l, on, &store, front),
+        Err(e) => json!({ "error": format!("{}: {e:#}", l.t("Not saved", "Не сохранено")) }),
+    }
+}
+
+pub fn press(l: &Lang, on: &str, id: &str) -> Value {
+    set(l, on, id, &Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn engine(map: &[(Btn, &str)]) -> Engine {
+        let mut e = Engine::default();
+        e.set(map.iter().map(|(b, t)| (*b, Target::parse(t).unwrap())).collect());
+        e
+    }
+
+    #[test]
+    fn as_it_is_without_a_map() {
+        let mut e = Engine::default();
+        assert_eq!(e.press(Btn::X, true), [Act::Pad(KeyCode::BTN_NORTH, true)]);
+        assert_eq!(e.hat(0, -1), [Act::Hat(0, -1)]);
+        assert_eq!(e.hat(0, 1), [Act::Hat(0, 1)]);
+        assert_eq!(e.trigger(1, 40), [Act::Trig(1, 40)]);
+        assert_eq!(e.trigger(1, 200), [Act::Trig(1, 200)]);
+        assert_eq!(e.rest(), [Act::Pad(KeyCode::BTN_NORTH, false), Act::Hat(0, 0), Act::Trig(1, 0)]);
+        assert!(e.rest().is_empty());
+    }
+
+    #[test]
+    fn two_holders_of_one_button() {
+        let mut e = engine(&[(Btn::Paddle1, "pad:a")]);
+        assert_eq!(e.press(Btn::A, true), [Act::Pad(KeyCode::BTN_SOUTH, true)]);
+        assert!(e.press(Btn::Paddle1, true).is_empty());
+        assert!(e.press(Btn::A, false).is_empty());
+        assert_eq!(e.press(Btn::Paddle1, false), [Act::Pad(KeyCode::BTN_SOUTH, false)]);
+    }
+
+    #[test]
+    fn keys_triggers_and_the_dpad() {
+        let mut e = engine(&[(Btn::L2, "key:ctrl+KEY_C"), (Btn::R2, "pad:lt"), (Btn::Up, "mouse:right"), (Btn::B, "pad:rt"), (Btn::A, "none"), (Btn::Y, "pad:down")]);
+        // A light pull is not a press.
+        assert!(e.trigger(0, 100).is_empty());
+        assert_eq!(e.trigger(0, 200), [Act::Key(KeyCode::KEY_LEFTCTRL, true), Act::Key(KeyCode::KEY_C, true)]);
+        assert!(e.trigger(0, 100).is_empty());
+        assert_eq!(e.trigger(0, 10), [Act::Key(KeyCode::KEY_C, false), Act::Key(KeyCode::KEY_LEFTCTRL, false)]);
+        assert_eq!(e.trigger(1, 77), [Act::Trig(0, 77)]);
+        assert_eq!(e.press(Btn::B, true), [Act::Trig(1, 255)]);
+        assert_eq!(e.hat(1, -1), [Act::Mouse(KeyCode::BTN_RIGHT, true)]);
+        assert_eq!(e.hat(1, 0), [Act::Mouse(KeyCode::BTN_RIGHT, false)]);
+        assert!(e.press(Btn::A, true).is_empty());
+        assert_eq!(e.press(Btn::Y, true), [Act::Hat(1, 1)]);
+        // Another map lets go of everything.
+        assert_eq!(e.set(Map::new()), [Act::Trig(0, 0), Act::Trig(1, 0), Act::Hat(1, 0)]);
+    }
+
+    #[test]
+    fn targets_are_kept_as_they_are_read() {
+        for t in ["none", "pad:menu", "mouse:back", "key:KEY_SPACE", "key:ctrl+shift+KEY_F5", "key:KEY_LEFTCTRL"] {
+            assert_eq!(Target::parse(t).unwrap().id(), t);
+        }
+        for t in ["", "pad:pl", "pad:guide", "key:KEY_POWER", "key:super+KEY_A", "mouse:up"] {
+            assert_eq!(Target::parse(t), None, "{t}");
+        }
+        for (i, k) in KEYS.iter().enumerate() {
+            assert!(!KEYS[..i].iter().any(|x| x.0 == k.0), "{k:?} twice");
+        }
+    }
+
+    #[test]
+    fn whose_layout_it_is() {
+        let f = |game, steam| Front { class: "g".into(), name: "G".into(), game, steam };
+        let buttons = BTreeMap::from([("a".to_owned(), "pad:b".to_owned()), ("pl".to_owned(), "key:KEY_M".to_owned())]);
+        let mut s = Store { all: Layout { who: String::new(), buttons }, ..Store::default() };
+        assert_eq!(now(&s, Some(&f(true, false))).len(), 2);
+        assert_eq!(now(&s, Some(&f(true, true))).len(), 0);
+        assert_eq!(now(&s, Some(&f(false, false))).len(), 0);
+        assert_eq!(now(&s, None).len(), 0);
+        s.all.who = "both".into();
+        assert_eq!(now(&s, Some(&f(true, true))).keys().collect::<Vec<_>>(), [&Btn::Paddle1]);
+        s.all.who = "shell".into();
+        assert_eq!(now(&s, Some(&f(true, true))).len(), 2);
+        // Its own, changed apart from the common one; not a game either.
+        let l = Lang(true);
+        change(&mut s, Some(f(false, false)), PAGE, "pin", &json!(true)).unwrap();
+        change(&mut s, Some(f(false, false)), "buttons:a", "kind", &json!("key")).unwrap();
+        change(&mut s, Some(f(false, false)), "buttons:a", "key", &json!("KEY_C")).unwrap();
+        change(&mut s, Some(f(false, false)), "buttons:a", "ctrl", &json!(true)).unwrap();
+        assert_eq!(s.apps["g"].layout.buttons["a"], "key:ctrl+KEY_C");
+        assert_eq!(s.all.buttons["a"], "pad:b");
+        assert_eq!(now(&s, Some(&f(false, false))).len(), 2);
+        assert!(page_of(&l, PAGE, &s, Some(f(true, true))).to_string().contains("→ Клавиша Ctrl + C"));
+        let back: Store = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        change(&mut s, None, PAGE, "unpin:g", &Value::Null).unwrap();
+        assert!(s.apps.is_empty());
+    }
+
+    #[test]
+    fn steam_hides_our_pad() {
+        assert!(hidden_by_steam(b"A=1\0SDL_GAMECONTROLLER_IGNORE_DEVICES=0x28de/0x11e0,0x045E/0x028E,0x1/0x2\0B=2"));
+        assert!(!hidden_by_steam(b"SDL_GAMECONTROLLER_IGNORE_DEVICES=0x0b05/0x1b4c\0"));
+        assert!(!hidden_by_steam(b"A=1"));
+    }
+}

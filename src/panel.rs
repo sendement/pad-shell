@@ -2113,6 +2113,8 @@ impl Panel {
             s.busy = None;
             if page == "power" {
                 tune::poke();
+            } else if crate::remap::ours(&page) {
+                crate::remap::poke();
             }
             if value["error"].is_string() {
                 self.snd = Some(Sound::Bad);
@@ -3957,6 +3959,7 @@ pub fn part_icon(p: &Painter, c: Pos2, s: f32, col: Color32, page: &str) {
             p.line_segment([c + vec2(-s * 0.22, s * 0.13), c + vec2(s * 0.22, s * 0.13)], pen(s, col));
         }
         "finger" => target_icon(p, c, s, col),
+        crate::remap::PAGE => crate::bar::pad_icon(p, c, s, col),
         crate::storage::PAGE => {
             // A chip with its legs.
             p.rect_stroke(Rect::from_center_size(c, vec2(s * 0.58, s * 0.58)), s * 0.1, pen(s, col), StrokeKind::Inside);

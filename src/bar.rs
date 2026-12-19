@@ -1551,7 +1551,7 @@ fn battery_icon(p: &egui::Painter, at: Pos2, s: f32, pct: u8, charging: bool, co
     }
 }
 
-fn pad_icon(p: &egui::Painter, c: Pos2, s: f32, col: Color32) {
+pub fn pad_icon(p: &egui::Painter, c: Pos2, s: f32, col: Color32) {
     let body = Rect::from_center_size(c, vec2(s * 1.25, s * 0.72));
     p.rect_stroke(body, s * 0.32, Stroke::new((s * 0.09).max(1.0), col), egui::StrokeKind::Inside);
     let r = s * 0.08;

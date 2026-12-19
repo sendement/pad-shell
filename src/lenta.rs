@@ -89,6 +89,8 @@ pub async fn serve() -> Result<()> {
         "press" if page == "notes_set" && id == "sample" => notes_sample(&l),
         "set" if page == crate::storage::PAGE => crate::storage::set(&l, id, &req["value"]),
         "press" if page == crate::storage::PAGE => crate::storage::press(&l, id),
+        "set" if crate::remap::ours(page) => crate::remap::set(&l, page, id, &req["value"]),
+        "press" if crate::remap::ours(page) => crate::remap::press(&l, page, id),
         "set" if crate::presets::ours(page) => crate::presets::set(&l, page, id, &req["value"]),
         "press" if crate::presets::ours(page) => crate::presets::press(page, id),
         "set" if crate::hotkeys::ours(page) => crate::hotkeys::set(&l, page, id, &req["value"]),
@@ -142,6 +144,7 @@ async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
             crate::sfx::PAGE => crate::sfx::page(l),
             "keyboard" => keyboard_page(l),
             crate::storage::PAGE => crate::storage::page(l),
+            p if crate::remap::ours(p) => crate::remap::page(l, p),
             p if crate::presets::ours(p) => crate::presets::page(l, p),
             p if crate::hotkeys::ours(p) => crate::hotkeys::page(l, p),
             p => match crate::lenta_net::page(l, p) {
@@ -178,7 +181,8 @@ async fn find_index(h: &mut Hypr, l: &Lang) -> Value {
                 continue;
             }
             let label = i["label"].as_str().unwrap_or_default();
-            if t == "text" || label.is_empty() {
+            // A pad's buttons by name would drown the rest.
+            if t == "text" || label.is_empty() || i["page"].as_str().is_some_and(|p| p != crate::remap::PAGE && crate::remap::ours(p)) {
                 continue;
             }
             let id = i["id"].as_str().unwrap_or_default();
@@ -216,6 +220,7 @@ fn nav(l: &Lang) -> Value {
         Some(json!({ "page": "saver", "label": l.t("Saver", "Экономия"), "icon": "sliders", "value": crate::saver::nav_value(l), "group": device })),
         fans.then(|| json!({ "page": crate::fans::PAGE, "label": l.t("Cooling", "Охлаждение"), "icon": "settings", "value": crate::fans::nav_value(l), "group": device })),
         lights.then(|| json!({ "page": crate::lights::PAGE, "label": l.t("Lights", "Подсветка"), "icon": "settings", "group": device })),
+        Some(json!({ "page": crate::remap::PAGE, "label": l.t("Gamepad in games", "Геймпад в играх"), "icon": "play", "group": control })),
         Some(json!({ "page": "finger", "label": l.t("Sticks", "Стики"), "icon": "play", "group": control })),
         Some(json!({ "page": crate::hotkeys::PAGE, "label": l.t("Hotkeys", "Горячие клавиши"), "icon": "play", "group": control })),
         Some(json!({ "page": "paddles", "label": l.t("Paddles", "Лепестки"), "icon": "play", "group": control })),

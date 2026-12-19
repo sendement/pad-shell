@@ -43,6 +43,7 @@ mod quick;
 mod settings;
 mod shapes;
 mod radial;
+mod remap;
 mod saver;
 mod screen;
 mod select;
@@ -304,6 +305,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         let (ptx, mut prx) = mpsc::channel(256);
         let h = pad::spawn(ptx, cursor::spawn()?)?;
+        remap::spawn(h.clone());
         let tx = tx.clone();
         tokio::spawn(async move {
             while let Some(ev) = prx.recv().await {

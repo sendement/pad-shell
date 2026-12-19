@@ -191,7 +191,7 @@ fn make_touch() -> Result<VirtualDevice> {
 
 fn make_mouse() -> Result<VirtualDevice> {
     let mut keys = AttributeSet::<KeyCode>::new();
-    for k in [KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT, KeyCode::BTN_MIDDLE] {
+    for k in [KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT, KeyCode::BTN_MIDDLE, KeyCode::BTN_SIDE, KeyCode::BTN_EXTRA] {
         keys.insert(k);
     }
     let mut rel = AttributeSet::<RelativeAxisCode>::new();

@@ -5,6 +5,11 @@ use crate::hypr::Hypr;
 
 pub async fn on_screen(h: &mut Hypr) -> bool {
     let Ok(w) = h.json("activewindow").await else { return false };
+    is_game(&w) || w["fullscreen"].as_i64() == Some(2)
+}
+
+/// Is this window (of `hyprctl -j`) a game's?
+pub fn is_game(w: &serde_json::Value) -> bool {
     let class = w["class"].as_str().unwrap_or_default();
     let why = if w["contentType"].as_str() == Some("game") {
         "content type"
@@ -12,14 +17,12 @@ pub async fn on_screen(h: &mut Hypr) -> bool {
         "tearing"
     } else if class.starts_with("steam_app_") || class == "gamescope" || class.ends_with(".exe") {
         "class"
-    } else if w["fullscreen"].as_i64() == Some(2) {
-        "fullscreen"
     } else if w["pid"].as_i64().is_some_and(|p| game_env(p as u32)) {
         "environment"
     } else {
         return false;
     };
-    log::debug!("game on screen: {class} ({why})");
+    log::debug!("a game: {class} ({why})");
     true
 }
 

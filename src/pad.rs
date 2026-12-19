@@ -9,6 +9,7 @@
 
 use crate::chord::Btn;
 use crate::finger::{self, Fingers};
+use crate::remap::{self, Act};
 use anyhow::{Context, Result};
 use evdev::uinput::VirtualDevice;
 use evdev::{
@@ -53,6 +54,8 @@ pub enum FingerCmd {
     /// Let go of the real pad for a while (the code's service reads it),
     /// or take it back.
     Lend(bool),
+    /// What the buttons are for the window in front (see `remap`).
+    Buttons(remap::Map),
     /// A surface of the shell came up over the fingers: theirs again on top.
     Raise,
 }
@@ -97,6 +100,11 @@ impl Handle {
     /// Press Guide for programs, with A (Steam's side panel) or alone.
     pub fn press_guide(&self, with_a: bool) {
         let _ = self.fingers.send(FingerCmd::Guide(with_a));
+    }
+
+    /// What the buttons are from now on.
+    pub fn buttons(&self, map: remap::Map) {
+        let _ = self.fingers.send(FingerCmd::Buttons(map));
     }
 
     /// Let another have the real pad, or take it back.
@@ -189,7 +197,7 @@ const DESK_KEYS: &[KeyCode] = &[
 
 fn make_keys() -> Result<VirtualDevice> {
     let mut keys = AttributeSet::<KeyCode>::new();
-    for k in DESK_KEYS {
+    for k in DESK_KEYS.iter().chain(remap::KEYS.iter().map(|k| &k.0)) {
         keys.insert(*k);
     }
     Ok(VirtualDevice::builder()?
@@ -346,6 +354,8 @@ fn find_source() -> Option<Source> {
         if qam.and_then(|q| std::fs::read_to_string(q).ok()).is_some_and(|v| v.trim() != "0") {
             log::warn!("the ASUS buttons pretend to be the Xbox one (qam_mode): packaging/71-pad-shell-ally.rules is not installed");
         }
+        let id = dev.input_id();
+        hide(id.vendor(), id.product());
         match dev.into_event_stream() {
             Ok(stream) => {
                 let usb = usb_controller(&path);
@@ -355,6 +365,40 @@ fn find_source() -> Option<Source> {
         }
     }
     None
+}
+
+/// Games started from now on leave the real pad alone: it is silent while
+/// the shell has it, and would be one more player. So would the copies
+/// Steam makes of our pad, each press twice. SDL (Wine's pads too) reads
+/// this; Steam gives its games a list of its own, and lets its copies in
+/// (SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD goes before the list).
+fn hide(vendor: u16, product: u16) {
+    const VAR: &str = "SDL_GAMECONTROLLER_IGNORE_DEVICES";
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let pads = [format!("0x{vendor:04x}/0x{product:04x}"), "0x28de/0x11ff".to_owned()];
+    std::thread::spawn(move || {
+        // What the user has there stays.
+        let mut list = std::env::var(VAR).unwrap_or_default();
+        for pad in &pads {
+            if !list.split(',').any(|d| d.trim().eq_ignore_ascii_case(pad)) {
+                if !list.is_empty() {
+                    list.push(',');
+                }
+                list.push_str(pad);
+            }
+        }
+        let lua = format!("eval hl.env(\"{VAR}\", {})", crate::hypr::lua_str(&list));
+        match crate::hypr::request_blocking(&lua) {
+            Ok(r) if r.trim() == "ok" => log::info!("hidden from games: {list}"),
+            Ok(r) => log::warn!("hiding the real pad: {}", r.trim()),
+            Err(e) => log::warn!("hiding the real pad: {e:#}"),
+        }
+        // For what systemd and D-Bus start.
+        let _ = std::process::Command::new("systemctl").args(["--user", "set-environment", &format!("{VAR}={list}")]).status();
+    });
 }
 
 /// The PCI address of the USB controller under an input device.
@@ -456,33 +500,48 @@ fn rescale(v: i32, from: (i32, i32), to: (i32, i32)) -> i32 {
     (to.0 as f64 + t * (to.1 - to.0) as f64).round() as i32
 }
 
-/// Everything the virtual pad shows: what is held and where the axes are.
-#[derive(Default)]
+/// Everything programs see of the pad: buttons as they are mapped (see
+/// `remap`), and the sticks.
 struct Out {
-    keys: HashMap<u16, bool>,
-    axes: HashMap<u16, i32>,
+    buttons: remap::Engine,
+    sticks: HashMap<u16, i32>,
+    /// The keyboard: the PC layout's and the mapped buttons'.
+    keys: VirtualDevice,
+    /// For the mouse, which is the fingers'.
+    clicks: Vec<(KeyCode, bool)>,
 }
 
 impl Out {
+    fn act(&mut self, virt: &mut VirtualDevice, acts: Vec<Act>) {
+        let mut pad = Vec::new();
+        for a in acts {
+            match a {
+                Act::Pad(k, down) => pad.push(InputEvent::new(EventType::KEY.0, k.0, down as i32)),
+                Act::Trig(i, v) => pad.push(InputEvent::new(EventType::ABSOLUTE.0, [AbsoluteAxisCode::ABS_Z, AbsoluteAxisCode::ABS_RZ][i].0, v)),
+                Act::Hat(i, v) => pad.push(InputEvent::new(EventType::ABSOLUTE.0, [AbsoluteAxisCode::ABS_HAT0X, AbsoluteAxisCode::ABS_HAT0Y][i].0, v)),
+                // One at a time: the modifier is down before its key.
+                Act::Key(k, down) => press(&mut self.keys, &[k], down),
+                Act::Mouse(k, down) => self.clicks.push((k, down)),
+            }
+        }
+        if !pad.is_empty() {
+            let _ = virt.emit(&pad);
+        }
+    }
+
+    fn stick(&mut self, virt: &mut VirtualDevice, a: u16, v: i32) {
+        if self.sticks.insert(a, v) != Some(v) {
+            let _ = virt.emit(&[InputEvent::new(EventType::ABSOLUTE.0, a, v)]);
+        }
+    }
+
     /// Lets go of everything programs see as held (the shell took the pad).
     fn rest(&mut self, virt: &mut VirtualDevice) {
-        let mut ev = Vec::new();
-        for (k, down) in self.keys.iter_mut() {
-            if *down {
-                *down = false;
-                ev.push(InputEvent::new(EventType::KEY.0, *k, 0));
-            }
-        }
-        for (a, v) in self.axes.iter_mut() {
-            // Sticks centred, triggers out, d-pad free: all 0.
-            let rest = 0;
-            if *v != rest {
-                *v = rest;
-                ev.push(InputEvent::new(EventType::ABSOLUTE.0, *a, rest));
-            }
-        }
-        if !ev.is_empty() {
-            let _ = virt.emit(&ev);
+        let acts = self.buttons.rest();
+        self.act(virt, acts);
+        let off: Vec<u16> = self.sticks.iter().filter(|(_, v)| **v != 0).map(|(a, _)| *a).collect();
+        for a in off {
+            self.stick(virt, a, 0);
         }
     }
 }
@@ -531,7 +590,7 @@ async fn run(
 ) -> Result<()> {
     let mut virt = virt.into_event_stream()?;
     let mut src: Option<Source> = None;
-    let mut out = Out::default();
+    let mut out = Out { buttons: Default::default(), sticks: HashMap::new(), keys: make_keys().context("virtual keyboard")?, clicks: Vec::new() };
     let mut stick = StickDirs::default();
     let mut hat = (0, 0);
     // Lower triggers pressed, as the shell sees them.
@@ -543,9 +602,8 @@ async fn run(
     let mut lent = false;
     let mut regrab = false;
     let mut rescan = tokio::time::interval(Duration::from_secs(2));
-    // PC layout: its keyboard, its monitor (on), the fingers asked for
+    // PC layout: its monitor (on), the fingers asked for
     // apart from it, and its keys held now.
-    let mut keys = make_keys().context("virtual keyboard")?;
     let mut desk: Option<finger::Setup> = None;
     let mut want: Option<finger::Setup> = None;
     let mut desk_held: Vec<&'static [KeyCode]> = Vec::new();
@@ -569,6 +627,9 @@ async fn run(
     let mut script: VecDeque<(tokio::time::Instant, KeyCode, bool)> = VecDeque::new();
 
     loop {
+        for (b, down) in std::mem::take(&mut out.clicks) {
+            fingers.click(b, down);
+        }
         // A radial menu chose something: the shell does it.
         if let Some(c) = fingers.take_chosen() {
             let _ = tx.send(Event::Radial(c)).await;
@@ -634,7 +695,7 @@ async fn run(
                                 continue;
                             }
                             if let Some(ks) = desk_keys(k) {
-                                press(&mut keys, ks, down);
+                                press(&mut out.keys, ks, down);
                                 desk_held.retain(|x| *x != ks);
                                 if down {
                                     desk_held.push(ks);
@@ -651,13 +712,12 @@ async fn run(
                         {
                             let _ = tx.send(Event::Button(b, down)).await;
                         }
-                        if forwarded(k) {
-                            let was = out.keys.get(&k.0).copied().unwrap_or(false);
+                        if let Some(b) = b.filter(|_| forwarded(k)) {
                             // Presses only while programs have the pad; a
                             // release always, if they saw the press.
-                            if (down && !held && desk.is_none()) || (!down && was) {
-                                out.keys.insert(k.0, down);
-                                let _ = virt.device_mut().emit(&[InputEvent::new(EventType::KEY.0, k.0, v)]);
+                            if (down && !held && desk.is_none()) || (!down && out.buttons.holds(b)) {
+                                let acts = out.buttons.press(b, down);
+                                out.act(virt.device_mut(), acts);
                             }
                         } else if b.is_none() {
                             log::debug!("pad: key {k:?} {v}");
@@ -685,8 +745,8 @@ async fn run(
                                 };
                                 let of = |x: i32| if x < 0 { Some(neg) } else if x > 0 { Some(pos) } else { None };
                                 if of(old) != of(nv) {
-                                    if let Some(k) = of(old) { press(&mut keys, &[k], false); }
-                                    if let Some(k) = of(nv) { press(&mut keys, &[k], true); }
+                                    if let Some(k) = of(old) { press(&mut out.keys, &[k], false); }
+                                    if let Some(k) = of(nv) { press(&mut out.keys, &[k], true); }
                                 }
                                 true
                             }
@@ -765,10 +825,17 @@ async fn run(
                                 // PC layout: nothing reaches games.
                                 continue;
                             }
-                            if out.axes.get(&a.0) != Some(&nv) {
-                                out.axes.insert(a.0, nv);
-                                let _ = virt.device_mut().emit(&[InputEvent::new(EventType::ABSOLUTE.0, a.0, nv)]);
-                            }
+                            let acts = match a {
+                                AbsoluteAxisCode::ABS_HAT0X => out.buttons.hat(0, nv),
+                                AbsoluteAxisCode::ABS_HAT0Y => out.buttons.hat(1, nv),
+                                AbsoluteAxisCode::ABS_Z => out.buttons.trigger(0, nv),
+                                AbsoluteAxisCode::ABS_RZ => out.buttons.trigger(1, nv),
+                                _ => {
+                                    out.stick(virt.device_mut(), a.0, nv);
+                                    Vec::new()
+                                }
+                            };
+                            out.act(virt.device_mut(), acts);
                         }
                     }
                     _ => {}
@@ -823,7 +890,7 @@ async fn run(
                 Some(FingerCmd::Desk(d)) => {
                     // Let go of what it holds, either way.
                     for ks in desk_held.drain(..) {
-                        press(&mut keys, ks, false);
+                        press(&mut out.keys, ks, false);
                     }
                     for (i, c) in desk_clicks.iter_mut().enumerate() {
                         if std::mem::take(c) {
@@ -831,7 +898,7 @@ async fn run(
                         }
                     }
                     for k in [KeyCode::KEY_LEFT, KeyCode::KEY_RIGHT, KeyCode::KEY_UP, KeyCode::KEY_DOWN] {
-                        press(&mut keys, &[k], false);
+                        press(&mut out.keys, &[k], false);
                     }
                     desk = d;
                     fingers.set_desk(desk.is_some());
@@ -884,6 +951,10 @@ async fn run(
                         }
                     }
                 }
+                Some(FingerCmd::Buttons(map)) => {
+                    let acts = out.buttons.set(map);
+                    out.act(virt.device_mut(), acts);
+                }
                 Some(FingerCmd::Raise) => {
                     if fingers.active() {
                         raise_at = Some(tokio::time::Instant::now() + Duration::from_millis(120));
@@ -923,8 +994,17 @@ async fn run(
                                 _ => None,
                             }
                         {
-                            log::info!("paddle {k:?} {}", if v == 1 { "down" } else { "up" });
-                            let _ = tx.send(Event::Button(b, v == 1)).await;
+                            let down = v == 1;
+                            log::info!("paddle {k:?} {}", if down { "down" } else { "up" });
+                            // Something else in this game: not the shell's then.
+                            let games = !h.held.load(Ordering::SeqCst) && desk.is_none() && !lent;
+                            if out.buttons.holds(b) || (down && games && out.buttons.maps(b)) {
+                                used();
+                                let acts = out.buttons.press(b, down);
+                                out.act(virt.device_mut(), acts);
+                            } else {
+                                let _ = tx.send(Event::Button(b, down)).await;
+                            }
                         }
                     }
                     Err(e) => {

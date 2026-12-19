@@ -62,6 +62,8 @@ pub enum FingerCmd {
     Lend(bool),
     /// What the buttons are for the window in front (see `remap`).
     Buttons(remap::Rules),
+    /// The ring of hotkeys is to be shown on this monitor, with these words.
+    Ring(finger::Setup, Vec<String>),
     /// A surface of the shell came up over the fingers: theirs again on top.
     Raise,
 }
@@ -527,6 +529,8 @@ struct Out {
     clicks: Vec<(KeyCode, bool)>,
     /// For the shell: paddles that are what they are anywhere.
     usual: Vec<(Btn, bool)>,
+    /// The ring of hotkeys opened, or closed (and one was chosen).
+    ring: Vec<(bool, bool)>,
 }
 
 impl Out {
@@ -542,6 +546,7 @@ impl Out {
                 Act::Key(k, down) => press(&mut self.keys, &[k], down),
                 Act::Mouse(k, down) => self.clicks.push((k, down)),
                 Act::Usual(b, down) => self.usual.push((b, down)),
+                Act::Ring(open, chose) => self.ring.push((open, chose)),
             }
         }
         if !pad.is_empty() {
@@ -616,7 +621,9 @@ async fn run(
 ) -> Result<()> {
     let mut virt = virt.into_event_stream()?;
     let mut src: Option<Source> = None;
-    let mut out = Out { buttons: Default::default(), keys: make_keys().context("virtual keyboard")?, clicks: Vec::new(), usual: Vec::new() };
+    let mut out = Out { buttons: Default::default(), keys: make_keys().context("virtual keyboard")?, clicks: Vec::new(), usual: Vec::new(), ring: Vec::new() };
+    // What of the open ring is shown as pointed at; None: it is not up.
+    let mut pointed: Option<Option<usize>> = None;
     let mut stick = StickDirs::default();
     let mut hat = (0, 0);
     // Lower triggers pressed, as the shell sees them.
@@ -671,6 +678,24 @@ async fn run(
         }
         for (b, down) in std::mem::take(&mut out.usual) {
             let _ = tx.send(Event::Button(b, down)).await;
+        }
+        for (open, chose) in std::mem::take(&mut out.ring) {
+            if !open {
+                pointed = None;
+                fingers.ring_close(chose);
+            } else if let Some(ring) = out.buttons.ring().cloned() {
+                let tx = h.fingers.clone();
+                tokio::spawn(async move {
+                    match crate::actions::finger_setup(&mut crate::hypr::Hypr::new()).await {
+                        Ok(s) => drop(tx.send(FingerCmd::Ring(s, remap::ring_words(&ring)))),
+                        Err(e) => log::warn!("hotkeys: {e:#}"),
+                    }
+                });
+            }
+        }
+        if pointed.is_some() && pointed != out.buttons.pointed() {
+            pointed = out.buttons.pointed();
+            fingers.ring_point(pointed.flatten());
         }
         // A radial menu chose something: the shell does it.
         if let Some(c) = fingers.take_chosen() {
@@ -734,7 +759,9 @@ async fn run(
                     // A program that gets Steam's copy has them from Steam.
                     let held = h.held.load(Ordering::SeqCst);
                     let ours = !lent && fingers_ok(held, ui, guide_down) && (held || !out.buttons.steams());
-                    out.buttons.touched(i, at.is_some());
+                    // It is told of a lifted thumb as well.
+                    let rings = out.buttons.touched(i, at.filter(|_| ours && !held).map(|t| (t.0, t.1)));
+                    let at = at.filter(|_| !rings);
                     // Over the shell's own screen it is a finger always.
                     let pad = if held { Default::default() } else { out.buttons.pad(i) };
                     if fingers.rubs(i, &pad) {
@@ -897,7 +924,18 @@ async fn run(
                 Some(FingerCmd::Buttons(map)) => {
                     let acts = out.buttons.set(map);
                     gyro::WANTED.store(out.buttons.gyro(), Ordering::SeqCst);
+                    if out.buttons.ring().is_some() {
+                        fingers.ring_ready();
+                    }
                     out.act(virt.device_mut(), acts);
+                }
+                Some(FingerCmd::Ring(setup, words)) => {
+                    // Closed before it was there.
+                    if let Some(at) = out.buttons.pointed() {
+                        fingers.ring_open(&setup, words);
+                        fingers.ring_point(at);
+                        pointed = Some(at);
+                    }
                 }
                 Some(FingerCmd::Raise) => {
                     if fingers.shown() {

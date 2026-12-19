@@ -797,19 +797,49 @@ impl Fingers {
         }
     }
 
+    /// Made beforehand, a ring opens at once.
+    pub fn ring_ready(&mut self) -> bool {
+        if self.radial.is_none() {
+            self.radial = radial::spawn().map_err(|e| log::warn!("radial menu: {e:#}")).ok();
+        }
+        self.radial.is_some()
+    }
+
+    /// A game's hotkeys, in the middle of the screen; not a finger's.
+    pub fn ring_open(&mut self, s: &Setup, items: Vec<String>) {
+        for i in 0..FINGERS {
+            self.close_menu(i, false);
+        }
+        if self.ring_ready()
+            && let Some(r) = &self.radial
+        {
+            let at = (s.screen.0 / 2.0, s.screen.1 / 2.0);
+            let _ = r.send(radial::Cmd::Open { output: s.output.clone(), at, items, ui: s.ui * 1.25 });
+        }
+    }
+
+    pub fn ring_point(&self, at: Option<usize>) {
+        if let Some(r) = &self.radial {
+            let _ = r.send(radial::Cmd::Select(at));
+        }
+    }
+
+    pub fn ring_close(&self, chose: bool) {
+        if let Some(r) = &self.radial {
+            let _ = r.send(radial::Cmd::Close);
+        }
+        if chose {
+            crate::sfx::play(crate::sfx::Sound::Activate);
+        }
+    }
+
     fn open_menu(&mut self, i: usize) {
         let Some(s) = self.setup.clone() else { return };
         if self.items.is_empty() {
             return;
         }
-        if self.radial.is_none() {
-            match radial::spawn() {
-                Ok(r) => self.radial = Some(r),
-                Err(e) => {
-                    log::warn!("radial menu: {e:#}");
-                    return;
-                }
-            }
+        if !self.ring_ready() {
+            return;
         }
         // Another finger's menu goes: there is one.
         for j in 0..FINGERS {
@@ -820,7 +850,7 @@ impl Fingers {
         self.f[i].menu = Some(Menu { sel: None, out_at: None });
         let at = (self.f[i].x, self.f[i].y);
         if let Some(r) = &self.radial {
-            let _ = r.send(radial::Cmd::Open { output: s.output.clone(), at, items: self.items.clone(), ui: s.ui });
+            let _ = r.send(radial::Cmd::Open { output: s.output.clone(), at, items: self.items.iter().map(|i| radial::words(i).to_owned()).collect(), ui: s.ui });
         }
     }
 

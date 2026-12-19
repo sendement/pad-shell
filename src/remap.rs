@@ -26,6 +26,11 @@ use std::time::{Duration, Instant};
 pub const PAGE: &str = "buttons";
 const ONE: &str = "buttons:";
 const GYRO: &str = "buttons:gyro";
+const RING: &str = "buttons:ring";
+/// Its lines: "buttons:ring:0".
+const HOT: &str = "buttons:ring:";
+/// More would be too narrow to hit.
+const HOTS: usize = 10;
 /// How the pad is drawn: config.toml's.
 const LOOK: &str = "pad_look";
 
@@ -221,6 +226,23 @@ pub enum Target {
     /// Modifiers first.
     Keys(Vec<KeyCode>),
     Mouse(KeyCode),
+    /// While held, the ring of the layout's hotkeys is open.
+    Ring,
+}
+
+/// Hotkeys in a ring: a name ("": as the target is called) and what is
+/// pressed; they are pointed at with the right stick (and trackpad) or the
+/// left one.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Ring {
+    items: Vec<(String, Target)>,
+    left: bool,
+}
+
+/// The names in it.
+pub fn ring_words(ring: &Ring) -> Vec<String> {
+    let l = say(&Lang(true));
+    ring.items.iter().map(|(name, to)| if name.is_empty() { to.short(&l) } else { name.clone() }).collect()
 }
 
 pub type Map = HashMap<Btn, Target>;
@@ -303,6 +325,7 @@ pub struct Rules {
     /// The trackpads: the right one, the left one.
     pub pads: [Pad; 2],
     pub gyro: Gyro,
+    pub ring: Ring,
     /// Steam gives the program in front the pads it reads itself.
     pub steams: bool,
     /// It is a window of Steam's where it goes by the pads itself.
@@ -344,6 +367,9 @@ impl Target {
         if s == "none" {
             return Some(Target::Nothing);
         }
+        if s == "ring" {
+            return Some(Target::Ring);
+        }
         let (kind, v) = s.split_once(':')?;
         match kind {
             "pad" => button(v).filter(|b| !paddle(*b)).map(Target::Pad),
@@ -367,6 +393,7 @@ impl Target {
     fn id(&self) -> String {
         match self {
             Target::Nothing => "none".into(),
+            Target::Ring => "ring".into(),
             Target::Pad(b) => format!("pad:{}", BUTTONS.iter().find(|x| x.0 == *b).map_or("", |x| x.1)),
             Target::Mouse(k) => format!("mouse:{}", MOUSE.iter().find(|x| x.0 == *k).map_or("", |x| x.1)),
             Target::Keys(all) => {
@@ -381,6 +408,7 @@ impl Target {
     fn name(&self, l: &Say) -> String {
         match self {
             Target::Nothing => l.t("Nothing", "Ничего").into(),
+            Target::Ring => l.t("Hotkeys' menu", "Меню хоткеев").into(),
             Target::Pad(b) => l.button(*b),
             Target::Mouse(k) => MOUSE.iter().find(|x| x.0 == *k).map(|x| l.t(x.2, x.3).to_owned()).unwrap_or_default(),
             Target::Keys(all) => {
@@ -398,6 +426,7 @@ impl Target {
     fn short(&self, l: &Say) -> String {
         match self {
             Target::Nothing => l.t("off", "выкл").into(),
+            Target::Ring => l.t("Menu", "Меню").into(),
             Target::Pad(b) => match b {
                 Btn::Up => "\u{2191}".into(),
                 Btn::Down => "\u{2193}".into(),
@@ -464,7 +493,20 @@ pub enum Act {
     Mouse(KeyCode, bool),
     /// A paddle's own action, the shell's.
     Usual(Btn, bool),
+    /// The ring of hotkeys is open, or closed (true, true: one was chosen).
+    Ring(bool, bool),
 }
+
+/// The ring while it is open: what is pointed at, and what was a moment ago
+/// (the stick is let go of together with the button).
+#[derive(Debug, Clone, Copy, Default)]
+struct Pick {
+    at: Option<usize>,
+    last: Option<(usize, Instant)>,
+}
+
+/// So long ago still counts.
+const LATE: Duration = Duration::from_millis(250);
 
 /// A short press is known to be one when the button is up again: the
 /// program gets one this long. Games look some thirty times a second.
@@ -571,6 +613,13 @@ pub struct Engine {
     /// Thumbs on the trackpads; what turning makes of the stick, until when.
     thumbs: [bool; 2],
     turn: Option<([f32; 2], Instant)>,
+    ring: Ring,
+    pick: Option<Pick>,
+    /// The stick that pointed, the thumb that did, are nobody's until they
+    /// are back: what they did was for the ring.
+    spent: [bool; 2],
+    /// A hotkey chosen in the ring, pressed till then.
+    hot: Option<(Target, Instant)>,
     /// Where the sticks are, and which ways they count as pushed.
     tilt: [[i32; 2]; 2],
     lean: [[i32; 2]; 2],
@@ -603,12 +652,12 @@ impl Engine {
     /// Another map. What is held is let go of: it would mean something else.
     pub fn set(&mut self, rules: Rules) -> Vec<Act> {
         (self.pads, self.gyro) = (rules.pads, rules.gyro);
-        if rules.buttons == self.map && rules.more == self.more && rules.sticks == self.sticks && (rules.steams, rules.steam_ui) == (self.steams, self.steam_ui) {
+        if rules.buttons == self.map && rules.more == self.more && rules.ring == self.ring && rules.sticks == self.sticks && (rules.steams, rules.steam_ui) == (self.steams, self.steam_ui) {
             return Vec::new();
         }
         let acts = self.rest();
         (self.map, self.more, self.sticks) = (rules.buttons, rules.more, rules.sticks);
-        (self.steams, self.steam_ui) = (rules.steams, rules.steam_ui);
+        (self.steams, self.steam_ui, self.ring) = (rules.steams, rules.steam_ui, rules.ring);
         acts
     }
 
@@ -646,8 +695,71 @@ impl Engine {
         }
     }
 
-    pub fn touched(&mut self, i: usize, on: bool) {
-        self.thumbs[i] = on;
+    /// A thumb on a trackpad. True: it is the ring's, and nothing else.
+    pub fn touched(&mut self, i: usize, at: Option<(f32, f32)>) -> bool {
+        self.thumbs[i] = at.is_some();
+        if i != self.ring.left as usize {
+            return false;
+        }
+        if self.pick.is_some() {
+            self.spent[1] = at.is_some();
+            let (x, y) = at.unwrap_or_default();
+            self.point(x, y, 0.35);
+            return true;
+        }
+        let spent = self.spent[1];
+        self.spent[1] &= at.is_some();
+        spent
+    }
+
+    /// The layout has a ring of hotkeys; what is pointed at while it is open.
+    pub fn ring(&self) -> Option<&Ring> {
+        (!self.ring.items.is_empty()).then_some(&self.ring)
+    }
+
+    pub fn pointed(&self) -> Option<Option<usize>> {
+        self.pick.map(|p| p.at)
+    }
+
+    fn point(&mut self, x: f32, y: f32, far: f32) {
+        let Some(p) = &mut self.pick else { return };
+        let mag = x.hypot(y);
+        if mag > far {
+            let i = crate::radial::item_at(x, y, self.ring.items.len());
+            (p.at, p.last) = (Some(i), Some((i, Instant::now())));
+        } else if mag < far * 0.6 {
+            p.at = None;
+        } else if let Some(i) = p.at {
+            p.last = Some((i, Instant::now()));
+        }
+    }
+
+    /// Opens the ring, or closes it and takes what was pointed at.
+    fn turn_ring(&mut self) -> Option<Act> {
+        let open = !self.ring.items.is_empty() && self.held().iter().any(|h| h.1 == Some(&Target::Ring));
+        if open == self.pick.is_some() {
+            return None;
+        }
+        if open {
+            self.pick = Some(Pick::default());
+            let (x, y, _) = self.at(!self.ring.left as usize);
+            self.point(x, y, 0.5);
+            return Some(Act::Ring(true, false));
+        }
+        let p = self.pick.take()?;
+        self.spent[0] = self.at(!self.ring.left as usize).2 > 0.2;
+        let i = p.at.or(p.last.filter(|l| l.1.elapsed() < LATE).map(|l| l.0));
+        let to = i.and_then(|i| self.ring.items.get(i)).map(|x| x.1.clone());
+        let chose = to.is_some();
+        if let Some(to) = to {
+            self.hot = Some((to, Instant::now() + TAP));
+        }
+        Some(Act::Ring(false, chose))
+    }
+
+    /// A stick is the ring's now.
+    fn spent(&self, i: usize) -> bool {
+        i == !self.ring.left as usize && (self.pick.is_some() || self.spent[0])
     }
 
     /// The pad was turned: to the right and up, degrees, in so long. How far
@@ -705,11 +817,12 @@ impl Engine {
 
     /// When something comes of the time alone (see `tick`).
     pub fn due(&self) -> Option<Instant> {
-        self.go.values().filter_map(Go::due).chain(self.turn.map(|t| t.1)).min()
+        self.go.values().filter_map(Go::due).chain(self.turn.map(|t| t.1)).chain(self.hot.as_ref().map(|h| h.1)).min()
     }
 
     pub fn tick(&mut self, now: Instant) -> Vec<Act> {
         self.turn = self.turn.filter(|t| t.1 > now);
+        self.hot = self.hot.take().filter(|h| h.1 > now);
         for (b, g) in &mut self.go {
             if let Some(t) = self.more.get(b) {
                 g.step(t, now);
@@ -741,6 +854,10 @@ impl Engine {
         let i = axis / 2;
         self.tilt[i][axis % 2] = v;
         let (x, y, mag) = self.at(i);
+        if self.spent(i) {
+            self.spent[0] &= mag > 0.2;
+            self.point(x, y, 0.5);
+        }
         let was = self.lean[i];
         // Some give, both in how far and in which of the eight ways.
         let dead = self.sticks[i].dead.max(0.05) * if was == [0, 0] { 1.0 } else { 0.8 };
@@ -760,13 +877,13 @@ impl Engine {
 
     /// Is the pointer on its way?
     pub fn moves(&self) -> bool {
-        (0..2).any(|i| self.sticks[i].mode == Mode::Mouse && self.at(i).2 > self.sticks[i].dead)
+        (0..2).any(|i| self.sticks[i].mode == Mode::Mouse && !self.spent(i) && self.at(i).2 > self.sticks[i].dead)
     }
 
     /// How far it went in so many seconds.
     pub fn moved(&mut self, dt: f32) -> (i32, i32) {
         let mut by = [0.0; 2];
-        for i in (0..2).filter(|i| self.sticks[*i].mode == Mode::Mouse) {
+        for i in (0..2).filter(|i| self.sticks[*i].mode == Mode::Mouse && !self.spent(*i)).collect::<Vec<_>>() {
             let (s, (x, y, mag)) = (self.sticks[i], self.at(i));
             if mag <= s.dead || mag == 0.0 {
                 continue;
@@ -782,10 +899,32 @@ impl Engine {
     pub fn rest(&mut self) -> Vec<Act> {
         self.down.clear();
         self.go.clear();
-        self.turn = None;
+        (self.turn, self.hot) = (None, None);
+        // Nothing comes of a ring that was taken away.
+        self.pick = self.pick.map(|_| Pick::default());
         (self.tilt, self.lean, self.rest_of) = ([[0; 2]; 2], [[0; 2]; 2], [0.0; 2]);
         self.trig = [0; 2];
         self.show()
+    }
+
+    /// Buttons that do something now: what (None: what they are), and whether
+    /// by how far a trigger is pulled.
+    fn held(&self) -> Vec<(Btn, Option<&Target>, bool)> {
+        let mut all = Vec::new();
+        for b in &self.down {
+            match (self.more.get(b), self.go.get(b)) {
+                // Taken for aiming: not the shell's then.
+                (None, _) if paddle(*b) && !self.map.contains_key(b) => {}
+                (None, _) => all.push((*b, self.map.get(b), matches!(b, Btn::L2 | Btn::R2))),
+                (Some(t), Some(Go { phase: Phase::Held(what), off: false, .. })) => match (what, &t.hold, &t.double) {
+                    (What::Hold, Some((to, _)), _) | (What::Double, _, Some((to, _))) => all.push((*b, Some(to), false)),
+                    _ => all.push((*b, self.map.get(b), false)),
+                },
+                _ => {}
+            }
+        }
+        all.extend(self.go.iter().filter(|g| g.1.tap.is_some()).map(|g| (*g.0, self.map.get(g.0), false)));
+        all
     }
 
     fn want(&self) -> Shown {
@@ -802,7 +941,7 @@ impl Engine {
             };
             s.trig[to] = s.trig[to].max(self.trig[i]);
         }
-        for i in 0..2 {
+        for i in (0..2).filter(|i| !self.spent(*i)) {
             let [x, y] = self.lean[i];
             match self.sticks[i].mode {
                 Mode::Same | Mode::Other => {
@@ -840,29 +979,20 @@ impl Engine {
                 s.sticks[1][a] = (s.sticks[1][a] + (t[a] * 32767.0) as i32).clamp(-32768, 32767);
             }
         }
-        for b in &self.down {
-            match (self.more.get(b), self.go.get(b)) {
-                // Taken for aiming: not the shell's then.
-                (None, _) if paddle(*b) && !self.map.contains_key(b) => {}
-                (None, _) => s.hold(*b, self.map.get(b), matches!(b, Btn::L2 | Btn::R2)),
-                (Some(t), Some(Go { phase: Phase::Held(what), off: false, .. })) => match (what, &t.hold, &t.double) {
-                    (What::Hold, Some((to, _)), _) | (What::Double, _, Some((to, _))) => s.hold(*b, Some(to), false),
-                    _ => s.hold(*b, self.map.get(b), false),
-                },
-                _ => {}
-            }
+        for (b, to, analog) in self.held() {
+            s.hold(b, to, analog);
         }
-        for (b, _) in self.go.iter().filter(|g| g.1.tap.is_some()) {
-            s.hold(*b, self.map.get(b), false);
+        if let Some((to, _)) = &self.hot {
+            s.hold(Btn::A, Some(to), false);
         }
         s
     }
 
     /// From what is shown to what should be.
     fn show(&mut self) -> Vec<Act> {
+        let mut acts: Vec<Act> = self.turn_ring().into_iter().collect();
         let want = self.want();
         let was = std::mem::replace(&mut self.shown, want.clone());
-        let mut acts = Vec::new();
         // Let go first, in reverse: the modifier last.
         acts.extend(was.keys.iter().rev().filter(|k| !want.keys.contains(k)).map(|k| Act::Key(*k, false)));
         acts.extend(was.mouse.difference(&want.mouse).map(|k| Act::Mouse(KeyCode(*k), false)));
@@ -896,7 +1026,8 @@ impl Shown {
             None if paddle(b) => _ = self.usual.insert(b),
             None => self.pad(b, analog),
             Some(Target::Pad(to)) => self.pad(*to, analog),
-            Some(Target::Nothing) => {}
+            // The ring is not a press of anything.
+            Some(Target::Nothing | Target::Ring) => {}
             Some(Target::Keys(all)) => {
                 for k in all {
                     if !self.keys.contains(k) {
@@ -939,6 +1070,38 @@ struct Layout {
     /// The trackpads, see `PADS`.
     pads: BTreeMap<String, Rub>,
     gyro: Turning,
+    ring: Circle,
+}
+
+/// The ring of hotkeys, as it is kept.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Circle {
+    left: bool,
+    items: Vec<Hot>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Hot {
+    name: String,
+    to: String,
+}
+
+impl Hot {
+    fn title(&self, l: &Say) -> String {
+        match Target::parse(&self.to) {
+            _ if !self.name.is_empty() => self.name.clone(),
+            Some(t) => t.short(l),
+            None => l.t("New line", "Новый пункт").to_owned(),
+        }
+    }
+}
+
+impl Circle {
+    fn rule(&self) -> Ring {
+        Ring { left: self.left, items: self.items.iter().filter_map(|h| Some((h.name.clone(), Target::parse(&h.to)?))).take(HOTS).collect() }
+    }
 }
 
 /// Aiming by turning the pad, as it is kept: percents. `when`: "always", a
@@ -1163,8 +1326,42 @@ impl Layout {
         Ok(())
     }
 
+    /// The button the ring is on, and whether its short press is its own.
+    fn opener(&self) -> Option<(&'static str, bool)> {
+        BUTTONS.iter().find_map(|b| {
+            let plain = self.buttons.get(b.1).is_some_and(|t| t == "ring");
+            let hold = self.more.get(b.1).is_some_and(|m| m.hold.as_deref() == Some("ring"));
+            (plain || hold).then_some((b.1, !plain))
+        })
+    }
+
+    /// The ring is on this button (None: on none).
+    fn open_by(&mut self, id: Option<&str>, short: bool) {
+        self.buttons.retain(|_, t| t != "ring");
+        for m in self.more.values_mut() {
+            for s in [&mut m.hold, &mut m.double] {
+                s.take_if(|t| t == "ring");
+            }
+        }
+        self.more.retain(|_, m| m.hold.is_some() || m.double.is_some() || m.turbo.is_some());
+        match id {
+            Some(id) if short => {
+                let m = self.more.entry(id.to_owned()).or_default();
+                // Sooner than other things held: one waits to see it.
+                (m.hold, m.hold_ms) = (Some("ring".to_owned()), Some(200.0));
+            }
+            Some(id) => _ = self.buttons.insert(id.to_owned(), "ring".to_owned()),
+            None => {}
+        }
+    }
+
     /// A paddle's usual action is not for repeating.
     fn turbos(&self, b: Btn, id: &str) -> bool {
+        let hold = self.more.get(id).and_then(|m| m.hold.as_deref());
+        // Nor is a menu.
+        if hold.or(self.buttons.get(id).map(String::as_str)) == Some("ring") {
+            return false;
+        }
         !paddle(b) || self.buttons.contains_key(id) || self.more.get(id).is_some_and(|m| m.hold.is_some())
     }
 
@@ -1177,7 +1374,7 @@ impl Layout {
         });
         let stick = |id: &str| self.sticks.get(id).map(|t| Stick { mode: t.mode().1, sens: t.sens() as f32 / 100.0, dead: t.dead() as f32 / 100.0 }).unwrap_or_default();
         let pad = |id: &str| self.pads.get(id).map(|r| Pad { mode: r.of().1, sens: r.sens() as f32 / 100.0, turned: r.turned }).unwrap_or_default();
-        Rules { buttons: self.map(), more: more.collect(), sticks: ["l3", "r3"].map(stick), pads: PADS.map(pad), gyro: self.gyro.rule(), ..Default::default() }
+        Rules { buttons: self.map(), more: more.collect(), sticks: ["l3", "r3"].map(stick), pads: PADS.map(pad), gyro: self.gyro.rule(), ring: self.ring.rule(), ..Default::default() }
     }
 }
 
@@ -1404,6 +1601,12 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
         }
         return p;
     }
+    if page == RING {
+        return ring_page(l, layout, &whose);
+    }
+    if let Some(i) = page.strip_prefix(HOT).and_then(|i| i.parse::<usize>().ok()) {
+        return hot_page(l, layout, i, &whose);
+    }
     if page == GYRO {
         let mut p = gyro_page(l, layout, &whose, (crate::iio::here(), crate::iio::fast()));
         if front.as_ref().is_some_and(|f| f.sony)
@@ -1466,6 +1669,10 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
         items.push(json!({ "type": "text", "text": native_note(l) }));
     }
     items.push(json!({ "type": "link", "page": GYRO, "label": l.t("Aiming by turning the pad", "Прицел поворотом геймпада"), "value": layout.gyro.words(l) }));
+    items.push(json!({ "type": "link", "page": RING, "label": l.t("Hotkeys in a ring", "Меню хоткеев по кругу"), "value": match layout.opener() {
+        None => l.t("Off", "Выключено").to_owned(),
+        Some((id, _)) => format!("{}, {}: {}", button(id).map(|b| l.button(b)).unwrap_or_default(), l.t("lines", "пунктов"), layout.ring.items.len()),
+    } }));
     items.push(json!({ "type": "header", "text": format!("{}: {whose}", l.t("Buttons", "Кнопки")) }));
     for (b, id, ..) in BUTTONS {
         let to = map.get(&b);
@@ -1491,7 +1698,7 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
             items.push(json!({ "type": "link", "page": format!("{ONE}{id}"), "label": pad_name(l, id), "value": l.t(r.of().2, r.of().3) }));
         }
     }
-    if layout.gyro != Turning::default() || !layout.buttons.is_empty() || !layout.more.is_empty() || !layout.sticks.is_empty() || !layout.pads.is_empty() {
+    if layout.ring != Circle::default() || layout.gyro != Turning::default() || !layout.buttons.is_empty() || !layout.more.is_empty() || !layout.sticks.is_empty() || !layout.pads.is_empty() {
         items.push(json!({ "type": "button", "id": "clear", "label": l.t("Everything as it was", "Вернуть всё как было"), "text": l.t("Reset", "Сбросить"), "danger": true }));
     }
     if !store.apps.is_empty() {
@@ -1531,6 +1738,56 @@ fn pad_name(l: &Say, id: &str) -> &'static str {
         (_, true) => l.t("Left trackpad", "Левый трекпад"),
         (_, false) => l.t("Right trackpad", "Правый трекпад"),
     }
+}
+
+fn ring_page(l: &Say, layout: &Layout, whose: &str) -> Value {
+    let opener = layout.opener();
+    let id = opener.map_or("", |o| o.0);
+    let label = button(id).map_or_else(|| l.t("Off", "Выключено").to_owned(), |b| l.button(b));
+    let spots: Vec<Value> = BUTTONS.iter().filter(|b| has(l, b.0) || id == b.1).map(|b| json!({ "value": b.1, "label": l.button(b.0) })).collect();
+    let never = json!({ "value": "never", "label": l.t("Off", "Выключено") });
+    let whens: Vec<Value> = std::iter::once(never.clone()).chain(spots.iter().cloned()).collect();
+    let plain = if id.is_empty() { "never" } else { id };
+    let mut items = vec![
+        json!({ "type": "header", "text": l.t("Open while this is held", "Открыто, пока держишь") }),
+        json!({ "type": "board", "look": "pad", "style": l.style.id(), "id": "held", "label": label, "value": id, "options": spots }),
+        json!({ "type": "choice", "look": "tiles", "id": "plain", "value": plain, "options": [never] }),
+        json!({ "type": "choice", "id": "when", "instead": true, "label": l.t("Open with", "Открывает"), "value": plain, "options": whens }),
+    ];
+    if let Some((_, short)) = opener {
+        items.push(json!({ "type": "toggle", "id": "short", "label": l.t("Its short press stays", "Короткое нажатие оставить кнопке"), "value": short,
+            "hint": if short { l.t("The menu opens a moment later", "Меню открывается чуть позже, короткое нажатие работает как обычно") }
+                    else { l.t("The menu opens at once, the button does nothing else", "Меню открывается сразу, больше кнопка ничего не делает") } }));
+        let right = l.style != Style::Xbox;
+        items.push(json!({ "type": "header", "text": l.t("Chosen with", "Чем выбирать") }));
+        items.push(json!({ "type": "choice", "look": "tiles", "id": "by", "value": if layout.ring.left { "left" } else { "other" }, "options": [
+            { "value": "other", "label": l.t("Right stick", "Правый стик"), "note": if right { l.t("or the right trackpad", "или правый трекпад") } else { "" } },
+            { "value": "left", "label": l.t("Left stick", "Левый стик"), "note": if right { l.t("or the left trackpad", "или левый трекпад") } else { "" } },
+        ] }));
+        items.push(json!({ "type": "text", "text": l.t(
+            "Point at a line and let go of the button. Let go of the stick first to choose nothing. The game does not get the stick meanwhile.",
+            "Наведи на пункт и отпусти кнопку. Чтобы ничего не выбрать, сначала отпусти стик. Пока меню открыто, игра этот стик не видит.") }));
+    }
+    items.push(json!({ "type": "header", "text": l.t("Lines, from the top clockwise", "Пункты: сверху и по часовой стрелке") }));
+    for (i, h) in layout.ring.items.iter().enumerate() {
+        items.push(json!({ "type": "link", "page": format!("{HOT}{i}"), "label": h.title(l), "value": Target::parse(&h.to).map_or_else(|| l.t("Nothing yet", "Не задано").to_owned(), |t| t.name(l)) }));
+    }
+    if layout.ring.items.len() < HOTS {
+        items.push(json!({ "type": "button", "id": "add", "label": l.t("One more line", "Ещё один пункт"), "text": l.t("Add", "Добавить") }));
+    }
+    json!({ "title": format!("{}: {whose}", l.t("Hotkeys in a ring", "Меню хоткеев")), "items": items })
+}
+
+fn hot_page(l: &Say, layout: &Layout, i: usize, whose: &str) -> Value {
+    let Some(h) = layout.ring.items.get(i) else { return ring_page(l, layout, whose) };
+    let to = Target::parse(&h.to);
+    let mut items = vec![json!({ "type": "input", "id": "name", "label": l.t("Name", "Название"), "value": h.name })];
+    items.extend(target_items(l, How::Item, &to));
+    items.push(json!({ "type": "header", "text": l.t("The line", "Пункт") }));
+    let places: Vec<Value> = (0..layout.ring.items.len()).map(|n| json!({ "value": n, "label": (n + 1).to_string() })).collect();
+    items.push(json!({ "type": "choice", "id": "place", "label": l.t("Its place", "Место по кругу"), "value": i, "options": places }));
+    items.push(json!({ "type": "button", "id": "delete", "label": l.t("Take it out", "Убрать пункт"), "text": l.t("Delete", "Удалить"), "danger": true }));
+    json!({ "title": format!("{}: {whose}", h.title(l)), "items": items })
 }
 
 /// `own`: the handheld has a gyroscope too, `fast`: a good one.
@@ -1664,19 +1921,25 @@ fn more_items(l: &Say, b: &(Btn, &str, &str, &str), layout: &Layout) -> Vec<Valu
     items
 }
 
-fn button_page(l: &Say, b: &(Btn, &str, &str, &str), way: Option<Way>, layout: &Layout, whose: &str) -> Value {
-    let more = layout.more.get(b.1).cloned().unwrap_or_default();
-    let to = match way {
-        None => layout.map().remove(&b.0),
-        Some(w) => more.way(w),
-    };
-    let same = || if way.is_some() { l.t("Nothing more", "Не задано").to_owned() } else { as_is(l, b.0) };
-    let kind = match &to {
+/// What a target is chosen for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum How {
+    /// A button's plain press, what else it does, a line of the ring.
+    Plain(Btn),
+    More,
+    Item,
+}
+
+/// The pictures to choose a target in.
+fn target_items(l: &Say, how: How, to: &Option<Target>) -> Vec<Value> {
+    let same = || if let How::Plain(b) = how { as_is(l, b) } else { l.t("Nothing more", "Не задано").to_owned() };
+    let kind = match to {
         None => "same",
         Some(Target::Nothing) => "none",
         Some(Target::Pad(_)) => "pad",
         Some(Target::Keys(_)) => "key",
         Some(Target::Mouse(_)) => "mouse",
+        Some(Target::Ring) => "ring",
     };
     // The pictures; then the same as lists, for lenta.
     let label = to.as_ref().map_or_else(same, |t| t.name(l));
@@ -1685,52 +1948,47 @@ fn button_page(l: &Say, b: &(Btn, &str, &str, &str), way: Option<Way>, layout: &
     let mut keys: Vec<Value> = KEYS.iter().map(|k| json!({ "value": format!("key:{:?}", k.0), "label": l.t(k.1, k.2) })).collect();
     keys.extend(MOUSE.iter().map(|x| json!({ "value": format!("mouse:{}", x.1), "label": l.t(x.2, x.3) })));
     let pads: Vec<Value> = BUTTONS.iter().filter(|x| !paddle(x.0)).map(|x| json!({ "value": format!("pad:{}", x.1), "label": l.button(x.0) })).collect();
-    let (key, with) = match &to {
+    let (key, with) = match to {
         Some(Target::Keys(all)) => all.split_last().map_or((None, &[][..]), |(k, m)| (Some(*k), m)),
         _ => (None, &[][..]),
     };
     let names: Vec<String> = with.iter().map(|m| format!("{m:?}")).collect();
     let mut items = Vec::new();
-    if let Some(w) = way {
-        if to.is_some() {
-            items.push(json!({ "type": "slider", "id": "ms", "label": if w == Way::Hold { l.t("Held for", "Сколько держать") } else { l.t("The second press within", "Второе нажатие не позже чем через") },
-                "value": more.ms(w), "min": 100, "max": w.most(), "step": 50, "unit": l.t(" ms", " мс") }));
-        }
-    } else if stick(b.0) {
-        items = tilt_items(l, &layout.sticks.get(b.1).cloned().unwrap_or_default());
-        items.push(json!({ "type": "header", "text": format!("{} ({})", l.t("Pressed", "Нажатие"), b.1.to_uppercase()) }));
-    }
-    if way.is_none() {
-        items.extend(more_items(l, b, layout));
-    }
     items.push(json!({ "type": "board", "look": "keys", "id": "on_keys", "label": label, "value": only(&["key", "mouse"]), "with": names, "options": keys }));
     if let Some(key) = key {
         for (m, id, name) in MODS {
             items.push(json!({ "type": "toggle", "id": id, "label": format!("{} {name}", l.t("Together with", "Вместе с")), "value": with.contains(&m), "disabled": key == m }));
         }
     }
-    let mut plain = vec![match way {
-        Some(_) => json!({ "value": "same", "label": same(), "note": l.t("only the plain press", "только обычное нажатие") }),
-        None => json!({ "value": "same", "label": l.t("As it is", "Как есть"), "note": if lower(b.0) { l.t("does nothing", "ничего не делает") } else if paddle(b.0) { l.t("its usual action", "обычное действие") } else { l.t("not changed", "без замены") } }),
-    }];
-    if way.is_none() {
-        plain.push(json!({ "value": "none", "label": l.t("Nothing", "Ничего"), "note": l.t("turned off", "отключена") }));
+    let mut plain = match how {
+        How::Plain(b) => vec![
+            json!({ "value": "same", "label": l.t("As it is", "Как есть"), "note": if lower(b) { l.t("does nothing", "ничего не делает") } else if paddle(b) { l.t("its usual action", "обычное действие") } else { l.t("not changed", "без замены") } }),
+            json!({ "value": "none", "label": l.t("Nothing", "Ничего"), "note": l.t("turned off", "отключена") }),
+        ],
+        How::More => vec![json!({ "value": "same", "label": same(), "note": l.t("only the plain press", "только обычное нажатие") })],
+        How::Item => Vec::new(),
+    };
+    if how != How::Item {
+        plain.push(json!({ "value": "ring", "label": l.t("Hotkeys' menu", "Меню хоткеев"), "note": l.t("in a ring, while held", "по кругу, пока держишь") }));
+        items.push(json!({ "type": "choice", "look": "tiles", "id": "plain", "value": only(&["none", "ring"]).to_owned() + if to.is_none() { "same" } else { "" }, "options": plain }));
     }
-    items.push(json!({ "type": "choice", "look": "tiles", "id": "plain", "value": only(&["none"]).to_owned() + if to.is_none() { "same" } else { "" }, "options": plain }));
     items.push(json!({ "type": "header", "text": l.t("Or another button of the pad", "Или другая кнопка геймпада") }));
     items.push(json!({ "type": "board", "look": "pad", "style": l.style.id(), "id": "on_pad", "label": label, "value": only(&["pad"]), "options": pads }));
     let lists = items.len();
     let mut kinds = vec![
         json!({ "value": "same", "label": same() }),
-        json!({ "value": "pad", "label": l.t("Another pad button", "Другая кнопка геймпада") }),
+        json!({ "value": "pad", "label": if matches!(how, How::Plain(_)) { l.t("Another pad button", "Другая кнопка геймпада") } else { l.t("A pad button", "Кнопка геймпада") } }),
         json!({ "value": "key", "label": l.t("A key", "Клавиша") }),
         json!({ "value": "mouse", "label": l.t("A mouse button", "Кнопка мыши") }),
     ];
-    if way.is_none() {
+    if matches!(how, How::Plain(_)) {
         kinds.push(json!({ "value": "none", "label": l.t("Nothing", "Ничего") }));
     }
+    if how != How::Item {
+        kinds.push(json!({ "value": "ring", "label": l.t("Hotkeys' menu", "Меню хоткеев") }));
+    }
     items.push(json!({ "type": "choice", "id": "kind", "label": l.t("Works as", "Работает как"), "value": kind, "options": kinds }));
-    match &to {
+    match to {
         Some(Target::Pad(_)) => {
             items.push(json!({ "type": "choice", "id": "to", "label": l.t("Button", "Кнопка"), "value": value, "options": pads }));
         }
@@ -1747,6 +2005,29 @@ fn button_page(l: &Say, b: &(Btn, &str, &str, &str), way: Option<Way>, layout: &
     for i in &mut items[lists..] {
         i["instead"] = json!(true);
     }
+    items
+}
+
+fn button_page(l: &Say, b: &(Btn, &str, &str, &str), way: Option<Way>, layout: &Layout, whose: &str) -> Value {
+    let more = layout.more.get(b.1).cloned().unwrap_or_default();
+    let to = match way {
+        None => layout.map().remove(&b.0),
+        Some(w) => more.way(w),
+    };
+    let mut items = Vec::new();
+    if let Some(w) = way {
+        if to.is_some() {
+            items.push(json!({ "type": "slider", "id": "ms", "label": if w == Way::Hold { l.t("Held for", "Сколько держать") } else { l.t("The second press within", "Второе нажатие не позже чем через") },
+                "value": more.ms(w), "min": 100, "max": w.most(), "step": 50, "unit": l.t(" ms", " мс") }));
+        }
+    } else if stick(b.0) {
+        items = tilt_items(l, &layout.sticks.get(b.1).cloned().unwrap_or_default());
+        items.push(json!({ "type": "header", "text": format!("{} ({})", l.t("Pressed", "Нажатие"), b.1.to_uppercase()) }));
+    }
+    if way.is_none() {
+        items.extend(more_items(l, b, layout));
+    }
+    items.extend(target_items(l, way.map_or(How::Plain(b.0), |_| How::More), &to));
     let title = match way {
         None => l.place(b.0),
         Some(w) => format!("{}, {}", l.button(b.0), w.name(l).to_lowercase()),
@@ -1764,10 +2045,11 @@ fn changed(b: Btn, now: Option<Target>, id: &str, v: &Value) -> Result<Option<Ta
             "pad" => Some(Target::Pad(if paddle(b) { Btn::A } else { b })),
             "key" => Some(Target::Keys(vec![KeyCode::KEY_SPACE])),
             "mouse" => Some(Target::Mouse(KeyCode::BTN_LEFT)),
+            "ring" => Some(Target::Ring),
             _ => anyhow::bail!("no such kind"),
         },
         "to" | "on_pad" => Some(Target::parse(s).context("no such button")?),
-        "plain" => (s == "none").then_some(Target::Nothing),
+        "plain" => Target::parse(s).filter(|t| matches!(t, Target::Nothing | Target::Ring)),
         // Held together with it: as it was.
         "on_keys" => match (Target::parse(s).context("no such key")?, now) {
             (Target::Keys(new), Some(Target::Keys(mut all))) => {
@@ -1810,6 +2092,45 @@ fn change(store: &mut Store, front: Option<Front>, page: &str, id: &str, v: &Val
         }
         if r.of().1 != Use::Finger {
             layout.pads.insert(p.to_owned(), r);
+        }
+        return Ok(());
+    }
+    if page == RING {
+        let layout = store.layout_mut(class.as_deref());
+        let opener = layout.opener();
+        let s = v.as_str().unwrap_or_default();
+        match id {
+            "held" | "plain" | "when" if s == "never" => layout.open_by(None, false),
+            "held" | "plain" | "when" => {
+                button(s).context("no such button")?;
+                layout.open_by(Some(s), opener.is_some_and(|o| o.1));
+            }
+            "short" => layout.open_by(opener.map(|o| o.0), v.as_bool() == Some(true)),
+            "by" => layout.ring.left = s == "left",
+            "add" => {
+                anyhow::ensure!(layout.ring.items.len() < HOTS, "no more room");
+                layout.ring.items.push(Hot::default());
+            }
+            _ => anyhow::bail!("no such line"),
+        }
+        return Ok(());
+    }
+    if let Some(i) = page.strip_prefix(HOT).and_then(|i| i.parse::<usize>().ok()) {
+        let all = &mut store.layout_mut(class.as_deref()).ring.items;
+        let n = all.len();
+        let h = all.get_mut(i).context("no such line")?;
+        match id {
+            "name" => h.name = v.as_str().unwrap_or_default().trim().chars().take(24).collect(),
+            "delete" => _ = all.remove(i),
+            "place" => {
+                let to = v.as_u64().map(|x| x as usize).filter(|x| *x < n).context("no such place")?;
+                let h = all.remove(i);
+                all.insert(to, h);
+            }
+            _ => {
+                let to = changed(Btn::A, Target::parse(&h.to), id, v)?.filter(|t| !matches!(t, Target::Ring | Target::Nothing));
+                h.to = to.map(|t| t.id()).unwrap_or_default();
+            }
         }
         return Ok(());
     }
@@ -1888,6 +2209,7 @@ fn change(store: &mut Store, front: Option<Front>, page: &str, id: &str, v: &Val
             layout.buttons.clear();
             layout.more.clear();
             layout.gyro = Turning::default();
+            layout.ring = Circle::default();
             layout.sticks.clear();
             layout.pads.clear();
         }
@@ -1913,6 +2235,9 @@ pub fn set(l: &Lang, on: &str, id: &str, v: &Value) -> Value {
         Ok(store)
     });
     match done {
+        // To the new line; from the one that is gone, or somewhere else.
+        Ok(mut store) if on == RING && id == "add" => json!({ "open": format!("{HOT}{}", store.layout_mut(front.as_ref().map(|f| f.class.as_str())).ring.items.len() - 1) }),
+        Ok(_) if on.starts_with(HOT) && matches!(id, "delete" | "place") => json!({ "back": true }),
         Ok(store) => page_of(&say(l), on, &store, front),
         Err(e) => json!({ "error": format!("{}: {e:#}", l.t("Not saved", "Не сохранено")) }),
     }
@@ -2105,6 +2430,86 @@ mod tests {
     }
 
     #[test]
+    fn hotkeys_in_a_ring() {
+        let l = Say { lang: Lang(true), style: Style::Ps, auto: false };
+        let mut s = Store::default();
+        let set = |s: &mut Store, page: &str, id: &str, v: Value| change(s, None, page, id, &v);
+        for (i, k) in ["KEY_M", "KEY_I", "KEY_J", "KEY_K"].iter().enumerate() {
+            set(&mut s, RING, "add", Value::Null).unwrap();
+            set(&mut s, &format!("{HOT}{i}"), "on_keys", json!(format!("key:{k}"))).unwrap();
+        }
+        set(&mut s, "buttons:ring:0", "name", json!(" Карта ")).unwrap();
+        set(&mut s, RING, "held", json!("rb")).unwrap();
+        let back: Store = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        let engine = |s: &Store| { let mut e = Engine::default(); e.set(s.all.rules()); e };
+        let key = |k, on| Act::Key(k, on);
+        let mut e = engine(&s);
+        assert_eq!(ring_words(e.ring().unwrap())[..2], ["Карта", "I"]);
+        // Open at once; the stick is the ring's, the other one is not.
+        assert_eq!(e.press(Btn::R1, true), [Act::Ring(true, false)]);
+        assert!(e.stick(2, 30000).is_empty());
+        assert_eq!(e.pointed(), Some(Some(1)));
+        assert_eq!(e.stick(0, 30000), [Act::Stick(0, 30000)]);
+        // Chosen: pressed shortly; the stick is the game's after it was back.
+        assert_eq!(e.press(Btn::R1, false), [Act::Ring(false, true), key(KeyCode::KEY_I, true)]);
+        assert!(e.stick(2, 29000).is_empty());
+        assert_eq!(e.tick(after(70)), [key(KeyCode::KEY_I, false)]);
+        e.stick(2, 0);
+        assert_eq!(e.stick(2, 20000), [Act::Stick(2, 20000)]);
+        e.rest();
+        // The stick let go of together with the button; and well before it.
+        e.press(Btn::R1, true);
+        e.stick(3, -30000);
+        e.stick(3, 0);
+        assert_eq!(e.pointed(), Some(None));
+        assert_eq!(e.press(Btn::R1, false)[1..], [key(KeyCode::KEY_M, true)]);
+        e.rest();
+        e.press(Btn::R1, true);
+        e.stick(3, -30000);
+        e.stick(3, 0);
+        e.pick.as_mut().unwrap().last.as_mut().unwrap().1 -= Duration::from_millis(300);
+        assert_eq!(e.press(Btn::R1, false), [Act::Ring(false, false)]);
+        // By a thumb; which does nothing else till it is lifted.
+        e.press(Btn::R1, true);
+        assert!(e.touched(0, Some((0.0, 0.9))) && !e.touched(1, Some((0.0, 0.9))));
+        assert_eq!(e.press(Btn::R1, false)[1..], [key(KeyCode::KEY_J, true)]);
+        assert!(e.touched(0, Some((0.0, 0.5))) && e.touched(0, None) && !e.touched(0, Some((0.0, 0.5))));
+        // Taken away by the shell: nothing is chosen.
+        e.rest();
+        e.press(Btn::R1, true);
+        e.stick(2, 30000);
+        assert_eq!(e.rest(), [Act::Ring(false, false)]);
+        // With its short press kept.
+        set(&mut s, RING, "short", json!(true)).unwrap();
+        assert_eq!(s.all.opener(), Some(("rb", true)));
+        let mut e = engine(&s);
+        assert!(e.press(Btn::R1, true).is_empty());
+        assert_eq!(e.press(Btn::R1, false), [Act::Pad(KeyCode::BTN_TR, true)]);
+        e.rest();
+        e.press(Btn::R1, true);
+        assert_eq!(e.tick(after(210)), [Act::Ring(true, false)]);
+        // On another button it is no more on that one; the pages.
+        set(&mut s, RING, "held", json!("pl")).unwrap();
+        assert_eq!((s.all.opener(), s.all.more.len()), (Some(("pl", true)), 1));
+        assert!(page_of(&l, PAGE, &s, None).to_string().contains("пунктов: 4"));
+        assert!(page_of(&l, RING, &s, None).to_string().contains("Карта"));
+        let one = page_of(&l, "buttons:ring:1", &s, None);
+        assert!(one["title"] == "I: Все игры" && !one.to_string().contains("Меню хоткеев"));
+        set(&mut s, "buttons:ring:0", "place", json!(2)).unwrap();
+        set(&mut s, "buttons:ring:0", "delete", Value::Null).unwrap();
+        assert_eq!(s.all.ring.items.iter().map(|h| h.title(&l)).collect::<Vec<_>>(), ["J", "Карта", "K"]);
+        set(&mut s, "buttons:pl", "plain", json!("ring")).unwrap();
+        assert!(!s.all.turbos(Btn::Paddle1, "pl"));
+        set(&mut s, RING, "plain", json!("never")).unwrap();
+        assert_eq!(s.all.opener(), None);
+        // With no lines there is nothing to open.
+        s.all.ring.items.clear();
+        s.all.open_by(Some("rb"), false);
+        assert!(engine(&s).press(Btn::R1, true).is_empty());
+    }
+
+    #[test]
     fn turning_aims() {
         let l = Say { lang: Lang(true), style: Style::Ps, auto: false };
         let mut s = Store::default();
@@ -2141,7 +2546,7 @@ mod tests {
         assert!(e.maps(Btn::Paddle1) && e.press(Btn::Paddle1, true).is_empty() && e.aims());
         set(&mut s, "held", json!("padr")).unwrap();
         let mut e = engine(&s);
-        e.touched(0, true);
+        e.touched(0, Some((0.0, 0.0)));
         assert!(e.aims());
         assert!(set(&mut s, "held", json!("guide")).is_err());
         assert!(page_of(&l, PAGE, &s, None).to_string().contains("\"page\":\"buttons:gyro\""));

@@ -52,6 +52,7 @@ pub fn words(id: &str) -> &'static str {
 #[derive(Debug, Clone)]
 pub enum Cmd {
     /// Around (x, y) on this monitor; `ui`: the shell's zoom there.
+    /// `items`: their words.
     Open { output: String, at: (f32, f32), items: Vec<String>, ui: f32 },
     /// The item pointed at, if any.
     Select(Option<usize>),
@@ -323,24 +324,46 @@ fn draw(ui: &mut egui::Ui, s: &Shown, side: f32) {
         let chosen = s.sel == Some(i);
         let fill = if chosen { Color32::from_rgb(70, 120, 220) } else { Color32::from_rgba_unmultiplied(28, 31, 40, 235) };
         sector(p, c, r_in, r_out, a0, a1, fade(fill));
-        let rm = (r_in + r_out) / 2.0 + if chosen { 4.0 * s.ui } else { 0.0 };
+        // Narrow sectors have more room further out.
+        let rm = r_in + (r_out - r_in) * if n > 6 { 0.62 } else { 0.5 } + if chosen { 4.0 * s.ui } else { 0.0 };
         let at = c + vec2(mid.cos(), mid.sin()) * rm;
         let size = (15.0 * s.ui * k).max(8.0);
         let col = if chosen { Color32::WHITE } else { Color32::from_gray(215) };
-        // Two lines when long and the sector is narrow.
-        let w = words(id);
-        let text = if w.chars().count() > 9 && n > 6 { w.replacen(' ', "\n", 1) } else { w.to_owned() };
-        p.text(at, egui::Align2::CENTER_CENTER, text, FontId::proportional(size), fade(col));
+        let room = room(at - c, (r_in, r_out), mid, step, size);
+        fitted(p, at, id, size, room - 10.0 * s.ui * k, fade(col));
     }
     // The middle: what letting go will do.
     p.circle_filled(c, r_in - 3.0 * s.ui, fade(Color32::from_rgba_unmultiplied(18, 20, 26, 235)));
     p.circle_stroke(c, r_in - 3.0 * s.ui, Stroke::new(1.5, fade(Color32::from_gray(90))));
     let (words_mid, col) = match s.sel {
-        Some(i) => (words(&s.items[i]).to_owned(), Color32::WHITE),
+        Some(i) => (s.items[i].clone(), Color32::WHITE),
         None => ("Отмена".to_owned(), Color32::from_gray(150)),
     };
-    let text = if words_mid.chars().count() > 9 { words_mid.replacen(' ', "\n", 1) } else { words_mid };
-    p.text(c, egui::Align2::CENTER_CENTER, text, FontId::proportional((12.0 * s.ui * k).max(7.0)), fade(col));
+    fitted(p, c, &words_mid, (12.0 * s.ui * k).max(7.0), r_in * 1.55, fade(col));
+}
+
+/// How wide a line about `at` (from the middle) may be, so high, to stay in
+/// its sector.
+fn room(at: egui::Vec2, (r_in, r_out): (f32, f32), mid: f32, step: f32, high: f32) -> f32 {
+    let inside = |x: f32, y: f32| {
+        let (r, off) = (x.hypot(y), (y.atan2(x) - mid).rem_euclid(std::f32::consts::TAU));
+        r > r_in && r < r_out && off.min(std::f32::consts::TAU - off) < step / 2.0
+    };
+    let wide = |w: f32| [-1.0, 1.0].iter().all(|x| [-0.5, 0.5].iter().all(|y| inside(at.x + x * w, at.y + y * high)));
+    (1..).map(|w| w as f32).take_while(|w| *w < r_out && wide(*w)).last().unwrap_or(1.0) * 2.0
+}
+
+/// Words in so much room: over several lines, smaller if one is too long.
+fn fitted(p: &egui::Painter, at: Pos2, words: &str, size: f32, room: f32, col: Color32) {
+    let width = |w: &str| p.layout_no_wrap(w.to_owned(), FontId::proportional(size), col).size().x;
+    let longest = words.split_whitespace().map(width).fold(0.0, f32::max);
+    let size = size * (room / longest.max(1.0)).clamp(0.5, 1.0);
+    // Between words only: one too long even so sticks out a little.
+    let room = room.max(words.split_whitespace().map(|w| p.layout_no_wrap(w.to_owned(), FontId::proportional(size), col).size().x).fold(0.0, f32::max));
+    let mut job = egui::text::LayoutJob::simple(words.to_owned(), FontId::proportional(size), col, room + 1.0);
+    job.halign = egui::Align::Center;
+    let g = p.layout_job(job);
+    p.galley(pos2(at.x, at.y - g.size().y / 2.0), g, col);
 }
 
 /// An annulus piece from angle a0 to a1, as a fan of quads.
@@ -442,6 +465,19 @@ delegate_registry!(Radial);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_stay_in_their_sector() {
+        let of = |i: usize, n: usize| {
+            let mid = angle_of(i, n);
+            room(vec2(mid.cos(), mid.sin()) * 134.0, (68.0, 200.0), mid, std::f32::consts::TAU / n as f32, 20.0)
+        };
+        // Beside the middle: no wider than the ring; over it, than the sector.
+        assert!((115.0..132.0).contains(&of(1, 4)), "{}", of(1, 4));
+        assert!((65.0..85.0).contains(&of(0, 10)), "{}", of(0, 10));
+        // Aslant there is less than either.
+        assert!(of(1, 10) < of(3, 10) + 30.0 && of(1, 10) < 100.0, "{}", of(1, 10));
+    }
 
     #[test]
     fn stick_points_at_items() {

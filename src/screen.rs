@@ -51,15 +51,26 @@ pub struct Mon {
     pub name: String,
     /// The same on whatever port it is.
     pub id: String,
+    /// What people call it: the maker and the model.
+    pub title: String,
     pub px: (u64, u64),
     mm: (f64, f64),
     pub hz: f64,
     /// The refresh rates it has at this size, the highest first.
     pub rates: Vec<f64>,
     pub scale: f64,
-    at_start: bool,
+    at: (f64, f64),
     transform: i64,
     pub focused: bool,
+}
+
+/// The maker's first word and the model, as far as it tells; else the port.
+pub fn title(m: &Value) -> String {
+    let word = |k: &str| m[k].as_str().unwrap_or_default().trim().to_owned();
+    let (make, model) = (word("make"), word("model"));
+    let make = make.split(' ').next().unwrap_or_default();
+    let both = if model.starts_with(make) { model } else { format!("{make} {model}") };
+    if both.trim().is_empty() { word("name") } else { both.trim().to_owned() }
 }
 
 impl Mon {
@@ -74,13 +85,14 @@ impl Mon {
         let modes = m["availableModes"].as_array().into_iter().flatten().filter_map(|m| m.as_str());
         Some(Mon {
             rates: rates(modes.filter_map(|m| m.strip_prefix(&at)?.trim_end_matches("Hz").parse().ok())),
+            title: title(m),
             name,
             id,
             px: (px.0 > 0 && px.1 > 0).then_some(px)?,
             mm: (m["physicalWidth"].as_f64().unwrap_or(0.0), m["physicalHeight"].as_f64().unwrap_or(0.0)),
             hz: m["refreshRate"].as_f64().unwrap_or(60.0),
             scale: m["scale"].as_f64().unwrap_or(1.0),
-            at_start: m["x"].as_i64() == Some(0) && m["y"].as_i64() == Some(0),
+            at: (m["x"].as_f64().unwrap_or(0.0), m["y"].as_f64().unwrap_or(0.0)),
             transform: m["transform"].as_i64().unwrap_or(0),
             focused: m["focused"].as_bool() == Some(true),
         })
@@ -89,6 +101,38 @@ impl Mon {
     /// Part of the device, not plugged in.
     pub fn built_in(&self) -> bool {
         ["eDP", "LVDS", "DSI"].iter().any(|p| self.name.starts_with(p))
+    }
+
+    /// How wide and tall it stands: in logical px, and in mm (as well as it
+    /// tells, else as an ordinary screen of so many px).
+    fn logical(&self) -> (f64, f64) {
+        self.turned((self.px.0 as f64 / self.scale, self.px.1 as f64 / self.scale))
+    }
+
+    pub fn glass(&self) -> (f64, f64) {
+        self.turned(if self.diag().is_some() { self.mm } else { (self.px.0 as f64 * 0.265, self.px.1 as f64 * 0.265) })
+    }
+
+    fn turned(&self, s: (f64, f64)) -> (f64, f64) {
+        if self.transform % 2 == 1 { (s.1, s.0) } else { s }
+    }
+
+    /// On which side of `base` it is.
+    pub fn side(&self, base: &Mon) -> &'static str {
+        let ((w, h), (bw, bh)) = (self.logical(), base.logical());
+        let near = 1.0;
+        if self.at.0 + near >= base.at.0 + bw {
+            "right"
+        } else if self.at.0 + w <= base.at.0 + near {
+            "left"
+        } else if self.at.1 + h <= base.at.1 + near {
+            "above"
+        } else if self.at.1 + near >= base.at.1 + bh {
+            "below"
+        } else {
+            // One over another.
+            ""
+        }
     }
 
     /// Inches across, if it tells the truth.
@@ -154,15 +198,30 @@ impl Mon {
         }
     }
 
+    /// Where Hyprland is to put it. The first screen is at the corner, the
+    /// others beside it, also while it is off: they make room for it again.
+    fn position(&self, cfg: &Config, first: bool, alone: bool) -> &'static str {
+        if first {
+            return if !alone || self.at == (0.0, 0.0) { "0x0" } else { "auto" };
+        }
+        match cfg.place.get(&self.id).map(String::as_str) {
+            Some("left") => "auto-left",
+            Some("right") => "auto-right",
+            Some("above") => "auto-up",
+            Some("below") => "auto-down",
+            _ => "auto",
+        }
+    }
+
     /// The rest stays as it is now.
-    fn rule(&self, scale: f64, hz: f64) -> String {
+    fn rule(&self, scale: f64, hz: f64, position: &str) -> String {
         format!(
             "hl.monitor({{ output = {}, mode = \"{}x{}@{:.3}\", position = \"{}\", scale = {:.6}, transform = {} }})",
             lua_str(&self.name),
             self.px.0,
             self.px.1,
             hz,
-            if self.at_start { "0x0" } else { "auto" },
+            position,
             scale,
             self.transform,
         )
@@ -186,6 +245,28 @@ pub fn vrr() -> i64 {
 
 fn nearest(of: &[f64], want: f64) -> f64 {
     of.iter().copied().min_by(|a, b| (a - want).abs().total_cmp(&(b - want).abs())).unwrap_or(1.0)
+}
+
+/// The one the others are placed by: the device's own, else the one at the
+/// corner. None while the device's own is off.
+pub fn first_of(mons: &[Mon]) -> Option<&Mon> {
+    if own_off().is_some() {
+        return None;
+    }
+    mons.iter().find(|m| m.built_in()).or_else(|| mons.iter().find(|m| m.at == (0.0, 0.0))).or(mons.first())
+}
+
+/// The device's own screen while it is off: its id and size in mm.
+pub fn own_off() -> Option<(String, (f64, f64))> {
+    let v: Value = serde_json::from_str(&request_blocking("j/monitors all").ok()?).ok()?;
+    v.as_array()?.iter().find_map(|m| {
+        let name = m["name"].as_str()?;
+        let own = ["eDP", "LVDS", "DSI"].iter().any(|p| name.starts_with(p));
+        (own && m["disabled"] == true).then(|| {
+            let id = m["description"].as_str().map(str::trim).filter(|d| !d.is_empty()).unwrap_or(name);
+            (id.to_owned(), (m["physicalWidth"].as_f64().unwrap_or(0.0), m["physicalHeight"].as_f64().unwrap_or(0.0)))
+        })
+    })
 }
 
 pub fn monitors() -> Vec<Mon> {
@@ -248,7 +329,7 @@ fn events(tx: &Sender<Why>) {
             for line in std::io::BufReader::new(s).lines() {
                 let Ok(line) = line else { break };
                 let why = match line.split(">>").next().unwrap_or_default() {
-                    "configreloaded" | "monitoraddedv2" => Why::Anew,
+                    "configreloaded" | "monitoraddedv2" | "monitorremovedv2" => Why::Anew,
                     "focusedmonv2" => Why::Focus,
                     _ => continue,
                 };
@@ -263,7 +344,8 @@ fn events(tx: &Sender<Why>) {
 
 fn follow(rx: &Receiver<Why>, resized: &tokio::sync::mpsc::UnboundedSender<()>) {
     // What was asked for: not again if Hyprland would not have it so.
-    let mut asked: HashMap<String, (f64, f64)> = HashMap::new();
+    let mut asked: HashMap<String, (f64, f64, &str)> = HashMap::new();
+    let mut own_off = None;
     // Whose refresh rate we changed (by the saver, before we started).
     let mut ours = std::collections::HashSet::new();
     let mut first = true;
@@ -277,10 +359,17 @@ fn follow(rx: &Receiver<Why>, resized: &tokio::sync::mpsc::UnboundedSender<()>) 
         }
         if anew {
             asked.clear();
+            own_off = None;
         }
         let cfg = Config::load();
         let pc = |m: &Mon| crate::profile::of(&m.id) == "pc";
+        if own_off != Some(cfg.own_screen_off) {
+            own_off = Some(cfg.own_screen_off);
+            eval(&format!("if padshell and padshell.own_screen then padshell.own_screen({}) end", cfg.own_screen_off));
+        }
         let mons = monitors();
+        let base = first_of(&mons).cloned();
+        let mut moved = false;
         let saver = crate::saver::on();
         let vrr_to = match cfg.vrr.as_str() {
             "off" => Some(0),
@@ -299,15 +388,29 @@ fn follow(rx: &Receiver<Why>, resized: &tokio::sync::mpsc::UnboundedSender<()>) 
             let want = m.wanted(&cfg, pc(m));
             let hz = m.rate(&cfg, saver, ours.contains(&m.name)).unwrap_or(m.hz);
             let other = (hz - m.hz).abs() > 0.5;
-            if ((want - m.scale).abs() < 0.005 && !other) || asked.get(&m.name) == Some(&(want, hz)) {
+            let first = base.as_ref().is_some_and(|b| b.name == m.name);
+            let to = m.position(&cfg, first, mons.len() == 1);
+            // Not on the side it is to be.
+            let aside = !first && base.as_ref().is_some_and(|b| cfg.place.get(&m.id).is_some_and(|p| p != m.side(b)));
+            if ((want - m.scale).abs() < 0.005 && !other && !aside) || asked.get(&m.name) == Some(&(want, hz, to)) {
                 continue;
+            }
+            if aside && let Some(b) = &base {
+                // It goes beside one that stands still.
+                eval(&b.rule(b.wanted(&cfg, pc(b)), b.hz, "0x0"));
+                moved = true;
             }
             log::info!("{}: scale {:.2} -> {want:.2}, {:.0} -> {hz:.0} Hz", m.name, m.scale, m.hz);
             if other {
                 ours.insert(m.name.clone());
             }
-            asked.insert(m.name.clone(), (want, hz));
-            eval(&m.rule(want, hz));
+            asked.insert(m.name.clone(), (want, hz, to));
+            eval(&m.rule(want, hz, to));
+        }
+        // The mouse stayed where the monitor was, and took the focus to
+        // another: back, once they have moved.
+        if moved && let Some(m) = mons.iter().find(|m| m.focused) {
+            eval(&format!("if padshell and padshell.look_at then padshell.look_at({}) end", crate::hypr::lua_str(&m.name)));
         }
         // As they are now, whoever changed them, and which is looked at:
         // the fingers go there too.
@@ -335,12 +438,13 @@ mod tests {
         Mon {
             name: name.into(),
             id: "a".into(),
+            title: "A".into(),
             px,
             mm,
             hz: 60.0,
             rates: vec![120.0, 60.0],
             scale: 1.0,
-            at_start: true,
+            at: (0.0, 0.0),
             transform: 0,
             focused: true,
         }
@@ -392,6 +496,22 @@ mod tests {
         let mut c = Config::default();
         c.scale_pc.insert("a".into(), 1.26);
         assert_eq!((m.wanted(&c, true), m.wanted(&c, false)), (1.25, 1.5));
-        assert!(m.rule(1.25, 60.0).contains("mode = \"1920x1080@60.000\", position = \"0x0\", scale = 1.25"));
+        assert!(m.rule(1.25, 60.0, "0x0").contains("mode = \"1920x1080@60.000\", position = \"0x0\", scale = 1.25"));
+    }
+
+    #[test]
+    fn sides() {
+        let mut own = mon("eDP-1", (1920, 1080), (150.0, 90.0));
+        own.scale = 1.5;
+        let mut m = mon("DP-2", (3440, 1440), (810.0, 350.0));
+        for (at, side) in [((1280.0, 0.0), "right"), ((-3440.0, 0.0), "left"), ((0.0, -1440.0), "above"), ((0.0, 720.0), "below"), ((0.0, 0.0), "")] {
+            m.at = at;
+            assert_eq!(m.side(&own), side);
+        }
+        let mut cfg = Config::default();
+        assert_eq!(m.position(&cfg, false, false), "auto");
+        cfg.place.insert("a".into(), "left".into());
+        assert_eq!(m.position(&cfg, false, false), "auto-left");
+        assert_eq!(own.position(&cfg, true, false), "0x0");
     }
 }

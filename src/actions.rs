@@ -293,12 +293,7 @@ fn desk_mon(m: &serde_json::Value) -> crate::switcher::DeskMon {
     let label = if ["eDP", "LVDS", "DSI"].iter().any(|p| name.starts_with(p)) {
         "Экран устройства".into()
     } else {
-        // The maker's first word and the model, as far as there are any.
-        let word = |k: &str| m[k].as_str().unwrap_or_default().trim().to_owned();
-        let (make, model) = (word("make"), word("model"));
-        let make = make.split(' ').next().unwrap_or_default();
-        let both = if model.starts_with(make) { model } else { format!("{make} {model}") };
-        if both.trim().is_empty() { name.clone() } else { both.trim().to_owned() }
+        crate::screen::title(m)
     };
     crate::switcher::DeskMon {
         screen: if m["transform"].as_i64().unwrap_or(0) % 2 == 1 { (h, w) } else { (w, h) },

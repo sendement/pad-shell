@@ -334,6 +334,8 @@ struct Shown {
     stack: Vec<String>,
     /// The choice whose options are shown.
     choice: Option<String>,
+    /// The monitor chosen in the picture of them.
+    screen: Option<String>,
     /// A button that asks first, pressed once.
     armed: Option<(String, Instant)>,
     /// Read the page again then.
@@ -777,6 +779,7 @@ impl Panel {
             win_from: 0.0,
             stack: Vec::new(),
             choice: None,
+            screen: None,
             armed: None,
             refresh: None,
             tops: Vec::new(),
@@ -1291,7 +1294,8 @@ impl Panel {
 
     fn lines(&self) -> Vec<Line> {
         let choice = self.shown.as_ref().and_then(|s| s.choice.as_deref());
-        self.page().map(|p| lines_of(&p, &self.read, &self.set, choice)).unwrap_or_default()
+        let screen = self.shown.as_ref().and_then(|s| s.screen.as_deref());
+        self.page().map(|p| lines_of(&p, &self.read, &self.set, choice, screen)).unwrap_or_default()
     }
 
     fn ask_page(&self) {
@@ -1493,6 +1497,17 @@ impl Panel {
                     None => {}
                 }
             }
+            // The one come to is the one set up below.
+            Kind::Screens { ref value, ref options } => {
+                let mut row: Vec<&settings::Screen> = options.iter().collect();
+                row.sort_by(|a, b| (a.at[0] + a.at[2] / 2.0).total_cmp(&(b.at[0] + b.at[2] / 2.0)));
+                let i = row.iter().position(|o| o.id == *value).unwrap_or(0) as i64 + sign as i64;
+                match usize::try_from(i).ok().and_then(|i| row.get(i)) {
+                    Some(o) => self.choose_screen(&l.key, &o.id),
+                    None if i < 0 && !again => self.leave_page(),
+                    None => {}
+                }
+            }
             Kind::Choice { .. } | Kind::Opt { .. } => {}
             // Right unfolds, left folds.
             Kind::Note { open, .. } | Kind::Item { menu: true, open, .. } | Kind::Act { more: Some(open), .. }
@@ -1500,6 +1515,15 @@ impl Panel {
             Kind::Act { .. } if sign < 0.0 && !again => self.unchoose(),
             _ if sign < 0.0 && !again => self.leave_page(),
             _ => {}
+        }
+    }
+
+    fn choose_screen(&mut self, key: &str, id: &str) {
+        if let Some(s) = &mut self.shown {
+            s.screen = Some(id.to_owned());
+            s.focus = W::Line(format!("{key}={id}"));
+            self.snd = Some(Sound::Navigate);
+            self.dirty = true;
         }
     }
 
@@ -1589,6 +1613,11 @@ impl Panel {
             Kind::Tiles { .. } => {
                 if let Some(v) = l.tile(key) {
                     self.set_line(&l.key, json!(v));
+                }
+            }
+            Kind::Screens { .. } => {
+                if let Some(v) = l.tile(key) {
+                    self.choose_screen(&l.key, v);
                 }
             }
             Kind::Toggle(v) => self.set_line(key, json!(!v)),
@@ -1836,6 +1865,19 @@ impl Panel {
         if lines.is_empty() || lines.iter().any(|l| l.has(&k) && l.live()) {
             return;
         }
+        // Found by the search, but another monitor's: that one is chosen.
+        let of = self.page().and_then(|p| {
+            let i = self.read.get(&p)?["items"].as_array()?.iter().find(|i| i["id"] == k.as_str())?;
+            i["for"].as_str().map(str::to_owned)
+        });
+        if let Some(s) = &mut self.shown
+            && of.is_some()
+            && s.screen != of
+        {
+            s.screen = of;
+            s.chase = true;
+            return;
+        }
         let tops = self.shown.as_ref().map_or(&[][..], |s| &s.tops);
         let near = tops.iter().position(|t| t.0 == k).and_then(|i| {
             let mut by = tops[i + 1..].iter().chain(tops[..i].iter().rev());
@@ -2064,7 +2106,7 @@ impl Panel {
         };
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
         let page = page_of(s, &self.parts);
-        let lines = page.as_ref().map(|p| lines_of(p, &self.read, &self.set, s.choice.as_deref()));
+        let lines = page.as_ref().map(|p| lines_of(p, &self.read, &self.set, s.choice.as_deref(), s.screen.as_deref()));
         let all = All {
             levels: &self.levels,
             net: &self.net,
@@ -2147,13 +2189,15 @@ fn lines_of(
     read: &HashMap<String, Value>,
     set: &[(String, String, Value, Instant)],
     choice: Option<&str>,
+    screen: Option<&str>,
 ) -> Vec<Line> {
     match page {
         notes::PAGE => return notes::page(choice),
         tray::PAGE => return tray::page(choice),
         _ => {}
     }
-    let set: Vec<(String, Value)> = set.iter().filter(|x| x.0 == page).map(|x| (x.1.clone(), x.2.clone())).collect();
+    let mut set: Vec<(String, Value)> = set.iter().filter(|x| x.0 == page).map(|x| (x.1.clone(), x.2.clone())).collect();
+    set.extend(screen.map(|v| ("screens".to_owned(), json!(v))));
     read.get(page).map(|v| settings::lines(v, &set, choice)).unwrap_or_default()
 }
 
@@ -2685,6 +2729,7 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
         W::Line(_) if s.choice.is_some() => "A выбрать    B назад",
         W::Line(k) => match all.lines.iter().find(|l| l.has(k)).map(|l| &l.kind) {
             Some(Kind::Tiles { .. }) => "◀ ▶ выбор    A включить    B к разделам",
+            Some(Kind::Screens { .. }) => "◀ ▶ экран    ▼ его настройки    B к разделам",
             Some(Kind::Slider { .. }) => "◀ ▶ изменить    B к разделам",
             Some(Kind::Choice { .. }) => "A список    ◀ ▶ изменить    B к разделам",
             Some(Kind::Toggle(_)) => "A вкл/выкл    B к разделам",
@@ -2772,6 +2817,38 @@ fn card(d: &mut Draw, l: &Line, at: Pos2, w: f32, view: Rect) -> f32 {
     }
     d.hit(r, W::Line(l.key.clone()), 12.0);
     h
+}
+
+/// The monitors in `r`, as big to one another as they are.
+fn screens(d: &mut Draw, l: &Line, value: &str, options: &[settings::Screen], r: Rect) {
+    d.p.rect_filled(r, 14.0, boxed().gamma_multiply(0.6));
+    let rect = |o: &settings::Screen| Rect::from_min_size(pos2(o.at[0], o.at[1]), vec2(o.at[2].max(1.0), o.at[3].max(1.0)));
+    let Some(all) = options.iter().map(rect).reduce(|a, b| a.union(b)) else { return };
+    let room = r.shrink2(vec2(26.0, 22.0));
+    // One alone is not to fill it all.
+    let k = (room.width() / all.width()).min(room.height() / all.height()).min(1.1);
+    for (i, o) in options.iter().enumerate() {
+        let m = rect(o);
+        let b = Rect::from_center_size(r.center() + (m.center() - all.center()) * k, m.size() * k);
+        let on = o.id == value;
+        let fill = if o.off { Color32::from_rgb(26, 29, 38) } else if on { ACCENT } else { Color32::from_rgb(56, 62, 80) };
+        let fg = if o.off { DIM } else if on { Color32::WHITE } else { FG };
+        d.p.rect_filled(b, 8.0, fill);
+        let edge = if on && o.off { ACCENT } else { Color32::from_white_alpha(45) };
+        d.p.rect_stroke(b, 8.0, Stroke::new(if on { 2.0 } else { 1.0 }, edge), egui::StrokeKind::Inside);
+        let c = b.center();
+        let number = (i + 1).to_string();
+        if b.width() > 130.0 && b.height() > 76.0 {
+            line(&d.p, c - vec2(0.0, 24.0), Align2::CENTER_CENTER, &number, 24.0, fg, 40.0);
+            line(&d.p, c + vec2(0.0, 4.0), Align2::CENTER_CENTER, &o.name, 13.5, fg, b.width() - 16.0);
+            line(&d.p, c + vec2(0.0, 22.0), Align2::CENTER_CENTER, &o.note, 11.5, if on && !o.off { Color32::from_rgb(215, 226, 250) } else { DIM }, b.width() - 16.0);
+        } else {
+            line(&d.p, c, Align2::CENTER_CENTER, &number, (b.height() * 0.5).clamp(11.0, 24.0), fg, b.width());
+        }
+        // Small ones are no smaller to a finger.
+        let touch = Rect::from_center_size(c, b.size().max(vec2(44.0, 44.0)));
+        d.hit(touch, W::Line(format!("{}={}", l.key, o.id)), 10.0);
+    }
 }
 
 /// A program's picture, or its first letter.
@@ -2884,6 +2961,18 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
                 }
             }
             y += h + LINE_GAP + 2.0;
+            continue;
+        }
+        if let Kind::Screens { value, options } = &l.kind {
+            let h = if w < 440.0 { 150.0 } else { 220.0 };
+            let r = Rect::from_min_size(pos2(view.left(), top), vec2(w, h));
+            for o in options {
+                s.tops.push((format!("{}={}", l.key, o.id), y, h, true));
+            }
+            y += h + LINE_GAP + 2.0;
+            if r.intersects(view) {
+                screens(d, l, value, options, r);
+            }
             continue;
         }
         if l.kind == Kind::Rule {
@@ -3038,7 +3127,7 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
                 line(&d.p, pos2(right - 30.0, mid), Align2::RIGHT_CENTER, t, 13.0, dim, w - share - 60.0);
             }
             // Drawn above.
-            Kind::Header | Kind::Text | Kind::Tiles { .. } | Kind::Note { .. } | Kind::Item { .. } | Kind::Act { .. } | Kind::Rule | Kind::Curve { .. } => {}
+            Kind::Header | Kind::Text | Kind::Tiles { .. } | Kind::Screens { .. } | Kind::Note { .. } | Kind::Item { .. } | Kind::Act { .. } | Kind::Rule | Kind::Curve { .. } => {}
         }
         if l.live() {
             d.hit(r, W::Line(l.key.clone()), 12.0);

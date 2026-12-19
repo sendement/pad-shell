@@ -129,6 +129,11 @@ pub struct Config {
     /// Hyprland has it), and changing rates: "off", "full" (full-screen
     /// windows), "on", or "" (left to Hyprland's config).
     pub hz: std::collections::BTreeMap<String, f64>,
+    /// Where a monitor is to the device's own screen (the first one, if it
+    /// has none): "left", "right", "above" or "below"; none = as it is.
+    pub place: std::collections::BTreeMap<String, String>,
+    /// The device's own screen off while another is plugged in.
+    pub own_screen_off: bool,
     pub vrr: String,
     /// The lights round the sticks: "" (the device's own), "off" or "color";
     /// which (lights::COLORS), how bright (0..1).
@@ -262,6 +267,8 @@ impl Default for Config {
             idle_screen: 5,
             idle_sleep: 20,
             hz: Default::default(),
+            place: Default::default(),
+            own_screen_off: false,
             vrr: String::new(),
             lights: String::new(),
             lights_color: "white".into(),
@@ -439,6 +446,14 @@ pub fn set_hz(id: &str, hz: Option<f64>) -> anyhow::Result<()> {
     };
     let table: toml_edit::InlineTable = map.iter().map(|(k, v)| (k.as_str(), toml_edit::Value::from(*v))).collect();
     set("hz", toml_edit::value(table))
+}
+
+/// Where a monitor is to the first one.
+pub fn set_place(id: &str, side: &str) -> anyhow::Result<()> {
+    let mut map = Config::load().place;
+    map.insert(id.to_owned(), side.to_owned());
+    let table: toml_edit::InlineTable = map.iter().map(|(k, v)| (k.as_str(), toml_edit::Value::from(v.as_str()))).collect();
+    set("place", toml_edit::value(table))
 }
 
 /// A monitor's scale in a profile; `None`: by itself again.

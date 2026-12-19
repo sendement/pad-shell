@@ -375,6 +375,12 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "saver_level" | "lights_level" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(25.0).round() / 100.0)),
         "saver_tdp" | "saver_light" | "saver_hz" | "saver_lights" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))),
         "lights" | "lights_color" | "vrr" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())),
+        "own_screen_off" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(false))),
+        id if id.starts_with("place:") => config::set_place(&id["place:".len()..], v.as_str().unwrap_or("right")),
+        id if id.starts_with("profile_on:") => {
+            let p = if v.as_str() == Some("pc") { "pc" } else { "game" };
+            h.eval(&format!("padshell.set_profile(\"{p}\", {})", crate::hypr::lua_str(&id["profile_on:".len()..]))).await
+        }
         id if id.starts_with("hz:") => config::set_hz(&id[3..], v.as_str().and_then(|s| s.parse().ok())),
         "sounds" | "sound_keys" | "sound_notes" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))),
         "sound_pack" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())),
@@ -537,29 +543,123 @@ fn keyboard_page(l: &Lang) -> Value {
     json!({ "title": l.t("Keyboard", "Клавиатура"), "items": items })
 }
 
+/// The monitors drawn as they stand, in mm: each beside the first one.
+fn stand(all: &[((f64, f64), &str)]) -> Vec<[f64; 4]> {
+    const GAP: f64 = 12.0;
+    let Some(&((bw, bh), _)) = all.first() else { return Vec::new() };
+    let (mut right, mut left, mut up, mut down) = (bw + GAP, -GAP, -GAP, bh + GAP);
+    all.iter()
+        .enumerate()
+        .map(|(i, &((w, h), side))| {
+            let (x, y) = match side {
+                _ if i == 0 => (0.0, 0.0),
+                "left" => {
+                    left -= w + GAP;
+                    (left + GAP, (bh - h) / 2.0)
+                }
+                "above" => {
+                    up -= h + GAP;
+                    ((bw - w) / 2.0, up + GAP)
+                }
+                "below" => {
+                    down += h + GAP;
+                    ((bw - w) / 2.0, down - h - GAP)
+                }
+                _ => {
+                    right += w + GAP;
+                    (right - w - GAP, (bh - h) / 2.0)
+                }
+            };
+            [x, y, w, h]
+        })
+        .collect()
+}
+
 fn screen_page(l: &Lang) -> Value {
     let cfg = Config::load();
     let pct = |s: f64| format!("{} %", (s * 100.0).round());
-    let mut items = vec![json!({ "type": "text", "text": l.t(
-        "How big programs are on each screen. The shell and lenta keep their own size.",
-        "Какими крупными будут программы на каждом экране. У шелла и Lenta размер свой.") })];
-    for m in crate::screen::monitors() {
-        let name = if m.built_in() { l.t("Built-in screen", "Встроенный экран").to_owned() } else { m.id.clone() };
-        items.push(json!({ "type": "header", "text": name }));
+    let mut mons = crate::screen::monitors();
+    let first = crate::screen::first_of(&mons).map(|m| m.name.clone());
+    mons.sort_by_key(|m| (Some(&m.name) != first.as_ref(), !m.built_in()));
+    let off = crate::screen::own_off();
+    let own_name = l.t("Built-in screen", "Встроенный экран");
+    let name = |m: &crate::screen::Mon| if m.built_in() { own_name.to_owned() } else { m.title.clone() };
+    // The picture: which is which, as big as they are.
+    let mut shapes: Vec<((f64, f64), &str)> = Vec::new();
+    let mut options = Vec::new();
+    if let Some((id, mm)) = &off {
+        shapes.push((if mm.0 > 0.0 { *mm } else { (150.0, 90.0) }, ""));
+        options.push(json!({ "value": id, "label": own_name, "note": l.t("off", "выключен"), "off": true }));
+    }
+    for m in &mons {
+        let side = match (&off, mons.first()) {
+            (Some(_), _) => cfg.place.get(&m.id).map_or("right", String::as_str),
+            (None, Some(b)) if b.name != m.name => m.side(b),
+            _ => "",
+        };
+        shapes.push((m.glass(), side));
+        options.push(json!({ "value": m.id, "label": name(m), "note": format!("{}×{}", m.px.0, m.px.1) }));
+    }
+    for (o, r) in options.iter_mut().zip(stand(&shapes)) {
+        o["box"] = json!(r);
+    }
+    let now = mons.iter().find(|m| m.focused).or(mons.first()).map(|m| m.id.clone()).unwrap_or_default();
+    let mut items = vec![json!({ "type": "screens", "id": "screens", "value": now, "options": options })];
+    let own_item = |id: &str| json!({ "type": "toggle", "id": "own_screen_off", "for": id,
+        "label": l.t("Off with another screen", "Выключать при внешнем мониторе"), "value": cfg.own_screen_off,
+        "hint": l.t("It comes back when the cable is pulled out", "Включится сам, когда монитор отключат") });
+    let mut n = 0;
+    let mut number = |name: &str| {
+        n += 1;
+        format!("{n} · {name}")
+    };
+    if let Some((id, _)) = &off {
+        items.push(json!({ "type": "header", "for": id, "text": number(own_name) }));
+        items.push(json!({ "type": "text", "for": id, "text": l.t("Off: another screen is plugged in.", "Выключен: подключён внешний монитор.") }));
+        items.push(own_item(id));
+    }
+    for (k, m) in mons.iter().enumerate() {
+        let mut own = vec![json!({ "type": "header", "text": number(&name(m)) })];
         let size = m.diag().map(|d| format!(", {d:.0} {}", l.t("in", "дюйм."))).unwrap_or_default();
-        items.push(json!({ "type": "info", "label": m.name, "value": format!("{}×{}{size}, {:.0} {}", m.px.0, m.px.1, m.hz, l.t("Hz", "Гц")) }));
+        own.push(json!({ "type": "info", "label": m.name, "value": format!("{}×{}{size}, {:.0} {}", m.px.0, m.px.1, m.hz, l.t("Hz", "Гц")) }));
+        own.push(json!({ "type": "choice", "id": format!("profile_on:{}", m.name), "label": l.t("Profile", "Профиль"), "value": crate::profile::of(&m.id), "options": [
+            { "value": "game", "label": l.t("Game", "Игровой") },
+            { "value": "pc", "label": l.t("PC", "ПК") },
+        ] }));
+        if m.built_in() {
+            own.push(own_item(&m.id));
+        }
+        if k > 0 && off.is_none() {
+            let to = match mons[0].built_in() {
+                true => l.t("From the built-in screen", "Относительно встроенного экрана"),
+                false => l.t("From the first screen", "Относительно первого экрана"),
+            };
+            own.push(json!({ "type": "choice", "id": format!("place:{}", m.id), "label": l.t("Where it stands", "Где стоит"), "value": m.side(&mons[0]), "options": [
+                { "value": "left", "label": l.t("Left", "Слева") },
+                { "value": "right", "label": l.t("Right", "Справа") },
+                { "value": "above", "label": l.t("Above", "Сверху") },
+                { "value": "below", "label": l.t("Below", "Снизу") },
+            ], "hint": to }));
+        }
         if m.rates.len() > 1 {
             let mut options = vec![json!({ "value": "", "label": l.t("As Hyprland has it", "Как настроено в Hyprland") })];
             options.extend(m.rates.iter().map(|r| json!({ "value": format!("{r:.2}"), "label": format!("{r:.0} {}", l.t("Hz", "Гц")) })));
             let value = cfg.hz.get(&m.id).and_then(|h| m.rates.iter().find(|r| (*r - h).abs() < 0.6)).map_or(String::new(), |r| format!("{r:.2}"));
-            items.push(json!({ "type": "choice", "id": format!("hz:{}", m.id), "label": l.t("Refresh rate", "Частота"), "value": value, "options": options,
+            own.push(json!({ "type": "choice", "id": format!("hz:{}", m.id), "label": l.t("Refresh rate", "Частота"), "value": value, "options": options,
                 "hint": if crate::saver::on() && cfg.saver_hz && m.built_in() { l.t("The saver holds 60 Hz now", "Сейчас экономия держит 60 Гц") } else { "" } }));
         }
-        for (key, pc, label) in [("scale_game", false, l.t("In the game profile", "В игровом профиле")), ("scale_pc", true, l.t("In the PC profile", "В профиле ПК"))] {
+        for (key, pc, label) in [
+            ("scale_game", false, l.t("Scale in the game profile", "Масштаб в игровом профиле")),
+            ("scale_pc", true, l.t("Scale in the PC profile", "Масштаб в профиле ПК")),
+        ] {
             let mut options = vec![json!({ "value": "auto", "label": format!("{} ({})", l.t("Auto", "Авто"), pct(m.auto())) })];
             options.extend(m.choices().into_iter().map(|s| json!({ "value": format!("{s:.4}"), "label": pct(s) })));
             let value = m.chosen(&cfg, pc).map_or("auto".into(), |_| format!("{:.4}", m.wanted(&cfg, pc)));
-            items.push(json!({ "type": "choice", "id": format!("{key}:{}", m.id), "label": label, "value": value, "options": options }));
+            own.push(json!({ "type": "choice", "id": format!("{key}:{}", m.id), "label": label, "value": value, "options": options }));
+        }
+        for mut i in own {
+            i["for"] = json!(m.id);
+            items.push(i);
         }
     }
     items.push(json!({ "type": "header", "text": l.t("All screens", "Все экраны") }));
@@ -570,8 +670,8 @@ fn screen_page(l: &Lang) -> Value {
         { "value": "on", "label": l.t("Always", "Всегда") },
     ], "hint": l.t("The screen waits for the game's frames: smoother below the full rate", "Экран подстраивается под кадры игры: плавнее, когда она не вытягивает полную частоту") }));
     items.push(json!({ "type": "text", "text": l.t(
-        "Steam and other X11 programs learn the scale when they start: restart them after a change.",
-        "Steam и другие программы X11 узнают масштаб при запуске: после смены их надо перезапустить.") }));
+        "The scale is of programs; the shell and lenta keep their own size. Steam and other X11 programs learn it when they start: restart them after a change.",
+        "Масштаб меняет размер программ, у шелла и Lenta он свой. Steam и другие программы X11 узнают его при запуске: после смены их надо перезапустить.") }));
     json!({ "title": l.t("Screen", "Экран"), "items": items })
 }
 

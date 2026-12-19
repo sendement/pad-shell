@@ -132,6 +132,21 @@ local function keep_focus(f, on)
     if not ok then error(err, 0) end
 end
 
+-- The focus and the mouse on this monitor again, once it has moved: the
+-- mouse stays where it was, or at the edge of another.
+function P.look_at(name)
+    hl.timer(function()
+        local m, at = hl.get_monitor(name), hl.get_cursor_pos()
+        if not m or not at then return end
+        local w, h = m.width / m.scale, m.height / m.scale
+        if m.transform % 2 == 1 then w, h = h, w end
+        if at.x < m.x or at.x >= m.x + w or at.y < m.y or at.y >= m.y + h then
+            hl.dispatch(hl.dsp.cursor.move({ x = math.floor(m.x + w / 2), y = math.floor(m.y + h / 2) }))
+        end
+        hl.dispatch(hl.dsp.focus({ monitor = name }))
+    end, { timeout = 300, type = "oneshot" })
+end
+
 local function is_launcher(w)
     for _, c in ipairs(P.launcher) do
         if w.class == c or w.initial_class == c then return true end
@@ -391,6 +406,41 @@ local function bind_touch()
     if own and n == 1 then hl.device({ name = name, output = own }) end
 end
 
+-- The device's own screen off while another is plugged in (the setting is
+-- told by src/screen.rs). Decided here, in the compositor: with the shell
+-- gone and the cable out it must come back all the same.
+local function real_external(m)
+    return not built_in(m) and not m.is_mirror and m.name ~= "FALLBACK" and not m.name:match("^HEADLESS")
+end
+local function check_own()
+    local own, other
+    for _, m in ipairs(hl.get_monitors()) do
+        if built_in(m) then own = m elseif real_external(m) then other = m end
+    end
+    if own then
+        if P.own_wanted_off and other then
+            P.own = {
+                output = own.name, disabled = false, mode = "preferred", scale = own.scale, transform = own.transform,
+                position = (own.x == 0 and own.y == 0) and "0x0" or "auto",
+            }
+            hl.monitor({ output = own.name, disabled = true })
+        end
+    elseif P.own and not (P.own_wanted_off and other) then
+        hl.monitor(P.own)
+        P.own = nil
+    end
+end
+-- On again at once; off only when the other is there to stay (a monitor
+-- waking up comes and goes). Never from within Hyprland's own event.
+local function check_own_in(ms)
+    if P.own_timer then P.own_timer:set_enabled(false) end
+    P.own_timer = hl.timer(check_own, { timeout = ms, type = "oneshot" })
+end
+function P.own_screen(off)
+    P.own_wanted_off = off
+    check_own_in(off and 1500 or 50)
+end
+
 -- Monitors came or went.
 local function settle()
     assign()
@@ -416,6 +466,8 @@ P.subs = {
     hl.on("monitor.focused", save),
     hl.on("monitor.added", settle_soon),
     hl.on("monitor.removed", settle_soon),
+    hl.on("monitor.added", function() check_own_in(2000) end),
+    hl.on("monitor.removed", function() check_own_in(50) end),
 }
 
 -- The finger circles, magnifiers and the radial menu come and go and move:

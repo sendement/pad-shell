@@ -138,6 +138,9 @@ pub enum Kind {
     Choice { value: Value, words: String, options: Vec<(Value, String)>, open: bool },
     /// A choice as a row of tiles: value, name, a word under it.
     Tiles { value: String, options: Vec<(String, String, String)> },
+    /// The monitors as they stand; the lines marked `for` another than the
+    /// one chosen are left out.
+    Screens { value: String, options: Vec<Screen> },
     /// One of them, of the choice with this id.
     Opt { of: String, value: Value, on: bool },
     /// Text to type; dots instead of it.
@@ -160,6 +163,17 @@ pub enum Kind {
     Rule,
 }
 
+/// A monitor in the picture of them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Screen {
+    pub id: String,
+    pub name: String,
+    pub note: String,
+    /// Left, top, width, height, in mm.
+    pub at: [f32; 4],
+    pub off: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Line {
     /// Stays the same when the page is read again.
@@ -180,13 +194,14 @@ impl Line {
     pub fn has(&self, key: &str) -> bool {
         match &self.kind {
             Kind::Tiles { options, .. } => self.tile(key).is_some_and(|v| options.iter().any(|o| o.0 == v)),
+            Kind::Screens { options, .. } => self.tile(key).is_some_and(|v| options.iter().any(|o| o.id == v)),
             _ => self.key == key,
         }
     }
 
     /// The tile's value in a key ("profile=fast").
     pub fn tile<'a>(&self, key: &'a str) -> Option<&'a str> {
-        matches!(self.kind, Kind::Tiles { .. }).then(|| key.strip_prefix(self.key.as_str())?.strip_prefix('=')).flatten()
+        matches!(self.kind, Kind::Tiles { .. } | Kind::Screens { .. }).then(|| key.strip_prefix(self.key.as_str())?.strip_prefix('=')).flatten()
     }
 
     /// Where the pad lands on it: of tiles, the one in use.
@@ -196,6 +211,7 @@ impl Line {
                 let v = options.iter().find(|o| o.0 == *value).or(options.first()).map_or("", |o| o.0.as_str());
                 format!("{}={v}", self.key)
             }
+            Kind::Screens { value, .. } => format!("{}={value}", self.key),
             _ => self.key.clone(),
         }
     }
@@ -206,7 +222,13 @@ impl Line {
 pub fn lines(page: &Value, set: &[(String, Value)], open: Option<&str>) -> Vec<Line> {
     let s = |v: &Value| v.as_str().map(str::to_owned).unwrap_or_else(|| if v.is_null() { String::new() } else { v.to_string() });
     let mut out = Vec::new();
+    let mut screen = None;
     for (n, i) in page["items"].as_array().into_iter().flatten().enumerate() {
+        if let (Some(of), Some(now)) = (i["for"].as_str(), &screen)
+            && of != now
+        {
+            continue;
+        }
         let id = s(&i["id"]);
         let v = set.iter().rev().find(|x| x.0 == id).map_or(&i["value"], |x| &x.1);
         let f = |k: &str, or: f64| i[k].as_f64().unwrap_or(or);
@@ -228,6 +250,25 @@ pub fn lines(page: &Value, set: &[(String, Value)], open: Option<&str>) -> Vec<L
                 value: s(v),
                 options: i["options"].as_array().into_iter().flatten().map(|o| (s(&o["value"]), s(&o["label"]), s(&o["note"]))).collect(),
             },
+            "screens" => {
+                let options: Vec<Screen> = i["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|o| Screen {
+                        id: s(&o["value"]),
+                        name: s(&o["label"]),
+                        note: s(&o["note"]),
+                        at: std::array::from_fn(|k| o["box"][k].as_f64().unwrap_or(0.0) as f32),
+                        off: o["off"] == true,
+                    })
+                    .collect();
+                // The one chosen may be gone.
+                let has = |v: &str| options.iter().any(|o| o.id == v);
+                let value = [s(v), s(&i["value"])].into_iter().find(|v| has(v)).or(options.first().map(|o| o.id.clone())).unwrap_or_default();
+                screen = Some(value.clone());
+                Kind::Screens { value, options }
+            }
             "choice" => {
                 options = i["options"]
                     .as_array()
@@ -394,6 +435,22 @@ mod tests {
         assert_eq!(l[1].kind, Kind::Toggle(true));
         assert_eq!(l[3].kind, Kind::Opt { of: "m".into(), value: json!("a"), on: true });
         assert_eq!(l[4].kind, Kind::Opt { of: "m".into(), value: json!("b"), on: false });
+    }
+
+    #[test]
+    fn only_the_chosen_screens_lines() {
+        let p = json!({ "items": [
+            { "type": "screens", "id": "s", "value": "a", "options": [
+                { "value": "a", "label": "A", "box": [0, 0, 150, 90] }, { "value": "b", "label": "B", "box": [162, 0, 810, 350] }] },
+            { "type": "toggle", "id": "x", "label": "X", "for": "a" },
+            { "type": "toggle", "id": "y", "label": "Y", "for": "b" },
+            { "type": "toggle", "id": "z", "label": "Z" },
+        ] });
+        let keys = |set: &[(String, Value)]| lines(&p, set, None).iter().map(|l| l.key.clone()).collect::<Vec<_>>();
+        assert_eq!(keys(&[]), ["s", "x", "z"]);
+        assert_eq!(keys(&[("s".into(), json!("b"))]), ["s", "y", "z"]);
+        assert_eq!(keys(&[("s".into(), json!("gone"))]), ["s", "x", "z"]);
+        assert!(lines(&p, &[], None)[0].has("s=b"));
     }
 
     #[test]

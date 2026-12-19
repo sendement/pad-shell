@@ -13,6 +13,7 @@ mod edges;
 mod fans;
 mod finger;
 mod game;
+mod gyro;
 mod hotkeys;
 mod hypr;
 mod lock;

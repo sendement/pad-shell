@@ -10,9 +10,10 @@
 //! A game may be started to see the pad itself (it is not in the list of
 //! those hidden): then it is the game's, and only Guide is ours.
 
+use crate::gyro;
 use crate::steampad::{self, Ev, Rumble, State, Thumb};
 use evdev::{
-    AbsoluteAxisCode, Device, EventSummary, FFEffect, FFEffectData, FFEffectKind, FFReplay, FFTrigger, KeyCode,
+    AbsoluteAxisCode, Device, EventSummary, EventType, FFEffect, FFEffectData, FFEffectKind, FFReplay, FFTrigger, KeyCode, MiscCode, PropType,
     SynchronizationCode,
 };
 use std::fs::File;
@@ -209,6 +210,10 @@ struct Pad {
     sys: String,
     pad: Device,
     touch: Option<Device>,
+    /// Its sensors, while a game has a use for them.
+    motion: Option<Motion>,
+    /// When they were looked for.
+    looked: Option<Instant>,
     ranges: Vec<(u16, (i32, i32))>,
     size: (i32, i32),
     now: Now,
@@ -226,6 +231,79 @@ struct Raw {
     file: File,
     ids: [Option<u8>; 2],
     pressed: bool,
+}
+
+/// A pad's sensors: what they show, and when it was.
+struct Motion {
+    dev: Device,
+    now: [i32; 6],
+    /// What is one degree a second, one g.
+    unit: [f32; 2],
+    at: Option<Instant>,
+    stamp: Option<i32>,
+    sense: gyro::Motion,
+}
+
+const SENSORS: [AbsoluteAxisCode; 6] =
+    [AbsoluteAxisCode::ABS_RX, AbsoluteAxisCode::ABS_RY, AbsoluteAxisCode::ABS_RZ, AbsoluteAxisCode::ABS_X, AbsoluteAxisCode::ABS_Y, AbsoluteAxisCode::ABS_Z];
+
+impl Motion {
+    fn open(sys: &str) -> Option<Motion> {
+        let sensors = |path: &PathBuf| {
+            let d = Device::open(path).ok()?;
+            d.properties().contains(PropType::ACCELEROMETER).then_some(d)
+        };
+        let dev = nodes().iter().filter(|n| n.0 == sys).find_map(|n| sensors(&n.1))?;
+        dev.set_nonblocking(true).ok()?;
+        let all: Vec<_> = dev.get_absinfo().ok()?.collect();
+        let of = |a: AbsoluteAxisCode| all.iter().find(|x| x.0 == a).map(|x| x.1);
+        let unit = |a, usual| of(a).map(|i| i.resolution()).filter(|r| *r > 0).map_or(usual, |r| r as f32);
+        Some(Motion {
+            now: SENSORS.map(|a| of(a).map_or(0, |i| i.value())),
+            unit: [unit(AbsoluteAxisCode::ABS_RX, 1024.0), unit(AbsoluteAxisCode::ABS_X, 8192.0)],
+            dev,
+            at: None,
+            stamp: None,
+            sense: Default::default(),
+        })
+    }
+
+    /// False: it is gone.
+    fn read(&mut self, mut turned: impl FnMut(f32, f32, f32)) -> bool {
+        let all = match self.dev.fetch_events() {
+            Ok(all) => all,
+            Err(e) => return matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted),
+        };
+        let mut stamp = None;
+        for ev in all {
+            match ev.destructure() {
+                EventSummary::AbsoluteAxis(_, a, v) => {
+                    if let Some(i) = SENSORS.iter().position(|s| *s == a) {
+                        self.now[i] = v;
+                    }
+                }
+                EventSummary::Misc(_, MiscCode::MSC_TIMESTAMP, v) => stamp = Some(v),
+                EventSummary::Synchronization(_, SynchronizationCode::SYN_REPORT, _) => {
+                    // By the pad's own clock (us): over the air they come in
+                    // bunches.
+                    let now = Instant::now();
+                    let dt = match (self.stamp, stamp) {
+                        (Some(a), Some(b)) => (b as u32).wrapping_sub(a as u32) as f32 / 1e6,
+                        _ => self.at.map_or(0.0, |t| (now - t).as_secs_f32()),
+                    };
+                    (self.stamp, self.at) = (stamp.take(), Some(now));
+                    let of = |i: usize| self.now[i] as f32 / self.unit[i / 3];
+                    let aims = gyro::AIM.load(Ordering::SeqCst);
+                    let (x, y) = self.sense.read([of(0), of(1), of(2)], [of(3), of(4), of(5)], dt, aims);
+                    if aims {
+                        turned(x, y, dt);
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
 }
 
 /// The switch of an input device.
@@ -248,7 +326,7 @@ fn nodes() -> Vec<(String, PathBuf)> {
             // tests, one name's beginning).
             let up = std::fs::canonicalize(e.path().join("device/device")).ok();
             let called = std::fs::read_to_string(e.path().join("device/name")).unwrap_or_default();
-            let whose = up.map_or_else(|| called.trim().trim_end_matches(" Touchpad").to_owned(), |p| p.to_string_lossy().into_owned());
+            let whose = up.map_or_else(|| called.trim().trim_end_matches(" Touchpad").trim_end_matches(" Motion Sensors").to_owned(), |p| p.to_string_lossy().into_owned());
             Some((whose, PathBuf::from("/dev/input").join(name)))
         })
         .collect();
@@ -313,6 +391,8 @@ fn find(pads: &mut Vec<Pad>) {
             size: touch.as_ref().map_or((1920, 1080), size),
             pad,
             touch,
+            motion: None,
+            looked: None,
             now: Now::default(),
             told: State::default(),
             off,
@@ -464,6 +544,8 @@ pub fn spawn(tx: UnboundedSender<Ev>, held: Arc<AtomicBool>) -> Sender<Rumble> {
 fn run(tx: UnboundedSender<Ev>, held: Arc<AtomicBool>, rumble: Receiver<Rumble>) {
     let mut pads: Vec<Pad> = Vec::new();
     let mut looked: Option<Instant> = None;
+    // Which of them was used last: another one lying beside does not turn.
+    let mut hand = String::new();
     loop {
         if looked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             looked = Some(Instant::now());
@@ -482,30 +564,57 @@ fn run(tx: UnboundedSender<Ev>, held: Arc<AtomicBool>, rumble: Receiver<Rumble>)
         }
         // The reports come all the time: not waited for when they are a game's.
         let lent = native();
+        let wanted = gyro::WANTED.load(Ordering::SeqCst) && !lent;
+        for p in &mut pads {
+            if !wanted {
+                p.motion = None;
+            } else if p.motion.is_none() && p.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+                p.looked = Some(Instant::now());
+                p.motion = Motion::open(&p.sys);
+                if p.motion.is_some() {
+                    log::info!("sony pad: its gyroscope is in use");
+                }
+            }
+        }
         let touches = |p: &Pad| match &p.raw {
             Some(r) => (!lent).then(|| r.file.as_raw_fd()),
             None => p.touch.as_ref().map(|t| t.as_raw_fd()),
         };
-        let fds = pads.iter().flat_map(|p| [Some(p.pad.as_raw_fd()), touches(p)]).flatten();
+        let fds = pads.iter().flat_map(|p| [Some(p.pad.as_raw_fd()), touches(p), p.motion.as_ref().map(|m| m.dev.as_raw_fd())]).flatten();
         let mut fds: Vec<libc::pollfd> = fds.map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
         // In hand, it may be told to rumble: that waits no longer.
         let wait = if pads.is_empty() { 2000 } else if mine { 20 } else { 250 };
         // SAFETY: as many as there are; the devices outlive the call.
         unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
         pads.retain_mut(|p| {
-            let (size, mut told) = (p.size, p.told);
+            let (size, mut told, sys) = (p.size, p.told, p.sys.clone());
             let here = p.read(|now, _| {
                 let mut s = now.state(size);
                 if native() {
                     s = State::of(s.buttons & GUIDE, [0.0; 4], [0; 2], [None; 2]);
                 }
                 for e in s.since(&told) {
+                    let used = match e {
+                        Ev::Input(e) => e.event_type() == EventType::KEY || crate::pad::tilted(e.code(), e.value()),
+                        _ => true,
+                    };
+                    if used && hand != sys {
+                        hand.clone_from(&sys);
+                    }
                     steampad::IN_HAND.store(steampad::SONY, Ordering::SeqCst);
                     let _ = tx.send(e);
                 }
                 told = s;
             });
             p.told = told;
+            let turned = |x, y, dt| {
+                if hand == p.sys {
+                    let _ = tx.send(Ev::Turn(x, y, dt));
+                }
+            };
+            if p.motion.as_mut().is_some_and(|m| !m.read(turned)) {
+                p.motion = None;
+            }
             if !here {
                 log::info!("sony pad gone");
                 for e in State::default().since(&told) {
@@ -524,7 +633,7 @@ fn run(tx: UnboundedSender<Ev>, held: Arc<AtomicBool>, rumble: Receiver<Rumble>)
 mod tests {
     use super::*;
     use crate::chord::Btn;
-    use evdev::{EventType, InputEvent};
+    use evdev::InputEvent;
 
     const SIZE: (i32, i32) = (1920, 1080);
 

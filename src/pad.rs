@@ -9,6 +9,7 @@
 
 use crate::chord::Btn;
 use crate::finger::{self, Fingers};
+use crate::gyro;
 use crate::remap::{self, Act};
 use crate::steampad;
 use anyhow::{Context, Result};
@@ -493,7 +494,7 @@ pub fn used_ago() -> std::time::Duration {
 }
 
 /// Pushed for real, not a stick's drift.
-fn tilted(code: u16, v: i32) -> bool {
+pub fn tilted(code: u16, v: i32) -> bool {
     let (lo, hi) = virtual_range(code);
     v.abs() as f32 > (hi - lo) as f32 * 0.15
 }
@@ -676,6 +677,8 @@ async fn run(
         }
         // The shell took the pad (or gave it back): nothing stays held.
         let held = h.held.load(Ordering::SeqCst);
+        let aims = by_ext && !held && !lent && desk.is_none() && !out.buttons.steams() && out.buttons.aims();
+        gyro::AIM.store(aims, Ordering::SeqCst);
         if held != was_held {
             if held {
                 out.rest(virt.device_mut());
@@ -729,6 +732,7 @@ async fn run(
                     // A program that gets Steam's copy has them from Steam.
                     let held = h.held.load(Ordering::SeqCst);
                     let ours = !lent && fingers_ok(held, ui, guide_down) && (held || !out.buttons.steams());
+                    out.buttons.touched(i, at.is_some());
                     // Over the shell's own screen it is a finger always.
                     let pad = if held { Default::default() } else { out.buttons.pad(i) };
                     if fingers.rubs(i, &pad) {
@@ -748,6 +752,15 @@ async fn run(
                                 }
                             });
                         }
+                    }
+                }
+                // Let go of meanwhile: late ones are for nobody.
+                Some(steampad::Ev::Turn(x, y, dt)) => {
+                    if aims {
+                        used();
+                        let (by, acts) = out.buttons.turned(x, y, dt);
+                        fingers.shift(by);
+                        out.act(virt.device_mut(), acts);
                     }
                 }
                 // Its thread is no more.
@@ -881,6 +894,7 @@ async fn run(
                 }
                 Some(FingerCmd::Buttons(map)) => {
                     let acts = out.buttons.set(map);
+                    gyro::WANTED.store(out.buttons.gyro(), Ordering::SeqCst);
                     out.act(virt.device_mut(), acts);
                 }
                 Some(FingerCmd::Raise) => {

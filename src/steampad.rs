@@ -25,6 +25,9 @@ pub enum Ev {
     /// -1..1, down positive, and how hard it presses (1: till it clicks);
     /// None: nowhere.
     Touch(usize, Option<(f32, f32, f32)>),
+    /// It was turned, while `gyro::AIM`: to the right and up, in degrees, and
+    /// in how many seconds.
+    Turn(f32, f32, f32),
 }
 
 /// Which of the pads beside the built-in one was used last: it rumbles.

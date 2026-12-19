@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 pub const PAGE: &str = "buttons";
 const ONE: &str = "buttons:";
+const GYRO: &str = "buttons:gyro";
 /// How the pad is drawn: config.toml's.
 const LOOK: &str = "pad_look";
 
@@ -261,6 +262,37 @@ pub struct Timing {
     turbo: Option<Duration>,
 }
 
+/// When turning the pad aims.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum When {
+    #[default]
+    Never,
+    Always,
+    /// While it is held; a thumb on a trackpad.
+    Button(Btn),
+    Touch(usize),
+}
+
+/// Aiming by turning the pad (see `gyro`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Gyro {
+    when: When,
+    /// The right stick's, not the mouse's.
+    stick: bool,
+    sens: f32,
+    /// Of the stick's tilt, what games take for none (of 1).
+    start: f32,
+    /// Up is down.
+    turned: bool,
+}
+
+/// What the mouse goes for a degree, and how fast to turn for the stick to
+/// be at the edge, with the usual `sens`.
+const COUNTS: f32 = 30.0;
+const FULL: f32 = 150.0;
+/// The pad tells of its turns no longer: the stick goes back.
+const LOST: Duration = Duration::from_millis(60);
+
 /// Everything that holds for a window.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Rules {
@@ -270,6 +302,7 @@ pub struct Rules {
     pub sticks: [Stick; 2],
     /// The trackpads: the right one, the left one.
     pub pads: [Pad; 2],
+    pub gyro: Gyro,
     /// Steam gives the program in front the pads it reads itself.
     pub steams: bool,
     /// It is a window of Steam's where it goes by the pads itself.
@@ -534,6 +567,10 @@ pub struct Engine {
     steam_ui: bool,
     sticks: [Stick; 2],
     pads: [Pad; 2],
+    gyro: Gyro,
+    /// Thumbs on the trackpads; what turning makes of the stick, until when.
+    thumbs: [bool; 2],
+    turn: Option<([f32; 2], Instant)>,
     /// Where the sticks are, and which ways they count as pushed.
     tilt: [[i32; 2]; 2],
     lean: [[i32; 2]; 2],
@@ -565,7 +602,7 @@ fn code(b: Btn) -> Option<KeyCode> {
 impl Engine {
     /// Another map. What is held is let go of: it would mean something else.
     pub fn set(&mut self, rules: Rules) -> Vec<Act> {
-        self.pads = rules.pads;
+        (self.pads, self.gyro) = (rules.pads, rules.gyro);
         if rules.buttons == self.map && rules.more == self.more && rules.sticks == self.sticks && (rules.steams, rules.steam_ui) == (self.steams, self.steam_ui) {
             return Vec::new();
         }
@@ -589,7 +626,59 @@ impl Engine {
     }
 
     pub fn maps(&self, b: Btn) -> bool {
-        self.map.contains_key(&b) || self.more.contains_key(&b)
+        self.map.contains_key(&b) || self.more.contains_key(&b) || self.gyro.when == When::Button(b)
+    }
+
+    /// Has the gyroscope anything to do here, and does it now?
+    pub fn gyro(&self) -> bool {
+        self.gyro.when != When::Never
+    }
+
+    pub fn aims(&self) -> bool {
+        match self.gyro.when {
+            When::Never => false,
+            When::Always => true,
+            // Sooner than it is a press.
+            When::Button(Btn::L2) => self.trig[0] > 64,
+            When::Button(Btn::R2) => self.trig[1] > 64,
+            When::Button(b) => self.holds(b),
+            When::Touch(i) => self.thumbs[i],
+        }
+    }
+
+    pub fn touched(&mut self, i: usize, on: bool) {
+        self.thumbs[i] = on;
+    }
+
+    /// The pad was turned: to the right and up, degrees, in so long. How far
+    /// the pointer goes, or what becomes of the stick.
+    pub fn turned(&mut self, x: f32, y: f32, dt: f32) -> ((i32, i32), Vec<Act>) {
+        let g = self.gyro;
+        let y = if g.turned { y } else { -y };
+        if !g.stick {
+            return (self.go([x * COUNTS * g.sens, y * COUNTS * g.sens]), Vec::new());
+        }
+        if dt <= 0.0 {
+            return ((0, 0), Vec::new());
+        }
+        let fast = x.hypot(y) / dt / FULL * g.sens;
+        // Slower than that is a hand at rest.
+        let tilt = if fast < 0.01 { [0.0; 2] } else {
+            let k = (g.start + (1.0 - g.start) * fast).min(1.0) / x.hypot(y);
+            [x * k, y * k]
+        };
+        // Between two reports it wavers: half of the one before.
+        let was = self.turn.map_or(tilt, |t| t.0);
+        self.turn = Some((std::array::from_fn(|i| (was[i] + tilt[i]) / 2.0), Instant::now() + LOST));
+        ((0, 0), self.show())
+    }
+
+    /// The pointer goes so far: whole steps, the rest is kept.
+    fn go(&mut self, by: [f32; 2]) -> (i32, i32) {
+        let all = [self.rest_of[0] + by[0], self.rest_of[1] + by[1]];
+        let whole = all.map(f32::trunc);
+        self.rest_of = [all[0] - whole[0], all[1] - whole[1]];
+        (whole[0] as i32, whole[1] as i32)
     }
 
     pub fn holds(&self, b: Btn) -> bool {
@@ -616,10 +705,11 @@ impl Engine {
 
     /// When something comes of the time alone (see `tick`).
     pub fn due(&self) -> Option<Instant> {
-        self.go.values().filter_map(Go::due).min()
+        self.go.values().filter_map(Go::due).chain(self.turn.map(|t| t.1)).min()
     }
 
     pub fn tick(&mut self, now: Instant) -> Vec<Act> {
+        self.turn = self.turn.filter(|t| t.1 > now);
         for (b, g) in &mut self.go {
             if let Some(t) = self.more.get(b) {
                 g.step(t, now);
@@ -675,6 +765,7 @@ impl Engine {
 
     /// How far it went in so many seconds.
     pub fn moved(&mut self, dt: f32) -> (i32, i32) {
+        let mut by = [0.0; 2];
         for i in (0..2).filter(|i| self.sticks[*i].mode == Mode::Mouse) {
             let (s, (x, y, mag)) = (self.sticks[i], self.at(i));
             if mag <= s.dead || mag == 0.0 {
@@ -682,18 +773,16 @@ impl Engine {
             }
             // Slow near the middle, to aim.
             let t = ((mag - s.dead) / (1.0 - s.dead)).clamp(0.0, 1.0).powf(1.8) * s.sens * SPEED * dt;
-            self.rest_of[0] += x / mag * t;
-            self.rest_of[1] += y / mag * t;
+            by = [by[0] + x / mag * t, by[1] + y / mag * t];
         }
-        let whole = self.rest_of.map(f32::trunc);
-        self.rest_of = [self.rest_of[0] - whole[0], self.rest_of[1] - whole[1]];
-        (whole[0] as i32, whole[1] as i32)
+        self.go(by)
     }
 
     /// Nothing is held any more.
     pub fn rest(&mut self) -> Vec<Act> {
         self.down.clear();
         self.go.clear();
+        self.turn = None;
         (self.tilt, self.lean, self.rest_of) = ([[0; 2]; 2], [[0; 2]; 2], [0.0; 2]);
         self.trig = [0; 2];
         self.show()
@@ -746,8 +835,15 @@ impl Engine {
                 Mode::Mouse => {}
             }
         }
+        if let Some((t, _)) = self.turn.filter(|_| self.aims()) {
+            for a in 0..2 {
+                s.sticks[1][a] = (s.sticks[1][a] + (t[a] * 32767.0) as i32).clamp(-32768, 32767);
+            }
+        }
         for b in &self.down {
             match (self.more.get(b), self.go.get(b)) {
+                // Taken for aiming: not the shell's then.
+                (None, _) if paddle(*b) && !self.map.contains_key(b) => {}
                 (None, _) => s.hold(*b, self.map.get(b), matches!(b, Btn::L2 | Btn::R2)),
                 (Some(t), Some(Go { phase: Phase::Held(what), off: false, .. })) => match (what, &t.hold, &t.double) {
                     (What::Hold, Some((to, _)), _) | (What::Double, _, Some((to, _))) => s.hold(*b, Some(to), false),
@@ -842,6 +938,51 @@ struct Layout {
     sticks: BTreeMap<String, Tilt>,
     /// The trackpads, see `PADS`.
     pads: BTreeMap<String, Rub>,
+    gyro: Turning,
+}
+
+/// Aiming by turning the pad, as it is kept: percents. `when`: "always", a
+/// button's or a trackpad's id; none: never.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Turning {
+    when: String,
+    stick: bool,
+    sens: Option<f64>,
+    start: Option<f64>,
+    turned: bool,
+}
+
+impl Turning {
+    fn when(&self) -> When {
+        match self.when.as_str() {
+            "always" => When::Always,
+            w => PADS.iter().position(|p| *p == w).map(When::Touch).or(button(w).map(When::Button)).unwrap_or_default(),
+        }
+    }
+
+    fn sens(&self) -> f64 {
+        self.sens.unwrap_or(100.0).clamp(10.0, 500.0)
+    }
+
+    fn start(&self) -> f64 {
+        self.start.unwrap_or(20.0).clamp(0.0, 50.0)
+    }
+
+    fn rule(&self) -> Gyro {
+        Gyro { when: self.when(), stick: self.stick, sens: self.sens() as f32 / 100.0, start: self.start() as f32 / 100.0, turned: self.turned }
+    }
+
+    /// In a few words.
+    fn words(&self, l: &Say) -> String {
+        let to = if self.stick { l.t("Right stick", "Правый стик") } else { l.t("Mouse", "Мышь") };
+        match self.when() {
+            When::Never => l.t("Off", "Выключен").to_owned(),
+            When::Always => format!("{to}, {}", l.t("always", "всегда")),
+            When::Button(b) => format!("{to}, {} {}", l.t("with", "пока держишь"), l.button(b)),
+            When::Touch(i) => format!("{to}, {}: {}", l.t("touched", "касание"), pad_name(l, PADS[i]).to_lowercase()),
+        }
+    }
 }
 
 /// What else a button does, as it is kept: targets, times in ms, presses a
@@ -1036,7 +1177,7 @@ impl Layout {
         });
         let stick = |id: &str| self.sticks.get(id).map(|t| Stick { mode: t.mode().1, sens: t.sens() as f32 / 100.0, dead: t.dead() as f32 / 100.0 }).unwrap_or_default();
         let pad = |id: &str| self.pads.get(id).map(|r| Pad { mode: r.of().1, sens: r.sens() as f32 / 100.0, turned: r.turned }).unwrap_or_default();
-        Rules { buttons: self.map(), more: more.collect(), sticks: ["l3", "r3"].map(stick), pads: PADS.map(pad), ..Default::default() }
+        Rules { buttons: self.map(), more: more.collect(), sticks: ["l3", "r3"].map(stick), pads: PADS.map(pad), gyro: self.gyro.rule(), ..Default::default() }
     }
 }
 
@@ -1116,6 +1257,7 @@ fn now(store: &Store, front: Option<&Front>) -> Rules {
             rules.more.retain(|b, _| paddle(*b));
             rules.sticks = Default::default();
             rules.pads = Default::default();
+            rules.gyro = Default::default();
         }
         _ if f.steam => rules = Rules::default(),
         _ => {}
@@ -1181,7 +1323,7 @@ pub fn spawn(pad: crate::pad::Handle) {
                 log::info!("sony pads are {}", if sony { "the game's" } else { "ours" });
             }
             if map != held {
-                log::info!("buttons changed for the window in front: {}, more {}, sticks {:?}, pads {:?}", map.buttons.len(), map.more.len(), map.sticks.map(|s| s.mode), map.pads.map(|p| p.mode));
+                log::info!("buttons changed for the window in front: {}, more {}, sticks {:?}, pads {:?}, gyro {:?}", map.buttons.len(), map.more.len(), map.sticks.map(|s| s.mode), map.pads.map(|p| p.mode), map.gyro.when);
                 pad.buttons(map.clone());
                 held = map;
             }
@@ -1262,6 +1404,15 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
         }
         return p;
     }
+    if page == GYRO {
+        let mut p = gyro_page(l, layout, &whose);
+        if front.as_ref().is_some_and(|f| f.sony)
+            && let Some(items) = p["items"].as_array_mut()
+        {
+            items.insert(0, json!({ "type": "text", "text": native_note(l) }));
+        }
+        return p;
+    }
     let map = layout.map();
     let mut spots: Vec<Value> = BUTTONS
         .iter()
@@ -1314,6 +1465,7 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
     if front.as_ref().is_some_and(|f| f.sony) {
         items.push(json!({ "type": "text", "text": native_note(l) }));
     }
+    items.push(json!({ "type": "link", "page": GYRO, "label": l.t("Aiming by turning the pad", "Прицел поворотом геймпада"), "value": layout.gyro.words(l) }));
     items.push(json!({ "type": "header", "text": format!("{}: {whose}", l.t("Buttons", "Кнопки")) }));
     for (b, id, ..) in BUTTONS {
         let to = map.get(&b);
@@ -1339,7 +1491,7 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
             items.push(json!({ "type": "link", "page": format!("{ONE}{id}"), "label": pad_name(l, id), "value": l.t(r.of().2, r.of().3) }));
         }
     }
-    if !layout.buttons.is_empty() || !layout.more.is_empty() || !layout.sticks.is_empty() || !layout.pads.is_empty() {
+    if layout.gyro != Turning::default() || !layout.buttons.is_empty() || !layout.more.is_empty() || !layout.sticks.is_empty() || !layout.pads.is_empty() {
         items.push(json!({ "type": "button", "id": "clear", "label": l.t("Everything as it was", "Вернуть всё как было"), "text": l.t("Reset", "Сбросить"), "danger": true }));
     }
     if !store.apps.is_empty() {
@@ -1379,6 +1531,49 @@ fn pad_name(l: &Say, id: &str) -> &'static str {
         (_, true) => l.t("Left trackpad", "Левый трекпад"),
         (_, false) => l.t("Right trackpad", "Правый трекпад"),
     }
+}
+
+fn gyro_page(l: &Say, layout: &Layout, whose: &str) -> Value {
+    let g = &layout.gyro;
+    let when = g.when();
+    let held: Vec<(&str, String)> = BUTTONS
+        .iter()
+        .filter(|b| has(l, b.0) || when == When::Button(b.0))
+        .map(|b| (b.1, l.button(b.0)))
+        .chain(PADS.iter().filter(|_| l.style != Style::Xbox).map(|p| (*p, format!("{} ({})", pad_name(l, p), l.t("touched", "касание")))))
+        .collect();
+    let plain = if when == When::Never { "never" } else { &g.when };
+    let one = |v: &str, name: &str| json!({ "value": v, "label": name });
+    let (never, always) = (l.t("Off", "Выключен"), l.t("Always", "Всегда"));
+    let spots: Vec<Value> = held.iter().map(|(id, name)| one(id, name)).collect();
+    let whens: Vec<Value> = [one("never", never), one("always", always)].into_iter().chain(spots.iter().cloned()).collect();
+    let mut items = vec![
+        json!({ "type": "header", "text": l.t("Works while this is held", "Работает, пока держишь") }),
+        json!({ "type": "board", "look": "pad", "style": l.style.id(), "id": "held", "label": g.words(l), "value": g.when, "options": spots }),
+        json!({ "type": "choice", "look": "tiles", "id": "plain", "value": plain, "options": [
+            { "value": "never", "label": never }, { "value": "always", "label": always, "note": l.t("holding nothing", "ничего не зажимая") },
+        ] }),
+        json!({ "type": "choice", "id": "when", "instead": true, "label": l.t("Works", "Работает"), "value": plain,
+            "options": whens }),
+    ];
+    if when != When::Never {
+        items.push(json!({ "type": "header", "text": l.t("What it moves", "Что двигает") }));
+        items.push(json!({ "type": "choice", "look": "tiles", "id": "to", "label": l.t("Moves", "Двигает"), "value": if g.stick { "other" } else { "mouse" }, "options": [
+            { "value": "mouse", "label": l.t("Mouse", "Мышь"), "note": l.t("more exact", "точнее") },
+            { "value": "other", "label": l.t("Right stick", "Правый стик"), "note": l.t("if the game takes no mouse", "если игре мешает мышь") },
+        ] }));
+        items.push(json!({ "type": "slider", "id": "sens", "label": l.t("Sensitivity", "Чувствительность"), "value": g.sens(), "min": 10, "max": 500, "step": 10, "unit": "%" }));
+        if g.stick {
+            items.push(json!({ "type": "slider", "id": "start", "label": l.t("The least tilt", "Начальный наклон"), "value": g.start(), "min": 0, "max": 50, "step": 5, "unit": "%",
+                "hint": l.t("Up, if the game misses small turns; down, if it jumps", "Больше, если игра не замечает мелких движений; меньше, если прицел дёргается") }));
+        }
+        items.push(json!({ "type": "toggle", "id": "turned", "label": l.t("Up is down", "Перевернуть по вертикали"), "value": g.turned }));
+        items.push(json!({ "type": "text", "text": l.t(
+            "If it creeps by itself, put the pad on a table for two seconds: its gyroscope finds its nought.",
+            "Если прицел ползёт сам, положи геймпад на стол на пару секунд: гироскоп найдёт свой ноль.") }));
+    }
+    items.push(json!({ "type": "text", "text": l.t("For now only DualSense and DualShock 4.", "Пока работает только с DualSense и DualShock 4.") }));
+    json!({ "title": format!("{}: {whose}", l.t("Gyroscope", "Гироскоп")), "items": items })
 }
 
 fn pad_page(l: &Say, id: &str, layout: &Layout, whose: &str) -> Value {
@@ -1608,6 +1803,25 @@ fn change(store: &mut Store, front: Option<Front>, page: &str, id: &str, v: &Val
         }
         return Ok(());
     }
+    if page == GYRO {
+        let g = &mut store.layout_mut(class.as_deref()).gyro;
+        let s = v.as_str().unwrap_or_default();
+        match id {
+            "held" | "plain" | "when" => {
+                let when = if s == "never" { String::new() } else { s.to_owned() };
+                let new = Turning { when, ..g.clone() };
+                anyhow::ensure!(s == "never" || new.when() != When::Never, "no such button");
+                *g = new;
+            }
+            // Each has its own measure.
+            "to" => (g.stick, g.sens) = (s == "other", None),
+            "sens" => g.sens = v.as_f64(),
+            "start" => g.start = v.as_f64(),
+            "turned" => g.turned = v.as_bool() == Some(true),
+            _ => anyhow::bail!("no such line"),
+        }
+        return Ok(());
+    }
     if let Some((b, way)) = page.strip_prefix(ONE).and_then(Way::of) {
         let btn = button(b).context("no such button")?;
         return store.layout_mut(class.as_deref()).other(b, |m| {
@@ -1663,6 +1877,7 @@ fn change(store: &mut Store, front: Option<Front>, page: &str, id: &str, v: &Val
             let layout = store.layout_mut(class.as_deref());
             layout.buttons.clear();
             layout.more.clear();
+            layout.gyro = Turning::default();
             layout.sticks.clear();
             layout.pads.clear();
         }
@@ -1877,6 +2092,55 @@ mod tests {
         e.press(Btn::Paddle1, true);
         assert_eq!(e.press(Btn::Paddle1, false), [Act::Usual(Btn::Paddle1, true)]);
         assert_eq!(e.tick(after(70)), [Act::Usual(Btn::Paddle1, false)]);
+    }
+
+    #[test]
+    fn turning_aims() {
+        let l = Say { lang: Lang(true), style: Style::Ps, auto: false };
+        let mut s = Store::default();
+        let set = |s: &mut Store, id: &str, v: Value| change(s, None, GYRO, id, &v);
+        let engine = |s: &Store| { let mut e = Engine::default(); e.set(s.all.rules()); e };
+        assert!(!engine(&s).gyro());
+        set(&mut s, "held", json!("lt")).unwrap();
+        set(&mut s, "sens", json!(200)).unwrap();
+        let back: Store = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        // With the trigger, which stays what it is; by parts of a step too.
+        let mut e = engine(&s);
+        assert!(e.gyro() && !e.aims());
+        assert_eq!(e.trigger(0, 90), [Act::Trig(0, 90)]);
+        assert!(e.aims());
+        assert_eq!(e.turned(1.0, 0.5, 0.004).0, (60, -30));
+        assert!((59..=60).contains(&(0..100).map(|_| e.turned(0.01, 0.0, 0.004).0.0).sum::<i32>()));
+        e.trigger(0, 0);
+        assert!(!e.aims());
+        // The stick: faster is further, and back when the button is up or
+        // the pad says no more.
+        set(&mut s, "to", json!("other")).unwrap();
+        set(&mut s, "held", json!("lb")).unwrap();
+        let mut e = engine(&s);
+        e.press(Btn::L1, true);
+        assert!(matches!(e.turned(0.3, 0.0, 0.004).1[..], [Act::Stick(2, v)] if (v - 19660).abs() < 20));
+        assert_eq!(e.tick(Instant::now() + Duration::from_millis(70)), [Act::Stick(2, 0)]);
+        assert!(e.due().is_none());
+        e.turned(0.3, 0.0, 0.004);
+        assert!(e.press(Btn::L1, false).contains(&Act::Stick(2, 0)));
+        // A paddle that aims is not the shell's, a thumb will do as well.
+        set(&mut s, "held", json!("pl")).unwrap();
+        let mut e = engine(&s);
+        assert!(e.maps(Btn::Paddle1) && e.press(Btn::Paddle1, true).is_empty() && e.aims());
+        set(&mut s, "held", json!("padr")).unwrap();
+        let mut e = engine(&s);
+        e.touched(0, true);
+        assert!(e.aims());
+        assert!(set(&mut s, "held", json!("guide")).is_err());
+        assert!(page_of(&l, PAGE, &s, None).to_string().contains("\"page\":\"buttons:gyro\""));
+        let page = page_of(&l, GYRO, &s, None);
+        let lines = crate::settings::lines(&page, &[], None);
+        assert!(lines.iter().any(|l| l.stop() == "held=padr"));
+        assert!(!lines.iter().any(|l| l.key == "when"));
+        set(&mut s, "plain", json!("never")).unwrap();
+        assert_eq!(s.all.rules().gyro.when, When::Never);
     }
 
     #[test]

@@ -23,6 +23,8 @@ use std::sync::Mutex;
 use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
+mod kept;
+
 pub const PAGE: &str = "buttons";
 const ONE: &str = "buttons:";
 const GYRO: &str = "buttons:gyro";
@@ -1274,6 +1276,10 @@ struct Store {
     all: Layout,
     /// By window class.
     apps: BTreeMap<String, App>,
+    /// One's own, for any game.
+    presets: Vec<kept::Kept>,
+    /// What a preset, or a reset, took the place of: by window class.
+    before: BTreeMap<String, kept::Before>,
 }
 
 fn file() -> PathBuf {
@@ -1581,6 +1587,9 @@ pub fn page(l: &Lang, page: &str) -> Value {
 }
 
 fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
+    if kept::ours(page) {
+        return kept::page(l, page, store, front.as_ref());
+    }
     let own = front.as_ref().and_then(|f| store.apps.get(&f.class));
     let layout = own.map_or(&store.all, |a| &a.layout);
     let whose = own.map_or_else(|| l.t("All games", "Все игры").to_owned(), |a| a.name.clone());
@@ -1668,6 +1677,7 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
     if front.as_ref().is_some_and(|f| f.sony) {
         items.push(json!({ "type": "text", "text": native_note(l) }));
     }
+    items.push(json!({ "type": "link", "page": kept::KEPT, "label": l.t("Layout presets", "Пресеты раскладок"), "value": if store.presets.is_empty() { String::new() } else { format!("{}: {}", l.t("yours", "своих"), store.presets.len()) } }));
     items.push(json!({ "type": "link", "page": GYRO, "label": l.t("Aiming by turning the pad", "Прицел поворотом геймпада"), "value": layout.gyro.words(l) }));
     items.push(json!({ "type": "link", "page": RING, "label": l.t("Hotkeys in a ring", "Меню хоткеев по кругу"), "value": match layout.opener() {
         None => l.t("Off", "Выключено").to_owned(),
@@ -1675,20 +1685,11 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
     } }));
     items.push(json!({ "type": "header", "text": format!("{}: {whose}", l.t("Buttons", "Кнопки")) }));
     for (b, id, ..) in BUTTONS {
-        let to = map.get(&b);
-        let more = layout.more.get(id).map(|m| m.words(l, |t| t.name(l))).unwrap_or_default();
-        if !has(l, b) && to.is_none() && more.is_empty() {
+        let does = does(l, layout, b, id);
+        if !has(l, b) && does.is_none() {
             continue;
         }
-        let plain = match (layout.sticks.get(id).map(Tilt::mode).filter(|m| m.0 != "same"), to) {
-                (None, None) if layout.sticks.contains_key(id) => l.t("Tuned", "Настроен").to_owned(),
-                (None, None) => as_is(l, b),
-                (None, Some(t)) if stick(b) => format!("{} → {}", l.t("press", "нажатие"), t.name(l)),
-                (None, Some(t)) => format!("→ {}", t.name(l)),
-                (Some(m), None) => format!("→ {}", l.t(m.2, m.3)),
-                (Some(m), Some(t)) => format!("→ {}, {} → {}", l.t(m.2, m.3), l.t("press", "нажатие"), t.name(l)),
-            };
-        let value = std::iter::once(plain).chain(more).collect::<Vec<_>>().join(", ");
+        let value = does.unwrap_or_else(|| as_is(l, b));
         items.push(json!({ "type": "link", "page": format!("{ONE}{id}"), "label": l.place(b), "value": value }));
     }
     if l.style != Style::Xbox || !layout.pads.is_empty() {
@@ -1698,8 +1699,8 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
             items.push(json!({ "type": "link", "page": format!("{ONE}{id}"), "label": pad_name(l, id), "value": l.t(r.of().2, r.of().3) }));
         }
     }
-    if layout.ring != Circle::default() || layout.gyro != Turning::default() || !layout.buttons.is_empty() || !layout.more.is_empty() || !layout.sticks.is_empty() || !layout.pads.is_empty() {
-        items.push(json!({ "type": "button", "id": "clear", "label": l.t("Everything as it was", "Вернуть всё как было"), "text": l.t("Reset", "Сбросить"), "danger": true }));
+    if layout.bare() != Layout::default() {
+        items.push(json!({ "type": "button", "id": "clear", "label": l.t("Everything as it was", "Вернуть всё как было"), "hint": l.t("Can be brought back in the presets", "Отменить можно в пресетах раскладок"), "text": l.t("Reset", "Сбросить"), "danger": true }));
     }
     if !store.apps.is_empty() {
         items.push(json!({ "type": "header", "text": l.t("With a layout of their own", "Со своей раскладкой") }));
@@ -1788,6 +1789,22 @@ fn hot_page(l: &Say, layout: &Layout, i: usize, whose: &str) -> Value {
     items.push(json!({ "type": "choice", "id": "place", "label": l.t("Its place", "Место по кругу"), "value": i, "options": places }));
     items.push(json!({ "type": "button", "id": "delete", "label": l.t("Take it out", "Убрать пункт"), "text": l.t("Delete", "Удалить"), "danger": true }));
     json!({ "title": format!("{}: {whose}", h.title(l)), "items": items })
+}
+
+/// What a button, and the stick it is, does other than usual.
+fn does(l: &Say, layout: &Layout, b: Btn, id: &str) -> Option<String> {
+    let to = layout.buttons.get(id).and_then(|t| Target::parse(t));
+    let more = layout.more.get(id).map(|m| m.words(l, |t| t.name(l))).unwrap_or_default();
+    let plain = match (layout.sticks.get(id).map(Tilt::mode).filter(|m| m.0 != "same"), &to) {
+        (None, None) if layout.sticks.contains_key(id) => l.t("Tuned", "Настроен").to_owned(),
+        (None, None) if more.is_empty() => return None,
+        (None, None) => as_is(l, b),
+        (None, Some(t)) if stick(b) => format!("{} → {}", l.t("press", "нажатие"), t.name(l)),
+        (None, Some(t)) => format!("→ {}", t.name(l)),
+        (Some(m), None) => format!("→ {}", l.t(m.2, m.3)),
+        (Some(m), Some(t)) => format!("→ {}, {} → {}", l.t(m.2, m.3), l.t("press", "нажатие"), t.name(l)),
+    };
+    Some(std::iter::once(plain).chain(more).collect::<Vec<_>>().join(", "))
 }
 
 /// `own`: the handheld has a gyroscope too, `fast`: a good one.
@@ -2080,6 +2097,9 @@ fn changed(b: Btn, now: Option<Target>, id: &str, v: &Value) -> Result<Option<Ta
 }
 
 fn change(store: &mut Store, front: Option<Front>, page: &str, id: &str, v: &Value) -> Result<()> {
+    if kept::ours(page) {
+        return kept::change(store, front.as_ref(), page, id, v);
+    }
     let class = front.as_ref().map(|f| f.class.clone());
     if let Some(p) = page.strip_prefix(ONE).filter(|p| PADS.contains(p)) {
         let layout = store.layout_mut(class.as_deref());
@@ -2199,22 +2219,21 @@ fn change(store: &mut Store, front: Option<Front>, page: &str, id: &str, v: &Val
                 // It starts as what holds now.
                 let layout = store.all.clone();
                 store.apps.entry(f.class).or_insert(App { name: f.name, layout });
-            } else {
+            } else if store.apps.contains_key(&f.class) {
+                kept::remember(store, Some(&f.class));
                 store.apps.remove(&f.class);
             }
         }
         "who" => store.layout_mut(class.as_deref()).who = v.as_str().filter(|v| matches!(*v, "auto" | "shell" | "steam" | "both")).context("no such choice")?.to_owned(),
         "clear" => {
+            kept::remember(store, class.as_deref().filter(|c| store.apps.contains_key(*c)));
             let layout = store.layout_mut(class.as_deref());
-            layout.buttons.clear();
-            layout.more.clear();
-            layout.gyro = Turning::default();
-            layout.ring = Circle::default();
-            layout.sticks.clear();
-            layout.pads.clear();
+            *layout = Layout { who: std::mem::take(&mut layout.who), ..Layout::default() };
         }
         id => {
-            store.apps.remove(id.strip_prefix("unpin:").context("no such line")?);
+            let class = id.strip_prefix("unpin:").context("no such line")?;
+            store.apps.remove(class);
+            store.before.remove(class);
         }
     }
     Ok(())
@@ -2238,7 +2257,7 @@ pub fn set(l: &Lang, on: &str, id: &str, v: &Value) -> Value {
         // To the new line; from the one that is gone, or somewhere else.
         Ok(mut store) if on == RING && id == "add" => json!({ "open": format!("{HOT}{}", store.layout_mut(front.as_ref().map(|f| f.class.as_str())).ring.items.len() - 1) }),
         Ok(_) if on.starts_with(HOT) && matches!(id, "delete" | "place") => json!({ "back": true }),
-        Ok(store) => page_of(&say(l), on, &store, front),
+        Ok(store) => kept::answer(l, on, id, &store).unwrap_or_else(|| page_of(&say(l), on, &store, front)),
         Err(e) => json!({ "error": format!("{}: {e:#}", l.t("Not saved", "Не сохранено")) }),
     }
 }

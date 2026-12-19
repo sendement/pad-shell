@@ -1648,6 +1648,10 @@ impl Panel {
             (Some(i), false) => s.tops[..i].iter().rev().find(|t| t.3 && t.1 != s.tops[i].1),
             _ => None,
         };
+        // Over a picture that stays in place there is nothing to scroll to.
+        if !down && i.is_some_and(|i| s.tops[i].1 < 0.0) {
+            return;
+        }
         // A long text on the way is read first.
         let far = |t: &(String, f32, f32, bool)| if down { t.1 - s.scroll_to > h } else { t.1 + t.2 < s.scroll_to };
         match next.filter(|t| !far(t)) {

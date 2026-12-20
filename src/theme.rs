@@ -241,7 +241,8 @@ pub fn apply_hypr() {
     );
     // What sticks to the docks is as they are. Only the wallpaper is blurred
     // under them (`xray`): else each has its neighbour's dark edge smeared
-    // into its own, a band along the joint.
+    // into its own, a band along the joint. Not over a full-screen window
+    // (`over`).
     let (mut own, mut docks) = (vec!["keyboard"], vec!["bar", "dash"]);
     for (name, stuck) in [("start", t.start), ("note", t.notes), ("list", t.lists)] {
         if stuck.is_some() { docks.push(name) } else { own.push(name) }
@@ -254,6 +255,9 @@ pub fn apply_hypr() {
          if PS_BLUR_BAR then PS_BLUR_BAR:set_enabled(false) end; \
          PS_BLUR_BAR = hl.layer_rule({{ name = \"pad-shell-blur-bar\", match = {{ namespace = \"pad-shell-({docks})\" }}, blur = true, xray = true, ignore_alpha = 0.2 }}); \
          PS_BLUR_BAR:set_enabled({bar}); \
+         if PS_BLUR_OVER then PS_BLUR_OVER:set_enabled(false) end; \
+         PS_BLUR_OVER = hl.layer_rule({{ name = \"pad-shell-blur-over\", match = {{ namespace = \"pad-shell-({docks})\" }}, blur = true, xray = false, ignore_alpha = 0.2 }}); \
+         PS_BLUR_OVER:set_enabled({over}); \
          if PS_BLUR_PANEL then PS_BLUR_PANEL:set_enabled(false) end; \
          PS_BLUR_PANEL = hl.layer_rule({{ name = \"pad-shell-blur-panel\", match = {{ namespace = \"pad-shell-panel\" }}, blur = true, ignore_alpha = {panel_alpha} }}); \
          PS_BLUR_PANEL:set_enabled({panel}); \
@@ -264,6 +268,7 @@ pub fn apply_hypr() {
          if padshell.look then padshell.look() end end",
         close = crate::config::Config::load().pc_close_launcher,
         blur = t.blur,
+        over = bar && OVER.load(std::sync::atomic::Ordering::Relaxed),
         panel = panel || backdrop,
     );
     // Hyprland may be busy a moment (loading the shell's module at start).
@@ -275,6 +280,26 @@ pub fn apply_hypr() {
             _ => std::thread::sleep(std::time::Duration::from_millis(400)),
         }
     }
+}
+
+/// A full-screen window is under the bar's islands somewhere.
+static OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Over a full-screen window the docks blur what is under them, as it moves:
+/// a game or a video, not the wallpaper behind it. There are no dock bars
+/// there to smear into them. Told by the bar each time it lays itself out.
+pub fn over(now: bool) {
+    if OVER.swap(now, std::sync::atomic::Ordering::Relaxed) == now {
+        return;
+    }
+    let on = now && Config::load().blurs().0;
+    // Not on the bar's thread: Hyprland may take a moment.
+    std::thread::spawn(move || {
+        let lua = format!("if PS_BLUR_OVER then PS_BLUR_OVER:set_enabled({on}) end");
+        if let Err(e) = crate::hypr::request_blocking(&format!("eval {lua}")) {
+            log::warn!("theme: hyprland: {e:#}");
+        }
+    });
 }
 
 /// Windows' corners at 100 %, logical px: as the shell's small cards.

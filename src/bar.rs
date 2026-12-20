@@ -1045,6 +1045,7 @@ impl Bar {
     /// Tell each monitor's bar what it is to become; make those missing.
     fn layout(&mut self, qh: &QueueHandle<Bar>) {
         let d = &self.data;
+        crate::theme::over(d.on && d.monitors.iter().any(|m| m.fullscreen));
         let keep = |s: &Surf| d.monitors.iter().any(|m| m.name == s.output);
         let gl = &self.gl;
         self.surfs.retain_mut(|s| keep(s) || drop_egl(gl, s));

@@ -113,6 +113,14 @@ pub enum Action {
     Fullscreen,
     /// The whole workspace, the dock left in sight.
     Maximize,
+    /// The window a place that way among the others.
+    MoveWin(Dir),
+    /// The border between windows moved that way.
+    Resize(Dir),
+    /// To the window in focus before.
+    LastWindow,
+    /// The microphone off or on again.
+    MicMute,
     FloatToggle,
     Close,
     Osk,

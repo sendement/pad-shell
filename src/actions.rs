@@ -1,7 +1,10 @@
 //! What each shell action does in Hyprland.
 
 use crate::sfx::{self, Sound};
-use crate::chord::Action;
+use crate::chord::{Action, Dir};
+
+/// How far a key moves the border between windows, px.
+const RESIZE: i32 = 40;
 use crate::hypr::Hypr;
 use crate::switcher::{Card, Open, Win};
 use anyhow::{Context, Result};
@@ -102,6 +105,23 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
         Action::Maximize => {
             h.dispatch("hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"toggle\" })")
                 .await
+        }
+        Action::MoveWin(d) => h.dispatch(&format!("hl.dsp.window.move({{ direction = \"{}\" }})", d.name())).await,
+        Action::Resize(d) => {
+            // Left and up move the border so, whichever side the window is.
+            let (x, y) = match d {
+                Dir::Left => (-RESIZE, 0),
+                Dir::Right => (RESIZE, 0),
+                Dir::Up => (0, -RESIZE),
+                Dir::Down => (0, RESIZE),
+            };
+            h.dispatch(&format!("hl.dsp.window.resize({{ x = {x}, y = {y}, relative = true }})")).await
+        }
+        Action::LastWindow => h.dispatch("hl.dsp.focus({ last = true })").await,
+        Action::MicMute => {
+            let out = tokio::task::spawn_blocking(|| std::process::Command::new("wpctl").args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"]).status()).await??;
+            anyhow::ensure!(out.success(), "wpctl: {out}");
+            Ok(())
         }
         Action::FloatToggle => h.dispatch("hl.dsp.window.float({ action = \"toggle\" })").await,
         Action::Close => {

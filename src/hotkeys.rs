@@ -42,8 +42,18 @@ const ACTS: &[(&str, &str, &str, &str, Action)] = &[
     ("power", "shell", "Power menu", "Меню питания", Action::PowerMenu),
     ("lock", "shell", "Lock", "Заблокировать", Action::Lock),
     ("screen_off", "shell", "Screen off", "Погасить экран", Action::ScreenOff),
+    ("mic", "shell", "Microphone off or on", "Выключить или включить микрофон", Action::MicMute),
     ("fullscreen", "windows", "Full screen", "На весь экран", Action::Fullscreen),
     ("maximize", "windows", "Maximize, the dock stays", "Развернуть, док остаётся", Action::Maximize),
+    ("last_window", "windows", "The window before", "Предыдущее окно", Action::LastWindow),
+    ("move_left", "windows", "The window a place left", "Окно на место левее", Action::MoveWin(Dir::Left)),
+    ("move_right", "windows", "The window a place right", "Окно на место правее", Action::MoveWin(Dir::Right)),
+    ("move_up", "windows", "The window a place up", "Окно на место выше", Action::MoveWin(Dir::Up)),
+    ("move_down", "windows", "The window a place down", "Окно на место ниже", Action::MoveWin(Dir::Down)),
+    ("resize_left", "windows", "The border between windows left", "Граница окон влево", Action::Resize(Dir::Left)),
+    ("resize_right", "windows", "The border between windows right", "Граница окон вправо", Action::Resize(Dir::Right)),
+    ("resize_up", "windows", "The border between windows up", "Граница окон вверх", Action::Resize(Dir::Up)),
+    ("resize_down", "windows", "The border between windows down", "Граница окон вниз", Action::Resize(Dir::Down)),
     ("float", "windows", "Floating window", "Плавающее окно", Action::FloatToggle),
     ("close", "windows", "Close the window", "Закрыть окно", Action::Close),
     ("focus_left", "windows", "To the window at the left", "К окну слева", Action::Focus(Dir::Left)),
@@ -63,7 +73,7 @@ const ACTS: &[(&str, &str, &str, &str, Action)] = &[
 ];
 
 /// The chords a keyboard has from the start; those of hyprland.lua give way.
-const KEYS_SET: [(&str, &str); 17] = [
+const KEYS_SET: [(&str, &str); 37] = [
     ("SUPER + Tab", "switcher"),
     ("SUPER + SPACE", "layout"),
     ("SUPER + A", "panel"),
@@ -77,6 +87,26 @@ const KEYS_SET: [(&str, &str); 17] = [
     ("XF86AudioPrev", "track_prev"),
     ("SUPER + Q", "close"),
     ("SUPER + M", "maximize"),
+    ("ALT + Tab", "last_window"),
+    ("SUPER + left", "focus_left"),
+    ("SUPER + right", "focus_right"),
+    ("SUPER + up", "focus_up"),
+    ("SUPER + down", "focus_down"),
+    ("SUPER + SHIFT + left", "move_left"),
+    ("SUPER + SHIFT + right", "move_right"),
+    ("SUPER + SHIFT + up", "move_up"),
+    ("SUPER + SHIFT + down", "move_down"),
+    ("SUPER + ALT + left", "resize_left"),
+    ("SUPER + ALT + right", "resize_right"),
+    ("SUPER + ALT + up", "resize_up"),
+    ("SUPER + ALT + down", "resize_down"),
+    ("SUPER + CTRL + left", "ws_prev"),
+    ("SUPER + CTRL + right", "ws_next"),
+    ("SUPER + CTRL + SHIFT + left", "move_prev"),
+    ("SUPER + CTRL + SHIFT + right", "move_next"),
+    ("SUPER + O", "other_monitor"),
+    ("SUPER + SHIFT + O", "send_monitor"),
+    ("XF86AudioMicMute", "mic"),
     ("SUPER + ALT + T", "terminal"),
     ("SUPER + W", "browser"),
     ("SUPER + S", "hidden"),
@@ -357,7 +387,13 @@ fn lua(cfg: &Config, me: &str, over: &[String], theirs: &[String]) -> String {
             false => action(target).map(|_| format!("{me} do {target}")),
         };
         if let Some(c) = cmd {
-            o += &format!("add({}, {}, {})\n", lua_str(keys), lua_str(target), run(&c));
+            // Held, the border goes on moving; the microphone also locked.
+            let opts = match target.as_str() {
+                t if t.starts_with("resize_") => ", { repeating = true }",
+                "mic" => ", { locked = true }",
+                _ => "",
+            };
+            o += &format!("add({}, {}, {}{opts})\n", lua_str(keys), lua_str(target), run(&c));
         }
     }
     o

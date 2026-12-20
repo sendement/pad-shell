@@ -1,0 +1,27 @@
+#!/bin/sh
+# Root's part of the switch "Guard of port 8080" (pad-shell runs it with
+# pkexec): on | off. Off frees the port for other programs, and is refused
+# while Steam has it open: without the guard anybody could get in.
+set -eu
+PATH=/usr/bin
+case "${1:-}" in
+on)
+    systemctl enable pad-shell-steam-guard.service pad-shell-steam.socket
+    systemctl restart pad-shell-steam-guard.service
+    systemctl start pad-shell-steam.socket
+    ;;
+off)
+    if ss -Hltnp 'sport = :8080' | grep -q '"steam'; then
+        echo "Steam holds the port" >&2
+        exit 3
+    fi
+    systemctl disable --now pad-shell-steam.socket
+    systemctl stop pad-shell-steam.service
+    systemctl disable --now pad-shell-steam-guard.service
+    nft destroy table inet pad_shell_steam
+    ;;
+*)
+    echo "on | off" >&2
+    exit 2
+    ;;
+esac

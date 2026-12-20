@@ -3,7 +3,8 @@
 //! over; here they get their importance, and the port its file. The port is
 //! asked for only while the guard (pad-shell-steam.nft) stands.
 
-use crate::config::Config;
+use crate::config::{self, Config};
+use crate::lenta::Lang;
 use crate::icons;
 use crate::notes;
 use anyhow::{Context, Result, bail};
@@ -16,6 +17,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+/// Root's part of the switch, run through pkexec.
+const GUARD: &str = "/usr/local/lib/pad-shell/pad-shell-steam-guard";
 const SOCKET: &str = "/run/pad-shell-steam.sock";
 const PORT: u16 = 8080;
 const LOOK: Duration = Duration::from_secs(2);
@@ -60,7 +63,7 @@ pub fn open(id: u32) {
 
 /// The helper is installed.
 pub fn here() -> bool {
-    Path::new(SOCKET).exists()
+    Path::new(GUARD).exists()
 }
 
 /// The guard refuses us as "prohibited", whether anybody listens or not.
@@ -79,6 +82,86 @@ fn listens(table: &str) -> bool {
         let mut f = l.split_whitespace().skip(1);
         f.next().is_some_and(|a| a.ends_with(&format!(":{PORT:04X}"))) && f.nth(1) == Some("0A")
     })
+}
+
+/// Steam itself has it, not some other server.
+fn held() -> bool {
+    port_open()
+        && std::fs::read_dir("/proc").is_ok_and(|d| {
+            d.flatten().any(|e| std::fs::read(e.path().join("cmdline")).is_ok_and(|c| debugged(&c)))
+        })
+}
+
+fn debugged(cmdline: &[u8]) -> bool {
+    let mut args = cmdline.split(|b| *b == 0);
+    args.next().is_some_and(|p| p.ends_with(b"steamwebhelper")) && args.any(|a| a == format!("--remote-debugging-port={PORT}").as_bytes())
+}
+
+/// The two switches of the settings.
+pub fn set(l: &Lang, id: &str, on: bool) -> Result<()> {
+    if on && !here() {
+        bail!("{}", l.t("Needs its helper: install-steam.sh", "Нужен помощник: install-steam.sh"));
+    }
+    if id == "steam_guard" && !on {
+        // In this order, or the port would stand open for a while.
+        if Config::load().notes_steam {
+            bail!("{}", l.t("Turn Steam's notifications off first", "Сначала выключите уведомления Steam"));
+        }
+        if held() {
+            bail!("{}", l.t("Steam still holds the port: close it or start it anew, then turn this off", "Steam ещё держит порт: закройте или перезапустите его, потом выключите защиту"));
+        }
+    }
+    config::set(id, toml_edit::value(on))?;
+    if on == guarded() || (id == "notes_steam" && !on) {
+        return Ok(());
+    }
+    config::set("steam_guard", toml_edit::value(on))?;
+    // On its own: this process ends with the answer, the password takes time.
+    let me = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "pad-shell".into());
+    let (ok, e) = crate::lenta_net::act("systemd-run", &["--user", "--collect", "--quiet", &me, "steam-guard", if on { "on" } else { "off" }], 5);
+    if !ok {
+        settle(guarded())?;
+        bail!("{e}");
+    }
+    Ok(())
+}
+
+/// The switches as things are: no guard, no notifications.
+fn settle(guard: bool) -> Result<()> {
+    config::set("steam_guard", toml_edit::value(guard))?;
+    if !guard && Config::load().notes_steam {
+        config::set("notes_steam", toml_edit::value(false))?;
+    }
+    Ok(())
+}
+
+/// `pad-shell steam-guard on|off`: ask root, then say how it went.
+pub async fn switch(on: bool) -> Result<()> {
+    // The daemon takes the port's file away first.
+    let ours = crate::profile::state_dir().join("steam-port");
+    for _ in 0..50 {
+        if on || !ours.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let out = std::process::Command::new("pkexec").args([GUARD, if on { "on" } else { "off" }]).output()?;
+    let bad = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    let now = guarded();
+    settle(now)?;
+    let words = match out.status.code() {
+        Some(0) if now == on => if on { "Защита порта 8080 включена" } else { "Защита порта 8080 выключена, порт свободен" }.to_owned(),
+        // Dismissed, or not allowed.
+        Some(126 | 127) => "Защита порта 8080: пароль не введён, всё осталось как было".to_owned(),
+        Some(3) => "Защита порта 8080 осталась: Steam ещё держит порт, перезапустите его".to_owned(),
+        _ => {
+            log::warn!("steam's guard: {bad}");
+            format!("Защита порта 8080: не получилось. {}", crate::polkit::plain(&bad, 160))
+        }
+    };
+    println!("{words}");
+    crate::hypr::Hypr::new().note(&words).await;
+    Ok(())
 }
 
 fn steam() -> PathBuf {
@@ -220,6 +303,13 @@ mod tests {
         let t = "  sl  local_address rem_address   st\n   0: 0100007F:1F90 00000000:0000 0A 0:0\n";
         assert!(listens(t));
         assert!(!listens(&t.replace(" 0A ", " 01 ")) && !listens(&t.replace("1F90", "1F91")));
+    }
+
+    #[test]
+    fn who_holds_the_port() {
+        assert!(debugged(b"./steamwebhelper\0-lang=ru\0--remote-debugging-port=8080\0"));
+        assert!(!debugged(b"./steamwebhelper\0-lang=ru\0"));
+        assert!(!debugged(b"grep\0steamwebhelper\0--remote-debugging-port=8080\0"));
     }
 
     #[test]

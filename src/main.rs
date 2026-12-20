@@ -209,6 +209,9 @@ async fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("storage") {
         return storage::run(&std::env::args().nth(2).unwrap_or_default()).await;
     }
+    if std::env::args().nth(1).as_deref() == Some("steam-guard") {
+        return steamnotes::switch(std::env::args().nth(2).as_deref() == Some("on")).await;
+    }
     if std::env::args().nth(1).as_deref() == Some("wall") {
         return wall::run(&std::env::args().nth(2).unwrap_or_default(), std::env::args().nth(3).as_deref());
     }

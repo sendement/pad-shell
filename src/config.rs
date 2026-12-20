@@ -129,6 +129,8 @@ pub struct Config {
     pub notes_by_app: bool,
     /// Steam's are shown here in place of its own (steamnotes.rs).
     pub notes_steam: bool,
+    /// The guard of Steam's port, as wanted: the truth is the kernel's.
+    pub steam_guard: bool,
     /// The look (theme.rs): accent colour id, corners and room (times the
     /// built-in ones), how much the panels cover, blur under them.
     pub theme_accent: String,
@@ -362,6 +364,7 @@ impl Default for Config {
             notes_stack: true,
             notes_by_app: true,
             notes_steam: false,
+            steam_guard: true,
             theme_accent: "blue".into(),
             pad_look: "auto".into(),
             theme_round: 1.0,

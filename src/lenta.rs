@@ -98,6 +98,12 @@ pub async fn serve() -> Result<()> {
             }
         }
         "press" if page == "notes_set" && id == "sample" => notes_sample(&l),
+        "set" if page == "notes_set" && matches!(id, "notes_steam" | "steam_guard") => {
+            match crate::steamnotes::set(&l, id, req["value"].as_bool().unwrap_or(false)) {
+                Ok(()) => notes_page(&l),
+                Err(e) => json!({ "error": format!("{e:#}") }),
+            }
+        }
         "set" if page == crate::storage::PAGE => crate::storage::set(&l, id, &req["value"]),
         "press" if page == crate::storage::PAGE => crate::storage::press(&l, id),
         "set" if page == crate::wall::PAGE => crate::wall::set(&l, id, &req["value"]),
@@ -456,7 +462,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
             config::set_scale(key == "scale_pc", mon, v.as_str().and_then(|s| s.parse().ok()))
         }
         "notes_toast" | "notes_full" => config::set(id, toml_edit::value(v.as_str().unwrap_or("all"))),
-        "notes_stack" | "notes_by_app" | "notes_steam" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))),
+        "notes_stack" | "notes_by_app" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))),
         "notes_game_pos" | "notes_pc_pos" => config::set(id, toml_edit::value(v.as_str().unwrap_or("top"))),
         "notes_game_size" | "notes_pc_size" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0).round() / 100.0)),
         "notes_time" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(5.0).round())),
@@ -847,14 +853,24 @@ fn notes_page(l: &Lang) -> Value {
         { "value": "none", "label": l.t("None", "Никакие") },
     ]);
     use crate::steamnotes as sn;
+    let guarded = sn::guarded();
     let steam = if !sn::here() {
         l.t("Needs its helper: install-steam.sh", "Нужен помощник: install-steam.sh")
-    } else if !sn::guarded() {
-        l.t("The guard of Steam's port is down: it will not be opened", "Защита порта Steam не работает: он останется закрыт")
+    } else if !guarded {
+        l.t("Turns the guard of port 8080 on too, which asks for the password", "Включит и защиту порта 8080, для неё нужен пароль")
     } else if cfg.notes_steam && !sn::port_open() {
         l.t("Start Steam anew for it to work", "Чтобы заработало, перезапустите Steam")
     } else {
         l.t("In place of its own; achievements, chat, battery and updates are important", "Вместо его плашек; достижения, чат, батарея и обновления считаются важными")
+    };
+    let guard = if cfg.steam_guard && sn::here() && !guarded {
+        l.t("It is not up: turn it off and on again", "Сейчас не работает: выключите и включите снова")
+    } else if cfg.steam_guard {
+        l.t("Only the shell gets to Steam through it. Programs here cannot open a server of their own on 8080, other devices can",
+            "Через него к Steam подключается только оболочка. Свой сервер на 8080 с этого устройства не открыть, с других можно")
+    } else {
+        l.t("The port is free for other programs; Steam's notifications need the guard",
+            "Порт свободен для других программ; для уведомлений Steam защита нужна")
     };
     let [look, corners, round] = shape(l, "notes", &cfg.notes_shape, &cfg.notes_corners, &cfg,
         l.t("One sheet that grows out of the edge in place of separate cards", "Один лист, растущий из края, вместо отдельных карточек"), true);
@@ -872,6 +888,7 @@ fn notes_page(l: &Lang) -> Value {
         { "type": "toggle", "id": "notes_by_app", "label": l.t("One card a program", "Одна карточка на программу"), "value": cfg.notes_by_app,
           "hint": l.t("A new one takes the place of the last, with how many there are", "Новое встаёт на место прошлого, со счётчиком") },
         { "type": "toggle", "id": "notes_steam", "label": l.t("Steam's too", "Показывать уведомления Steam"), "value": cfg.notes_steam, "hint": steam },
+        { "type": "toggle", "id": "steam_guard", "label": l.t("Guard of port 8080", "Защита порта 8080"), "value": cfg.steam_guard, "hint": guard },
         look, corners, round,
         { "type": "header", "text": l.t("In the game profile", "В игровом профиле") },
         place("notes_game_pos", &cfg.notes_game_pos), size("notes_game_size", cfg.notes_game_size),

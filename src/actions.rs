@@ -292,7 +292,7 @@ async fn cycle(h: &mut Hypr, step: i64) -> Result<()> {
         .map(|a| {
             a.iter()
                 .filter(|w| w["monitor"].as_str() == Some(mon.as_str()))
-                .filter(|w| w["windows"].as_i64().unwrap_or(0) > 0 || w["id"].as_i64() == Some(cur))
+                .filter(|w| w["windows"].as_i64().unwrap_or(0) > 0 || w["ispersistent"].as_bool() == Some(true) || w["id"].as_i64() == Some(cur))
                 .filter_map(|w| w["id"].as_i64())
                 .filter(|id| *id > 0) // no special workspaces
                 .collect()

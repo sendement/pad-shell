@@ -567,7 +567,7 @@ fn monitors(cfg: &Config) -> (Vec<Mon>, usize) {
                     let mut ids: Vec<i64> = spaces
                         .iter()
                         .filter(|w| w["monitor"].as_str() == Some(name.as_str()))
-                        .filter(|w| w["windows"].as_i64().unwrap_or(0) > 0 || w["id"].as_i64() == ws)
+                        .filter(|w| w["windows"].as_i64().unwrap_or(0) > 0 || w["ispersistent"].as_bool() == Some(true) || w["id"].as_i64() == ws)
                         .filter_map(|w| w["id"].as_i64())
                         .filter(|id| *id > 0)
                         .collect();

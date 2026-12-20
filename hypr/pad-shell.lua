@@ -591,12 +591,51 @@ local function layout_gone(win)
     end
 end
 
+-- PC profile: one empty workspace at the end stays (one the user went to by
+-- themselves, or whose last window they closed): Hyprland would drop it as
+-- it is left, and stepping through the workspaces would lose it. Kept by a
+-- persistent rule, one per monitor; another one taking its place, or
+-- windows coming onto it, let it go.
+P.kept = P.kept or {}
+P.ws_on = P.ws_on or {}
+local function let_go(name)
+    local k = P.kept[name]
+    if k then pcall(function() k.rule:set_enabled(false) end) end
+    P.kept[name] = nil
+end
+
+local function keep_left(ws)
+    local ok, id, mon = pcall(function() return ws.id, ws.monitor end)
+    if not (ok and id and mon and mon.name) then return end
+    local name = mon.name
+    local was = P.ws_on[name]
+    P.ws_on[name] = id
+    if id <= 0 then return end
+    -- The windows on each workspace of this monitor, and the last one.
+    local count, last = {}, 0
+    for _, w in ipairs(hl.get_windows()) do
+        local wid = w.workspace and w.workspace.id
+        if wid and wid > 0 and w.workspace.monitor and w.workspace.monitor.name == name then
+            count[wid] = (count[wid] or 0) + 1
+            if wid > last then last = wid end
+        end
+    end
+    local k = P.kept[name]
+    if k and ((count[k.id] or 0) > 0 or k.id < last) then let_go(name) end
+    if not was or was == id or was <= 0 or is_game(mon) then return end
+    if (count[was] or 0) > 0 or was < last or was <= 1 then return end
+    if P.kept[name] and P.kept[name].id == was then return end
+    let_go(name)
+    P.kept[name] = { id = was, rule = hl.workspace_rule({ workspace = tostring(was), monitor = name, persistent = true }) }
+end
+
 -- (Re)install hooks: a reload must not leave the old ones behind.
 for _, s in ipairs(P.subs or {}) do s:remove() end
 P.subs = {
     hl.on("window.open", on_open),
     hl.on("window.open", fit_soon),
     hl.on("window.active", fit_soon),
+    hl.on("workspace.active", keep_left),
     hl.on("window.open", function(win)
         local ok, addr = pcall(function() return win.address end)
         if ok and addr and P.layout_prev ~= addr then P.win_layout[addr] = nil end

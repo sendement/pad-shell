@@ -161,6 +161,9 @@ pub struct Config {
     pub bar_spaces_size: f32,
     /// The PC profile: the launcher closed in it (and back in the game one).
     pub pc_close_launcher: bool,
+    /// Each window keeps its own keyboard layout (a new one starts with
+    /// the first).
+    pub layout_per_window: bool,
     /// The PC profile: the space between windows and from them to the
     /// screen's edges (logical px; negative: as hyprland.lua has it).
     pub pc_gaps_in: i64,
@@ -387,6 +390,7 @@ impl Default for Config {
             bar_seen: Vec::new(),
             bar_spaces_size: 1.0,
             pc_close_launcher: true,
+            layout_per_window: true,
             pc_gaps_in: -1,
             pc_gaps_out: -1,
             pc_resize: true,

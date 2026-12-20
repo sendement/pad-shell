@@ -533,12 +533,76 @@ local function settle_soon()
     P.settling = hl.timer(settle, { timeout = 700, type = "oneshot" })
 end
 
+-- Each window its own keyboard layout, as on Windows (the shell's setting
+-- layout_per_window, src/theme.rs). Hyprland tells of no layout change, so a
+-- window's is read as it loses the focus. Read off the keyboards the way the
+-- shell's dock does (src/bar.rs): not the virtual ones (the shell's keyboard
+-- types by a keymap of its own); the "main" one may be headphones' buttons.
+-- Set on all of them with those layouts alike, so whichever types agrees.
+P.win_layout = P.win_layout or {}
+local function keyboards()
+    local all, layout = {}, nil
+    for _, d in ipairs(hl.get_devices()) do
+        if d.type == "keyboard" and d.name and not d.name:find("^hl%-virtual") and d.layout then
+            all[#all + 1] = d
+        end
+    end
+    local now = 0
+    for _, d in ipairs(all) do
+        if (d.active_layout_index or 0) > 0 then now, layout = d.active_layout_index, d.layout break end
+    end
+    layout = layout or (all[1] and all[1].layout)
+    return all, now, layout
+end
+
+local function layout_to(idx)
+    local all, now, layout = keyboards()
+    if idx == now or not layout then return end
+    local _, commas = layout:gsub(",", "")
+    if idx > commas then return end
+    local cmds = {}
+    for _, d in ipairs(all) do
+        if d.layout == layout then cmds[#cmds + 1] = "switchxkblayout " .. d.name .. " " .. idx end
+    end
+    if #cmds > 0 then hl.exec_cmd("hyprctl --batch '" .. table.concat(cmds, "; ") .. "' >/dev/null") end
+end
+
+local function layout_follows(win)
+    if P.layout_per_window == false then P.layout_prev = nil return end
+    local _, now = keyboards()
+    if P.layout_prev then P.win_layout[P.layout_prev] = now end
+    local ok, addr = pcall(function() return win.address end)
+    if not (ok and addr) then
+        -- Onto a layer or an empty workspace: nothing to change.
+        P.layout_prev = nil
+        return
+    end
+    P.layout_prev = addr
+    layout_to(P.win_layout[addr] or 0)
+end
+
+-- A window closed: its layout goes. A new one may come with the address of
+-- one long gone whose close was not told in time: forgotten as it opens.
+local function layout_gone(win)
+    local ok, addr = pcall(function() return win.address end)
+    if ok and addr then
+        P.win_layout[addr] = nil
+        if P.layout_prev == addr then P.layout_prev = nil end
+    end
+end
+
 -- (Re)install hooks: a reload must not leave the old ones behind.
 for _, s in ipairs(P.subs or {}) do s:remove() end
 P.subs = {
     hl.on("window.open", on_open),
     hl.on("window.open", fit_soon),
     hl.on("window.active", fit_soon),
+    hl.on("window.open", function(win)
+        local ok, addr = pcall(function() return win.address end)
+        if ok and addr and P.layout_prev ~= addr then P.win_layout[addr] = nil end
+    end),
+    hl.on("window.active", layout_follows),
+    hl.on("window.close", layout_gone),
     hl.on("window.close", on_close),
     hl.on("monitor.focused", save),
     hl.on("monitor.added", settle_soon),

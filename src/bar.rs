@@ -661,7 +661,7 @@ fn layouts_of(devices: &serde_json::Value, last: &str) -> Option<Keyboards> {
 }
 
 /// The next layout, on all the keyboards alike.
-fn next_layout() {
+pub fn next_layout() {
     let Some(k) = keyboards() else { return };
     let to = (k.on + 1) % k.codes.len();
     let all: Vec<String> = k.names.iter().map(|n| format!("switchxkblayout {n} {to}")).collect();

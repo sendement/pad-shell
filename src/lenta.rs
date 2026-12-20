@@ -546,7 +546,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         }
         "start_top" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(8.0).round() as i64)),
         "pc_shot" => config::set(id, toml_edit::value(v.as_str().unwrap_or("kadr"))),
-        "pc_close_launcher" | "pc_resize" => {
+        "pc_close_launcher" | "pc_resize" | "layout_per_window" => {
             let r = config::set(id, toml_edit::value(v.as_bool().unwrap_or(true)));
             crate::theme::apply_hypr();
             r
@@ -667,6 +667,14 @@ fn keyboard_page(l: &Lang) -> Value {
         _ => l.t("nowhere", "никуда").to_owned(),
     };
     items.push(json!({ "type": "link", "page": "osk_place", "label": l.t("Where it sticks", "Куда прилипает"), "value": snap }));
+    items.push(json!({ "type": "header", "text": l.t("Layout", "Раскладка") }));
+    items.push(json!({
+        "type": "toggle", "id": "layout_per_window",
+        "label": l.t("Its own in each window", "Своя в каждом окне"),
+        "value": cfg.layout_per_window,
+        "hint": l.t("A window keeps the layout it was left with; a new one opens with the first. On all keyboards at once",
+                    "Окно помнит раскладку, с которой его оставили; новое открывается с первой. Сразу на всех клавиатурах")
+    }));
     json!({ "title": l.t("Keyboard", "Клавиатура"), "items": items })
 }
 

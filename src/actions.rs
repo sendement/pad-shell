@@ -123,6 +123,10 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
             h.note(text).await;
             Ok(())
         }
+        Action::Layout => {
+            tokio::task::spawn_blocking(crate::bar::next_layout).await?;
+            Ok(())
+        }
         Action::Previous => {
             sfx::play(Sound::Tab);
             h.dispatch("hl.dsp.focus({ workspace = \"previous\" })").await

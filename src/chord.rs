@@ -122,6 +122,8 @@ pub enum Action {
     Desk,
     /// Back to the workspace before (the app used last).
     Previous,
+    /// The next keyboard layout, on all the keyboards alike.
+    Layout,
     /// The buttons programs do not get while the shell has them, pressed for
     /// them: Xbox + A (Steam's side panel) and the Xbox button itself.
     PassQuick,

@@ -57,6 +57,21 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A card of the dock's wants the graphs too (src/cards.rs).
+static CARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn card(on: bool) {
+    if CARD.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+        let _w = lock(&WATCH);
+        WAKE.notify_all();
+    }
+}
+
+/// As the panel asks, or lightly for a card.
+fn want(w: Watch) -> Watch {
+    if w == Watch::No && CARD.load(std::sync::atomic::Ordering::Relaxed) { Watch::Light } else { w }
+}
+
 pub fn watch(w: Watch) {
     let mut now = lock(&WATCH);
     if *now != w {
@@ -75,7 +90,7 @@ pub fn spawn() {
         loop {
             let full = {
                 let mut w = lock(&WATCH);
-                while *w == Watch::No {
+                while want(*w) == Watch::No {
                     w = WAKE.wait(w).unwrap_or_else(|e| e.into_inner());
                 }
                 *w == Watch::Full
@@ -87,7 +102,7 @@ pub fn spawn() {
             let until = Instant::now() + Duration::from_secs(1);
             let mut w = lock(&WATCH);
             // Come to the page: the programs at once.
-            while *w != Watch::No && (*w == Watch::Full) == full {
+            while want(*w) != Watch::No && (*w == Watch::Full) == full {
                 let Some(left) = until.checked_duration_since(Instant::now()) else { break };
                 w = WAKE.wait_timeout(w, left).unwrap_or_else(|e| e.into_inner()).0;
             }

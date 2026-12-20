@@ -390,6 +390,7 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
             }
         })
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut card_drawn = Instant::now();
     loop {
         let wait = if p.moving() {
             Some(Duration::from_millis(4))
@@ -399,6 +400,14 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
             None
         };
         event_loop.dispatch(wait, &mut p)?;
+        // A card out is read anew each second (src/cards.rs keeps it that
+        // long): the clock's minutes, the graphs, a charge.
+        if p.list.as_ref().is_some_and(|l| matches!(l.which, Which::Card(_))) && card_drawn.elapsed() >= Duration::from_secs(1) {
+            card_drawn = Instant::now();
+            p.dirty = true;
+        }
+        // The power card's graphs go on only while it is out.
+        crate::load::card(p.list.as_ref().is_some_and(|l| l.which == Which::Card(crate::cards::Card::Tdp) && l.closing.is_none()));
         if let Some((which, at, _)) = p.waiting.take_if(|w| w.2.elapsed() >= CARD_WAIT) {
             p.open(which, at, false, &qh);
         }
@@ -890,10 +899,11 @@ impl Popup {
             self.dirty = true;
             return;
         }
-        if crate::cards::go(key) {
-            if let Some(l) = &mut self.list {
+        if let Some(done) = crate::cards::go(key) {
+            if let Some(l) = self.list.as_mut().filter(|_| done) {
                 l.closing = Some(Instant::now());
             }
+            self.dirty = true;
             return;
         }
         let Some(line) = self.lines().into_iter().find(|l| l.key == key && l.live()) else { return };
@@ -1204,6 +1214,7 @@ fn list(p: &Painter, pics: &mut Textures, l: &mut List, lines: &[Line], size: Ve
             Kind::Rule => 9.0,
             Kind::Note { .. } | Kind::Item { .. } => (words + 14.0).max(44.0),
             Kind::Text => words + 18.0,
+            Kind::Graph { .. } => 66.0,
             Kind::Month(ref m) => MONTH_TOP + ((m.skip + m.days).div_ceil(7)) as f32 * MONTH_ROW + 8.0,
             _ => 32.0,
         };
@@ -1324,6 +1335,32 @@ fn list(p: &Painter, pics: &mut Textures, l: &mut List, lines: &[Line], size: Ve
             }
             Kind::Button { .. } => {
                 text(right - title_w)
+            }
+            Kind::Graph { value, points } => {
+                // As the control panel draws it, smaller.
+                p.text(pos2(q.left() + 10.0, q.top() + 14.0), Align2::LEFT_CENTER, &line.label, FontId::proportional(13.0), FG);
+                p.text(pos2(right, q.top() + 14.0), Align2::RIGHT_CENTER, value, FontId::proportional(12.0), DIM);
+                let g = Rect::from_min_max(pos2(q.left() + 10.0, q.top() + 26.0), pos2(right, q.bottom() - 6.0));
+                p.hline(g.left()..=g.right(), g.bottom(), Stroke::new(1.0, Color32::from_white_alpha(18)));
+                let step = g.width() / (crate::load::KEPT - 1) as f32;
+                let n = points.len();
+                let path: Vec<Pos2> = points.iter().enumerate().map(|(i, v)| pos2(g.right() - (n - 1 - i) as f32 * step, g.bottom() - g.height() * v)).collect();
+                let mut m = egui::Mesh::default();
+                for (i, at) in path.iter().enumerate() {
+                    m.colored_vertex(*at, ACCENT.gamma_multiply(0.3));
+                    m.colored_vertex(pos2(at.x, g.bottom()), ACCENT.gamma_multiply(0.04));
+                    if i > 0 {
+                        let b = i as u32 * 2;
+                        m.add_triangle(b - 2, b - 1, b);
+                        m.add_triangle(b - 1, b, b + 1);
+                    }
+                }
+                p.add(m);
+                match path[..] {
+                    [] => {}
+                    [at] => _ = p.circle_filled(at, 2.0, ACCENT),
+                    _ => _ = p.add(egui::Shape::line(path, Stroke::new(1.8, ACCENT))),
+                }
             }
             Kind::Info(v) => {
                 text(q.left() + 10.0);

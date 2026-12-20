@@ -225,6 +225,11 @@ fn tell(data: &Data, mode: PadMode) {
     }
 }
 
+/// The dock's data as last gathered, and what the pad does.
+pub fn now() -> Option<(Data, PadMode)> {
+    NOW.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// What the pad does, and whether the console profile is on.
 pub fn state() -> (PadMode, bool) {
     match &*NOW.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -625,13 +630,15 @@ fn gather(devices: Vec<Device>) -> Data {
 /// The keyboard whose layout changed last: each has its own.
 static TYPED_ON: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
-struct Keyboards {
+pub struct Keyboards {
     names: Vec<String>,
-    codes: Vec<String>,
-    on: usize,
+    pub codes: Vec<String>,
+    /// As xkb names them: "us", "ru".
+    pub xkb: Vec<String>,
+    pub on: usize,
 }
 
-fn keyboards() -> Option<Keyboards> {
+pub fn keyboards() -> Option<Keyboards> {
     let v: serde_json::Value = serde_json::from_str(&crate::hypr::request_blocking("j/devices").ok()?).ok()?;
     layouts_of(&v, &TYPED_ON.lock().unwrap_or_else(|e| e.into_inner()))
 }
@@ -656,6 +663,7 @@ fn layouts_of(devices: &serde_json::Value, last: &str) -> Option<Keyboards> {
         .collect();
     (codes.len() > 1).then(|| Keyboards {
         names: all.iter().filter(|k| k.1 == one.1).map(|k| k.0.to_owned()).collect(),
+        xkb: one.1.split(',').map(|c| c.trim().to_owned()).collect(),
         on: one.2.min(codes.len() - 1),
         codes,
     })
@@ -664,7 +672,18 @@ fn layouts_of(devices: &serde_json::Value, last: &str) -> Option<Keyboards> {
 /// The next layout, on all the keyboards alike.
 pub fn next_layout() {
     let Some(k) = keyboards() else { return };
-    let to = (k.on + 1) % k.codes.len();
+    to_layout(&k, (k.on + 1) % k.codes.len());
+}
+
+/// This layout (its number), on all the keyboards alike.
+pub fn set_layout(to: usize) {
+    if let Some(k) = keyboards().filter(|k| to < k.codes.len()) {
+        to_layout(&k, to);
+    }
+}
+
+fn to_layout(k: &Keyboards, to: usize) {
+    crate::cards::forget(Card::Layout);
     let all: Vec<String> = k.names.iter().map(|n| format!("switchxkblayout {n} {to}")).collect();
     if let Err(e) = crate::hypr::request_blocking(&format!("[[BATCH]]{}", all.join(";"))) {
         log::warn!("dock: layout: {e:#}");
@@ -1654,6 +1673,9 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
             // Cards when pointed at (src/cards.rs).
             "clock" => Hit::Pop(Which::Card(Card::Clock)),
             "battery" => Hit::Pop(Which::Card(Card::Battery)),
+            "mode" => Hit::Pop(Which::Card(Card::Mode)),
+            "tdp" => Hit::Pop(Which::Card(Card::Tdp)),
+            "devices" => Hit::Pop(Which::Card(Card::Devices)),
             "start" => Hit::Start,
             "panel" => Hit::Panel,
             "layout" => Hit::Layout,
@@ -1939,6 +1961,8 @@ impl Bar {
                     Hit::Pop(w) => Some((w, p)),
                     // A workspace's dot: what is open there.
                     Hit::Space(ws) if ws > 0 => Some((Which::Card(Card::Desk(ws)), p)),
+                    // A click goes on to the next; pointed at, the list.
+                    Hit::Layout => Some((Which::Card(Card::Layout), p)),
                     _ => None,
                 }),
                 _ => continue,

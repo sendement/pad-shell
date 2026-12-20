@@ -14,6 +14,13 @@ pub enum Card {
     Clock,
     Battery,
     Desk(i64),
+    /// The power limit and what the chip draws.
+    Tdp,
+    /// Bluetooth gear.
+    Devices,
+    Layout,
+    /// What the pad does now.
+    Mode,
 }
 
 static KEPT: Mutex<Option<HashMap<Card, (Instant, Vec<Line>)>>> = Mutex::new(None);
@@ -31,6 +38,10 @@ pub fn lines(c: Card) -> Vec<Line> {
         Card::Clock => crate::today::page().into_iter().map(|l| Line { off: true, ..l }).collect(),
         Card::Battery => battery(),
         Card::Desk(ws) => desk(ws),
+        Card::Tdp => tdp(),
+        Card::Devices => devices(),
+        Card::Layout => layouts(),
+        Card::Mode => mode(),
     };
     all.insert(c, (Instant::now(), l.clone()));
     l
@@ -49,10 +60,11 @@ pub fn fresh(c: Card) {
 /// The month turned on the card.
 pub fn turn(by: i32) {
     crate::today::turn(by);
-    fresh_only(Card::Clock);
+    forget(Card::Clock);
 }
 
-fn fresh_only(c: Card) {
+/// Read it again when next shown: it changed.
+pub fn forget(c: Card) {
     if let Some(all) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         all.remove(&c);
     }
@@ -201,14 +213,172 @@ fn desk(ws: i64) -> Vec<Line> {
     out
 }
 
-/// A window's line was clicked: to it.
-pub fn go(key: &str) -> bool {
-    let Some(address) = key.strip_prefix("w:") else { return false };
+/// A line of a card was clicked: to a window ("w:"), to a layout ("k:").
+/// None: not a card's; else whether the card is done with.
+pub fn go(key: &str) -> Option<bool> {
+    if let Some(i) = key.strip_prefix("k:").and_then(|i| i.parse().ok()) {
+        crate::bar::set_layout(i);
+        return Some(false);
+    }
+    let address = key.strip_prefix("w:")?;
     let lua = format!("hl.dsp.focus({{ window = {} }})", crate::hypr::lua_str(&format!("address:{address}")));
     if let Err(e) = crate::hypr::request_blocking(&format!("dispatch {lua}")) {
         log::warn!("card: to {address}: {e:#}");
     }
-    true
+    Some(true)
+}
+
+// ------------------------------------------------------------ power limit
+
+fn tdp() -> Vec<Line> {
+    let Some((d, _)) = crate::bar::now() else { return Vec::new() };
+    let mut out = Vec::new();
+    if let Some(t) = d.tdp {
+        out.push(line("limit", "Лимит мощности", Kind::Info(if d.saver { format!("{t} Вт, энергосбережение") } else { format!("{t} Вт") })));
+    }
+    // The graphs the control panel has (src/load.rs), those of the chip.
+    let load = crate::load::page();
+    let mut graphs: Vec<Line> = ["watts", "cpu", "gpu"].iter().filter_map(|k| load.iter().find(|l| l.key == *k).cloned()).collect();
+    if graphs.is_empty() {
+        graphs.extend(load.into_iter().filter(|l| l.key == "wait"));
+    }
+    out.extend(graphs);
+    out
+}
+
+// ------------------------------------------------------------ gear
+
+fn kind_word(kind: &str) -> &'static str {
+    match kind {
+        "headset" | "headphones" => "наушники",
+        "gaming-input" => "геймпад",
+        "mouse" => "мышь",
+        "keyboard" => "клавиатура",
+        "speakers" => "колонка",
+        "phone" => "телефон",
+        _ => "устройство",
+    }
+}
+
+/// Bluetooth audio by its name: the codec it plays with.
+fn codecs() -> HashMap<String, String> {
+    let out = std::process::Command::new("pactl").args(["-f", "json", "list", "sinks"]).output();
+    let v: serde_json::Value = out.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default();
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            let p = &s["properties"];
+            Some((p["device.description"].as_str()?.to_owned(), p["api.bluez5.codec"].as_str()?.to_uppercase()))
+        })
+        .collect()
+}
+
+pub fn gear_lines(devs: &[crate::bar::Device], codecs: &HashMap<String, String>) -> Vec<Line> {
+    let mut out = Vec::new();
+    for (i, d) in devs.iter().enumerate() {
+        let pct = match d.pair {
+            Some((other, true)) => format!("Л {} %, П {other} %", d.pct),
+            Some((other, false)) => format!("{} % и {other} %", d.pct),
+            None => format!("{} %", d.pct),
+        };
+        out.push(line(&format!("d{i}"), &d.name, Kind::Info(format!("{} · {pct}", kind_word(&d.kind)))));
+        if let Some(c) = codecs.get(&d.name) {
+            out.push(line(&format!("c{i}"), "Кодек", Kind::Info(c.clone())));
+        }
+    }
+    if out.is_empty() {
+        out.push(line("none", "Устройств с батареей нет", Kind::Text));
+    }
+    out
+}
+
+fn devices() -> Vec<Line> {
+    let devs = crate::bar::now().map(|n| n.0.devices).unwrap_or_default();
+    gear_lines(&devs, &if devs.is_empty() { HashMap::new() } else { codecs() })
+}
+
+// ------------------------------------------------------------ layouts
+
+fn layout_name(xkb: &str) -> String {
+    match xkb {
+        "us" => "English (US)",
+        "gb" => "English (UK)",
+        "ru" => "Русская",
+        "ua" => "Українська",
+        "by" => "Беларуская",
+        "kz" => "Қазақша",
+        "de" => "Deutsch",
+        "fr" => "Français",
+        "es" => "Español",
+        "it" => "Italiano",
+        "pl" => "Polski",
+        "jp" => "日本語",
+        other => return other.to_uppercase(),
+    }
+    .to_owned()
+}
+
+fn layouts() -> Vec<Line> {
+    let Some(k) = crate::bar::keyboards() else { return vec![line("none", "Раскладка одна", Kind::Text)] };
+    let mut out: Vec<Line> = k
+        .xkb
+        .iter()
+        .enumerate()
+        .map(|(i, x)| Line {
+            key: format!("k:{i}"),
+            label: layout_name(x),
+            hint: String::new(),
+            off: false,
+            kind: Kind::Act { depth: 0, mark: Some(i == k.on), more: None },
+        })
+        .collect();
+    out.push(line("keys", "Следующая", Kind::Info("Super + Space".into())));
+    out
+}
+
+// ------------------------------------------------------------ the pad
+
+/// What a stick does in its mode, and the buttons of its side.
+fn stick_word(mode: &str, right: bool) -> String {
+    let (b, t) = if right { ("RB", "RT") } else { ("LB", "LT") };
+    match mode {
+        "finger" => format!("палец · {b} касание, {t} долгое"),
+        "mouse" => format!("мышь · {b} клик, {t} правый"),
+        "scroll" => format!("прокрутка · {b} средний, {t} быстрее"),
+        _ => "не занят".into(),
+    }
+}
+
+pub fn mode_lines(mode: crate::bar::PadMode, cfg: &crate::config::Config) -> Vec<Line> {
+    use crate::bar::PadMode;
+    let mut out = Vec::new();
+    let sticks = |out: &mut Vec<Line>, (r, l): (String, String)| {
+        out.push(line("left", "Левый стик", Kind::Info(stick_word(&l, false))));
+        out.push(line("right", "Правый стик", Kind::Info(stick_word(&r, true))));
+    };
+    match mode {
+        PadMode::Games => {
+            out.push(line("head", "Игра", Kind::Header));
+            out.push(line("what", "Кнопки и стики получает игра или программа; шелл слушает только аккорды с Guide.", Kind::Text));
+            out.push(line("on", "Режим стиков", Kind::Info("Guide + R3".into())));
+        }
+        PadMode::Sticks => {
+            out.push(line("head", "Режим стиков", Kind::Header));
+            sticks(&mut out, cfg.stick_modes());
+            out.push(line("off", "Выйти", Kind::Info("B или Guide + R3".into())));
+        }
+        PadMode::Desk => {
+            out.push(line("head", "Режим ПК", Kind::Header));
+            sticks(&mut out, (cfg.desk_right.clone(), cfg.desk_left.clone()));
+        }
+    }
+    out
+}
+
+fn mode() -> Vec<Line> {
+    let m = crate::bar::now().map_or(crate::bar::PadMode::Games, |n| n.1);
+    mode_lines(m, &crate::config::Config::load())
 }
 
 #[cfg(test)]
@@ -235,6 +405,24 @@ mod tests {
         // Full on the charger: no rate, no time.
         let f = Power { status: "Full".into(), rate: None, ..p };
         assert_eq!(power_lines(&f).iter().map(|l| l.key.as_str()).collect::<Vec<_>>(), ["pct", "wear"]);
+    }
+
+    #[test]
+    fn gear_and_the_pad() {
+        let d = |kind: &str, name: &str, pct, pair| crate::bar::Device { kind: kind.into(), name: name.into(), pct, pair };
+        let codecs = HashMap::from([("Buds".to_owned(), "AAC".to_owned())]);
+        let l = gear_lines(&[d("headphones", "Buds", 90, Some((80, true))), d("gaming-input", "Pad", 40, None)], &codecs);
+        let words: Vec<(&str, String)> = l.iter().map(|l| (l.label.as_str(), match &l.kind { Kind::Info(v) => v.clone(), _ => String::new() })).collect();
+        assert_eq!(words, [("Buds", "наушники · Л 90 %, П 80 %".into()), ("Кодек", "AAC".into()), ("Pad", "геймпад · 40 %".into())]);
+        assert_eq!(gear_lines(&[], &codecs)[0].kind, Kind::Text);
+
+        let mut cfg = crate::config::Config::default();
+        (cfg.stick_right, cfg.stick_left) = (Some("mouse".into()), Some("scroll".into()));
+        let l = mode_lines(crate::bar::PadMode::Sticks, &cfg);
+        assert!(l.iter().any(|l| l.label == "Правый стик" && l.kind == Kind::Info("мышь · RB клик, RT правый".into())));
+        assert!(l.iter().any(|l| l.label == "Левый стик" && l.kind == Kind::Info("прокрутка · LB средний, LT быстрее".into())));
+        assert_eq!(layout_name("ru"), "Русская");
+        assert_eq!(layout_name("de(neo)"), "DE(NEO)");
     }
 
     #[test]

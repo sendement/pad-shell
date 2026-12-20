@@ -127,6 +127,8 @@ pub struct Config {
     pub notes_stack: bool,
     /// One card a program: its new ones take the place of the last, counted.
     pub notes_by_app: bool,
+    /// Steam's are shown here in place of its own (steamnotes.rs).
+    pub notes_steam: bool,
     /// The look (theme.rs): accent colour id, corners and room (times the
     /// built-in ones), how much the panels cover, blur under them.
     pub theme_accent: String,
@@ -359,6 +361,7 @@ impl Default for Config {
             notes_time: 5.0,
             notes_stack: true,
             notes_by_app: true,
+            notes_steam: false,
             theme_accent: "blue".into(),
             pad_look: "auto".into(),
             theme_round: 1.0,

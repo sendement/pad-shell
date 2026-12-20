@@ -1,0 +1,11 @@
+[package]
+name = "pad-shell-steam"
+version = "0.1.0"
+edition = "2024"
+description = "Hands Steam's notifications to pad-shell; the only one let to the debugging port of its interface"
+
+[dependencies]
+anyhow = "1.0.105"
+libc = "0.2.191"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"

@@ -456,7 +456,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
             config::set_scale(key == "scale_pc", mon, v.as_str().and_then(|s| s.parse().ok()))
         }
         "notes_toast" | "notes_full" => config::set(id, toml_edit::value(v.as_str().unwrap_or("all"))),
-        "notes_stack" | "notes_by_app" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))),
+        "notes_stack" | "notes_by_app" | "notes_steam" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))),
         "notes_game_pos" | "notes_pc_pos" => config::set(id, toml_edit::value(v.as_str().unwrap_or("top"))),
         "notes_game_size" | "notes_pc_size" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0).round() / 100.0)),
         "notes_time" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(5.0).round())),
@@ -846,6 +846,16 @@ fn notes_page(l: &Lang) -> Value {
         { "value": "important", "label": l.t("Important only", "Только важные") },
         { "value": "none", "label": l.t("None", "Никакие") },
     ]);
+    use crate::steamnotes as sn;
+    let steam = if !sn::here() {
+        l.t("Needs its helper: install-steam.sh", "Нужен помощник: install-steam.sh")
+    } else if !sn::guarded() {
+        l.t("The guard of Steam's port is down: it will not be opened", "Защита порта Steam не работает: он останется закрыт")
+    } else if cfg.notes_steam && !sn::port_open() {
+        l.t("Start Steam anew for it to work", "Чтобы заработало, перезапустите Steam")
+    } else {
+        l.t("In place of its own; achievements, chat, battery and updates are important", "Вместо его плашек; достижения, чат, батарея и обновления считаются важными")
+    };
     let [look, corners, round] = shape(l, "notes", &cfg.notes_shape, &cfg.notes_corners, &cfg,
         l.t("One sheet that grows out of the edge in place of separate cards", "Один лист, растущий из края, вместо отдельных карточек"), true);
     json!({ "title": l.t("Notifications", "Уведомления"), "items": [
@@ -861,6 +871,7 @@ fn notes_page(l: &Lang) -> Value {
           "hint": l.t("A tap or the mouse spreads it, a swipe puts all of it away", "Касание или мышь раскладывает, смахивание убирает всю") },
         { "type": "toggle", "id": "notes_by_app", "label": l.t("One card a program", "Одна карточка на программу"), "value": cfg.notes_by_app,
           "hint": l.t("A new one takes the place of the last, with how many there are", "Новое встаёт на место прошлого, со счётчиком") },
+        { "type": "toggle", "id": "notes_steam", "label": l.t("Steam's too", "Показывать уведомления Steam"), "value": cfg.notes_steam, "hint": steam },
         look, corners, round,
         { "type": "header", "text": l.t("In the game profile", "В игровом профиле") },
         place("notes_game_pos", &cfg.notes_game_pos), size("notes_game_size", cfg.notes_game_size),

@@ -20,7 +20,7 @@ const NAME: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 /// Older ones go.
 const KEEP: usize = 100;
-const PIC: u32 = 96;
+pub const PIC: u32 = 96;
 
 #[derive(Debug, Clone)]
 pub struct Note {
@@ -48,6 +48,8 @@ pub struct Note {
     owner: String,
     pid: Option<u32>,
     names: Vec<String>,
+    /// Steam's own number of it: opened through steamnotes.rs.
+    steam: Option<u32>,
 }
 
 /// What is wanted done with one.
@@ -173,6 +175,9 @@ async fn serve(conn: Connection, mut rx: UnboundedReceiver<Do>) -> Result<()> {
         match d {
             Do::Open(id) => {
                 let Some(n) = get(id) else { continue };
+                if let Some(k) = n.steam {
+                    crate::steamnotes::open(k);
+                }
                 if n.default {
                     invoke(&conn, &n, "default").await;
                 }
@@ -265,6 +270,45 @@ fn alike(names: &[String], class: &str) -> u8 {
         .unwrap_or(0)
 }
 
+/// One of Steam's, from steamnotes.rs. Steam makes its own sound.
+pub fn push(app: &str, title: &str, body: &str, pic: Option<egui::ColorImage>, urgency: u8, steam: Option<u32>) {
+    let id = {
+        let mut s = store();
+        // Nobody to show it: another program has the notifications.
+        if s.to.is_none() {
+            return;
+        }
+        let id = s.next;
+        s.next = s.next.checked_add(1).unwrap_or(1);
+        s.list.push(Note {
+            id,
+            app: app.into(),
+            pic: pic.map(Pic::new),
+            title: plain(title, 200),
+            body: lines_of(body),
+            actions: Vec::new(),
+            default: false,
+            urgency,
+            at: SystemTime::now(),
+            read: false,
+            sample: false,
+            quiet: true,
+            transient: false,
+            resident: false,
+            owner: String::new(),
+            pid: None,
+            names: vec!["steam".into()],
+            steam,
+        });
+        if s.list.len() > KEEP {
+            s.list.remove(0);
+        }
+        s.last = Some(Instant::now());
+        id
+    };
+    tell(Heard::New(id));
+}
+
 struct Server;
 
 #[zbus::interface(name = "org.freedesktop.Notifications")]
@@ -354,6 +398,7 @@ impl Server {
                 owner,
                 pid,
                 names,
+                steam: None,
             });
             s.last = Some(Instant::now());
             (s.list.len().checked_sub(KEEP).filter(|n| *n > 0).map(|_| s.list[0].id), id)
@@ -538,6 +583,7 @@ mod tests {
             owner: String::new(),
             pid: None,
             names: Vec::new(),
+            steam: None,
         }
     }
 

@@ -1,0 +1,10 @@
+[Unit]
+Description=pad-shell notifications of Steam
+
+[Socket]
+ListenStream=/run/pad-shell-steam.sock
+SocketMode=0660
+SocketGroup=wheel
+
+[Install]
+WantedBy=sockets.target

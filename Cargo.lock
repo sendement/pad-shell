@@ -1495,6 +1495,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pad-shell-steam"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "pad-shell-system"
 version = "0.1.0"
 

@@ -58,6 +58,7 @@ mod select_ui;
 mod sfx;
 mod sonypad;
 mod start;
+mod steamnotes;
 mod stick;
 mod steampad;
 mod storage;
@@ -407,6 +408,7 @@ async fn main() -> anyhow::Result<()> {
         log::warn!("popups: {e:#}");
     }
     notes::spawn();
+    steamnotes::spawn();
     tray::spawn();
     media::spawn();
     load::spawn();

@@ -1,5 +1,5 @@
 [workspace]
-members = ["helper", "code", "system"]
+members = ["helper", "code", "system", "steam"]
 
 [package]
 name = "pad-shell"

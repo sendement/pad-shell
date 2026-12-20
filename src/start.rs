@@ -162,8 +162,9 @@ struct Shown {
     hits: Vec<(Rect, Key)>,
     /// The menu itself: a click outside closes it.
     body: Rect,
-    /// Where the list scrolls.
+    /// Where the list scrolls, and all that is in it, out of sight too.
     list: Rect,
+    rows: Vec<(Rect, Key)>,
     press: Option<Key>,
     /// Where the field is; the shell's keyboard up for it.
     field_at: Rect,
@@ -365,6 +366,7 @@ impl Start {
             hits: Vec::new(),
             body: Rect::NOTHING,
             list: Rect::NOTHING,
+            rows: Vec::new(),
             press: None,
             field_at: Rect::NOTHING,
             keys: false,
@@ -904,34 +906,50 @@ fn first_found(s: &Shown, apps: &[App]) -> Option<Key> {
 /// those in line first.
 fn walk(s: &mut Shown, dir: (f32, f32), tab: Option<bool>, apps: &[App]) {
     // Typing goes to the field anyway: nothing to do on it.
-    let all: Vec<(Rect, Key)> = s.hits.iter().filter(|h| h.1 != Key::Field).cloned().collect();
-    if all.is_empty() {
-        return;
-    }
+    let seen: Vec<(Rect, Key)> = s.hits.iter().filter(|h| h.1 != Key::Field).cloned().collect();
     let now = s.focus.clone().or_else(|| first_found(s, apps));
-    let Some(i) = now.and_then(|k| all.iter().position(|h| h.1 == k)) else {
-        // Not the power button, though it may be drawn first.
-        s.focus = all.iter().find(|h| matches!(h.1, Key::App(..))).or(all.first()).map(|h| h.1.clone());
-        return;
-    };
+    let next = now.and_then(|k| step(&seen, &s.rows, &k, dir, tab));
+    // Not the power button, though it may be drawn first.
+    let first = || seen.iter().find(|h| matches!(h.1, Key::App(..))).or(seen.first()).map(|h| h.1.clone());
+    if let Some(k) = next.or_else(first) {
+        s.focus = Some(k);
+    }
+}
+
+/// From `now` that way, or to the next one (`tab`, its value: back). `seen`:
+/// what is on the screen; `rows`: all of the list, which is gone through to
+/// its end before it is left. The same one if there is nothing there, none if
+/// `now` is nowhere.
+fn step(seen: &[(Rect, Key)], rows: &[(Rect, Key)], now: &Key, dir: (f32, f32), tab: Option<bool>) -> Option<Key> {
+    let row = rows.iter().position(|r| r.1 == *now);
     if let Some(back) = tab {
-        let n = all.len();
-        s.focus = Some(all[if back { (i + n - 1) % n } else { (i + 1) % n }].1.clone());
-        return;
+        // As drawn, the whole list where its first row in sight is.
+        let mut all: Vec<&Key> = Vec::new();
+        let mut listed = false;
+        for (_, k) in seen {
+            if !rows.iter().any(|r| r.1 == *k) {
+                all.push(k);
+            } else if !std::mem::replace(&mut listed, true) {
+                all.extend(rows.iter().map(|r| &r.1));
+            }
+        }
+        let (i, n) = (all.iter().position(|k| *k == now)?, all.len());
+        return Some(all[if back { (i + n - 1) % n } else { (i + 1) % n }].clone());
     }
-    let from = all[i].0;
-    let best = all
-        .iter()
-        .filter_map(|(r, k)| {
-            let d = r.center() - from.center();
-            let along = d.x * dir.0 + d.y * dir.1;
-            let side = (d.x * dir.1).abs() + (d.y * dir.0).abs();
-            (along > 4.0).then_some((along + side * 2.0, k))
-        })
-        .min_by(|a, b| a.0.total_cmp(&b.0));
-    if let Some((_, k)) = best {
-        s.focus = Some(k.clone());
-    }
+    let from = row.map(|i| rows[i].0).or_else(|| seen.iter().find(|h| h.1 == *now).map(|h| h.0))?;
+    let nearest = |of: &[(Rect, Key)]| {
+        of.iter()
+            .filter_map(|(r, k)| {
+                let d = r.center() - from.center();
+                let along = d.x * dir.0 + d.y * dir.1;
+                let side = (d.x * dir.1).abs() + (d.y * dir.0).abs();
+                (along > 4.0).then_some((along + side * 2.0, k.clone()))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|b| b.1)
+    };
+    let within = if row.is_some() && dir.1 != 0.0 { nearest(rows) } else { None };
+    Some(within.or_else(|| nearest(seen)).unwrap_or_else(|| now.clone()))
 }
 
 /// To the next part of the menu (the list, the tiles, the buttons), or back.
@@ -1158,12 +1176,15 @@ fn list(pen: &mut Pen, s: &mut Shown, apps: &[App], r: Rect, items: &[Item], row
     if s.chase
         && let Some(Key::App(f, at)) = &s.focus
     {
-        let mut y = 0.0;
+        let (mut y, mut head) = (0.0, 0.0);
         for it in items {
             let h = if matches!(it, Item::Head(_)) { 30.0 } else { row_h };
             if matches!(it, Item::App(i, p) if i == f && p == at) {
-                s.scroll = s.scroll.clamp(y + h - r.height(), y);
+                // With the heading over it, if there is room.
+                let top = y - head;
+                s.scroll = s.scroll.min(top).max(y + h - r.height());
             }
+            head = if matches!(it, Item::Head(_)) { h } else { 0.0 };
             y += h;
         }
         s.chase = false;
@@ -1183,6 +1204,7 @@ fn list(pen: &mut Pen, s: &mut Shown, apps: &[App], r: Rect, items: &[Item], row
             }
             Item::App(i, place) => {
                 let b = Rect::from_min_size(pos2(r.left(), y), vec2(r.width(), row_h - 2.0));
+                s.rows.push((b, Key::App(*i, *place)));
                 if b.bottom() > r.top() && b.top() < r.bottom()
                     && let Some(a) = apps.get(*i)
                 {
@@ -1286,6 +1308,7 @@ fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], screen: R
     let high = |h: f32, least: f32| h.min(most.max(least));
     let typing = !s.query.trim().is_empty();
     s.list = Rect::NOTHING;
+    s.rows.clear();
     match s.style.as_str() {
         "win10" => {
             let h = high(640.0, 280.0);
@@ -1433,6 +1456,7 @@ fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], screen: R
             pen.p = whole.with_clip_rect(area.intersect(whole.clip_rect()));
             for (n, &i) in list_of.iter().enumerate() {
                 let r = Rect::from_min_size(pos2(left + (n % cols) as f32 * cell.x, area.top() + (n / cols) as f32 * cell.y - s.scroll), cell).shrink(6.0);
+                s.rows.push((r, Key::App(i, Place::List)));
                 if r.bottom() < area.top() || r.top() > area.bottom() {
                     continue;
                 }
@@ -1825,6 +1849,29 @@ delegate_registry!(Start);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_whole_list_is_gone_through() {
+        // Ten rows, three of them in sight, and the keyboard's button below.
+        let row = |i: usize| (Rect::from_min_size(pos2(0.0, i as f32 * 40.0), vec2(200.0, 38.0)), Key::App(i, Place::List));
+        let rows: Vec<_> = (0..10).map(row).collect();
+        let mut seen = rows[..3].to_vec();
+        seen.push((Rect::from_min_size(pos2(150.0, 125.0), vec2(30.0, 30.0)), Key::Keys));
+        seen.push((Rect::from_min_size(pos2(220.0, 0.0), vec2(90.0, 90.0)), Key::App(1, Place::Tiles)));
+        let go = |from: &Key, dir, tab| step(&seen, &rows, from, dir, tab).unwrap();
+        let mut at = rows[0].1.clone();
+        for r in &rows[1..] {
+            at = go(&at, (0.0, 1.0), None);
+            assert!(at == r.1);
+        }
+        assert!(go(&rows[5].1, (0.0, -1.0), None) == rows[4].1);
+        assert!(go(&rows[2].1, (0.0, 1.0), Some(false)) == rows[3].1);
+        assert!(go(&rows[9].1, (0.0, 1.0), Some(false)) == Key::Keys);
+        assert!(go(&rows[0].1, (1.0, 0.0), None) == Key::App(1, Place::Tiles));
+        // Nothing further up: it stays.
+        assert!(go(&rows[0].1, (0.0, -1.0), None) == rows[0].1);
+        assert!(step(&seen, &rows, &Key::Power, (0.0, 1.0), None).is_none());
+    }
 
     #[test]
     fn the_shoulders_go_by_parts() {

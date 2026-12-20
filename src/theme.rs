@@ -8,6 +8,7 @@
 //! before that). Room and see-through are asked for where they are drawn.
 
 use crate::config::Config;
+use crate::edge::Corners;
 use egui::epaint::{ClippedPrimitive, ClippedShape, Primitive, Shape};
 use egui::Color32;
 use std::sync::Mutex;
@@ -43,17 +44,27 @@ pub struct Theme {
     pub margin: f32,
     /// The control panel as a bubble.
     pub panel_bubble: bool,
+    /// The dock's background: as `glass`.
+    pub bar_glass: f32,
+    /// The control panel's, and whether it is the dock's, colour and all.
+    pub panel_glass: f32,
+    pub as_dock: bool,
+    /// Where the panel's sheet meets the screen's edges.
+    pub panel_corners: Corners,
+    pub edge_round: f32,
     colors: [Color32; 3],
 }
 
 impl Default for Theme {
     fn default() -> Theme {
-        Theme { round: 1.0, space: 1.0, glass: 1.0, blur: false, margin: 0.0, panel_bubble: false, colors: BASE }
+        Theme { round: 1.0, space: 1.0, glass: 1.0, blur: false, margin: 0.0, panel_bubble: false, bar_glass: 1.0, panel_glass: 1.0, as_dock: false, panel_corners: Corners::Square, edge_round: 16.0, colors: BASE }
     }
 }
 
 impl Theme {
     fn of(cfg: &Config) -> Theme {
+        let bar_glass = cfg.bar_glass.unwrap_or(cfg.theme_glass).clamp(0.3, 1.0);
+        let as_dock = cfg.panel_like_dock();
         let colors = ACCENTS
             .iter()
             .find(|a| a.0 == cfg.theme_accent)
@@ -65,6 +76,11 @@ impl Theme {
             blur: cfg.theme_blur,
             margin: cfg.theme_margin.clamp(0.0, 60.0),
             panel_bubble: cfg.panel_style == "bubble",
+            bar_glass,
+            panel_glass: if as_dock { bar_glass } else { cfg.panel_glass.unwrap_or(cfg.theme_glass).clamp(0.3, 1.0) },
+            as_dock,
+            panel_corners: Corners::of(&cfg.panel_corners),
+            edge_round: cfg.edge_round.clamp(0.0, 60.0),
             colors,
         }
     }
@@ -77,6 +93,21 @@ impl Theme {
     /// A background colour (unmultiplied alpha) see-through as set.
     pub fn back(&self, r: u8, g: u8, b: u8, a: u8) -> Color32 {
         Color32::from_rgba_unmultiplied(r, g, b, self.alpha(a))
+    }
+
+    /// The dock's background.
+    pub fn dock(&self) -> Color32 {
+        Color32::from_rgba_unmultiplied(14, 16, 22, (225.0 * self.bar_glass) as u8)
+    }
+
+    /// The control panel's.
+    pub fn panel(&self) -> Color32 {
+        if self.as_dock { self.dock() } else { self.on_panel(18, 20, 27, 246) }
+    }
+
+    /// Something on it as see-through as it is.
+    pub fn on_panel(&self, r: u8, g: u8, b: u8, a: u8) -> Color32 {
+        Color32::from_rgba_unmultiplied(r, g, b, (a as f32 * self.panel_glass).round() as u8)
     }
 
     /// Some built-in room, as set.
@@ -182,9 +213,10 @@ pub fn apply_hypr() {
     let cfg = Config::load();
     let t = Theme::of(&cfg);
     let backdrop = cfg.theme_backdrop_blur;
-    // The panel's dim backdrop is at most 130 alpha (as a window), its card
-    // at least PANEL_LEAST.
-    let panel_alpha = if backdrop { 0.05 } else { (crate::panel::PANEL_LEAST as f32 - 8.0) / 255.0 };
+    // More than the panel's dim backdrop ever covers by itself, less than
+    // with the thinnest card on it.
+    let panel_alpha = if backdrop { 0.05 } else { (crate::panel::BACKDROP_MOST as f32 + 7.0) / 255.0 };
+    let (bar, panel) = cfg.blurs();
     let rounding = (WINDOW_ROUND * t.round).round() as i64;
     // The focused window's frame in the accent (frames show in the PC
     // profile only).
@@ -200,8 +232,11 @@ pub fn apply_hypr() {
     );
     let lua = format!(
         "if PS_BLUR then PS_BLUR:set_enabled(false) end; \
-         PS_BLUR = hl.layer_rule({{ name = \"pad-shell-blur\", match = {{ namespace = \"pad-shell-(bar|note|list|keyboard|start)\" }}, blur = true, ignore_alpha = 0.2 }}); \
+         PS_BLUR = hl.layer_rule({{ name = \"pad-shell-blur\", match = {{ namespace = \"pad-shell-(note|list|keyboard|start)\" }}, blur = true, ignore_alpha = 0.2 }}); \
          PS_BLUR:set_enabled({blur}); \
+         if PS_BLUR_BAR then PS_BLUR_BAR:set_enabled(false) end; \
+         PS_BLUR_BAR = hl.layer_rule({{ name = \"pad-shell-blur-bar\", match = {{ namespace = \"pad-shell-bar\" }}, blur = true, ignore_alpha = 0.2 }}); \
+         PS_BLUR_BAR:set_enabled({bar}); \
          if PS_BLUR_PANEL then PS_BLUR_PANEL:set_enabled(false) end; \
          PS_BLUR_PANEL = hl.layer_rule({{ name = \"pad-shell-blur-panel\", match = {{ namespace = \"pad-shell-panel\" }}, blur = true, ignore_alpha = {panel_alpha} }}); \
          PS_BLUR_PANEL:set_enabled({panel}); \
@@ -212,7 +247,7 @@ pub fn apply_hypr() {
          if padshell.look then padshell.look() end end",
         close = crate::config::Config::load().pc_close_launcher,
         blur = t.blur,
-        panel = t.blur || backdrop,
+        panel = panel || backdrop,
     );
     // Hyprland may be busy a moment (loading the shell's module at start).
     for left in (0..6).rev() {
@@ -231,6 +266,13 @@ const WINDOW_ROUND: f32 = 14.0;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_thinnest_panel_is_told_from_its_backdrop() {
+        let most = crate::panel::BACKDROP_MOST as f32 / 255.0;
+        let least = 1.0 - (1.0 - 225.0 * 0.3 / 255.0) * (1.0 - crate::panel::BACKDROP_SHEET as f32 / 255.0);
+        assert!(least > most + 10.0 / 255.0);
+    }
 
     #[test]
     fn the_blue_at_any_fade_is_swapped() {

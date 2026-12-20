@@ -4,7 +4,7 @@
 //!
 //! The shell puts the module in lenta's modules folder on start.
 
-use crate::config::{self, Config};
+use crate::config::{self, BarSide, Config};
 use crate::{bar, radial, tune};
 use crate::hypr::Hypr;
 use anyhow::Result;
@@ -134,7 +134,8 @@ async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
             "desk" => desk_page(l),
             "osk_langs" => osk_langs_page(l),
             "osk_place" => osk_place_page(l),
-            "bar_items" => bar_items_page(l),
+            "bar_game" => bar_side_page(l, true),
+            "bar_pc" => bar_side_page(l, false),
             "bar_over" => bar_over_page(l),
             crate::off::SHELLS => crate::off::shells_page(l),
             "radial" => radial_page(l),
@@ -174,7 +175,7 @@ async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
 }
 
 /// Pages reached from a section's page, and the section.
-const SUBPAGES: [(&str, &str); 20] = [
+const SUBPAGES: [(&str, &str); 21] = [
     (crate::presets::PAGE, "finger"),
     ("desk", "finger"),
     ("finger_set", "finger"),
@@ -184,7 +185,8 @@ const SUBPAGES: [(&str, &str); 20] = [
     ("finger_mouse", "finger"),
     ("osk_langs", "keyboard"),
     ("osk_place", "keyboard"),
-    ("bar_items", "bar"),
+    ("bar_game", "bar"),
+    ("bar_pc", "bar"),
     ("bar_over", "bar"),
     ("hotkeys:shell", crate::hotkeys::PAGE),
     ("hotkeys:windows", crate::hotkeys::PAGE),
@@ -438,7 +440,11 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "stick_right" | "stick_left" => config::set(id, toml_edit::value(v.as_str().unwrap_or("none"))),
         "finger_style" | "finger_color" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())),
         "desk_left" | "desk_right" => config::set(id, toml_edit::value(v.as_str().unwrap_or("none"))),
-        "bar" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))),
+        "bar" | "panel_as_dock" => {
+            let r = config::set(id, toml_edit::value(v.as_bool().unwrap_or(true)));
+            crate::theme::apply_hypr();
+            r
+        }
         id if id.starts_with("scale_game:") || id.starts_with("scale_pc:") => {
             let (key, mon) = id.split_once(':').unwrap_or_default();
             config::set_scale(key == "scale_pc", mon, v.as_str().and_then(|s| s.parse().ok()))
@@ -471,7 +477,15 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "panel_side" => config::set(id, toml_edit::value(v.as_str().unwrap_or("right"))),
         "bar_edge" => config::set(id, toml_edit::value(v.as_str().unwrap_or("top"))),
         "bar_tdp" => config::set(id, toml_edit::value(v.as_str().unwrap_or("limit"))),
-        "bar_size" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0)),
+        "bar_size" | "bar_size_pc" => bar_split().and_then(|()| config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0))),
+        "bar_pad" | "bar_pad_pc" | "edge_round" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(0.0))),
+        "bar_corners" | "panel_corners" => config::set(id, toml_edit::value(v.as_str().unwrap_or("square"))),
+        "bar_glass" | "panel_glass" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0)),
+        "bar_blur" | "panel_blur" => {
+            let r = config::set(id, toml_edit::value(v.as_bool().unwrap_or(false)));
+            crate::theme::apply_hypr();
+            r
+        }
         "bar_spaces_size" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0)),
         "start_style" => config::set(id, toml_edit::value(v.as_str().unwrap_or("win11"))),
         "start_top" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(8.0).round() as i64)),
@@ -500,20 +514,17 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
             crate::theme::apply_hypr();
             r
         }
-        id if id.starts_with("bar_at_") => bar_put(&id["bar_at_".len()..], v.as_str().unwrap_or("hidden")),
-        id if id.starts_with("bar_item_") || id.starts_with("bar_island_") => {
-            let (key, what) = match id.strip_prefix("bar_item_") {
-                Some(w) => ("bar_items", w),
-                None => ("bar_islands", &id["bar_island_".len()..]),
-            };
-            let cfg = Config::load();
-            let mut now = if key == "bar_items" { cfg.bar_items } else { cfg.bar_islands };
+        id if id.starts_with("bar_at_") => bar_put(false, &id["bar_at_".len()..], v.as_str().unwrap_or("hidden")),
+        id if id.starts_with("bar_game_at_") => bar_put(true, &id["bar_game_at_".len()..], v.as_str().unwrap_or("hidden")),
+        id if id.starts_with("bar_island_") => {
+            let what = &id["bar_island_".len()..];
+            let mut now = Config::load().bar_islands;
             now.retain(|i| i != what);
             if v.as_bool().unwrap_or(false) {
                 now.push(what.to_owned());
             }
             let ordered: toml_edit::Array = bar::ITEMS.iter().map(|a| a.0).filter(|a| now.iter().any(|i| i == a)).collect();
-            config::set(key, toml_edit::value(ordered))
+            config::set("bar_islands", toml_edit::value(ordered))
         }
         "paddle1" | "paddle2" => config::set(id, toml_edit::value(v.as_str().unwrap_or("none"))),
         "finger_trigger" => config::set(id, toml_edit::value(v.as_str().unwrap_or("lens"))),
@@ -851,19 +862,19 @@ fn notes_sample(l: &Lang) -> Value {
 }
 
 /// Where a dock item may go (hidden, or a place in a group), and where it is.
-fn bar_spots(l: &Lang, cfg: &Config, id: &str) -> (String, Vec<Value>) {
-    let order = bar::in_order(&cfg.bar_order);
-    let shown = |i: &str| cfg.bar_items.iter().any(|x| x == i);
+fn bar_spots(l: &Lang, side: &BarSide, id: &str) -> (String, Vec<Value>) {
+    let order = bar::in_order(&side.order);
+    let shown = |i: &str| side.items.iter().any(|x| x == i);
     let mut options = vec![json!({ "value": "hidden", "label": l.t("Hidden", "Скрыт") })];
     let mut value = "hidden".to_owned();
     for (g, en, ru) in [("left", "Left", "Слева"), ("center", "Middle", "По центру"), ("right", "Right", "Справа")] {
-        let others: Vec<&str> = order.iter().copied().filter(|i| *i != id && shown(i) && bar::place_of(&cfg.bar_place, i) == g).collect();
+        let others: Vec<&str> = order.iter().copied().filter(|i| *i != id && shown(i) && bar::place_of(&side.places, i) == g).collect();
         for n in 1..=others.len() + 1 {
             let label = if others.is_empty() { l.t(en, ru).to_owned() } else { format!("{} · {n}", l.t(en, ru)) };
             options.push(json!({ "value": format!("{g}:{n}"), "label": label }));
         }
-        if shown(id) && bar::place_of(&cfg.bar_place, id) == g {
-            let at = order.iter().copied().filter(|i| shown(i) && bar::place_of(&cfg.bar_place, i) == g).position(|i| i == id).unwrap_or(0);
+        if shown(id) && bar::place_of(&side.places, id) == g {
+            let at = order.iter().copied().filter(|i| shown(i) && bar::place_of(&side.places, i) == g).position(|i| i == id).unwrap_or(0);
             value = format!("{g}:{}", at + 1);
         }
     }
@@ -872,23 +883,50 @@ fn bar_spots(l: &Lang, cfg: &Config, id: &str) -> (String, Vec<Value>) {
 
 /// Every item of the dock now placed or hidden by the user.
 fn seen_all() -> anyhow::Result<()> {
+    // Those that showed by themselves, being new, are there to stay.
+    let now = Config::load().bar_items;
+    config::set("bar_items", toml_edit::value(now.iter().map(String::as_str).collect::<toml_edit::Array>()))?;
     config::set("bar_seen", toml_edit::value(bar::ITEMS.iter().map(|i| i.0).collect::<toml_edit::Array>()))
 }
 
-/// A dock item put somewhere ("hidden" or "group:n").
-fn bar_put(id: &str, to: &str) -> anyhow::Result<()> {
+/// The profiles' docks, the same till now, each with settings of its own:
+/// a change to one is not to show on the other.
+fn bar_split() -> anyhow::Result<()> {
     let cfg = Config::load();
-    let mut items = cfg.bar_items.clone();
+    if cfg.bar_size_pc.is_none() {
+        config::set("bar_size_pc", toml_edit::value((cfg.bar_size as f64 * 100.0).round() / 100.0))?;
+    }
+    let game = cfg.bar_side(true);
+    let list = |v: &[String]| toml_edit::value(v.iter().map(String::as_str).collect::<toml_edit::Array>());
+    if cfg.bar_items_game.is_none() {
+        config::set("bar_items_game", list(&game.items))?;
+    }
+    if cfg.bar_order_game.is_none() {
+        config::set("bar_order_game", list(&game.order))?;
+    }
+    if cfg.bar_place_game.is_none() {
+        let table: toml_edit::InlineTable = game.places.iter().map(|(k, v)| (k.as_str(), toml_edit::Value::from(v.as_str()))).collect();
+        config::set("bar_place_game", toml_edit::value(table))?;
+    }
+    Ok(())
+}
+
+/// A dock item put somewhere ("hidden" or "group:n").
+fn bar_put(game: bool, id: &str, to: &str) -> anyhow::Result<()> {
+    bar_split()?;
+    let side = Config::load().bar_side(game);
+    let key = |k: &str| if game { format!("{k}_game") } else { k.to_owned() };
+    let mut items = side.items.clone();
     items.retain(|i| i != id);
     let Some((g, n)) = to.split_once(':') else {
         seen_all()?;
-        return config::set("bar_items", toml_edit::value(items.iter().map(String::as_str).collect::<toml_edit::Array>()));
+        return config::set(&key("bar_items"), toml_edit::value(items.iter().map(String::as_str).collect::<toml_edit::Array>()));
     };
     let n: usize = n.parse().unwrap_or(1).max(1);
     items.push(id.to_owned());
-    let mut places = cfg.bar_place.clone();
+    let mut places = side.places.clone();
     places.insert(id.to_owned(), g.to_owned());
-    let mut order: Vec<&str> = bar::in_order(&cfg.bar_order).into_iter().filter(|i| *i != id).collect();
+    let mut order: Vec<&str> = bar::in_order(&side.order).into_iter().filter(|i| *i != id).collect();
     // Before the n-th of the others shown there, or after the last of them.
     let there: Vec<usize> = order
         .iter()
@@ -903,10 +941,10 @@ fn bar_put(id: &str, to: &str) -> anyhow::Result<()> {
     order.insert(at, bar::ITEMS.iter().find(|i| i.0 == id).map_or("", |i| i.0));
     order.retain(|i| !i.is_empty());
     seen_all()?;
-    config::set("bar_items", toml_edit::value(items.iter().map(String::as_str).collect::<toml_edit::Array>()))?;
-    config::set("bar_order", toml_edit::value(order.into_iter().collect::<toml_edit::Array>()))?;
+    config::set(&key("bar_items"), toml_edit::value(items.iter().map(String::as_str).collect::<toml_edit::Array>()))?;
+    config::set(&key("bar_order"), toml_edit::value(order.into_iter().collect::<toml_edit::Array>()))?;
     let table: toml_edit::InlineTable = places.iter().map(|(k, v)| (k.as_str(), toml_edit::Value::from(v.as_str()))).collect();
-    config::set("bar_place", toml_edit::value(table))
+    config::set(&key("bar_place"), toml_edit::value(table))
 }
 
 fn theme_page(l: &Lang) -> Value {
@@ -942,12 +980,22 @@ fn panel_look_page(l: &Lang) -> Value {
             { "value": "sheet", "label": l.t("The whole side", "Панель") },
             { "value": "bubble", "label": l.t("Bubble", "Бабл") },
         ] }));
+    items.extend(corners(l, "panel_corners", &cfg.panel_corners, cfg.edge_round, true,
+        l.t("Where the sheet meets the screen's edges, and the list of sections in the window", "У панели на стыке с краями экрана, в окне — у списка разделов")));
     items.push(json!({ "type": "choice", "id": "panel_side", "label": l.t("Comes from", "Выезжает"), "value": cfg.panel_side,
         "hint": l.t("The right ASUS button, Xbox + Menu or a swipe down from the top", "Правая кнопка ASUS, Xbox + Menu или свайп сверху вниз"),
         "options": [
             { "value": "right", "label": l.t("The right", "Справа") },
             { "value": "left", "label": l.t("The left", "Слева") },
         ] }));
+    let like = cfg.panel_like_dock();
+    items.push(json!({ "type": "header", "text": l.t("Background", "Фон") }));
+    items.push(json!({ "type": "toggle", "id": "panel_as_dock", "label": l.t("As the dock's", "Как у дока"), "value": cfg.panel_as_dock, "disabled": !cfg.bar,
+        "hint": l.t("One background for both: no seam where they meet", "Один фон на двоих: на стыке нет границы") }));
+    let glass = if like { cfg.bar_glass } else { cfg.panel_glass }.unwrap_or(cfg.theme_glass);
+    items.push(json!({ "type": "slider", "id": "panel_glass", "label": l.t("Covers", "Плотность"), "disabled": like,
+        "value": (glass * 100.0).round(), "min": 30, "max": 100, "step": 5, "unit": "%" }));
+    items.push(json!({ "type": "toggle", "id": "panel_blur", "label": l.t("Blur", "Размытие"), "disabled": like, "value": cfg.blurs().1 }));
     json!({ "title": l.t("Control panel", "Панель управления"), "items": items })
 }
 
@@ -968,27 +1016,61 @@ fn bar_page(l: &Lang) -> Value {
                     { "value": "solid", "label": l.t("Edge to edge", "Сплошная") },
                     { "value": "bubble", "label": l.t("Bubble", "Бабл") },
                 ] }),
-        json!({ "type": "slider", "id": "bar_size", "label": l.t("Size", "Размер"), "disabled": !cfg.bar,
-                "value": (cfg.bar_size * 100.0).round(), "min": 50, "max": 200, "step": 10, "unit": "%" }),
     ];
+    items.extend(corners(l, "bar_corners", &cfg.bar_corners, cfg.edge_round, cfg.bar && cfg.bar_style != "bubble",
+        l.t("Where it meets the screen's edges; a bubble has the theme's", "На стыке с краями экрана; у бабла они от темы")));
+    items.push(json!({ "type": "header", "text": l.t("Background", "Фон") }));
+    items.push(json!({ "type": "slider", "id": "bar_glass", "label": l.t("Covers", "Плотность"), "disabled": !cfg.bar,
+        "value": (cfg.bar_glass.unwrap_or(cfg.theme_glass) * 100.0).round(), "min": 30, "max": 100, "step": 5, "unit": "%",
+        "hint": l.t("Less: the wallpaper shows through", "Меньше — сквозь док видно обои") }));
+    items.push(json!({ "type": "toggle", "id": "bar_blur", "label": l.t("Blur", "Размытие"), "value": cfg.bar_blur.unwrap_or(cfg.theme_blur), "disabled": !cfg.bar,
+        "hint": l.t("Shows better on a thinner background", "Заметнее при меньшей плотности") }));
+    items.push(json!({ "type": "header", "text": l.t("Size and items", "Размер и элементы") }));
     let shown = |of: &[String]| bar::ITEMS.iter().filter(|i| of.iter().any(|x| x == i.0)).count();
-    items.push(json!({ "type": "link", "page": "bar_items", "label": l.t("What is on the bar", "Что на панели"), "value": shown(&cfg.bar_items).to_string(),
-        "hint": l.t("The items and their places", "Элементы и их места") }));
+    for (game, page, en, ru) in [(true, "bar_game", "Game profile", "Игровой профиль"), (false, "bar_pc", "PC profile", "Профиль ПК")] {
+        let s = cfg.bar_side(game);
+        items.push(json!({ "type": "link", "page": page, "label": l.t(en, ru), "value": format!("{:.0}% · {}", s.size * 100.0, shown(&s.items)),
+            "hint": l.t("The dock's size there, its items and their places", "Размер дока в нём, элементы и их места") }));
+    }
     items.push(json!({ "type": "link", "page": "bar_over", "label": l.t("Over full-screen apps and games", "Поверх полноэкранных приложений и игр"), "value": shown(&cfg.bar_islands).to_string(),
         "hint": l.t("Islands in place of the bar", "Островки вместо панели") }));
     json!({ "title": l.t("Dock bar", "Док-панель"), "items": items })
 }
 
-/// The dock's items, each with its place.
-fn bar_items_page(l: &Lang) -> Value {
+/// How a bar or a sheet meets the screen's edges; the radius is one for all.
+fn corners(l: &Lang, id: &str, now: &str, round: f32, on: bool, hint: &str) -> [Value; 2] {
+    [
+        json!({ "type": "choice", "id": id, "label": l.t("Corners", "Углы"), "value": now, "disabled": !on,
+            "hint": hint,
+            "options": [
+                { "value": "square", "label": l.t("Square", "Прямые") },
+                { "value": "in", "label": l.t("Rounded in", "Скруглены внутрь") },
+                { "value": "out", "label": l.t("Rounded out", "Скруглены наружу") },
+            ] }),
+        json!({ "type": "slider", "id": "edge_round", "label": l.t("Corners' radius", "Радиус углов"), "value": round.round(), "disabled": !on || now == "square",
+            "min": 4, "max": 40, "step": 2, "unit": l.t("pt", "пт"), "hint": l.t("One for the dock and the control panel", "Общий для дока и панели управления") }),
+    ]
+}
+
+/// The dock in one of the profiles: its size and items, each with its place.
+fn bar_side_page(l: &Lang, game: bool) -> Value {
     let cfg = Config::load();
-    let mut items = Vec::new();
+    let side = cfg.bar_side(game);
+    let (size, pad, at) = if game { ("bar_size", "bar_pad", "bar_game_at_") } else { ("bar_size_pc", "bar_pad_pc", "bar_at_") };
+    let mut items = vec![
+        json!({ "type": "slider", "id": size, "label": l.t("Size", "Размер"), "disabled": !cfg.bar,
+                "value": (side.size * 100.0).round(), "min": 50, "max": 200, "step": 10, "unit": "%" }),
+        json!({ "type": "slider", "id": pad, "label": l.t("Room above and below", "Отступы сверху и снизу"), "disabled": !cfg.bar,
+                "value": side.pad.round(), "min": 0, "max": 12, "step": 1, "unit": l.t("pt", "пт"),
+                "hint": l.t("Between its items and its edges", "От содержимого до краёв дока") }),
+        json!({ "type": "header", "text": l.t("Items", "Элементы") }),
+    ];
     items.push(json!({ "type": "text", "text": l.t(
         "◀ ▶ move an item along the bar: left, middle, right, and its place among the others there.",
         "◀ ▶ двигают элемент по панели: слева, по центру, справа и его место среди соседей.") }));
     for (id, en, ru) in bar::ITEMS {
-        let (value, options) = bar_spots(l, &cfg, id);
-        items.push(json!({ "type": "choice", "id": format!("bar_at_{id}"), "label": l.t(en, ru),
+        let (value, options) = bar_spots(l, &side, id);
+        items.push(json!({ "type": "choice", "id": format!("{at}{id}"), "label": l.t(en, ru),
                            "value": value, "options": options, "disabled": !cfg.bar }));
         if *id == "tdp" {
             items.push(json!({ "type": "choice", "id": "bar_tdp", "label": l.t("TDP shows", "TDP показывает"), "value": cfg.bar_tdp, "disabled": !cfg.bar,
@@ -1000,7 +1082,7 @@ fn bar_items_page(l: &Lang) -> Value {
                 ] }));
         }
     }
-    json!({ "title": l.t("What is on the bar", "Что на панели"), "items": items })
+    json!({ "title": if game { l.t("Dock: game profile", "Док в игровом профиле") } else { l.t("Dock: PC profile", "Док в профиле ПК") }, "items": items })
 }
 
 /// What is left of the dock over a full-screen app.
@@ -1011,7 +1093,7 @@ fn bar_over_page(l: &Lang) -> Value {
         "There the bar gives way to islands: the items chosen here, each on its own, not clickable.",
         "Там вместо панели — островки: выбранные здесь элементы, каждый отдельно, некликабельные.") }));
     // The tray is for the mouse: nothing to do with it there.
-    for (id, en, ru) in bar::ITEMS.iter().filter(|i| !bar::PC_ONLY.contains(&i.0)) {
+    for (id, en, ru) in bar::ITEMS.iter().filter(|i| !bar::FOR_MOUSE.contains(&i.0)) {
         items.push(json!({ "type": "toggle", "id": format!("bar_island_{id}"), "label": l.t(en, ru),
                            "value": cfg.bar_islands.iter().any(|i| i == id), "disabled": !cfg.bar }));
     }

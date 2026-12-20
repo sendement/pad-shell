@@ -10,6 +10,7 @@ mod config;
 mod cursor;
 mod dummy;
 mod edges;
+mod edge;
 mod fans;
 mod finger;
 mod frames;
@@ -1035,8 +1036,11 @@ async fn main() -> anyhow::Result<()> {
                     }
                 },
                 // Xbox with the panel up puts it away.
-                // The apps menu is the PC profile's: the launcher is the game one's.
-                Out::Do(Action::StartMenu) if crate::profile::current() != "pc" => {
+                // The apps menu is the PC profile's: the game one has the
+                // launcher, unless its dock was given the button.
+                Out::Do(Action::StartMenu)
+                    if crate::profile::current() != "pc" && !config::Config::load().bar_side(true).items.iter().any(|i| i == "start") =>
+                {
                     let _ = start.send(start::Cmd::Close);
                 }
                 Out::Do(Action::StartMenu) => match actions::finger_setup(&mut hypr).await {

@@ -8,7 +8,8 @@
 //! Two threads: one gathers (sysfs, UPower, Hyprland's events), one draws
 //! (egui on layer-shell surfaces).
 
-use crate::config::Config;
+use crate::config::{BarSide, Config};
+use crate::edge::{self, Corners};
 use crate::popup::{self, Which};
 use crate::{notes, tray};
 use crate::switcher::{Gl, init_egl};
@@ -55,25 +56,28 @@ pub enum Cmd {
     Data(Data),
     /// The notifications or the tray changed.
     Own,
+    /// The control panel draws the dock of this monitor (`cover`).
+    Cover(Option<String>),
 }
 
 /// The bar's items: id, words (for settings).
 pub const ITEMS: &[(&str, &str, &str)] = &[
-    ("start", "Apps menu (PC profile)", "Меню приложений (в профиле ПК)"),
-    ("spaces", "Workspaces (PC profile)", "Рабочие столы (в профиле ПК)"),
+    ("start", "Apps menu", "Меню приложений"),
+    ("spaces", "Workspaces", "Рабочие столы"),
     ("mode", "Pad mode", "Режим геймпада"),
     ("clock", "Clock", "Часы"),
-    ("tray", "Background programs (PC profile)", "Лоток (в профиле ПК)"),
-    ("layout", "Keyboard layout (PC profile)", "Раскладка клавиатуры (в профиле ПК)"),
+    ("tray", "Background programs", "Лоток"),
+    ("layout", "Keyboard layout", "Раскладка клавиатуры"),
     ("notes", "Notifications", "Уведомления"),
     ("devices", "Bluetooth gear", "Bluetooth-аксессуары"),
     ("tdp", "TDP", "TDP"),
     ("battery", "Battery", "Батарея"),
-    ("panel", "Control panel button (PC profile)", "Кнопка панели управления (в профиле ПК)"),
+    ("panel", "Control panel button", "Кнопка панели управления"),
 ];
 
-/// Items for the mouse: in the PC profile only, never islands.
-pub const PC_ONLY: [&str; 5] = ["tray", "layout", "start", "spaces", "panel"];
+/// Items to click: not on the game profile's dock until put there, never
+/// islands.
+pub const FOR_MOUSE: [&str; 5] = ["tray", "layout", "start", "spaces", "panel"];
 
 /// What a click on the dock does.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -136,12 +140,12 @@ pub struct Data {
     /// The settings that shape the bar.
     pub on: bool,
     pub bottom: bool,
-    pub size: f32,
-    pub items: Vec<String>,
+    /// The profiles' own: the PC one, the game one.
+    pub sides: [BarSide; 2],
     pub islands: Vec<String>,
-    /// Where items are (`place_of`), and in what order (`in_order`).
-    pub places: std::collections::HashMap<String, String>,
-    pub order: Vec<String>,
+    /// Of the solid one, with the screen's edges.
+    pub corners: Corners,
+    pub round: f32,
     /// One bubble off the edges by `margin` points, not a strip.
     pub bubble: bool,
     pub margin: f32,
@@ -156,6 +160,17 @@ impl Data {
     /// As this monitor has it: the profile is its own.
     fn at(&self, m: &Mon) -> Data {
         Data { game_profile: m.game, ..self.clone() }
+    }
+
+    /// Its profile's own settings.
+    fn side(&self) -> &BarSide {
+        &self.sides[self.game_profile as usize]
+    }
+
+    /// How far it flares into the screen beyond itself, points of the
+    /// monitor's zoom.
+    fn flare(&self) -> f32 {
+        if self.corners == Corners::Out && !self.bubble { self.round } else { 0.0 }
     }
 
     /// The dock's zoom on the monitor looked at: the menus have their own.
@@ -225,8 +240,8 @@ pub fn gather_once() {
 /// What the bar takes of the top and the bottom of a monitor, logical px.
 pub fn strip() -> (f32, f32) {
     match &*NOW.lock().unwrap_or_else(|e| e.into_inner()) {
-        Some((d, _)) if d.on && d.bottom => (0.0, height(d, d.zoom()) as f32),
-        Some((d, _)) if d.on => (height(d, d.zoom()) as f32, 0.0),
+        Some((d, _)) if d.on && d.bottom => (0.0, high(d, d.zoom())),
+        Some((d, _)) if d.on => (high(d, d.zoom()), 0.0),
         _ => (0.0, 0.0),
     }
 }
@@ -236,6 +251,25 @@ pub fn strip() -> (f32, f32) {
 /// `full`: 1 = the bar, 0 = islands, between = one turning into the other.
 /// Returns how much of the bottom edge it takes, in points.
 pub fn paint_over(ui: &mut egui::Ui, z: f32, full: f32) -> f32 {
+    paint_beside(ui, z, full, egui::Rangef::EVERYTHING)
+}
+
+/// Does what lies between the docks' strips reach the top and the bottom of
+/// this monitor with nothing between: the solid dock, or the screen's edge?
+pub fn joins(output: &str) -> (bool, bool) {
+    let full = full_on(output) >= 1.0;
+    match &*NOW.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some((d, _)) if d.on => {
+            let ok = !d.bubble && full;
+            if d.bottom { (true, ok) } else { (ok, true) }
+        }
+        _ => (true, true),
+    }
+}
+
+/// The same with its flares only within `free` (across): the rest is for
+/// something that joins it.
+pub fn paint_beside(ui: &mut egui::Ui, z: f32, full: f32, free: egui::Rangef) -> f32 {
     let Some((data, mode)) = NOW.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return 0.0 };
     if !data.on {
         return 0.0;
@@ -243,9 +277,15 @@ pub fn paint_over(ui: &mut egui::Ui, z: f32, full: f32) -> f32 {
     let screen = ui.max_rect();
     let ui_scale = data.zoom();
     let bar = height(&data, ui_scale);
-    let lk = Look { ui: ui_scale * data.size / z, big: if data.game_profile { 1.0 } else { 0.0 }, mon: data.focused };
+    let lk = Look {
+        ui: ui_scale * data.side().size / z,
+        pad: data.side().pad,
+        round: data.round * ui_scale / z,
+        big: if data.game_profile { 1.0 } else { 0.0 },
+        mon: data.focused,
+    };
     let edge = if data.bottom { screen.bottom() } else { screen.top() };
-    let how = How { full, show: 1.0, seen: None };
+    let how = How { full, show: 1.0, seen: None, free };
     draw(ui.painter(), &data, mode, &clock(), lk, screen.width(), edge, &how, &mut Vec::new());
     if data.bottom { bar as f32 / z * full } else { 0.0 }
 }
@@ -265,6 +305,7 @@ pub fn spawn() -> anyhow::Result<channel::Sender<Cmd>> {
     };
     notes::hear(move |_| poke(&a));
     tray::hear(move || poke(&b));
+    let _ = COVER.set(std::sync::Mutex::new((None, tx.clone())));
     let gather = tx.clone();
     std::thread::Builder::new().name("bar-data".into()).spawn(move || gather_loop(gather))?;
     Ok(tx)
@@ -527,11 +568,10 @@ fn gather(devices: Vec<Device>) -> Data {
         focused,
         on: cfg.bar,
         bottom: cfg.bar_edge == "bottom",
-        size: cfg.bar_size.clamp(0.5, 2.0),
-        items: cfg.bar_items.clone(),
+        sides: [cfg.bar_side(false), cfg.bar_side(true)],
         islands: cfg.bar_islands.clone(),
-        places: cfg.bar_place.clone(),
-        order: cfg.bar_order.clone(),
+        corners: Corners::of(&cfg.bar_corners),
+        round: cfg.edge_round.clamp(0.0, 60.0),
         bubble: cfg.bar_style == "bubble",
         margin: cfg.theme_margin.clamp(0.0, 60.0),
         spaces_size: cfg.bar_spaces_size.clamp(0.5, 2.5),
@@ -591,6 +631,19 @@ fn next_layout() {
 }
 
 static NUDGE: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();
+
+static COVER: std::sync::OnceLock<std::sync::Mutex<(Option<String>, channel::Sender<Cmd>)>> = std::sync::OnceLock::new();
+
+/// The dock of this monitor is drawn by something over it: the one below
+/// fades, or there would be two, one through the other.
+pub fn cover(output: Option<&str>) {
+    let Some(c) = COVER.get() else { return };
+    let mut c = c.lock().unwrap_or_else(|e| e.into_inner());
+    if c.0.as_deref() != output {
+        c.0 = output.map(str::to_owned);
+        let _ = c.1.send(Cmd::Cover(c.0.clone()));
+    }
+}
 
 /// Look at the monitors again now: one has another scale.
 pub fn nudge() {
@@ -695,6 +748,8 @@ fn gather_loop(tx: channel::Sender<Cmd>) {
 
 /// How long a change takes, s.
 const FLOW: f32 = 0.28;
+/// How long the panel takes to come and go: the dock under it fades as fast.
+const COVERS: f32 = crate::panel::SLIDE;
 
 /// A number on its way to another.
 #[derive(Clone, Copy, Debug)]
@@ -712,6 +767,11 @@ impl Flow {
     fn after(&self, t: f32) -> f32 {
         let t = (t / FLOW).clamp(0.0, 1.0);
         self.from + (self.to - self.from) * t * t * (3.0 - 2.0 * t)
+    }
+
+    /// Where it is now if all of the way takes so long (no more than FLOW).
+    fn within(&self, takes: f32) -> f32 {
+        self.after(self.since.elapsed().as_secs_f32() * FLOW / takes)
     }
 
     fn now(&self) -> f32 {
@@ -761,8 +821,12 @@ struct Surf {
     big: Flow,
     /// The size from the settings.
     zoom: Flow,
+    /// The room above and below its items.
+    pad: Flow,
     /// 0: gone beyond the edge.
     show: Flow,
+    /// 0: something over it draws it (`cover`).
+    bare: Flow,
     seen: HashMap<String, Seen>,
     /// A full-screen window is in front.
     covered: bool,
@@ -793,7 +857,7 @@ impl Surf {
     }
 
     fn moving(&self) -> bool {
-        [&self.full, &self.big, &self.zoom, &self.show].iter().any(|f| f.moving()) || self.seen.values().any(|s| s.k.moving())
+        [&self.full, &self.big, &self.zoom, &self.pad, &self.show, &self.bare].iter().any(|f| f.moving()) || self.seen.values().any(|s| s.k.moving())
     }
 }
 
@@ -866,6 +930,12 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
                         b.dirty_all();
                     }
                     Cmd::Own => b.dirty_all(),
+                    Cmd::Cover(o) => {
+                        for s in &mut b.surfs {
+                            s.bare.go(if o.as_ref() == Some(&s.output) { 0.0 } else { 1.0 });
+                            s.dirty = true;
+                        }
+                    }
                     Cmd::Data(d) => {
                         b.data = d;
                         tell(&b.data, b.mode);
@@ -908,12 +978,18 @@ fn clock() -> String {
 /// Bar height, logical px, on a monitor of this zoom.
 fn height(d: &Data, ui: f32) -> u32 {
     // A bubble as far from the windows as from the edge.
-    (tall(if d.game_profile { 1.0 } else { 0.0 }, ui * d.size) + 2.0 * d.off() * ui * d.size).round() as u32
+    high(d, ui).round() as u32
+}
+
+/// The same as it is drawn: what lies against it leaves no gap.
+fn high(d: &Data, ui: f32) -> f32 {
+    let s = d.side();
+    tall(if d.game_profile { 1.0 } else { 0.0 }, s.pad, ui * s.size) + 2.0 * d.off() * ui * s.size
 }
 
 /// The same on the way between the profiles.
-fn tall(big: f32, ui: f32) -> f32 {
-    (17.0 + 9.0 * big) * ui
+fn tall(big: f32, pad: f32, ui: f32) -> f32 {
+    (17.0 + 9.0 * big + 2.0 * pad) * ui
 }
 
 /// Islands lie a little lower than the bar, off the edge.
@@ -934,18 +1010,20 @@ impl Bar {
         self.surfs.retain_mut(|s| keep(s) || drop_egl(gl, s));
         for s in &mut self.surfs {
             let m = d.monitors.iter().find(|m| m.name == s.output).expect("kept");
+            let own = &d.sides[m.game as usize];
             // The monitor's scale changed: ours makes up for it, so on the
             // glass it stays as it was.
             if (m.ui - s.ui).abs() > 0.001 {
                 s.ui = m.ui;
-                s.zoom = Flow::at(d.size);
+                s.zoom = Flow::at(own.size);
                 s.dirty = true;
             }
             // To the other edge: out here first, then in there (see `step`).
             let stays = d.on && s.bottom == d.bottom;
             s.show.go(if stays { 1.0 } else { 0.0 });
             s.big.go(if m.game { 1.0 } else { 0.0 });
-            s.zoom.go(d.size);
+            s.zoom.go(own.size);
+            s.pad.go(own.pad);
             s.covered = m.fullscreen;
             s.full.go(if m.fullscreen { 0.0 } else { 1.0 });
             // Above full-screen windows before there is one: the compositor
@@ -958,7 +1036,7 @@ impl Bar {
             // Windows move to their new place by themselves, in their own
             // time: told once, not at every step.
             let zone = if stays { height(&d.at(m), m.ui) } else { 0 };
-            let tall = room(m.ui, s.zoom.now().max(d.size), d.off());
+            let tall = room(m.ui, s.zoom.now().max(own.size), s.pad.now().max(own.pad), d);
             if zone != s.zone || tall > s.tall {
                 s.zone = zone;
                 s.tall = s.tall.max(tall);
@@ -990,7 +1068,8 @@ impl Bar {
             let layer = self.layer_shell.create_layer_surface(qh, surface, kind, Some("pad-shell-bar".to_owned()), Some(&out));
             let edge = if self.data.bottom { Anchor::BOTTOM } else { Anchor::TOP };
             layer.set_anchor(edge | Anchor::LEFT | Anchor::RIGHT);
-            let (zone, tall) = (height(&self.data.at(m), m.ui), room(m.ui, self.data.size, self.data.off()));
+            let own = &self.data.sides[m.game as usize];
+            let (zone, tall) = (height(&self.data.at(m), m.ui), room(m.ui, own.size, own.pad, &self.data));
             layer.set_size(0, tall);
             // Windows keep clear of the bar, also while it is islands: its
             // place stays taken, or they would be resized there and back.
@@ -1016,8 +1095,10 @@ impl Bar {
                 hits: Vec::new(),
                 full: Flow::at(if m.fullscreen { 0.0 } else { 1.0 }),
                 big: Flow::at(if m.game { 1.0 } else { 0.0 }),
-                zoom: Flow::at(self.data.size),
+                zoom: Flow::at(own.size),
+                pad: Flow::at(own.pad),
                 show,
+                bare: Flow::at(1.0),
                 seen: HashMap::new(),
                 covered: m.fullscreen,
                 over,
@@ -1043,7 +1124,7 @@ impl Bar {
                 s.raise(over);
                 changed = true;
             }
-            let tall = room(s.ui, s.zoom.to, self.data.off());
+            let tall = room(s.ui, s.zoom.to, s.pad.to, &self.data);
             if s.tall != tall && s.show.to > 0.0 {
                 s.tall = tall;
                 s.layer.set_size(0, tall);
@@ -1081,9 +1162,10 @@ impl Bar {
             let mon = self.data.monitors.iter().position(|m| m.name == s.output).unwrap_or(0);
             let own = self.data.monitors.get(mon).map(|m| self.data.at(m));
             let (data, mode) = (own.as_ref().unwrap_or(&self.data), self.mode);
-            let lk = Look { ui: s.ui * s.zoom.now(), big: s.big.now(), mon };
+            let lk = Look { ui: s.ui * s.zoom.now(), pad: s.pad.now(), round: self.data.round * s.ui, big: s.big.now(), mon };
             let mut hits = Vec::new();
             let (edge, full, show) = (if s.bottom { h as f32 } else { 0.0 }, s.full.now(), s.show.now());
+            let bare = s.bare.within(COVERS);
             let seen = &mut s.seen;
             let first = seen.is_empty();
             PICS.with(|t| t.borrow_mut().turn());
@@ -1093,15 +1175,17 @@ impl Bar {
                 // Items come and go by widths of their own.
                 for (id, ..) in ITEMS {
                     let iw = item(p, id, data, mode, &clock, lk, 0.0, 0.0, true);
-                    let here = iw > 0.0 && there(data, id);
+                    let here = iw > 0.0 && (data.side().items.iter().any(|i| i == id) || island(data, id));
                     let x = seen.entry((*id).to_owned()).or_insert_with(|| Seen { k: Flow::at(if first && here { 1.0 } else { 0.0 }), width: iw });
                     x.k.go(if here { 1.0 } else { 0.0 });
                     if iw > 0.0 {
                         x.width = iw;
                     }
                 }
-                let how = How { full, show, seen: Some(seen) };
-                draw(p, data, mode, &clock, lk, w as f32, edge, &how, &mut hits)
+                let how = How { full, show, seen: Some(seen), free: egui::Rangef::EVERYTHING };
+                let mut p = p.clone();
+                p.multiply_opacity(bare);
+                draw(&p, data, mode, &clock, lk, w as f32, edge, &how, &mut hits)
             });
             self.flowing |= s.seen.values().any(|s| s.k.moving());
             crate::theme::reshape(&mut out.shapes);
@@ -1157,13 +1241,12 @@ fn drop_egl(gl: &Gl, s: &mut Surf) -> bool {
 
 /// Is there anything to show over full-screen windows?
 fn islands(d: &Data) -> bool {
-    d.islands.iter().any(|i| !PC_ONLY.contains(&i.as_str()))
+    d.islands.iter().any(|i| island(d, i))
 }
 
-/// Is this item to be seen at all now? The tray is for the mouse: in the
-/// game profile the panel has it.
-fn there(d: &Data, id: &str) -> bool {
-    !PC_ONLY.contains(&id) || !d.game_profile
+/// Is this item one of them?
+fn island(d: &Data, id: &str) -> bool {
+    !FOR_MOUSE.contains(&id) && d.islands.iter().any(|i| i == id)
 }
 
 /// The workspaces' dots from `x` (left edge) at mid-height `y`: each one's
@@ -1211,8 +1294,10 @@ fn tray_marks(lk: Look, x: f32, y: f32) -> Vec<(Hit, Rect, Option<tray::Item>)> 
 }
 
 /// How tall a surface must be for all that happens on it.
-fn room(ui: f32, size: f32, off: f32) -> u32 {
-    (tall(1.0, ui * size) * (1.0 + 2.0 * OFF) + 2.0 * off * ui * size).ceil() as u32
+fn room(ui: f32, size: f32, pad: f32, d: &Data) -> u32 {
+    let h = tall(1.0, pad, ui * size);
+    // Islands lie lower; a flare hangs below.
+    (h + (h * 2.0 * OFF).max(d.flare() * ui) + 2.0 * d.off() * ui * size).ceil() as u32
 }
 
 #[derive(Clone, Copy)]
@@ -1220,6 +1305,10 @@ struct Look {
     /// The monitor's index in `Data::monitors`.
     mon: usize,
     ui: f32,
+    /// Room above and below the items, points.
+    pad: f32,
+    /// The corners' radius, as drawn.
+    round: f32,
     /// 1 the game profile's, 0 the PC one's.
     big: f32,
 }
@@ -1232,6 +1321,8 @@ struct How<'a> {
     show: f32,
     /// Items coming and going; `None`: each as it is.
     seen: Option<&'a HashMap<String, Seen>>,
+    /// Where its flares may be, across.
+    free: egui::Rangef,
 }
 
 const FG: Color32 = Color32::from_rgb(232, 234, 240);
@@ -1389,19 +1480,21 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
 /// `w` wide, at the screen's edge `edge`.
 #[allow(clippy::too_many_arguments)]
 fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f32, edge: f32, how: &How, hits: &mut Vec<(Hit, Rect)>) {
-    let h = tall(lk.big, lk.ui);
+    let h = tall(lk.big, lk.pad, lk.ui);
+    let flared = d.corners == Corners::Out && !d.bubble;
+    let beyond = if flared { lk.round } else { 0.0 };
     // Into the screen from the edge.
     let into = if d.bottom { -1.0 } else { 1.0 };
-    let out = (1.0 - how.show) * h * 1.3;
+    let out = (1.0 - how.show) * (h * 1.3 + beyond);
     // A bubble keeps off the edges.
     let mg = d.off() * lk.ui;
-    let bar_out = out + (1.0 - how.full) * (h + mg);
+    let bar_out = out + (1.0 - how.full) * (h + mg + beyond);
     let bar_mid = edge + into * (h / 2.0 + mg - bar_out);
     let isl_mid = edge + into * (h * (0.5 + OFF) - out);
     let t = crate::theme::get();
     let (pad, gap) = (t.room(10.0) * lk.ui, t.room(14.0) * lk.ui);
-    let on_bar = |id: &str| d.items.iter().any(|i| i == id);
-    let on_isl = |id: &str| !PC_ONLY.contains(&id) && d.islands.iter().any(|i| i == id);
+    let own = d.side();
+    let on_isl = |id: &str| island(d, id);
     // How much of it is there, and its width.
     let seen: Vec<(&str, f32, f32)> = ITEMS
         .iter()
@@ -1409,17 +1502,20 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
             Some(s) => (*id, s.k.now(), s.width),
             None => {
                 let iw = item(p, id, d, mode, clock, lk, 0.0, 0.0, true);
-                (*id, if iw > 0.0 && there(d, id) { 1.0 } else { 0.0 }, iw)
+                (*id, if iw > 0.0 { 1.0 } else { 0.0 }, iw)
             }
         })
         .collect();
     let of = |id: &str| seen.iter().find(|s| s.0 == id).map_or((0.0, 0.0), |s| (s.1, s.2));
+    // One just taken off stays till it has faded.
+    let going = |id: &str| how.seen.is_some() && !on_isl(id) && of(id).0 > 0.0;
+    let on_bar = |id: &str| own.items.iter().any(|i| i == id) || going(id);
     // Where items go: left, middle or right as set, in the order of the
     // items' list. Left edges, with so much at the sides and between.
-    let in_order = in_order(&d.order);
+    let in_order = in_order(&own.order);
     let place = |has: &dyn Fn(&str) -> bool, side: f32, between: f32| -> HashMap<&str, f32> {
         let mut at = HashMap::new();
-        let group = |g: &str| in_order.iter().copied().filter(|id| has(id) && place_of(&d.places, id) == g).collect::<Vec<_>>();
+        let group = |g: &str| in_order.iter().copied().filter(|id| has(id) && place_of(&own.places, id) == g).collect::<Vec<_>>();
         let mut x = side;
         for id in group("left") {
             let (k, iw) = of(id);
@@ -1446,13 +1542,21 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
     let bar = place(&on_bar, pad + mg + if d.bubble { h * 0.3 } else { 0.0 }, gap);
     let isl = place(&on_isl, pad + h * 0.45, h + gap * 0.5);
     if how.full > 0.0 {
-        let fill = crate::theme::get().back(14, 16, 22, 225).gamma_multiply(how.full);
+        let fill = t.dock().gamma_multiply(how.full);
         if d.bubble {
             let r = Rect::from_center_size(pos2(w / 2.0, bar_mid), vec2(w - mg * 2.0, h));
             p.rect_filled(r, h / 2.0, fill);
             p.rect_stroke(r, h / 2.0, Stroke::new(1.0, Color32::from_white_alpha((28.0 * how.full) as u8)), egui::StrokeKind::Inside);
         } else {
-            p.rect_filled(Rect::from_center_size(pos2(w / 2.0, bar_mid), vec2(w, h)), 0.0, fill);
+            let r = edge::snap(p, Rect::from_center_size(pos2(w / 2.0, bar_mid), vec2(w, h)));
+            let k = if d.corners == Corners::In { lk.round.min(h) } else { 0.0 };
+            edge::body(p, r, if d.bottom { [k, k, 0.0, 0.0] } else { [0.0, 0.0, k, k] }, fill);
+            if flared {
+                let y = if d.bottom { r.top() } else { r.bottom() };
+                let p = p.with_clip_rect(p.clip_rect().intersect(Rect::from_x_y_ranges(how.free, egui::Rangef::EVERYTHING)));
+                edge::flare(&p, pos2(r.left(), y), vec2(1.0, into), lk.round, fill);
+                edge::flare(&p, pos2(r.right(), y), vec2(-1.0, into), lk.round, fill);
+            }
         }
     }
     for (id, k, iw) in &seen {
@@ -1848,11 +1952,14 @@ mod tests {
 
     #[test]
     fn the_surface_has_room_for_both() {
-        let mut d = Data { game_profile: true, size: 1.2, ..Default::default() };
+        let side = |pad| BarSide { size: 1.2, pad, ..Default::default() };
+        let mut d = Data { game_profile: true, sides: [side(3.0), side(0.0)], round: 20.0, ..Default::default() };
         let game = height(&d, 2.0);
         d.game_profile = false;
         assert!(height(&d, 2.0) < game);
-        assert!(room(2.0, 1.2, 0.0) as f32 >= game as f32 * (1.0 + OFF));
+        assert!(room(2.0, 1.2, 0.0, &d) as f32 >= game as f32 * (1.0 + OFF));
+        d.corners = Corners::Out;
+        assert!(room(2.0, 1.2, 0.0, &d) as f32 >= game as f32 + 40.0);
     }
 
     #[test]

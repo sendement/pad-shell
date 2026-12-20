@@ -69,10 +69,33 @@ pub struct Config {
     pub bar: bool,
     pub bar_edge: String,
     pub bar_size: f32,
+    /// The same in the PC profile; None: as in the game one.
+    pub bar_size_pc: Option<f32>,
+    /// Room above and below what is on it, points: the game profile, the PC one.
+    pub bar_pad: f32,
+    pub bar_pad_pc: f32,
+    /// Its background apart from the theme's: how much it covers, the blur.
+    pub bar_glass: Option<f32>,
+    pub bar_blur: Option<bool>,
+    /// The control panel's: the dock's (one surface where they meet), or
+    /// its own.
+    pub panel_as_dock: bool,
+    pub panel_glass: Option<f32>,
+    pub panel_blur: Option<bool>,
+    /// Where the solid dock and the panel's sheet meet the screen's edges:
+    /// "square", "in" (round) or "out" (flared), and how far, points.
+    pub bar_corners: String,
+    pub panel_corners: String,
+    pub edge_round: f32,
     /// The power on it: "limit" (what the chip may take), "draw" (what it
     /// takes now) or "both".
     pub bar_tdp: String,
     pub bar_items: Vec<String>,
+    /// The game profile's own (`bar_items` is the PC one's); None: the same
+    /// but for those made for the mouse. With their places and order.
+    pub bar_items_game: Option<Vec<String>>,
+    pub bar_place_game: Option<std::collections::HashMap<String, String>>,
+    pub bar_order_game: Option<Vec<String>>,
     pub bar_islands: Vec<String>,
     /// Which new notifications come up for a moment: "all", "important" or
     /// "none"; the same over a full-screen window; for how long (s).
@@ -270,6 +293,20 @@ impl Default for Config {
             bar: true,
             bar_edge: "top".into(),
             bar_size: 1.0,
+            bar_size_pc: None,
+            bar_pad: 0.0,
+            bar_pad_pc: 3.0,
+            bar_glass: None,
+            bar_blur: None,
+            panel_as_dock: true,
+            panel_glass: None,
+            panel_blur: None,
+            bar_corners: "square".into(),
+            panel_corners: "square".into(),
+            edge_round: 16.0,
+            bar_items_game: None,
+            bar_place_game: None,
+            bar_order_game: None,
             bar_tdp: "limit".into(),
             bar_items: ["start", "spaces", "mode", "clock", "tray", "layout", "notes", "devices", "tdp", "battery", "panel"].map(String::from).to_vec(),
             bar_islands: ["clock", "battery"].map(String::from).to_vec(),
@@ -422,7 +459,51 @@ pub struct Preset {
 /// Dock items that came after users had their own lists.
 const NEW_ITEMS: [&str; 4] = ["start", "spaces", "panel", "layout"];
 
+/// The dock as one of the profiles has it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BarSide {
+    pub size: f32,
+    pub pad: f32,
+    pub items: Vec<String>,
+    /// Where items are (`bar::place_of`), and in what order (`bar::in_order`).
+    pub places: std::collections::HashMap<String, String>,
+    pub order: Vec<String>,
+}
+
 impl Config {
+    /// The blur under the dock and under the control panel.
+    pub fn blurs(&self) -> (bool, bool) {
+        let bar = self.bar_blur.unwrap_or(self.theme_blur);
+        (bar, if self.panel_like_dock() { bar } else { self.panel_blur.unwrap_or(self.theme_blur) })
+    }
+
+    /// The panel has the dock's background: there is a dock to have it of.
+    pub fn panel_like_dock(&self) -> bool {
+        self.bar && self.panel_as_dock
+    }
+
+    pub fn bar_side(&self, game: bool) -> BarSide {
+        let size = if game { self.bar_size } else { self.bar_size_pc.unwrap_or(self.bar_size) };
+        let pad = if game { self.bar_pad } else { self.bar_pad_pc };
+        let pc = BarSide {
+            size: size.clamp(0.5, 2.0),
+            pad: pad.clamp(0.0, 20.0),
+            items: self.bar_items.clone(),
+            places: self.bar_place.clone(),
+            order: self.bar_order.clone(),
+        };
+        if !game {
+            return pc;
+        }
+        let mouse = |i: &String| !crate::bar::FOR_MOUSE.contains(&i.as_str());
+        BarSide {
+            items: self.bar_items_game.clone().unwrap_or_else(|| pc.items.iter().filter(|i| mouse(i)).cloned().collect()),
+            places: self.bar_place_game.clone().unwrap_or_else(|| pc.places.clone()),
+            order: self.bar_order_game.clone().unwrap_or_else(|| pc.order.clone()),
+            ..pc
+        }
+    }
+
     /// (right, left) stick modes.
     pub fn stick_modes(&self) -> (String, String) {
         let old = |side: &str| {

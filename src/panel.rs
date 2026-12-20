@@ -11,6 +11,7 @@
 //! and does is in `quick.rs`, the shell's actions are done by the daemon.
 
 use crate::bar::{self, PadMode};
+use crate::edge::{self, Corners};
 use crate::chord::{Action, Btn};
 use crate::icons::{Pic, Textures};
 use crate::sfx::{self, Sound};
@@ -219,7 +220,7 @@ const SECTIONS: usize = 1;
 const AT_SIDE: usize = 8;
 /// The way to the middle of the screen and back.
 const MORPH: f32 = 0.34;
-const SLIDE: f32 = 0.2;
+pub const SLIDE: f32 = 0.2;
 const UNFOLD: f32 = 0.22;
 const LONG: Duration = Duration::from_millis(450);
 const REPEAT_FIRST: Duration = Duration::from_millis(350);
@@ -285,15 +286,17 @@ fn boxed() -> Color32 {
     let t = crate::theme::get();
     // See-through for real on the blur, and lighter the more it is, so
     // that it still stands out of the panel under it.
-    let g = t.glass;
+    let g = t.panel_glass;
     let k = 1.0 - g;
     let mix = |a: f32, b: f32| (a + (b - a) * k) as u8;
     Color32::from_rgba_unmultiplied(mix(38.0, 74.0), mix(42.0, 80.0), mix(54.0, 100.0), (255.0 * (0.15 + 0.85 * g * g * g)) as u8)
 }
 
-/// The least the panel covers: more than its dim backdrop ever does, so
-/// that the blur's rule tells them apart (theme::apply_hypr).
-pub const PANEL_LEAST: u8 = 150;
+/// The dim backdrop's alpha behind the panel at the side, and behind the
+/// window: the most it has. The blur's rule tells the panel from it by
+/// this (theme::apply_hypr).
+pub const BACKDROP_SHEET: u8 = 70;
+pub const BACKDROP_MOST: u8 = 100;
 const ACCENT: Color32 = Color32::from_rgb(70, 120, 220);
 const FOCUS: Color32 = Color32::from_rgb(150, 190, 255);
 const BAD: Color32 = Color32::from_rgb(255, 120, 110);
@@ -960,6 +963,7 @@ impl Panel {
     }
 
     fn gone(&mut self) {
+        crate::bar::cover(None);
         self.uncatch();
         notes::watch(false);
         media::watch(false);
@@ -2782,11 +2786,9 @@ fn margin() -> f32 {
     if t.panel_bubble { t.margin.max(8.0) } else { 0.0 }
 }
 
-/// The panel's background: never so thin that the blur's rule takes it
-/// for the dim backdrop (theme::apply_hypr).
+/// A part of the panel as see-through as all of it.
 fn panel_back(r: u8, g: u8, b: u8, a: u8) -> Color32 {
-    let t = crate::theme::get();
-    Color32::from_rgba_unmultiplied(r, g, b, t.alpha(a).max(PANEL_LEAST))
+    crate::theme::get().on_panel(r, g, b, a)
 }
 
 /// A slider's groove within its line.
@@ -2858,12 +2860,42 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown, all: &All, size: (u32, u32), pics: &mu
     let (a, b) = (sheet(size, s.ui, s.left, k), window(size, s.ui));
     let r = Rect::from_min_max(a.min + (b.min - a.min) * m, a.max + (b.max - a.max) * m);
     let p = ui.painter().clone();
-    p.rect_filled(ui.max_rect(), 0.0, Color32::from_black_alpha((70.0 * k + 60.0 * m) as u8));
-    // The dock over the dim and the blur, as it is under them.
-    crate::bar::paint_over(ui, s.ui, crate::bar::full_on(&s.output));
+    p.rect_filled(ui.max_rect(), 0.0, Color32::from_black_alpha((BACKDROP_SHEET as f32 * k + (BACKDROP_MOST - BACKDROP_SHEET) as f32 * m) as u8));
+    // The dock over the dim and the blur, as it is under them, and the
+    // panel's own shape.
+    let t = crate::theme::get();
+    let full = crate::bar::full_on(&s.output);
+    let back = t.panel();
+    crate::bar::cover(s.closing.is_none().then_some(s.output.as_str()));
     // Off the edges it is a card: round all the way.
     let round = if margin() > 0.0 { ROUND } else { ROUND * m };
-    p.rect_filled(r, round, panel_back(18, 20, 27, 246));
+    if margin() > 0.0 {
+        crate::bar::paint_over(ui, s.ui, full);
+        p.rect_filled(r, round, back);
+    } else {
+        let r = edge::snap(&p, r);
+        // Flares go as soon as it leaves the edges.
+        let k = t.edge_round * (1.0 - m * 4.0).max(0.0);
+        // Flared, and nothing to flow into at that end: round instead.
+        let (top, bottom) = crate::bar::joins(&s.output);
+        let flared = |joined: bool| t.panel_corners == Corners::Out && joined;
+        // The dock's own flare on this side gives way to the panel's: with
+        // the panel still out, they are in the same place.
+        let free = if s.left { r.right() + k..=f32::INFINITY } else { f32::NEG_INFINITY..=r.left() - k };
+        let free = if t.panel_corners == Corners::Out { free } else if s.left { r.right()..=f32::INFINITY } else { f32::NEG_INFINITY..=r.left() };
+        crate::bar::paint_beside(ui, s.ui, full, if m > 0.0 { egui::Rangef::EVERYTHING } else { free.into() });
+        let outer = ROUND * t.round * m;
+        let inner = |joined: bool| if t.panel_corners == Corners::Square || flared(joined) { outer } else { t.edge_round * (1.0 - m) + outer };
+        let (a, b) = (inner(top), inner(bottom));
+        edge::body(&p, r, if s.left { [outer, a, b, outer] } else { [a, outer, outer, b] }, back);
+        let (x, dx) = if s.left { (r.right(), 1.0) } else { (r.left(), -1.0) };
+        if flared(top) {
+            edge::flare(&p, pos2(x, r.top()), vec2(dx, 1.0), k, back);
+        }
+        if flared(bottom) {
+            edge::flare(&p, pos2(x, r.bottom()), vec2(dx, -1.0), k, back);
+        }
+    }
     let focus = s.pad.then(|| s.focus.clone());
     let mut d = Draw { p: p.with_clip_rect(r), hits: Vec::new(), focus: focus.as_ref(), hover: s.hover, clip: r, pics };
     // One fades into the other on the way, each laid out as it will stand.
@@ -2933,10 +2965,16 @@ fn side(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     } else {
         Rect::from_min_max(pos2(r.right() - RAIL, r.top()), r.max)
     };
-    // Its outer corners as round as the card's.
-    let c = if margin() > 0.0 { ROUND as u8 } else { 0 };
-    let corners = if s.left { egui::CornerRadius { nw: c, sw: c, ne: 0, se: 0 } } else { egui::CornerRadius { ne: c, se: c, nw: 0, sw: 0 } };
-    p.rect_filled(rail, corners, panel_back(NAV_BACK.0, NAV_BACK.1, NAV_BACK.2, 255));
+    if margin() > 0.0 {
+        // Its outer corners as round as the card's.
+        let c = ROUND as u8;
+        let corners = if s.left { egui::CornerRadius { nw: c, sw: c, ne: 0, se: 0 } } else { egui::CornerRadius { ne: c, se: c, nw: 0, sw: 0 } };
+        p.rect_filled(rail, corners, panel_back(NAV_BACK.0, NAV_BACK.1, NAV_BACK.2, 255));
+    } else {
+        // An island around the icons: a strip would end at the dock in a seam.
+        let tall = (AT_SIDE - 1) as f32 * 54.0 + 52.0;
+        p.rect_filled(Rect::from_min_size(pos2(rail.center().x - 26.0, rail.top() + 14.0), vec2(52.0, tall)), 16.0, boxed());
+    }
     for n in 0..AT_SIDE {
         let b = Rect::from_center_size(pos2(rail.center().x, rail.top() + 40.0 + n as f32 * 54.0), vec2(44.0, 44.0));
         let on = s.section == n;
@@ -3171,13 +3209,22 @@ pub fn magnifier_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
 fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     let p = d.p.clone();
     let side = Rect::from_min_max(r.min, pos2(r.left() + NAV, r.bottom()));
-    let round = ROUND as u8;
+    let t = crate::theme::get();
     let back = panel_back(NAV_BACK.0, NAV_BACK.1, NAV_BACK.2, 255);
-    p.rect_filled(side, egui::CornerRadius { nw: round, sw: round, ne: 0, se: 0 }, back);
+    let side = edge::snap(&p, side);
+    let outer = ROUND * t.round;
+    let inner = if t.panel_corners == Corners::In { t.edge_round } else { 0.0 };
+    edge::body(&p, side, [outer, inner, inner, outer], back);
+    if t.panel_corners == Corners::Out {
+        edge::flare(&p, side.right_top(), vec2(1.0, 1.0), t.edge_round, back);
+        edge::flare(&p, side.right_bottom(), vec2(1.0, -1.0), t.edge_round, back);
+    }
     // Search, over the sections.
     let search = Rect::from_min_size(side.min + vec2(12.0, NAV_PAD), vec2(NAV - 24.0, FIND_H));
     find_field(d, s, search);
-    let nav = Rect::from_min_max(pos2(side.left(), search.bottom() + 2.0), side.max);
+    // Down to where the window's round corner leaves the list its width.
+    let cut = outer - (outer * outer - (outer - 8.0).max(0.0).powi(2)).sqrt();
+    let nav = Rect::from_min_max(pos2(side.left(), search.bottom() + 2.0), side.max - vec2(0.0, cut));
     let finding = !s.query.is_empty();
     let n = if finding { s.found.len() } else { SECTIONS + all.parts.len() };
     let top_of = |i: usize| if finding { NAV_PAD + i as f32 * FOUND_H } else { nav_top(&all.parts, i) };

@@ -1,0 +1,19 @@
+# The debugging port of Steam's interface has no password, and Steam lets web
+# pages connect to it as well. So on this machine only pad-shell's own helper
+# may: it runs as the user pad-shell-steam, anything else is refused, root too.
+#
+# Refused as "prohibited", not as a closed port: this is how pad-shell sees
+# without root that the guard is up (EHOSTUNREACH even if nothing listens).
+#
+# A table of its own: the rules in /etc/nftables.conf are not touched.
+destroy table inet pad_shell_steam
+table inet pad_shell_steam {
+  chain output {
+    type filter hook output priority filter; policy accept;
+    tcp dport 8080 fib daddr type local jump port
+  }
+  chain port {
+    meta skuid "pad-shell-steam" accept
+    counter reject with icmpx admin-prohibited
+  }
+}

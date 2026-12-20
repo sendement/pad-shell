@@ -1,0 +1,22 @@
+[Unit]
+Description=pad-shell: the debugging port of Steam is for its helper only
+# Before anybody can log in and start Steam.
+After=systemd-sysusers.service
+Before=display-manager.service network-pre.target
+Wants=network-pre.target
+
+[Service]
+# No ExecStop: stopping the unit must not open the port.
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/nft -f /usr/local/lib/pad-shell/pad-shell-steam.nft
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

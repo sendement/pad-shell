@@ -1,0 +1,2 @@
+# Who may talk to the debugging port of Steam's interface (pad-shell-steam.nft).
+u pad-shell-steam - "pad-shell notifications of Steam" - -

@@ -6,8 +6,13 @@ use std::path::PathBuf;
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Picture behind the app switcher. Unset: hyprpaper's, else a gradient.
+    /// The wallpaper, also behind the app switcher. Unset: none is drawn;
+    /// the switcher takes hyprpaper's, else a gradient.
     pub wallpaper: Option<PathBuf>,
+    /// One smaller than the screen is made bigger by Upscayl, if it is
+    /// there; as a "photo" or as a drawing ("art").
+    pub wall_improve: bool,
+    pub wall_model: String,
     /// What InputPlumber shows the system in place of the built-in pad:
     /// its device kinds (xbox-elite, xbox-series, ds5, deck-uhid, mouse,
     /// keyboard…). Empty list: leave InputPlumber's own choice.
@@ -235,6 +240,8 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             wallpaper: None,
+            wall_improve: true,
+            wall_model: "photo".into(),
             // A plain Xbox pad every program sees (the Steam Deck pad
             // InputPlumber picks on handhelds is for Steam alone), plus the
             // mouse and keyboard InputPlumber's own mappings type into.

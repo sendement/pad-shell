@@ -277,8 +277,7 @@ struct Ui {
     ctx: egui::Context,
     capture: Option<Capture>,
     reply: UnboundedSender<Reply>,
-    /// Decoded wallpaper, made a texture on first use (needs the GL context).
-    wall_img: Option<egui::ColorImage>,
+    /// The wallpaper, as `wall.rs` last gave it.
     wall: Option<egui::TextureHandle>,
     // The overlay while shown.
     layer: Option<LayerSurface>,
@@ -348,7 +347,6 @@ fn run(
         ctx: crate::osk::fonted(),
         capture,
         reply,
-        wall_img: load_wallpaper(),
         wall: None,
         layer: None,
         viewport: None,
@@ -858,10 +856,8 @@ impl Ui {
             return;
         }
         self.load_pictures();
-        if self.wall.is_none()
-            && let Some(img) = self.wall_img.take()
-        {
-            self.wall = Some(self.ctx.load_texture("wallpaper", img, egui::TextureOptions::LINEAR));
+        if let Some(img) = crate::wall::behind() {
+            self.wall = img.map(|i| self.ctx.load_texture("wallpaper", i, egui::TextureOptions::LINEAR));
         }
         while let Ok((class, img)) = self.icons_rx.try_recv() {
             let tex = img.map(|i| self.ctx.load_texture(&class, i, egui::TextureOptions::LINEAR));
@@ -953,23 +949,6 @@ fn backdrop(ui: &mut egui::Ui, screen: Rect, wall: Option<(egui::TextureId, egui
             ui.painter().add(mesh);
         }
     }
-}
-
-fn load_wallpaper() -> Option<egui::ColorImage> {
-    let path = crate::config::Config::load().wallpaper()?;
-    let t = Instant::now();
-    let img = match image::open(&path) {
-        Ok(i) => i,
-        Err(e) => {
-            log::warn!("wallpaper {}: {e}", path.display());
-            return None;
-        }
-    };
-    // Screens here are small: no need to keep a huge picture on the GPU.
-    let img = if img.width() > 2560 { img.resize(2560, 2560, image::imageops::FilterType::Triangle) } else { img };
-    let rgba = img.to_rgba8();
-    log::info!("wallpaper {} ({}x{}, {:?})", path.display(), rgba.width(), rgba.height(), t.elapsed());
-    Some(egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
 }
 
 /// One flat colour all over (sampled on a grid).

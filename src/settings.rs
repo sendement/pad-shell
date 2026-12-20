@@ -64,7 +64,7 @@ fn slow(a: &Ask) -> bool {
     let net = |p: &str| p == "wifi" || p == "bluetooth" || p.starts_with("net:") || p.starts_with("bt:");
     match a {
         Ask::Press { .. } => true,
-        Ask::Page(p) => net(p) || p == "find",
+        Ask::Page(p) => net(p) || p == "find" || p == crate::wall::PAGE,
         Ask::Set { page, .. } => net(page),
     }
 }
@@ -139,6 +139,8 @@ pub enum Kind {
     Choice { value: Value, words: String, options: Vec<(Value, String)>, open: bool },
     /// A choice as a row of tiles: value, name, a word under it.
     Tiles { value: String, options: Vec<(String, String, String)> },
+    /// A choice as a grid of pictures.
+    Pictures { value: String, options: Vec<Shot> },
     /// The monitors as they stand; the lines marked `for` another than the
     /// one chosen are left out.
     Screens { value: String, options: Vec<Screen> },
@@ -170,6 +172,14 @@ pub enum Kind {
     Player(Box<crate::media::Player>),
     Month(crate::today::Month),
     Graph { value: String, points: Vec<f32> },
+}
+
+/// A picture file to choose ("": none of them), its name, a word on it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shot {
+    pub path: String,
+    pub name: String,
+    pub note: String,
 }
 
 /// A monitor in the picture of them.
@@ -214,6 +224,7 @@ impl Line {
         match &self.kind {
             Kind::Tiles { options, .. } => self.tile(key).is_some_and(|v| options.iter().any(|o| o.0 == v)),
             Kind::Screens { options, .. } => self.tile(key).is_some_and(|v| options.iter().any(|o| o.id == v)),
+            Kind::Pictures { options, .. } => self.tile(key).is_some_and(|v| options.iter().any(|o| o.path == v)),
             Kind::Board { .. } => self.spot(key).is_some(),
             _ => self.key == key,
         }
@@ -228,7 +239,7 @@ impl Line {
 
     /// The tile's value in a key ("profile=fast").
     pub fn tile<'a>(&self, key: &'a str) -> Option<&'a str> {
-        matches!(self.kind, Kind::Tiles { .. } | Kind::Screens { .. } | Kind::Board { .. }).then(|| key.strip_prefix(self.key.as_str())?.strip_prefix('=')).flatten()
+        matches!(self.kind, Kind::Tiles { .. } | Kind::Pictures { .. } | Kind::Screens { .. } | Kind::Board { .. }).then(|| key.strip_prefix(self.key.as_str())?.strip_prefix('=')).flatten()
     }
 
     /// Where the pad lands on it: of tiles, the one in use.
@@ -239,6 +250,10 @@ impl Line {
                 format!("{}={v}", self.key)
             }
             Kind::Screens { value, .. } => format!("{}={value}", self.key),
+            Kind::Pictures { value, options } => {
+                let v = options.iter().find(|o| o.path == *value).or(options.first()).map_or("", |o| o.path.as_str());
+                format!("{}={v}", self.key)
+            }
             Kind::Board { value, spots, .. } => {
                 let of = |v: &str| crate::dummy::bare(v).to_owned();
                 let v = spots.iter().find(|s| !value.is_empty() && of(&s.id) == of(value)).or(spots.first()).map_or("", |s| s.id.as_str());
@@ -285,6 +300,10 @@ pub fn lines(page: &Value, set: &[(String, Value)], open: Option<&str>) -> Vec<L
             "choice" if i["look"] == "tiles" => Kind::Tiles {
                 value: s(v),
                 options: i["options"].as_array().into_iter().flatten().map(|o| (s(&o["value"]), s(&o["label"]), s(&o["note"]))).collect(),
+            },
+            "choice" if i["look"] == "pictures" => Kind::Pictures {
+                value: s(v),
+                options: i["options"].as_array().into_iter().flatten().map(|o| Shot { path: s(&o["value"]), name: s(&o["label"]), note: s(&o["note"]) }).collect(),
             },
             "board" => Kind::Board {
                 look: if i["look"] == "keys" { Look::Keys } else { Look::Pad(crate::dummy::Style::named(i["style"].as_str().unwrap_or_default())) },

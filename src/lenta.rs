@@ -92,6 +92,8 @@ pub async fn serve() -> Result<()> {
         "press" if page == "notes_set" && id == "sample" => notes_sample(&l),
         "set" if page == crate::storage::PAGE => crate::storage::set(&l, id, &req["value"]),
         "press" if page == crate::storage::PAGE => crate::storage::press(&l, id),
+        "set" if page == crate::wall::PAGE => crate::wall::set(&l, id, &req["value"]),
+        "press" if page == crate::wall::PAGE => crate::wall::press(&l, id),
         "set" if crate::remap::ours(page) => crate::remap::set(&l, page, id, &req["value"]),
         "press" if crate::remap::ours(page) => crate::remap::press(&l, page, id),
         "set" if crate::presets::ours(page) => crate::presets::set(&l, page, id, &req["value"]),
@@ -149,6 +151,7 @@ async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
                 t
             }
             "notes_set" => notes_page(l),
+            crate::wall::PAGE => crate::wall::page(l),
             "screen" => screen_page(l),
             crate::frames::PAGE => crate::frames::page(l),
             crate::off::PAGE => crate::off::page(l),
@@ -226,6 +229,9 @@ async fn find_index(h: &mut Hypr, l: &Lang) -> Value {
                 _ if id.is_empty() => format!("#{n}"),
                 _ => id.to_owned(),
             };
+            if i["look"] == "pictures" {
+                continue;
+            }
             let words = i["options"].as_array().into_iter().flatten().filter_map(|o| o["label"].as_str()).collect::<Vec<_>>().join(" ");
             out.push(json!({ "page": page, "section": section, "title": title, "head": head, "label": label,
                              "hint": i["hint"].as_str().unwrap_or_default(), "words": words, "key": key }));
@@ -261,6 +267,7 @@ fn nav(l: &Lang) -> Value {
         Some(json!({ "page": "paddles", "label": l.t("Paddles", "Лепестки"), "icon": "play", "group": control })),
         Some(json!({ "page": "keyboard", "label": l.t("Keyboard", "Клавиатура"), "icon": "settings", "group": control })),
         Some(json!({ "page": "theme", "label": l.t("Theme", "Тема"), "icon": "sliders", "group": look })),
+        Some(json!({ "page": crate::wall::PAGE, "label": l.t("Wallpaper", "Обои"), "icon": "sliders", "value": crate::wall::nav_value(l), "group": look })),
         Some(json!({ "page": "bar", "label": l.t("Dock bar", "Док-панель"), "icon": "sliders", "group": look })),
         Some(json!({ "page": "panel_look", "label": l.t("Control panel", "Панель управления"), "icon": "sliders", "group": look })),
         Some(json!({ "page": "notes_set", "label": l.t("Notifications", "Уведомления"), "icon": "about", "group": look })),

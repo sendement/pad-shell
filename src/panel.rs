@@ -505,6 +505,10 @@ pub fn spawn(reply: UnboundedSender<Reply>) -> anyhow::Result<channel::Sender<Cm
     let (own3, own4) = (std::sync::Mutex::new(tx.clone()), std::sync::Mutex::new(tx.clone()));
     media::hear(move || poke(&own3));
     load::hear(move || poke(&own4));
+    let own5 = std::sync::Mutex::new(tx.clone());
+    crate::wall::hear(move || {
+        let _ = own5.lock().unwrap_or_else(|e| e.into_inner()).send(Cmd::Redraw);
+    });
     let me = tx.clone();
     let answers = tx.clone();
     let again = std::sync::Mutex::new(tx.clone());
@@ -1722,7 +1726,17 @@ impl Panel {
         let far = |t: &(String, f32, f32, bool)| if down { t.1 - s.scroll_to > h } else { t.1 + t.2 < s.scroll_to };
         match next.filter(|t| !far(t)) {
             Some(t) => {
-                let to = lines.iter().find(|l| l.has(&t.0)).map_or_else(|| t.0.clone(), |l| l.stop());
+                let grid = |k: &str| lines.iter().any(|l| matches!(l.kind, Kind::Pictures { .. }) && l.has(k));
+                let to = if grid(&t.0) {
+                    // The same place in the next row; from elsewhere, its first.
+                    let row: Vec<&str> = s.tops.iter().filter(|x| x.1 == t.1).map(|x| x.0.as_str()).collect();
+                    let at = s.tops.iter().find(|x| x.0 == key).filter(|_| grid(key)).map_or(0, |me| {
+                        s.tops.iter().filter(|x| x.1 == me.1).position(|x| x.0 == key).unwrap_or(0)
+                    });
+                    row[at.min(row.len() - 1)].to_owned()
+                } else {
+                    lines.iter().find(|l| l.has(&t.0)).map_or_else(|| t.0.clone(), |l| l.stop())
+                };
                 s.focus = W::Line(to);
                 s.chase = true;
             }
@@ -1762,6 +1776,24 @@ impl Panel {
                     }
                     None if i < 0 && !again => self.leave_page(),
                     None => {}
+                }
+            }
+            // Along the row and on to the next; left of a row is the way out.
+            Kind::Pictures { ref options, .. } => {
+                let at = l.tile(key).and_then(|v| options.iter().position(|o| o.path == v)).unwrap_or(0);
+                let first = self.shown.as_ref().is_some_and(|s| {
+                    let y = s.tops.iter().find(|t| t.0 == key).map(|t| t.1);
+                    s.tops.iter().find(|t| Some(t.1) == y).is_some_and(|t| t.0 == key)
+                });
+                if sign < 0.0 && first {
+                    if !again {
+                        self.leave_page();
+                    }
+                } else if let Some(o) = options.get((at as i64 + sign as i64).max(0) as usize)
+                    && let Some(s) = &mut self.shown
+                {
+                    s.focus = W::Line(format!("{}={}", l.key, o.path));
+                    s.chase = true;
                 }
             }
             // The one come to is the one set up below.
@@ -1885,7 +1917,7 @@ impl Panel {
         let page = self.page().unwrap_or_default();
         let Some(s) = &mut self.shown else { return };
         match l.kind {
-            Kind::Tiles { .. } => {
+            Kind::Tiles { .. } | Kind::Pictures { .. } => {
                 if let Some(v) = l.tile(key) {
                     self.set_line(&l.key, json!(v));
                 }
@@ -3272,6 +3304,7 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
         W::Line(_) if matches!(focused(s, &all.lines), Some(Kind::Item { .. })) => "A открыть    Y меню    B к разделам",
         W::Line(_) if s.choice.is_some() => "A выбрать    B назад",
         W::Line(k) => match all.lines.iter().find(|l| l.has(k)).map(|l| &l.kind) {
+            Some(Kind::Pictures { .. }) => "A поставить    B к разделам",
             Some(Kind::Tiles { .. }) => "◀ ▶ выбор    A включить    B к разделам",
             Some(Kind::Board { .. }) if s.catch.is_some() => "Нажмите кнопку на геймпаде: она найдётся на картинке",
             Some(Kind::Board { look: Drawn::Keys, .. }) => "A назначить    B к разделам",
@@ -3749,6 +3782,49 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
             y += h + LINE_GAP + 2.0;
             continue;
         }
+        if let Kind::Pictures { value, options } = &l.kind {
+            let gap = 10.0;
+            let cols = ((w + gap) / (150.0 + gap)).floor().max(2.0) as usize;
+            let one = (w - gap * (cols as f32 - 1.0)) / cols as f32;
+            let (tall, h) = (one * 9.0 / 16.0, one * 9.0 / 16.0 + 22.0);
+            for (i, o) in options.iter().enumerate() {
+                let (col, row) = (i % cols, (i / cols) as f32 * (h + gap));
+                let key = format!("{}={}", l.key, o.path);
+                s.tops.push((key.clone(), y + row, h, l.live()));
+                let r = Rect::from_min_size(pos2(view.left() + col as f32 * (one + gap), top + row), vec2(one, h));
+                if !r.intersects(view) {
+                    continue;
+                }
+                let p = Rect::from_min_size(r.min, vec2(one, tall));
+                let on = o.path == *value;
+                d.p.rect_filled(p, 10.0, boxed());
+                if o.path.is_empty() {
+                    let c = p.center();
+                    d.p.circle_stroke(c, 13.0, Stroke::new(2.0, dim));
+                    d.p.line_segment([c + vec2(-9.0, 9.0), c + vec2(9.0, -9.0)], Stroke::new(2.0, dim));
+                } else if let Some(pic) = crate::wall::thumb(&o.path) {
+                    d.pics.paint_round(&d.p, &pic, p, 10.0);
+                }
+                if !o.note.is_empty() {
+                    let g = d.p.layout_no_wrap(o.note.clone(), FontId::proportional(10.5), Color32::WHITE);
+                    let b = Rect::from_min_size(p.right_top() + vec2(-g.size().x - 16.0, 6.0), g.size() + vec2(10.0, 4.0));
+                    d.p.rect_filled(b, 6.0, Color32::from_black_alpha(170));
+                    d.p.galley(b.min + vec2(5.0, 2.0), g, FG);
+                }
+                if on {
+                    d.p.rect_stroke(p, 10.0, Stroke::new(3.0, ACCENT), StrokeKind::Inside);
+                    let c = p.left_top() + vec2(16.0, 16.0);
+                    d.p.circle_filled(c, 9.0, ACCENT);
+                    d.p.add(egui::Shape::line(vec![c + vec2(-4.0, 0.0), c + vec2(-1.0, 3.5), c + vec2(4.5, -3.5)], Stroke::new(2.0, Color32::WHITE)));
+                }
+                line(&d.p, pos2(p.center().x, p.bottom() + 11.0), Align2::CENTER_CENTER, &o.name, 11.5, if on { fg } else { dim }, one - 4.0);
+                if l.live() {
+                    d.hit(p, W::Line(key), 10.0);
+                }
+            }
+            y += options.len().div_ceil(cols) as f32 * (h + gap) + LINE_GAP;
+            continue;
+        }
         if let Kind::Screens { value, options } = &l.kind {
             let h = if w < 440.0 { 150.0 } else { 220.0 };
             let r = Rect::from_min_size(pos2(view.left(), top), vec2(w, h));
@@ -3940,7 +4016,7 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
                 line(&d.p, pos2(right, mid), Align2::RIGHT_CENTER, t, 13.0, if on { FOCUS } else { dim }, w - share - 30.0);
             }
             // Drawn above.
-            Kind::Header | Kind::Text | Kind::Tiles { .. } | Kind::Screens { .. } | Kind::Board { .. } | Kind::Note { .. } | Kind::Item { .. } | Kind::Act { .. } | Kind::Rule | Kind::Curve { .. } | Kind::Player(_) | Kind::Month(_) | Kind::Graph { .. } => {}
+            Kind::Header | Kind::Text | Kind::Tiles { .. } | Kind::Pictures { .. } | Kind::Screens { .. } | Kind::Board { .. } | Kind::Note { .. } | Kind::Item { .. } | Kind::Act { .. } | Kind::Rule | Kind::Curve { .. } | Kind::Player(_) | Kind::Month(_) | Kind::Graph { .. } => {}
         }
         if l.live() {
             d.hit(r, W::Line(l.key.clone()), 12.0);
@@ -4225,6 +4301,14 @@ pub fn part_icon(p: &Painter, c: Pos2, s: f32, col: Color32, page: &str) {
             let r = Rect::from_center_size(c, vec2(s * 0.94, s * 0.7));
             p.rect_stroke(r, s * 0.1, pen(s, col), StrokeKind::Inside);
             p.rect_filled(Rect::from_min_max(pos2(r.right() - s * 0.36, r.top()), r.max), s * 0.1, col);
+        }
+        crate::wall::PAGE => {
+            // A picture: hills and the sun.
+            let r = Rect::from_center_size(c, vec2(s * 0.94, s * 0.72));
+            p.rect_stroke(r, s * 0.1, pen(s, col), StrokeKind::Inside);
+            p.circle_filled(c + vec2(s * 0.2, -s * 0.12), s * 0.08, col);
+            let hills = [(-0.4, 0.24), (-0.16, -0.06), (0.04, 0.16), (0.16, 0.04), (0.4, 0.24)];
+            p.add(egui::Shape::line(hills.iter().map(|(x, y)| c + vec2(*x, *y) * s).collect(), pen(s, col)));
         }
         "theme" => {
             // A palette's dabs round a ring.

@@ -325,12 +325,20 @@ impl Textures {
     }
 
     pub fn paint(&mut self, p: &egui::Painter, pic: &Pic, r: egui::Rect) {
+        self.paint_round(p, pic, r, 0.0);
+    }
+
+    pub fn paint_round(&mut self, p: &egui::Painter, pic: &Pic, r: egui::Rect, round: f32) {
         let t = self.all.entry(pic.id).or_insert_with(|| {
             (p.ctx().load_texture("pic", egui::ImageData::Color(pic.img.clone()), egui::TextureOptions::LINEAR), 0)
         });
         t.1 = self.frame;
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-        p.image(t.0.id(), r, uv, egui::Color32::WHITE);
+        if round > 0.0 {
+            p.add(egui::epaint::RectShape::filled(r, round, egui::Color32::WHITE).with_texture(t.0.id(), uv));
+        } else {
+            p.image(t.0.id(), r, uv, egui::Color32::WHITE);
+        }
     }
 }
 

@@ -60,6 +60,7 @@ mod steampad;
 mod storage;
 mod switcher;
 mod tune;
+mod wall;
 
 use chord::{Action, Btn, Chords, Out};
 use plumber::{Mode, Plumber};
@@ -204,6 +205,9 @@ async fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("storage") {
         return storage::run(&std::env::args().nth(2).unwrap_or_default()).await;
     }
+    if std::env::args().nth(1).as_deref() == Some("wall") {
+        return wall::run(&std::env::args().nth(2).unwrap_or_default(), std::env::args().nth(3).as_deref());
+    }
     if std::env::args().nth(1).as_deref() == Some("screenshot") {
         let mut hypr = hypr::Hypr::new();
         return actions::run(&mut hypr, Action::Screenshot).await;
@@ -331,6 +335,10 @@ async fn main() -> anyhow::Result<()> {
 
     let (reply_tx, mut replies) = mpsc::unbounded_channel();
     let ui = switcher::spawn(reply_tx)?;
+
+    if let Err(e) = wall::spawn() {
+        log::warn!("wallpaper: {e:#}");
+    }
 
     let (gesture_tx, mut gestures) = mpsc::unbounded_channel();
     if let Err(e) = edges::spawn(gesture_tx) {

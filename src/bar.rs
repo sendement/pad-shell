@@ -108,6 +108,8 @@ pub struct Device {
 pub struct Mon {
     pub name: String,
     pub ui: f32,
+    /// Pixels to a logical one.
+    pub scale: f32,
     /// A full-screen window is in front.
     pub fullscreen: bool,
     /// Its workspaces with windows (and the one shown), and that one.
@@ -213,9 +215,9 @@ pub fn place_of<'a>(places: &'a std::collections::HashMap<String, String>, id: &
 static NOW: std::sync::Mutex<Option<(Data, PadMode)>> = std::sync::Mutex::new(None);
 
 fn tell(data: &Data, mode: PadMode) {
-    let before = strip();
+    let before = strips();
     *NOW.lock().unwrap_or_else(|e| e.into_inner()) = Some((data.clone(), mode));
-    if strip() != before {
+    if strips() != before {
         crate::dash::nudge();
     }
 }
@@ -241,13 +243,39 @@ pub fn gather_once() {
     tell(&gather(devices()), PadMode::Games);
 }
 
-/// What the bar takes of the top and the bottom of a monitor, logical px.
+/// What the bar takes of the top and the bottom of the monitor looked at,
+/// logical px.
 pub fn strip() -> (f32, f32) {
-    match &*NOW.lock().unwrap_or_else(|e| e.into_inner()) {
-        Some((d, _)) if d.on && d.bottom => (0.0, high(d, d.zoom())),
-        Some((d, _)) if d.on => (high(d, d.zoom()), 0.0),
-        _ => (0.0, 0.0),
-    }
+    strip_of(|d| d.monitors.get(d.focused))
+}
+
+/// The same of this one.
+pub fn strip_on(output: &str) -> (f32, f32) {
+    strip_of(|d| d.monitors.iter().find(|m| m.name == output))
+}
+
+fn strip_of(of: impl Fn(&Data) -> Option<&Mon>) -> (f32, f32) {
+    let now = NOW.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((d, _)) = now.as_ref().filter(|n| n.0.on) else { return (0.0, 0.0) };
+    // As it is drawn: to a whole pixel.
+    // As it is drawn: to a whole pixel, up the screen where it is half of one.
+    let way = if d.bottom { -1.0 } else { 1.0 };
+    let h = of(d).map_or_else(|| high(d, d.zoom()), |m| way * edge::whole(way * high(&d.at(m), m.ui), m.scale));
+    if d.bottom { (0.0, h) } else { (h, 0.0) }
+}
+
+/// Of them all.
+fn strips() -> Vec<(f32, f32)> {
+    let names: Vec<String> = NOW.lock().unwrap_or_else(|e| e.into_inner()).iter().flat_map(|n| n.0.monitors.iter().map(|m| m.name.clone())).collect();
+    names.iter().map(|n| strip_on(n)).collect()
+}
+
+/// Its strips on this monitor, and where what is between them joins something
+/// (as [`joins`]). Nothing of it shows over a full-screen window: the bare
+/// edges.
+pub fn edges(output: &str) -> ((f32, f32), (bool, bool)) {
+    let bare = full_on(output) < 1.0 && matches!(&*NOW.lock().unwrap_or_else(|e| e.into_inner()), Some((d, _)) if d.islands.is_empty());
+    if bare { ((0.0, 0.0), (true, true)) } else { (strip_on(output), joins(output)) }
 }
 
 /// The bar's picture over something full-screen that hides the bar itself.
@@ -542,6 +570,7 @@ fn monitors(cfg: &Config) -> (Vec<Mon>, usize) {
                     Mon {
                         ui: cfg.ui_scale((f("width"), f("height")), f("scale").max(0.1), (f("physicalWidth"), f("physicalHeight"))),
                         name,
+                        scale: f("scale").max(0.1) as f32,
                         fullscreen,
                         spaces: ids,
                         active: ws.unwrap_or(0),
@@ -1047,7 +1076,7 @@ impl Bar {
             // Windows move to their new place by themselves, in their own
             // time: told once, not at every step.
             let zone = if stays { height(&d.at(m), m.ui) } else { 0 };
-            let tall = room(m.ui, s.zoom.now().max(own.size), s.pad.now().max(own.pad), d);
+            let tall = room(m.ui, m.scale, s.zoom.now().max(own.size), s.pad.now().max(own.pad), d);
             if zone != s.zone || tall > s.tall {
                 s.zone = zone;
                 s.tall = s.tall.max(tall);
@@ -1080,7 +1109,7 @@ impl Bar {
             let edge = if self.data.bottom { Anchor::BOTTOM } else { Anchor::TOP };
             layer.set_anchor(edge | Anchor::LEFT | Anchor::RIGHT);
             let own = &self.data.sides[m.game as usize];
-            let (zone, tall) = (height(&self.data.at(m), m.ui), room(m.ui, own.size, own.pad, &self.data));
+            let (zone, tall) = (height(&self.data.at(m), m.ui), room(m.ui, m.scale, own.size, own.pad, &self.data));
             layer.set_size(0, tall);
             // Windows keep clear of the bar, also while it is islands: its
             // place stays taken, or they would be resized there and back.
@@ -1135,7 +1164,8 @@ impl Bar {
                 s.raise(over);
                 changed = true;
             }
-            let tall = room(s.ui, s.zoom.to, s.pad.to, &self.data);
+            let scale = self.data.monitors.iter().find(|m| m.name == s.output).map_or(1.0, |m| m.scale);
+            let tall = room(s.ui, scale, s.zoom.to, s.pad.to, &self.data);
             if s.tall != tall && s.show.to > 0.0 {
                 s.tall = tall;
                 s.layer.set_size(0, tall);
@@ -1180,7 +1210,7 @@ impl Bar {
             let seen = &mut s.seen;
             let first = seen.is_empty();
             PICS.with(|t| t.borrow_mut().turn());
-            let free = crate::dash::bar_free(&s.output, 1.0);
+            let free = crate::dash::bar_free(&s.output, 1.0).intersection(crate::stick::free(&s.output));
             let mut out = self.ctx.run_ui(raw, |ui| {
                 hits.clear();
                 let p = ui.painter();
@@ -1306,10 +1336,10 @@ fn tray_marks(lk: Look, x: f32, y: f32) -> Vec<(Hit, Rect, Option<tray::Item>)> 
 }
 
 /// How tall a surface must be for all that happens on it.
-fn room(ui: f32, size: f32, pad: f32, d: &Data) -> u32 {
+fn room(ui: f32, scale: f32, size: f32, pad: f32, d: &Data) -> u32 {
     let h = tall(1.0, pad, ui * size);
     // Islands lie lower; a flare hangs below.
-    (h + (h * 2.0 * OFF).max(d.flare() * ui) + 2.0 * d.off() * ui * size).ceil() as u32
+    edge::fit((h + (h * 2.0 * OFF).max(d.flare() * ui) + 2.0 * d.off() * ui * size).ceil() as u32, scale, true)
 }
 
 #[derive(Clone, Copy)]
@@ -1971,9 +2001,9 @@ mod tests {
         let game = height(&d, 2.0);
         d.game_profile = false;
         assert!(height(&d, 2.0) < game);
-        assert!(room(2.0, 1.2, 0.0, &d) as f32 >= game as f32 * (1.0 + OFF));
+        assert!(room(2.0, 1.0, 1.2, 0.0, &d) as f32 >= game as f32 * (1.0 + OFF));
         d.corners = Corners::Out;
-        assert!(room(2.0, 1.2, 0.0, &d) as f32 >= game as f32 + 40.0);
+        assert!(room(2.0, 1.0, 1.2, 0.0, &d) as f32 >= game as f32 + 40.0);
     }
 
     #[test]

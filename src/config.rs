@@ -161,6 +161,18 @@ pub struct Config {
     pub start_style: String,
     /// How many of the most used it shows before anything is typed.
     pub start_top: u32,
+    /// Its size, and how it, the notifications and the tray's lists stand:
+    /// "bubble" or "stick" (to the docks and the screen's edges; corners
+    /// "bar": the dock bar's, "square", "in", "out").
+    pub start_size: f32,
+    /// As high as this part of the room between the docks, at most.
+    pub start_height: f32,
+    pub start_shape: String,
+    pub start_corners: String,
+    pub notes_shape: String,
+    pub notes_corners: String,
+    pub list_shape: String,
+    pub list_corners: String,
     /// Where they come up ("top", "top-left", "top-right", "bottom",
     /// "bottom-left", "bottom-right") and how big, in the game profile and
     /// in the PC one.
@@ -364,6 +376,14 @@ impl Default for Config {
             pc_close_launcher: true,
             start_style: "win11".into(),
             start_top: 8,
+            start_size: 1.0,
+            start_height: 0.8,
+            start_shape: "bubble".into(),
+            start_corners: "bar".into(),
+            notes_shape: "bubble".into(),
+            notes_corners: "bar".into(),
+            list_shape: "bubble".into(),
+            list_corners: "bar".into(),
             notes_game_pos: "top".into(),
             notes_game_size: 1.0,
             notes_pc_pos: "top-right".into(),

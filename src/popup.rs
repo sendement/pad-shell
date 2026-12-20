@@ -17,6 +17,8 @@ use smithay_client_toolkit::reexports::calloop::{EventLoop, channel};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use crate::edge::Corners;
+use crate::stick::{Around, At, Seat};
 use smithay_client_toolkit::seat::touch::TouchHandler;
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
@@ -152,6 +154,42 @@ struct Look {
     bottom: bool,
     /// This many fit one by one.
     rows: usize,
+    stuck: Option<Stuck>,
+}
+
+/// The cards as one sheet that sticks to the edges.
+#[derive(Debug, Clone, PartialEq)]
+struct Stuck {
+    /// On the surface, points.
+    seat: Seat,
+    /// The surface on the monitor, logical px.
+    at: (i32, i32),
+    size: (u32, u32),
+}
+
+impl Stuck {
+    /// `z`: the cards' zoom, `base` without their own size; the monitor's
+    /// size and scale.
+    fn new(around: &Around, side: i8, bottom: bool, rows: usize, corners: Corners, base: f32, (w, h): (f32, f32), scale: f32) -> Stuck {
+        let z = around.z;
+        let t = crate::theme::get();
+        let round = t.edge_round * base / z;
+        let at = match side {
+            -1 => At::Left,
+            1 => At::Right,
+            _ => At::Mid(w / z / 2.0),
+        };
+        let mut seat = around.seat(vec2(CARD.x, CARD.y * rows as f32), at, bottom, corners, round, t.margin.max(8.0));
+        // Its corners are to fit on the surface.
+        let r = seat.rect.expand(round + 1.0) * z;
+        // Whole pixels, or it would lie between them.
+        let whole = |v: f32| crate::edge::fit(v.max(0.0) as u32, scale, false) as f32;
+        let (x, y) = (whole(r.left()), whole(r.top()));
+        let whole = |v: f32| crate::edge::fit(v.ceil() as u32, scale, true);
+        let size = (whole(r.right().min(w) - x), whole(r.bottom().min(h) - y));
+        seat.rect = seat.rect.translate(-vec2(x, y) / z);
+        Stuck { seat, at: (x as i32, y as i32), size }
+    }
 }
 
 impl Look {
@@ -165,6 +203,7 @@ impl Look {
             side: if pos.ends_with("left") { -1 } else if pos.ends_with("right") { 1 } else { 0 },
             bottom: pos.starts_with("bottom"),
             rows: fit.clamp(1, SPREAD),
+            stuck: None,
         }
     }
 
@@ -174,6 +213,10 @@ impl Look {
     }
 
     fn rect(&self, y: f32, deep: f32) -> Rect {
+        if let Some(s) = &self.stuck {
+            let r = s.seat.rect;
+            return Rect::from_min_size(pos2(r.left(), if self.bottom { r.bottom() - CARD.y - y } else { r.top() + y }), CARD);
+        }
         let top = if self.bottom { self.size().y - 8.0 - CARD.y - y } else { 8.0 + y };
         Rect::from_min_size(pos2(12.0, top), CARD).shrink2(vec2(13.0 * deep, 0.0))
     }
@@ -181,16 +224,21 @@ impl Look {
 
 /// The place of the card number `i`: its way from the edge and how deep it
 /// lies (0: all of it seen).
-fn slot(i: usize, spread: bool, rows: usize) -> (f32, f32) {
+/// `sheet`: they are one sheet, and nothing looks out from under another.
+fn slot(i: usize, spread: bool, rows: usize, sheet: bool) -> (f32, f32) {
     let rows = if spread { rows } else { 1 };
     let row = i.min(rows - 1) as f32;
     let deep = (i + 1).saturating_sub(rows).min(3) as f32;
+    if sheet {
+        return (row * CARD.y, deep);
+    }
     (row * (CARD.y + CARD_GAP) + deep.min(2.0) * PEEK, deep)
 }
 
 struct List {
     which: Which,
     at: Place,
+    stuck: Option<Corners>,
     since: Instant,
     closing: Option<Instant>,
     /// Tapped open: stays till a tap elsewhere.
@@ -297,7 +345,7 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
         gl,
         brushes,
         toasts: Vec::new(),
-        look: Look { output: String::new(), ui: 1.0, side: 0, bottom: false, rows: 1 },
+        look: Look { output: String::new(), ui: 1.0, side: 0, bottom: false, rows: 1, stuck: None },
         stack: true,
         spread: false,
         came: None,
@@ -364,7 +412,12 @@ fn screen(cfg: &Config) -> Option<(Look, bool)> {
     } else {
         (&cfg.notes_game_pos, cfg.notes_game_size)
     };
-    Some((Look::new(m["name"].as_str()?.to_owned(), pos, zoom, ui, size), full))
+    let mut look = Look::new(m["name"].as_str()?.to_owned(), pos, zoom, ui, size);
+    if let Some(c) = crate::theme::get().notes {
+        let around = Around::of(&look.output, vec2(size.0, size.1), look.ui);
+        look.stuck = Some(Stuck::new(&around, look.side, look.bottom, look.rows, c, ui, size, scale as f32));
+    }
+    Some((look, full))
 }
 
 impl Popup {
@@ -416,6 +469,7 @@ impl Popup {
                 }
                 self.list = Some(List {
                     which,
+                    stuck: crate::theme::get().lists,
                     since: Instant::now(),
                     closing: None,
                     sticky: tap,
@@ -439,7 +493,8 @@ impl Popup {
                     at: at.clone(),
                 });
                 // All of the monitor but the dock: for a tap elsewhere.
-                self.surfs[1] = self.surface(&at.output, "pad-shell-list", Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT, (0, 0), qh);
+                let stuck = self.list.as_ref().and_then(|l| l.stuck).map(|_| (0, 0));
+                self.surfs[1] = self.surface(&at.output, "pad-shell-list", Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT, (0, 0), stuck, qh);
             }
         }
     }
@@ -491,7 +546,10 @@ impl Popup {
                 _ => Anchor::empty(),
             };
             let output = self.look.output.clone();
-            self.surfs[0] = self.surface(&output, "pad-shell-note", edge | side, (size.x as u32, size.y as u32), qh);
+            self.surfs[0] = match self.look.stuck.as_ref().map(|s| (s.at, s.size)) {
+                Some((at, size)) => self.surface(&output, "pad-shell-note", Anchor::TOP | Anchor::LEFT, size, Some(at), qh),
+                None => self.surface(&output, "pad-shell-note", edge | side, (size.x as u32, size.y as u32), None, qh),
+            };
         }
         // A stack comes and goes as one.
         if self.stack {
@@ -520,7 +578,9 @@ impl Popup {
         }
     }
 
-    fn surface(&mut self, output: &str, name: &str, anchor: Anchor, size: (u32, u32), qh: &QueueHandle<Popup>) -> Option<Surf> {
+    /// `own`: it finds its way about the docks by itself, so far from the
+    /// left and the top.
+    fn surface(&mut self, output: &str, name: &str, anchor: Anchor, size: (u32, u32), own: Option<(i32, i32)>, qh: &QueueHandle<Popup>) -> Option<Surf> {
         let out = self.outputs.outputs().find(|o| self.outputs.info(o).and_then(|i| i.name.clone()).as_deref() == Some(output));
         let surface = self.compositor.create_surface(qh);
         // Nothing to touch till something is drawn.
@@ -531,7 +591,10 @@ impl Popup {
         layer.set_anchor(anchor);
         layer.set_size(size.0, size.1);
         // Clear of the dock.
-        layer.set_exclusive_zone(0);
+        layer.set_exclusive_zone(if own.is_some() { -1 } else { 0 });
+        if let Some((x, y)) = own {
+            layer.set_margin(y, 0, 0, x);
+        }
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         let frac = self.fractional.as_ref().map(|f| f.get_fractional_scale(&surface, qh, ()));
         let viewport = if frac.is_some() { self.viewporter.as_ref().map(|v| v.get_viewport(&surface, qh, ())) } else { None };
@@ -543,6 +606,7 @@ impl Popup {
         if i == 1 {
             crate::peek::gone("pad-shell-list");
         }
+        crate::stick::leave(if i == 0 { "note" } else { "list" });
         let Some(mut s) = self.surfs[i].take() else { return };
         if let Some(e) = s.egl.take() {
             let _ = self.gl.egl.destroy_surface(self.gl.display, e);
@@ -561,27 +625,33 @@ impl Popup {
 
     /// Take touches where there is something, and only there.
     fn region(&self) {
-        let set = |i: usize, rects: &[Rect], ui: f32| {
+        let set = |i: usize, rects: &[Rect], not: &[Rect], ui: f32| {
             let (Some(s), Ok(r)) = (&self.surfs[i], Region::new(&self.compositor)) else { return };
             for q in rects {
                 let q = *q * ui;
                 r.add(q.left() as i32, q.top() as i32, q.width().ceil() as i32, q.height().ceil() as i32);
+            }
+            for q in not {
+                r.subtract(q.left().ceil() as i32, q.top().ceil() as i32, q.width() as i32, q.height() as i32);
             }
             s.layer.wl_surface().set_input_region(Some(r.wl_region()));
         };
         // All of them as one: no gaps for the mouse to fall into.
         let cards = self.toasts.iter().filter(|t| t.closing.is_none() && t.deep < 2.5);
         let cards = cards.map(|t| self.look.rect(t.y.unwrap_or(0.0), t.deep)).reduce(|a, b| a.union(b));
-        set(0, cards.as_slice(), self.look.ui);
+        set(0, cards.as_slice(), &[], self.look.ui);
         if let Some(l) = &self.list {
             let ui = list_ui(&l.at);
             let all = Rect::from_min_size(Pos2::ZERO, Vec2::splat(20000.0));
             // A little to spare towards the dock: no gap to fall into.
             let near = l.rect.expand(8.0);
+            // Over the docks, where they are not to be in the way.
+            let size = self.surfs[1].as_ref().map_or(Vec2::ZERO, |s| vec2(s.size.0 as f32, s.size.1 as f32));
+            let docks = if l.stuck.is_some() { Around::of(&l.at.output, size, 1.0).taken(size) } else { Vec::new() };
             match (l.closing.is_some(), l.sticky) {
-                (true, _) => set(1, &[], ui),
-                (false, true) => set(1, &[all], ui),
-                (false, false) => set(1, &[near], ui),
+                (true, _) => set(1, &[], &[], ui),
+                (false, true) => set(1, &[all], &docks, ui),
+                (false, false) => set(1, &[near], &docks, ui),
             }
         }
     }
@@ -616,10 +686,10 @@ impl Popup {
             (self.spread, self.hover, self.came) = (false, false, None);
         }
         self.sliding = false;
-        let (spread, rows) = (self.spread || !self.stack, self.look.rows);
+        let (spread, rows, sheet) = (self.spread || !self.stack, self.look.rows, self.look.stuck.is_some());
         let k = 1.0 - (-dt * 16.0).exp();
         for (i, t) in self.toasts.iter_mut().filter(|t| t.closing.is_none()).enumerate() {
-            let (to, deep) = slot(i, spread, rows);
+            let (to, deep) = slot(i, spread, rows, sheet);
             let y = t.y.get_or_insert(to);
             if (*y - to).abs() > 0.4 || (t.deep - deep).abs() > 0.02 {
                 *y += (to - *y) * k;
@@ -944,13 +1014,28 @@ fn cards(p: &Painter, pics: &mut Textures, look: &Look, toasts: &[Toast], press:
     let live = || toasts.iter().filter(|t| t.closing.is_none());
     let under = live().filter(|t| t.deep > 0.5).count();
     let top = live().filter(|t| t.deep <= 0.5).last().map(|t| t.note.id);
+    let shown = |t: &Toast| match t.closing {
+        Some(c) => 1.0 - ease(c.elapsed().as_secs_f32() / SLIDE),
+        None => ease(t.since.elapsed().as_secs_f32() / SLIDE),
+    };
+    // One sheet, as high as they need now: it comes out of its edge, and they
+    // with it.
+    let sheet = look.stuck.as_ref().map(|s| {
+        let seat = &s.seat;
+        seat.sit("note", &look.output);
+        let most = |k: &dyn Fn(&Toast) -> f32| toasts.iter().map(|t| (t.y.unwrap_or(0.0) + CARD.y) * k(t)).fold(0.0, f32::max);
+        let (h, faint) = if seat.on { (most(&shown), 1.0) } else { (most(&|_| 1.0), toasts.iter().map(shown).fold(0.0, f32::max)) };
+        let r = seat.grown(h.min(seat.rect.height()));
+        let mut p = p.clone();
+        p.multiply_opacity(faint);
+        seat.paint(&p, r, crate::theme::get().dock());
+        let by = (h - CARD.y).min(0.0);
+        (r, vec2(0.0, if look.bottom { -by } else { by }))
+    });
     // The new one comes from under the edge, over the older ones.
     for t in toasts.iter().rev() {
-        let k = match t.closing {
-            Some(c) => 1.0 - ease(c.elapsed().as_secs_f32() / SLIDE),
-            None => ease(t.since.elapsed().as_secs_f32() / SLIDE),
-        };
-        let mut p = p.clone();
+        let k = shown(t);
+        let mut p = sheet.map_or_else(|| p.clone(), |s| p.with_clip_rect(s.0));
         p.multiply_opacity(k);
         // All but gone at the depth where they are no longer told apart.
         p.multiply_opacity((3.0 - t.deep).clamp(0.0, 1.0));
@@ -963,11 +1048,25 @@ fn cards(p: &Painter, pics: &mut Textures, look: &Look, toasts: &[Toast], press:
             0 => vec2(0.0, if look.bottom { 40.0 } else { -40.0 }),
             s => vec2(60.0 * s as f32, 0.0),
         };
-        let r = look.rect(t.y.unwrap_or(0.0), t.deep).translate(drag + from * (1.0 - k));
-        // Whole under the one above, so that nothing shows through it.
-        p.rect_filled(r, 16.0, if t.deep > 0.0 { crate::theme::get().back(28, 31, 42, 255) } else { back() });
+        let from = sheet.map_or(from * (1.0 - k), |s| s.1);
+        let r = look.rect(t.y.unwrap_or(0.0), t.deep).translate(drag + from);
         let urgent = t.note.urgency >= 2;
-        p.rect_stroke(r, 16.0, if urgent { Stroke::new(1.5, BAD) } else { Stroke::new(1.0, Color32::from_white_alpha(30)) }, StrokeKind::Inside);
+        if sheet.is_some() {
+            let y = t.y.unwrap_or(0.0);
+            if y > 1.0 && t.deep < 1.0 {
+                // Between it and the one before.
+                let y = if look.bottom { r.bottom() } else { r.top() };
+                p.hline(r.left() + 16.0..=r.right() - 16.0, y, Stroke::new(1.0, Color32::from_white_alpha((26.0 * (1.0 - t.deep)) as u8)));
+            }
+            if urgent && t.deep < 1.0 {
+                p.rect_filled(Rect::from_center_size(pos2(r.left() + 7.0, r.center().y), vec2(3.0, 36.0)), 1.5, BAD);
+            }
+        }
+        // Whole under the one above, so that nothing shows through it.
+        else {
+            p.rect_filled(r, 16.0, if t.deep > 0.0 { crate::theme::get().back(28, 31, 42, 255) } else { back() });
+            p.rect_stroke(r, 16.0, if urgent { Stroke::new(1.5, BAD) } else { Stroke::new(1.0, Color32::from_white_alpha(30)) }, StrokeKind::Inside);
+        }
         if t.deep >= 1.0 {
             continue;
         }
@@ -1053,17 +1152,42 @@ fn list(p: &Painter, pics: &mut Textures, l: &mut List, lines: &[Line], size: Ve
     let mid = l.at.x / list_ui(&l.at);
     let x = (mid - LIST_W / 2.0).clamp(8.0, (size.x - LIST_W - 8.0).max(8.0));
     let y = if l.at.bottom { size.y - h - 6.0 } else { 6.0 };
-    let r = Rect::from_min_size(pos2(x, y), vec2(LIST_W, h));
+    let seat = l.stuck.map(|c| {
+        let t = crate::theme::get();
+        let z = list_ui(&l.at);
+        Around::of(&l.at.output, size * z, z).seat(vec2(LIST_W, h), At::Mid(mid), l.at.bottom, c, t.edge_round * l.at.ui / z, t.margin.max(8.0))
+    });
+    let r = seat.map_or(Rect::from_min_size(pos2(x, y), vec2(LIST_W, h)), |s| s.rect);
+    let h = r.height();
     l.rect = r;
     l.all = all + PAD * 2.0;
     l.scroll = l.scroll.clamp(0.0, (l.all - h).max(0.0));
     l.hits.clear();
     let mut p = p.clone();
-    p.multiply_opacity(k);
-    let r = r.translate(vec2(0.0, (1.0 - k) * if l.at.bottom { 12.0 } else { -12.0 }));
-    p.rect_filled(r, 14.0, back());
-    p.rect_stroke(r, 14.0, Stroke::new(1.0, Color32::from_white_alpha(30)), StrokeKind::Inside);
-    let view = r.shrink(PAD - 2.0);
+    let slid = r.translate(vec2(0.0, (1.0 - k) * if l.at.bottom { 12.0 } else { -12.0 }));
+    let (r, seen) = match &seat {
+        // Out of the edge it sticks to.
+        Some(s) if s.on => {
+            let out = s.grown(h * k);
+            s.paint(&p, out, crate::theme::get().dock());
+            (s.slid(k), out)
+        }
+        Some(s) => {
+            p.multiply_opacity(k);
+            s.paint(&p, slid, crate::theme::get().dock());
+            (slid, slid)
+        }
+        None => {
+            p.multiply_opacity(k);
+            p.rect_filled(slid, 14.0, back());
+            p.rect_stroke(slid, 14.0, Stroke::new(1.0, Color32::from_white_alpha(30)), StrokeKind::Inside);
+            (slid, slid)
+        }
+    };
+    if let Some(s) = &seat {
+        s.sit("list", &l.at.output);
+    }
+    let view = r.shrink(PAD - 2.0).intersect(seen);
     let p = p.with_clip_rect(view);
     for (line, title, body, words, y, h) in rows {
         let q = Rect::from_min_size(pos2(r.left() + PAD, r.top() + PAD + y - l.scroll), vec2(inner, h));
@@ -1398,12 +1522,13 @@ mod tests {
     #[test]
     fn a_stack_folds_and_spreads() {
         let step = CARD.y + CARD_GAP;
-        assert_eq!(slot(0, false, 4), (0.0, 0.0));
-        assert_eq!(slot(1, false, 4), (PEEK, 1.0));
-        assert_eq!(slot(7, false, 4), (PEEK * 2.0, 3.0));
-        assert_eq!(slot(3, true, 4), (step * 3.0, 0.0));
+        assert_eq!(slot(0, false, 4, false), (0.0, 0.0));
+        assert_eq!(slot(1, false, 4, false), (PEEK, 1.0));
+        assert_eq!(slot(7, false, 4, false), (PEEK * 2.0, 3.0));
+        assert_eq!(slot(3, true, 4, false), (step * 3.0, 0.0));
         // Those that do not fit lie under the last.
-        assert_eq!(slot(4, true, 4), (step * 3.0 + PEEK, 1.0));
+        assert_eq!(slot(4, true, 4, false), (step * 3.0 + PEEK, 1.0));
+        assert_eq!((slot(2, true, 4, true), slot(2, false, 4, true)), ((CARD.y * 2.0, 0.0), (0.0, 2.0)));
     }
 
     #[test]

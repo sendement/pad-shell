@@ -58,6 +58,7 @@ mod select_ui;
 mod sfx;
 mod sonypad;
 mod start;
+mod stick;
 mod steampad;
 mod storage;
 mod switcher;

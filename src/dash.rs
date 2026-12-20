@@ -98,8 +98,11 @@ struct Item {
 struct Mon {
     name: String,
     ui: f32,
-    /// Logical px.
+    /// Logical px, and pixels to one.
     size: (u32, u32),
+    scale: f32,
+    /// What the dock bar takes of its top and bottom, logical px.
+    strip: (f32, f32),
     /// Its profile has the dock.
     on: bool,
     /// Nothing open on the workspace shown.
@@ -191,8 +194,6 @@ struct Data {
     /// The dock bar: is it at the bottom, and one to stand against (not a
     /// bubble)?
     bar: Option<(bool, bool)>,
-    /// What the dock bar takes at the top and at the bottom, logical px.
-    strip: (f32, f32),
     mons: Vec<Mon>,
     items: Vec<Item>,
     size: f32,
@@ -234,11 +235,11 @@ impl Data {
 
     /// How far the surface goes off the edge: the grown icon, its name
     /// beyond it.
-    fn room(&self, ui: f32) -> u32 {
+    fn room(&self, ui: f32, scale: f32) -> u32 {
         let u = ui * self.size;
         let up = ICON * (self.grow - 1.0) + HOP + if self.side.flat() { LABEL } else { NAME + 24.0 };
         let flare = if self.corners == Corners::Out && self.style != Style::Bubble { self.round * ui } else { 0.0 };
-        (self.high(ui) + (up * u).max(flare)).ceil() as u32
+        edge::fit((self.high(ui) + (up * u).max(flare)).ceil() as u32, scale, true)
     }
 }
 
@@ -418,6 +419,8 @@ fn gather(k: &mut Known) -> Option<Data> {
                     let (w, h) = if turned { ("height", "width") } else { ("width", "height") };
                     ((f(w) / scale).round() as u32, (f(h) / scale).round() as u32)
                 },
+                scale: scale as f32,
+                strip: crate::bar::strip_on(m["name"].as_str().unwrap_or_default()),
                 on,
                 empty: !open.iter().any(|w| w.ws == ws),
                 shoved: {
@@ -438,7 +441,6 @@ fn gather(k: &mut Known) -> Option<Data> {
             _ => Side::Bottom,
         },
         bar: cfg.bar.then_some((cfg.bar_edge == "bottom", cfg.bar_style != "bubble")),
-        strip: crate::bar::strip(),
         size,
         grow,
         style: match cfg.dash_style.as_str() {
@@ -775,8 +777,16 @@ pub fn cover(output: Option<&str>) {
     }
 }
 
+/// Drawn again: something came to stand on it, or went.
+pub fn redraw() {
+    if let Some(tx) = EDGE.get() {
+        let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(Cmd::Redraw);
+    }
+}
+
 enum Cmd {
     Data(Data),
+    Redraw,
     Cover(Option<String>),
     /// On the strip at the bottom of the screen, or at the top.
     Edge(String, bool, Touch),
@@ -862,6 +872,8 @@ struct Surf {
     room: Option<Room>,
     /// The dock bar's, as last kept clear of.
     strip: (f32, f32),
+    /// The monitor's pixels to a logical one.
+    dots: f32,
     ui: f32,
     layer: LayerSurface,
     frac: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
@@ -917,14 +929,14 @@ impl Surf {
 
     fn map(&self) -> Map {
         // Margins are whole, the bar's edge may be between.
-        let part = |v: f32, on: bool| if on { v - v.floor() } else { 0.0 };
+        let part = |v: f32, on: bool| if on { v - edge::fit(v as u32, self.dots, false) as f32 } else { 0.0 };
         let (top, bottom) = (part(self.strip.0, self.side != Side::Bottom), part(self.strip.1, self.side != Side::Top));
         Map { side: self.side, area: Rect::from_min_max(pos2(0.0, top), pos2(self.size.0 as f32, self.size.1 as f32 - bottom)), drop: 0.0 }
     }
 
     /// Off the dock bar.
     fn margins(&self) {
-        let of = |v: f32, on: bool| if on { v.floor() as i32 } else { 0 };
+        let of = |v: f32, on: bool| if on { edge::fit(v as u32, self.dots, false) as i32 } else { 0 };
         self.layer.set_margin(of(self.strip.0, self.side != Side::Bottom), 0, of(self.strip.1, self.side != Side::Top), 0);
     }
 
@@ -1017,6 +1029,7 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
         .insert_source(rx, move |ev, _, d: &mut Dash| {
             match ev {
                 channel::Event::Msg(Cmd::Data(new)) => d.take(new, &qh2),
+                channel::Event::Msg(Cmd::Redraw) => d.surfs.iter_mut().for_each(|s| s.dirty = true),
                 channel::Event::Msg(Cmd::Cover(o)) => {
                     for s in &mut d.surfs {
                         s.bare.go(if o.as_ref() == Some(&s.output) { 0.0 } else { 1.0 });
@@ -1121,7 +1134,7 @@ impl Dash {
         self.surfs.retain_mut(|s| (s.side == side && mons.iter().any(|m| m.on && m.name == s.output)) || drop_egl(gl, s));
         for m in self.data.mons.iter().filter(|m| m.on) {
             let zone = if self.data.hides { 0 } else { self.data.high(m.ui).round() as i32 };
-            let tall = self.data.room(m.ui);
+            let tall = self.data.room(m.ui, m.scale);
             if let Some(s) = self.surfs.iter_mut().find(|s| s.output == m.name) {
                 s.ui = m.ui;
                 s.empty = m.empty;
@@ -1134,8 +1147,8 @@ impl Dash {
                     }
                 }
                 let tall = if s.menu.is_some() { s.tall.max(tall) } else { tall };
-                if (s.strip, s.tall) != (self.data.strip, tall) {
-                    (s.strip, s.tall) = (self.data.strip, tall);
+                if (s.strip, s.dots, s.tall) != (m.strip, m.scale, tall) {
+                    (s.strip, s.dots, s.tall) = (m.strip, m.scale, tall);
                     s.margins();
                     s.reach(tall);
                     s.layer.commit();
@@ -1169,7 +1182,8 @@ impl Dash {
                 output: m.name.clone(),
                 side,
                 room: None,
-                strip: self.data.strip,
+                strip: m.strip,
+                dots: m.scale,
                 ui: m.ui,
                 layer,
                 frac,
@@ -1318,7 +1332,7 @@ impl Dash {
         s.dirty = true;
         let bars = (s.strip.0 + s.strip.1).ceil() as u32;
         let full = self.data.mons.iter().find(|m| m.name == s.output).map(|m| if s.side.flat() { m.size.1.saturating_sub(bars) } else { m.size.0 });
-        let h = full.map_or(s.tall, |v| v.max(s.tall));
+        let h = full.map_or(s.tall, |v| edge::fit(v, s.dots, false).max(s.tall));
         if h != s.tall {
             s.tall = h;
             s.reach(h);
@@ -1328,7 +1342,7 @@ impl Dash {
     }
 
     fn close_menu(&mut self, s: usize) {
-        let tall = self.data.room(self.surfs[s].ui);
+        let tall = self.data.room(self.surfs[s].ui, self.surfs[s].dots);
         let s = &mut self.surfs[s];
         if s.menu.take().is_some() {
             s.tall = tall;
@@ -1630,7 +1644,8 @@ fn end(corners: Corners, round: f32, thick: f32, x: f32, out: f32, width: f32, j
 fn draw(p: &egui::Painter, d: &Data, live: &[Live], s: &mut Surf, pics: &mut Textures, size: egui::Vec2) -> Vec<[i32; 4]> {
     let u = s.ui * d.size;
     let show = s.show.now();
-    let v = View { ui: s.ui, show, hot: s.hot.now(), names: s.hot.to > 0.0 && s.menu.is_none(), at: s.at, press: s.press.as_ref(), sheet: None };
+    let sheet = crate::stick::on_dock(&s.output).map(|r| Sheet { left: r.min, right: r.max, stands: true });
+    let v = View { ui: s.ui, show, hot: s.hot.now(), names: s.hot.to > 0.0 && s.menu.is_none(), at: s.at, press: s.press.as_ref(), sheet };
     let map = s.map();
     let (body, hits) = paint(p, d, live, &v, pics, map.area);
     s.hits = hits;

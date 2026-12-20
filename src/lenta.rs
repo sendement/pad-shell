@@ -148,6 +148,7 @@ async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
             crate::off::SHELLS => crate::off::shells_page(l),
             "radial" => radial_page(l),
             "windows" => windows_page(l),
+            "start" => start_page(l),
             "panel_look" => panel_look_page(l),
             "paddles" => paddles_page(l),
             "bar" => bar_page(l),
@@ -281,6 +282,7 @@ fn nav(l: &Lang) -> Value {
         Some(json!({ "page": crate::wall::PAGE, "label": l.t("Wallpaper", "Обои"), "icon": "sliders", "value": crate::wall::nav_value(l), "group": look })),
         Some(json!({ "page": "bar", "label": l.t("Dock bar", "Док-панель"), "icon": "sliders", "group": look })),
         Some(json!({ "page": crate::dash::PAGE, "label": l.t("Apps dock", "Док приложений"), "icon": "sliders", "group": look })),
+        Some(json!({ "page": "start", "label": l.t("Apps menu", "Меню приложений"), "icon": "sliders", "group": look })),
         Some(json!({ "page": "panel_look", "label": l.t("Control panel", "Панель управления"), "icon": "sliders", "group": look })),
         Some(json!({ "page": "notes_set", "label": l.t("Notifications", "Уведомления"), "icon": "about", "group": look })),
         Some(json!({ "page": "sound", "label": l.t("Sounds", "Звуки"), "icon": "settings", "group": look })),
@@ -376,18 +378,6 @@ fn windows_page(l: &Lang) -> Value {
         json!({ "type": "toggle", "id": "pc_close_launcher",
                 "label": l.t("Close the launcher", "Закрывать лаунчер"), "value": cfg.pc_close_launcher,
                 "hint": l.t("It opens again in the game profile", "Он откроется снова в игровом профиле") }),
-        json!({ "type": "choice", "id": "start_style", "label": l.t("Apps menu", "Меню приложений"),
-                "value": cfg.start_style,
-                "hint": l.t("The Super key or the dock's button", "Клавиша Super или кнопка в доке"),
-                "options": crate::start::STYLES.iter().map(|(v, n)| json!({ "value": v, "label": n })).collect::<Vec<_>>() }),
-        json!({ "type": "choice", "id": "pc_center", "label": l.t("The left ASUS button (Command Center)", "Левая кнопка ASUS (Command Center)"), "value": cfg.pc_center,
-                "hint": l.t("In the PC profile; in the game one it does nothing", "В профиле ПК; в игровом она свободна"),
-                "options": [
-                    { "value": "start", "label": l.t("Apps menu", "Меню приложений") },
-                    { "value": "none", "label": l.t("Nothing", "Ничего") },
-                ] }),
-        json!({ "type": "slider", "id": "start_top", "label": l.t("Most used in it", "Часто используемых в нём"),
-                "value": cfg.start_top, "min": 4, "max": 18, "step": 1 }),
         json!({ "type": "choice", "id": "pc_shot", "label": l.t("Screenshots", "Скриншоты"),
                 "value": if crate::actions::kadr().is_some() { cfg.pc_shot.as_str() } else { "own" },
                 "disabled": crate::actions::kadr().is_none(),
@@ -507,7 +497,18 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
             r
         }
         "bar_spaces_size" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0)),
-        "start_style" => config::set(id, toml_edit::value(v.as_str().unwrap_or("win11"))),
+        "start_style" => {
+            let r = config::set(id, toml_edit::value(v.as_str().unwrap_or("win11")));
+            crate::theme::apply_hypr();
+            r
+        }
+        "start_size" | "start_height" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0).round() / 100.0)),
+        "start_corners" | "notes_corners" | "list_corners" => config::set(id, toml_edit::value(v.as_str().unwrap_or("bar"))),
+        "start_shape" | "notes_shape" | "list_shape" => {
+            let r = config::set(id, toml_edit::value(v.as_str().unwrap_or("bubble")));
+            crate::theme::apply_hypr();
+            r
+        }
         "start_top" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(8.0).round() as i64)),
         "pc_shot" => config::set(id, toml_edit::value(v.as_str().unwrap_or("kadr"))),
         "pc_close_launcher" => {
@@ -845,6 +846,8 @@ fn notes_page(l: &Lang) -> Value {
         { "value": "important", "label": l.t("Important only", "Только важные") },
         { "value": "none", "label": l.t("None", "Никакие") },
     ]);
+    let [look, corners, round] = shape(l, "notes", &cfg.notes_shape, &cfg.notes_corners, &cfg,
+        l.t("One sheet that grows out of the edge in place of separate cards", "Один лист, растущий из края, вместо отдельных карточек"), true);
     json!({ "title": l.t("Notifications", "Уведомления"), "items": [
         { "type": "text", "text": l.t(
             "New ones come up for a moment and then wait in the control panel.",
@@ -858,6 +861,7 @@ fn notes_page(l: &Lang) -> Value {
           "hint": l.t("A tap or the mouse spreads it, a swipe puts all of it away", "Касание или мышь раскладывает, смахивание убирает всю") },
         { "type": "toggle", "id": "notes_by_app", "label": l.t("One card a program", "Одна карточка на программу"), "value": cfg.notes_by_app,
           "hint": l.t("A new one takes the place of the last, with how many there are", "Новое встаёт на место прошлого, со счётчиком") },
+        look, corners, round,
         { "type": "header", "text": l.t("In the game profile", "В игровом профиле") },
         place("notes_game_pos", &cfg.notes_game_pos), size("notes_game_size", cfg.notes_game_size),
         { "type": "header", "text": l.t("In the PC profile", "В профиле ПК") },
@@ -1020,6 +1024,57 @@ fn panel_look_page(l: &Lang) -> Value {
     json!({ "title": l.t("Control panel", "Панель управления"), "items": items })
 }
 
+/// How something that comes up stands, and its corners when it sticks.
+fn shape(l: &Lang, what: &str, now: &str, round: &str, cfg: &Config, hint: &str, on: bool) -> [Value; 3] {
+    let bare = !on || now != "stick";
+    [
+        json!({ "type": "choice", "id": format!("{what}_shape"), "label": l.t("Shape", "Вид"), "value": now, "hint": hint, "disabled": !on,
+            "options": [
+                { "value": "bubble", "label": l.t("Bubble", "Бабл") },
+                { "value": "stick", "label": l.t("Sticks to the edges", "Прилипает к краям") },
+            ] }),
+        json!({ "type": "choice", "id": format!("{what}_corners"), "label": l.t("Corners", "Углы"), "value": round, "disabled": bare,
+            "options": [
+                { "value": "bar", "label": l.t("The dock bar's", "Как у док-панели") },
+                { "value": "square", "label": l.t("Square", "Прямые") },
+                { "value": "in", "label": l.t("Rounded in", "Скруглены внутрь") },
+                { "value": "out", "label": l.t("Rounded out", "Скруглены наружу") },
+            ] }),
+        json!({ "type": "slider", "id": "edge_round", "label": l.t("Corners' radius", "Радиус углов"), "value": cfg.edge_round.round(),
+            "disabled": bare || (if round == "bar" { &cfg.bar_corners } else { round }) == "square",
+            "min": 4, "max": 40, "step": 2, "unit": l.t("pt", "пт"), "hint": l.t("One for all that meets the edges", "Общий для всего, что стоит у краёв") }),
+    ]
+}
+
+/// The menu of the Super key.
+fn start_page(l: &Lang) -> Value {
+    let cfg = Config::load();
+    let whole = cfg.start_style == "ubuntu";
+    let mut items = vec![
+        json!({ "type": "choice", "id": "start_style", "label": l.t("Look", "Оформление"),
+                "value": cfg.start_style,
+                "hint": l.t("The Super key or the dock's button", "Клавиша Super или кнопка в доке"),
+                "options": crate::start::STYLES.iter().map(|(v, n)| json!({ "value": v, "label": n })).collect::<Vec<_>>() }),
+        json!({ "type": "slider", "id": "start_size", "label": l.t("Size", "Размер"), "value": (cfg.start_size * 100.0).round(),
+                "min": 60, "max": 150, "step": 10, "unit": "%" }),
+        json!({ "type": "slider", "id": "start_height", "label": l.t("Height, at most", "Высота, не больше"), "value": (cfg.start_height * 100.0).round(),
+                "disabled": whole, "min": 40, "max": 100, "step": 5, "unit": "%", "hint": l.t("Of the room between the docks", "От места между доками") }),
+    ];
+    items.extend(shape(l, "start", &cfg.start_shape, &cfg.start_corners, &cfg,
+        if whole { l.t("This look takes the whole screen", "Это оформление занимает весь экран") } else { l.t("One with the dock bar and the side it is at", "Одно целое с док-панелью и краем экрана") }, !whole));
+    items.extend([
+        json!({ "type": "slider", "id": "start_top", "label": l.t("Most used in it", "Часто используемых в нём"),
+                "value": cfg.start_top, "min": 4, "max": 18, "step": 1 }),
+        json!({ "type": "choice", "id": "pc_center", "label": l.t("The left ASUS button (Command Center)", "Левая кнопка ASUS (Command Center)"), "value": cfg.pc_center,
+                "hint": l.t("In the PC profile; in the game one it does nothing", "В профиле ПК; в игровом она свободна"),
+                "options": [
+                    { "value": "start", "label": l.t("Apps menu", "Меню приложений") },
+                    { "value": "none", "label": l.t("Nothing", "Ничего") },
+                ] }),
+    ]);
+    json!({ "title": l.t("Apps menu", "Меню приложений"), "items": items })
+}
+
 fn bar_page(l: &Lang) -> Value {
     let cfg = Config::load();
     let mut items = vec![
@@ -1055,6 +1110,8 @@ fn bar_page(l: &Lang) -> Value {
     }
     items.push(json!({ "type": "link", "page": "bar_over", "label": l.t("Over full-screen apps and games", "Поверх полноэкранных приложений и игр"), "value": shown(&cfg.bar_islands).to_string(),
         "hint": l.t("Islands in place of the bar", "Островки вместо панели") }));
+    items.push(json!({ "type": "header", "text": l.t("Its menus: the tray and notifications", "Меню лотка и список уведомлений") }));
+    items.extend(shape(l, "list", &cfg.list_shape, &cfg.list_corners, &cfg, l.t("One with the dock bar they come from", "Одно целое с док-панелью, из которой выходят"), cfg.bar));
     json!({ "title": l.t("Dock bar", "Док-панель"), "items": items })
 }
 
@@ -1138,7 +1195,7 @@ fn dash_page(l: &Lang) -> Value {
                 ] }),
         json!({ "type": "slider", "id": "edge_round", "label": l.t("Corners' radius", "Радиус углов"), "value": cfg.edge_round.round(),
                 "disabled": off || cfg.dash_style == "bubble" || (if cfg.dash_corners == "bar" { &cfg.bar_corners } else { &cfg.dash_corners }) == "square",
-                "min": 4, "max": 40, "step": 2, "unit": l.t("pt", "пт"), "hint": l.t("One for both docks and the control panel", "Общий для обоих доков и панели управления") }),
+                "min": 4, "max": 40, "step": 2, "unit": l.t("pt", "пт"), "hint": l.t("One for all that meets the edges", "Общий для всего, что стоит у краёв") }),
         json!({ "type": "choice", "id": "dash_align", "label": l.t("Icons", "Иконки"), "value": cfg.dash_align, "disabled": off,
                 "options": [
                     { "value": "left", "label": if flat { l.t("Left", "Слева") } else { l.t("At the top", "Сверху") } },
@@ -1172,7 +1229,7 @@ fn corners(l: &Lang, id: &str, now: &str, round: f32, on: bool, hint: &str) -> [
                 { "value": "out", "label": l.t("Rounded out", "Скруглены наружу") },
             ] }),
         json!({ "type": "slider", "id": "edge_round", "label": l.t("Corners' radius", "Радиус углов"), "value": round.round(), "disabled": !on || now == "square",
-            "min": 4, "max": 40, "step": 2, "unit": l.t("pt", "пт"), "hint": l.t("One for both docks and the control panel", "Общий для обоих доков и панели управления") }),
+            "min": 4, "max": 40, "step": 2, "unit": l.t("pt", "пт"), "hint": l.t("One for all that meets the edges", "Общий для всего, что стоит у краёв") }),
     ]
 }
 

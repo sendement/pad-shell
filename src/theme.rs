@@ -52,12 +52,17 @@ pub struct Theme {
     /// Where the panel's sheet meets the screen's edges.
     pub panel_corners: Corners,
     pub edge_round: f32,
+    /// The apps menu, notifications, the tray's lists: these corners when
+    /// they stick to the edges.
+    pub start: Option<Corners>,
+    pub notes: Option<Corners>,
+    pub lists: Option<Corners>,
     colors: [Color32; 3],
 }
 
 impl Default for Theme {
     fn default() -> Theme {
-        Theme { round: 1.0, space: 1.0, glass: 1.0, blur: false, margin: 0.0, panel_bubble: false, bar_glass: 1.0, panel_glass: 1.0, as_dock: false, panel_corners: Corners::Square, edge_round: 16.0, colors: BASE }
+        Theme { round: 1.0, space: 1.0, glass: 1.0, blur: false, margin: 0.0, panel_bubble: false, bar_glass: 1.0, panel_glass: 1.0, as_dock: false, panel_corners: Corners::Square, edge_round: 16.0, start: None, notes: None, lists: None, colors: BASE }
     }
 }
 
@@ -69,7 +74,11 @@ impl Theme {
             .iter()
             .find(|a| a.0 == cfg.theme_accent)
             .map_or(BASE, |a| a.3.map(|(r, g, b)| Color32::from_rgb(r, g, b)));
+        let stick = |shape: &str, corners: &str| (shape == "stick").then(|| Corners::of(if corners == "bar" { &cfg.bar_corners } else { corners }));
         Theme {
+            start: stick(&cfg.start_shape, &cfg.start_corners).filter(|_| cfg.start_style != "ubuntu"),
+            notes: stick(&cfg.notes_shape, &cfg.notes_corners),
+            lists: stick(&cfg.list_shape, &cfg.list_corners),
             round: cfg.theme_round.clamp(0.0, 2.0),
             space: cfg.theme_space.clamp(0.6, 1.6),
             glass: cfg.theme_glass.clamp(0.3, 1.0),
@@ -230,12 +239,20 @@ pub fn apply_hypr() {
         rgba(0x70),
         rgba(0x2c)
     );
+    // What sticks to the docks is as they are. Only the wallpaper is blurred
+    // under them (`xray`): else each has its neighbour's dark edge smeared
+    // into its own, a band along the joint.
+    let (mut own, mut docks) = (vec!["keyboard"], vec!["bar", "dash"]);
+    for (name, stuck) in [("start", t.start), ("note", t.notes), ("list", t.lists)] {
+        if stuck.is_some() { docks.push(name) } else { own.push(name) }
+    }
+    let (own, docks) = (own.join("|"), docks.join("|"));
     let lua = format!(
         "if PS_BLUR then PS_BLUR:set_enabled(false) end; \
-         PS_BLUR = hl.layer_rule({{ name = \"pad-shell-blur\", match = {{ namespace = \"pad-shell-(note|list|keyboard|start)\" }}, blur = true, ignore_alpha = 0.2 }}); \
+         PS_BLUR = hl.layer_rule({{ name = \"pad-shell-blur\", match = {{ namespace = \"pad-shell-({own})\" }}, blur = true, ignore_alpha = 0.2 }}); \
          PS_BLUR:set_enabled({blur}); \
          if PS_BLUR_BAR then PS_BLUR_BAR:set_enabled(false) end; \
-         PS_BLUR_BAR = hl.layer_rule({{ name = \"pad-shell-blur-bar\", match = {{ namespace = \"pad-shell-(bar|dash)\" }}, blur = true, ignore_alpha = 0.2 }}); \
+         PS_BLUR_BAR = hl.layer_rule({{ name = \"pad-shell-blur-bar\", match = {{ namespace = \"pad-shell-({docks})\" }}, blur = true, xray = true, ignore_alpha = 0.2 }}); \
          PS_BLUR_BAR:set_enabled({bar}); \
          if PS_BLUR_PANEL then PS_BLUR_PANEL:set_enabled(false) end; \
          PS_BLUR_PANEL = hl.layer_rule({{ name = \"pad-shell-blur-panel\", match = {{ namespace = \"pad-shell-panel\" }}, blur = true, ignore_alpha = {panel_alpha} }}); \

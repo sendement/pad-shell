@@ -4417,7 +4417,7 @@ pub fn part_icon(p: &Painter, c: Pos2, s: f32, col: Color32, page: &str) {
     match page {
         "quick" => sliders_icon(p, c, s, col),
         "power" => bolt_icon(p, c, s * 1.1, col),
-        "main" | "windows" => windows_icon(p, c, s, col),
+        "main" | "windows" | "start" => windows_icon(p, c, s, col),
         "touch" => {
             // A tap: a dot and its rings.
             p.circle_filled(c + vec2(0.0, s * 0.1), s * 0.1, col);

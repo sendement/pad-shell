@@ -1,7 +1,6 @@
 //! Corners where the shell's bars and sheets meet the screen's edges:
 //! rounded inwards, or flared out so that they flow into the edge.
 
-use egui::emath::GuiRounding;
 use egui::{Color32, Painter, Pos2, Rect, Stroke, Vec2, vec2};
 use std::f32::consts::FRAC_PI_2;
 
@@ -29,7 +28,25 @@ const STEPS: usize = 20;
 
 /// On whole pixels, so that what is put against it leaves no seam.
 pub fn snap(p: &Painter, r: Rect) -> Rect {
-    r.round_to_pixels(p.pixels_per_point())
+    let k = p.pixels_per_point();
+    Rect::from_min_max(egui::pos2(whole(r.left(), k), whole(r.top(), k)), egui::pos2(whole(r.right(), k), whole(r.bottom(), k)))
+}
+
+/// The nearest whole pixel, `k` to a point. A half goes down, however it was
+/// come by: two that meet at one would else go apart, or one over the other.
+pub fn whole(v: f32, k: f32) -> f32 {
+    (v * k - 0.02).round() / k
+}
+
+/// So many logical px or a few more (or fewer), to be whole pixels at this
+/// scale: a surface that is not has its picture squeezed, and its edge
+/// between two.
+pub fn fit(v: u32, scale: f32, up: bool) -> u32 {
+    let is = |n: &u32| {
+        let px = *n as f32 * scale;
+        (px - px.round()).abs() < 0.01
+    };
+    if up { (v..v + 12).find(is) } else { (v.saturating_sub(12)..=v).rev().find(is) }.unwrap_or(v)
 }
 
 /// A rectangle with each corner (nw, ne, se, sw) as round as given, whatever
@@ -97,6 +114,16 @@ fn flare_mesh(corner: Pos2, into: Vec2, rad: f32, fill: Color32, soft: f32) -> e
 mod tests {
     use super::*;
     use egui::pos2;
+
+    #[test]
+    fn what_meets_meets_on_a_pixel() {
+        // 43 logical px at 1.5 are 64.5: both sides of it say 64.
+        for noise in [-1e-3, 0.0, 1e-3] {
+            assert_eq!(whole(43.0 + noise, 1.5) * 1.5, 64.0);
+        }
+        assert_eq!((fit(85, 1.5, true), fit(85, 1.5, false), fit(86, 1.5, true)), (86, 84, 86));
+        assert_eq!((fit(85, 1.0, true), fit(7, 1.6, true), fit(7, 1.25, false)), (85, 10, 4));
+    }
 
     #[test]
     fn a_flare_fills_the_corner_and_stays_in_it() {

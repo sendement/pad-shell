@@ -5,10 +5,11 @@
 
 use crate::apps::{self, App, KINDS};
 use crate::icons::Textures;
+use crate::stick::{Around, At, Seat};
 use crate::switcher::{Gl, init_egl};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use khronos_egl as egl;
-use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::{EventLoop, channel};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
@@ -92,6 +93,8 @@ const LIGHT: Color32 = Color32::from_rgb(140, 175, 245);
 const SLIDE: f32 = 0.16;
 /// The menu's corners, as the control panel's (the theme scales both).
 const ROUND: f32 = 22.0;
+/// A darker part of the back reaches its colour so far from the dock bar.
+const FADE: f32 = 56.0;
 /// Read the programs again after so long.
 const STALE: Duration = Duration::from_secs(60);
 
@@ -138,7 +141,11 @@ const PLACES: [(&str, &str); 6] = [
 struct Shown {
     output: String,
     ui: f32,
+    /// The same without the menu's own size.
+    base: f32,
     style: String,
+    /// At most this part of the room there is.
+    height: f32,
     top_n: usize,
     bottom: bool,
     query: String,
@@ -331,8 +338,8 @@ impl Start {
         let layer = self.layer_shell.create_layer_surface(qh, surface.clone(), Layer::Overlay, Some("pad-shell-start"), out.as_ref());
         layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
         layer.set_size(0, 0);
-        // Clear of the dock: its button closes the menu again.
-        layer.set_exclusive_zone(0);
+        // All of the monitor; the docks keep their clicks (`render`).
+        layer.set_exclusive_zone(-1);
         layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
         let frac = self.fractional.as_ref().map(|f| f.get_fractional_scale(&surface, qh, ()));
         let viewport = if frac.is_some() { self.viewporter.as_ref().map(|v| v.get_viewport(&surface, qh, ())) } else { None };
@@ -340,8 +347,10 @@ impl Start {
         self.surf = Some(Surf { layer, viewport, frac, win: None, egl: None, size: (0, 0), scale: 1.0, ready: false, pending: false });
         self.shown = Some(Shown {
             output: o.output.clone(),
-            ui: o.ui.max(0.1),
+            ui: (o.ui * cfg.start_size.clamp(0.5, 2.0)).max(0.1),
+            base: o.ui.max(0.1),
             style: if STYLES.iter().any(|s| s.0 == cfg.start_style) { cfg.start_style } else { "win11".into() },
+            height: cfg.start_height.clamp(0.3, 1.0),
             top_n: cfg.start_top.clamp(4, 24) as usize,
             bottom: cfg.bar_edge == "bottom",
             query: String::new(),
@@ -448,6 +457,7 @@ impl Start {
 
     fn drop_surf(&mut self) {
         crate::peek::gone("pad-shell-start");
+        crate::stick::leave("start");
         let Some(mut s) = self.surf.take() else { return };
         if let Some(e) = s.egl.take() {
             let _ = self.gl.egl.destroy_surface(self.gl.display, e);
@@ -717,6 +727,14 @@ impl Start {
         }
         crate::peek::publish("pad-shell-start", &s.output, &self.gl.gl, px, f.scale as f32);
         let wl = f.layer.wl_surface().clone();
+        if let Ok(r) = Region::new(&self.compositor) {
+            let size = vec2(w as f32, h as f32);
+            r.add(0, 0, w as i32, h as i32);
+            for q in Around::of(&s.output, size, 1.0).taken(size) {
+                r.subtract(q.left().ceil() as i32, q.top().ceil() as i32, q.width() as i32, q.height() as i32);
+            }
+            wl.set_input_region(Some(r.wl_region()));
+        }
         wl.frame(qh, wl.clone());
         f.pending = true;
         let _ = self.gl.egl.swap_buffers(self.gl.display, surf);
@@ -953,6 +971,8 @@ struct Pen<'a> {
     hover: Option<Key>,
     /// Text on a light back (the Windows 7 menu's left).
     light: bool,
+    /// Where it sticks, if it does.
+    seat: Option<Seat>,
 }
 
 impl Pen<'_> {
@@ -1025,6 +1045,37 @@ impl Pen<'_> {
         self.spot(r, k, 10.0);
         let fg = self.fg();
         self.text(r.center(), Align2::CENTER_CENTER, words, 13.0, fg, r.width() - 8.0);
+    }
+
+    /// A part of the back in some of its corners (nw, ne, se, sw).
+    fn part(&self, r: Rect, at: [u8; 4], c: Color32) {
+        match &self.seat {
+            Some(s) => {
+                let (rad, mut r) = (s.rad(s.rect), crate::edge::snap(&self.p, r));
+                // It comes up gradually from the dock bar, or there would be
+                // a line along it.
+                let near = if s.bottom { at[2] + at[3] } else { at[0] + at[1] };
+                if s.on && near > 0 {
+                    let (h, mut m) = (r.height().min(FADE), egui::Mesh::default());
+                    let (edge, full) = if s.bottom { (r.bottom(), r.bottom() - h) } else { (r.top(), r.top() + h) };
+                    for (y, c) in [(edge, Color32::TRANSPARENT), (full, c)] {
+                        m.colored_vertex(pos2(r.left(), y), c);
+                        m.colored_vertex(pos2(r.right(), y), c);
+                    }
+                    m.add_triangle(0, 1, 2);
+                    m.add_triangle(1, 2, 3);
+                    self.p.add(m);
+                    if s.bottom { r.max.y = full } else { r.min.y = full }
+                }
+                if r.height() > 0.5 {
+                    crate::edge::body(&self.p, r, std::array::from_fn(|i| rad[i] * at[i] as f32), c);
+                }
+            }
+            None => {
+                let [nw, ne, se, sw] = at.map(|v| v * ROUND as u8);
+                self.p.rect_filled(r, egui::CornerRadius { nw, ne, sw, se }, c);
+            }
+        }
     }
 
     fn power(&mut self, c: Pos2, size: f32) {
@@ -1177,38 +1228,72 @@ fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], screen: R
         None => (s.since.elapsed().as_secs_f32() / SLIDE).min(1.0),
     };
     let k = 1.0 - (1.0 - k).powi(3);
-    let mut p = p.clone();
-    p.multiply_opacity(k);
-    // The shell's keyboard takes the lower half: the menu keeps above it.
-    let whole = screen;
-    let screen = if s.keys { Rect::from_min_max(screen.min, pos2(screen.right(), screen.top() + screen.height() * 0.47)) } else { screen };
+    let theme = crate::theme::get();
+    let mut around = Around::of(&s.output, screen.size() * s.ui, s.ui);
     // The apps dock that takes no place of its own (it hides otherwise).
-    let dock = crate::dash::foot(&s.output).filter(|f| !f.zone && !s.keys);
-    let screen = dock.map_or(screen, |f| crate::dash::Foot { gap: 0.0, ..f }.leave(screen, s.ui));
+    let dock = around.foot.filter(|f| f.zone || !s.keys);
+    let whole = dock.map_or(around.area, |f| crate::dash::Foot { gap: if f.zone { f.gap } else { 0.0 }, ..f }.leave(around.area, s.ui));
+    // The shell's keyboard takes the lower half: the menu keeps above it.
+    let screen = if s.keys { Rect::from_min_max(whole.min, pos2(whole.right(), whole.top() + whole.height() * 0.47)) } else { whole };
+    if s.keys {
+        around.area.max.y = screen.bottom();
+        around.foot = around.foot.filter(|f| f.side != crate::dash::Side::Bottom);
+    }
     let low = s.bottom && !s.keys;
+    let stuck = theme.start.filter(|_| s.style != "ubuntu");
+    let seat = |w: f32, h: f32, at: At| stuck.map(|c| around.seat(vec2(w, h), at, low, c, theme.edge_round * s.base / s.ui, theme.margin.max(8.0)));
+    // Out of the edge it sticks to; else it fades in.
+    let slides = seat(100.0, 100.0, At::Mid(screen.center().x)).is_some_and(|s| s.on);
+    let mut p = p.clone();
+    if !slides {
+        p.multiply_opacity(k);
+    }
     let rise = (1.0 - k) * 24.0 * if low { 1.0 } else { -1.0 };
-    let mut pen = Pen { p: p.clone(), pics, hits: Vec::new(), focus: s.focus.clone(), hover: s.hover.clone(), light: false };
+    let mut pen = Pen { p: p.clone(), pics, hits: Vec::new(), focus: s.focus.clone(), hover: s.hover.clone(), light: false, seat: None };
     // Nothing chosen yet while typing: the best found shows as Enter's.
     if pen.focus.is_none() && pen.hover.is_none() {
         pen.hover = first_found(s, apps);
     }
     let top = apps::top(apps, &s.counts, s.top_n);
-    let m = crate::theme::get().margin.max(8.0);
+    let m = theme.margin.max(8.0);
+    let output = s.output.clone();
+    // The menu's place: its back is drawn, and what it sticks to clips it.
+    let set = |pen: &mut Pen, w: f32, h: f32, at: At, else_at: Rect| -> Rect {
+        let Some(seat) = seat(w, h, at) else {
+            back(&pen.p, else_at, ROUND);
+            return else_at;
+        };
+        seat.sit("start", &output);
+        pen.seat = Some(seat);
+        if !seat.on {
+            let r = seat.rect.translate(vec2(0.0, rise));
+            seat.paint(&pen.p, r, theme.dock());
+            return r;
+        }
+        let out = seat.grown(seat.rect.height() * k);
+        seat.paint(&pen.p, out, theme.dock());
+        pen.p = pen.p.with_clip_rect(out);
+        seat.slid(k)
+    };
     let at_edge = |w: f32, h: f32, x: f32| {
         let h = h.min(screen.height() - m * 2.0);
         let y = if low { screen.bottom() - m - h } else { screen.top() + m };
         Rect::from_min_size(pos2(x, y + rise), vec2(w.min(screen.width() - m * 2.0), h))
     };
+    // As high as set, but for what is always on it (`least`); the keyboard
+    // leaves little enough.
+    let most = if s.keys { f32::INFINITY } else { screen.height() * s.height };
+    let high = |h: f32, least: f32| h.min(most.max(least));
     let typing = !s.query.trim().is_empty();
     s.list = Rect::NOTHING;
     match s.style.as_str() {
         "win10" => {
-            let body = at_edge(760.0, 640.0, screen.left() + m);
+            let h = high(640.0, 280.0);
+            let body = set(&mut pen, 760.0, h, At::Left, at_edge(760.0, h, screen.left() + m));
             s.body = body;
-            back(&pen.p, body, ROUND);
             // The narrow strip: the user, power.
             let strip = Rect::from_min_size(body.min, vec2(48.0, body.height()));
-            pen.p.rect_filled(strip, egui::CornerRadius { nw: 22, sw: 22, ne: 0, se: 0 }, Color32::from_black_alpha(40));
+            pen.part(strip, [1, 0, 0, 1], Color32::from_black_alpha(40));
             pen.p.circle_stroke(pos2(strip.center().x, strip.bottom() - 70.0), 11.0, Stroke::new(1.5, DIM));
             pen.power(pos2(strip.center().x, strip.bottom() - 28.0), 36.0);
             let mid = Rect::from_min_max(pos2(strip.right() + 6.0, body.top() + 10.0), pos2(strip.right() + 300.0, body.bottom() - 56.0));
@@ -1243,9 +1328,9 @@ fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], screen: R
             }
         }
         "win7" => {
-            let body = at_edge(520.0, 600.0, screen.left() + m);
+            let h = high(600.0, 340.0);
+            let body = set(&mut pen, 520.0, h, At::Left, at_edge(520.0, h, screen.left() + m));
             s.body = body;
-            back(&pen.p, body, ROUND);
             let left = Rect::from_min_max(body.min + vec2(8.0, 8.0), pos2(body.left() + 300.0, body.bottom() - 8.0));
             pen.p.rect_filled(left, 14.0, Color32::from_rgb(244, 246, 250));
             pen.light = true;
@@ -1278,11 +1363,12 @@ fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], screen: R
             pen.button(off, Key::Power, "Завершение работы", true);
         }
         "kde" => {
-            let body = at_edge(680.0, 600.0, screen.left() + m);
+            let kinds = 2 + KINDS.iter().filter(|(id, _)| apps.iter().any(|a| a.kind == *id)).count();
+            let h = high(600.0, 116.0 + kinds as f32 * 26.0);
+            let body = set(&mut pen, 680.0, h, At::Left, at_edge(680.0, h, screen.left() + m));
             s.body = body;
-            back(&pen.p, body, ROUND);
             let headline = Rect::from_min_size(body.min, vec2(body.width(), 56.0));
-            pen.p.rect_filled(headline, egui::CornerRadius { nw: 22, ne: 22, sw: 0, se: 0 }, Color32::from_white_alpha(8));
+            pen.part(headline, [1, 1, 0, 0], Color32::from_white_alpha(8));
             pen.p.circle_filled(pos2(body.left() + 28.0, headline.center().y), 14.0, ACCENT.gamma_multiply(0.8));
             pen.text(pos2(body.left() + 28.0, headline.center().y), Align2::CENTER_CENTER, &user().chars().take(1).collect::<String>().to_uppercase(), 13.0, Color32::WHITE, 30.0);
             pen.text(pos2(body.left() + 52.0, headline.center().y), Align2::LEFT_CENTER, &user(), 14.0, FG, 160.0);
@@ -1290,14 +1376,16 @@ fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], screen: R
             field(&pen.p, f, s, "Поиск…", false);
             let cats = Rect::from_min_max(pos2(body.left() + 8.0, headline.bottom() + 8.0), pos2(body.left() + 210.0, body.bottom() - 52.0));
             let mut y = cats.top();
+            // All of them fit.
+            let step = (cats.height() / kinds as f32).min(36.0);
             let mut cat = |pen: &mut Pen, k: Key, words: &str, on: bool| {
-                let r = Rect::from_min_size(pos2(cats.left(), y), vec2(cats.width(), 34.0));
+                let r = Rect::from_min_size(pos2(cats.left(), y), vec2(cats.width(), step - 2.0));
                 if on {
                     pen.p.rect_filled(r, 10.0, ACCENT.gamma_multiply(0.5));
                 }
                 pen.spot(r, k, 10.0);
                 pen.text(pos2(r.left() + 12.0, r.center().y), Align2::LEFT_CENTER, words, 13.5, FG, r.width() - 16.0);
-                y += 36.0;
+                y += step;
             };
             cat(&mut pen, Key::Back, "Избранное", s.view == View::Home && !typing);
             cat(&mut pen, Key::All, "Все приложения", s.view == View::All && !typing);
@@ -1367,10 +1455,11 @@ fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], screen: R
                 v.extend(top.iter().map(|&i| Item::App(i, Place::Top)));
                 v
             };
-            let tall: f32 = items.iter().map(|i| if matches!(i, Item::Head(_)) { 30.0 } else { 52.0 }).sum::<f32>().min(screen.bottom() - f.bottom() - 60.0);
+            let tall: f32 = items.iter().map(|i| if matches!(i, Item::Head(_)) { 30.0 } else { 52.0 }).sum::<f32>().min(screen.bottom() - f.bottom() - 60.0).min(high(f32::MAX, 240.0) - f.height() - 24.0);
             let body = Rect::from_min_max(f.min - vec2(8.0, 8.0), pos2(f.right() + 8.0, f.bottom() + 16.0 + tall));
+            let body = set(&mut pen, body.width(), body.height(), At::Mid(screen.center().x), body);
+            let f = Rect::from_min_size(body.min + vec2(8.0, 8.0), vec2(body.width() - 16.0, f.height()));
             s.body = body;
-            back(&pen.p, body, ROUND);
             field(&pen.p, f, s, "Название приложения", false);
             let area = Rect::from_min_max(pos2(f.left(), f.bottom() + 8.0), pos2(f.right(), body.bottom() - 8.0));
             list(&mut pen, s, apps, area, &items, 52.0, 34.0, true);
@@ -1378,13 +1467,13 @@ fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], screen: R
         // Windows 11.
         _ => {
             let w = 640.0;
-            let body = at_edge(w, 700.0, screen.center().x - w.min(screen.width() - m * 2.0) / 2.0);
+            let h = high(700.0, 300.0);
+            let body = set(&mut pen, w, h, At::Mid(screen.center().x), at_edge(w, h, screen.center().x - w.min(screen.width() - m * 2.0) / 2.0));
             s.body = body;
-            back(&pen.p, body, ROUND);
             let f = Rect::from_min_size(body.min + vec2(28.0, 24.0), vec2(body.width() - 56.0, 38.0));
             field(&pen.p, f, s, "Поиск приложений", false);
             let foot = Rect::from_min_max(pos2(body.left(), body.bottom() - 60.0), body.max);
-            pen.p.rect_filled(foot, egui::CornerRadius { nw: 0, ne: 0, sw: 22, se: 22 }, Color32::from_black_alpha(40));
+            pen.part(foot, [0, 0, 1, 1], Color32::from_black_alpha(40));
             pen.p.circle_stroke(pos2(foot.left() + 44.0, foot.center().y), 13.0, Stroke::new(1.5, DIM));
             pen.text(pos2(foot.left() + 66.0, foot.center().y), Align2::LEFT_CENTER, &user(), 13.5, FG, 200.0);
             pen.power(pos2(foot.right() - 44.0, foot.center().y), 38.0);

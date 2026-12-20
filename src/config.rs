@@ -161,6 +161,13 @@ pub struct Config {
     pub bar_spaces_size: f32,
     /// The PC profile: the launcher closed in it (and back in the game one).
     pub pc_close_launcher: bool,
+    /// The PC profile: the space between windows and from them to the
+    /// screen's edges (logical px; negative: as hyprland.lua has it).
+    pub pc_gaps_in: i64,
+    pub pc_gaps_out: i64,
+    /// The joints of windows side by side are dragged (mouse, touch, the
+    /// virtual finger).
+    pub pc_resize: bool,
     /// The apps menu: "win11", "win10", "win7", "kde", "ubuntu", "spotlight".
     pub start_style: String,
     /// How many of the most used it shows before anything is typed.
@@ -380,6 +387,9 @@ impl Default for Config {
             bar_seen: Vec::new(),
             bar_spaces_size: 1.0,
             pc_close_launcher: true,
+            pc_gaps_in: -1,
+            pc_gaps_out: -1,
+            pc_resize: true,
             start_style: "win11".into(),
             start_top: 8,
             start_size: 1.0,

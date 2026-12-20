@@ -265,8 +265,15 @@ pub fn apply_hypr() {
          if padshell then padshell.pc_close_launcher = {close} end; \
          if padshell and padshell.pc_look then \
          padshell.pc_look.rounding = {rounding}; padshell.pc_look.border_size = 1; padshell.pc_look.shadow = {shadow}; \
-         if padshell.look then padshell.look() end end",
-        close = crate::config::Config::load().pc_close_launcher,
+         {gaps}if padshell.look then padshell.look() end end; \
+         hl.config({{ general = {{ resize_on_border = {resize} }} }})",
+        close = cfg.pc_close_launcher,
+        resize = cfg.pc_resize,
+        gaps = [("gaps_in", cfg.pc_gaps_in), ("gaps_out", cfg.pc_gaps_out)]
+            .iter()
+            .filter(|g| g.1 >= 0)
+            .map(|(k, v)| format!("padshell.pc_look.{k} = {}; ", (*v).min(200)))
+            .collect::<String>(),
         blur = t.blur,
         over = bar && OVER.load(std::sync::atomic::Ordering::Relaxed),
         panel = panel || backdrop,

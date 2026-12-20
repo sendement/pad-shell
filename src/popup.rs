@@ -58,6 +58,8 @@ pub struct Place {
 
 #[derive(Debug, Clone)]
 pub enum Cmd {
+    /// The virtual finger hovers over it.
+    Hover(crate::hover::Hover),
     /// The mouse is on its icon, or the icon was tapped.
     Dock { which: Which, at: Place, tap: bool },
     /// The mouse left the icon.
@@ -78,6 +80,12 @@ pub fn send(c: Cmd) {
 
 pub fn spawn() -> anyhow::Result<()> {
     let (tx, rx) = channel::channel::<Cmd>();
+    {
+        let tx = tx.clone();
+        crate::hover::sink(&["pad-shell-note", "pad-shell-list"], move |h| {
+            let _ = tx.send(Cmd::Hover(h));
+        });
+    }
     std::thread::Builder::new().name("popup".into()).spawn(move || {
         if let Err(e) = run(rx) {
             log::error!("popups: {e:#}");
@@ -273,6 +281,7 @@ struct Press {
 /// A surface and what draws on it.
 struct Surf {
     layer: LayerSurface,
+    output: String,
     viewport: Option<wp_viewport::WpViewport>,
     frac: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
     win: Option<wayland_egl::WlEglSurface>,
@@ -434,6 +443,7 @@ impl Popup {
     fn command(&mut self, c: Cmd, qh: &QueueHandle<Popup>) {
         self.dirty = true;
         match c {
+            Cmd::Hover(h) => self.hovered(h),
             Cmd::Note(id) => self.note(id, qh),
             Cmd::Redraw => {}
             Cmd::Changed => {
@@ -599,7 +609,7 @@ impl Popup {
         let frac = self.fractional.as_ref().map(|f| f.get_fractional_scale(&surface, qh, ()));
         let viewport = if frac.is_some() { self.viewporter.as_ref().map(|v| v.get_viewport(&surface, qh, ())) } else { None };
         layer.commit();
-        Some(Surf { layer, viewport, frac, win: None, egl: None, size: (0, 0), scale: 1.0, ready: false, pending: false })
+        Some(Surf { layer, output: output.to_owned(), viewport, frac, win: None, egl: None, size: (0, 0), scale: 1.0, ready: false, pending: false })
     }
 
     fn drop_surf(&mut self, i: usize) {
@@ -627,14 +637,20 @@ impl Popup {
     fn region(&self) {
         let set = |i: usize, rects: &[Rect], not: &[Rect], ui: f32| {
             let (Some(s), Ok(r)) = (&self.surfs[i], Region::new(&self.compositor)) else { return };
+            let mut ops = Vec::new();
             for q in rects {
                 let q = *q * ui;
-                r.add(q.left() as i32, q.top() as i32, q.width().ceil() as i32, q.height().ceil() as i32);
+                let q = [q.left() as i32, q.top() as i32, q.width().ceil() as i32, q.height().ceil() as i32];
+                r.add(q[0], q[1], q[2], q[3]);
+                ops.push((true, q));
             }
             for q in not {
-                r.subtract(q.left().ceil() as i32, q.top().ceil() as i32, q.width() as i32, q.height() as i32);
+                let q = [q.left().ceil() as i32, q.top().ceil() as i32, q.width() as i32, q.height() as i32];
+                r.subtract(q[0], q[1], q[2], q[3]);
+                ops.push((false, q));
             }
             s.layer.wl_surface().set_input_region(Some(r.wl_region()));
+            crate::hover::region(if i == 0 { "pad-shell-note" } else { "pad-shell-list" }, &s.output, ops);
         };
         // All of them as one: no gaps for the mouse to fall into.
         let cards = self.toasts.iter().filter(|t| t.closing.is_none() && t.deep < 2.5);
@@ -1404,6 +1420,19 @@ impl Popup {
 
 impl PointerHandler for Popup {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        self.pointed(events);
+    }
+}
+
+impl Popup {
+    /// The virtual finger's hover (src/hover.rs), as the mouse's motion.
+    fn hovered(&mut self, h: crate::hover::Hover) {
+        if let Some(surface) = self.surfs[if h.at.namespace == "pad-shell-note" { 0 } else { 1 }].as_ref().map(|s| s.layer.wl_surface().clone()) {
+            self.pointed(&[h.event(&surface)]);
+        }
+    }
+
+    fn pointed(&mut self, events: &[PointerEvent]) {
         const LEFT: u32 = 0x110;
         const RIGHT: u32 = 0x111;
         for e in events {

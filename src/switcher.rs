@@ -116,6 +116,8 @@ pub struct DeskMon {
 
 #[derive(Debug)]
 pub enum Cmd {
+    /// The virtual finger hovers over it.
+    Hover(crate::hover::Hover),
     Open(Open),
     Input(Btn, bool),
     /// Like B: back to the app that was on screen.
@@ -299,6 +301,12 @@ struct Ui {
 
 pub fn spawn(reply: UnboundedSender<Reply>) -> anyhow::Result<channel::Sender<Cmd>> {
     let (tx, rx) = channel::channel::<Cmd>();
+    {
+        let tx = tx.clone();
+        crate::hover::sink(&["pad-shell-switcher"], move |h| {
+            let _ = tx.send(Cmd::Hover(h));
+        });
+    }
     let (ok_tx, ok_rx) = std::sync::mpsc::channel();
     std::thread::Builder::new().name("switcher".into()).spawn(move || {
         if let Err(e) = run(rx, reply, &ok_tx) {
@@ -392,6 +400,7 @@ fn run(
 impl Ui {
     fn command(&mut self, cmd: Cmd, qh: &QueueHandle<Ui>) {
         match cmd {
+            Cmd::Hover(h) => self.hovered(h),
             Cmd::Open(o) => self.open(o, qh),
             Cmd::Input(b, down) if self.is_grid() => {
                 if let Some(s) = &mut self.shown {
@@ -1254,6 +1263,19 @@ impl KeyboardHandler for Ui {
 
 impl PointerHandler for Ui {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        self.pointed(events);
+    }
+}
+
+impl Ui {
+    /// The virtual finger's hover (src/hover.rs), as the mouse's motion.
+    fn hovered(&mut self, h: crate::hover::Hover) {
+        if let Some(surface) = self.layer.as_ref().map(|l| l.wl_surface().clone()) {
+            self.pointed(&[h.event(&surface)]);
+        }
+    }
+
+    fn pointed(&mut self, events: &[PointerEvent]) {
         const BTN_LEFT: u32 = 0x110;
         for e in events {
             if self.layer.as_ref().is_none_or(|l| *l.wl_surface() != e.surface) {

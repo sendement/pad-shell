@@ -52,6 +52,8 @@ pub enum PadMode {
 }
 
 pub enum Cmd {
+    /// The virtual finger hovers over it.
+    Hover(crate::hover::Hover),
     Mode(PadMode),
     Data(Data),
     /// The notifications or the tray changed.
@@ -324,6 +326,12 @@ pub fn paint_beside(ui: &mut egui::Ui, z: f32, full: f32, free: egui::Rangef) ->
 
 pub fn spawn() -> anyhow::Result<channel::Sender<Cmd>> {
     let (tx, rx) = channel::channel::<Cmd>();
+    {
+        let tx = tx.clone();
+        crate::hover::sink(&["pad-shell-bar"], move |h| {
+            let _ = tx.send(Cmd::Hover(h));
+        });
+    }
     let (ok_tx, ok_rx) = std::sync::mpsc::channel();
     std::thread::Builder::new().name("bar".into()).spawn(move || {
         if let Err(e) = run(rx, &ok_tx) {
@@ -964,6 +972,7 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
         .insert_source(rx, move |ev, _, b: &mut Bar| {
             if let channel::Event::Msg(cmd) = ev {
                 match cmd {
+                    Cmd::Hover(h) => b.hovered(h),
                     Cmd::Mode(m) => {
                         b.mode = m;
                         tell(&b.data, m);
@@ -1247,6 +1256,11 @@ impl Bar {
                     region.add(r.left() as i32, r.top() as i32, r.width().ceil() as i32, r.height().ceil() as i32);
                 }
                 wl.set_input_region(Some(region.wl_region()));
+                crate::hover::region(
+                    "pad-shell-bar",
+                    &s.output,
+                    hits.iter().map(|(_, r)| (true, [r.left() as i32, r.top() as i32, r.width().ceil() as i32, r.height().ceil() as i32])).collect(),
+                );
                 log::debug!("dock: {hits:?}");
                 s.hits = hits;
             }
@@ -1876,6 +1890,19 @@ impl TouchHandler for Bar {
 
 impl PointerHandler for Bar {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        self.pointed(events);
+    }
+}
+
+impl Bar {
+    /// The virtual finger's hover (src/hover.rs), as the mouse's motion.
+    fn hovered(&mut self, h: crate::hover::Hover) {
+        if let Some(surface) = self.surfs.iter().find(|s| s.output == h.at.output).map(|s| s.layer.wl_surface().clone()) {
+            self.pointed(&[h.event(&surface)]);
+        }
+    }
+
+    fn pointed(&mut self, events: &[PointerEvent]) {
         const LEFT: u32 = 0x110;
         for e in events {
             let at = self.icon_at(&e.surface, e.position.0);

@@ -52,6 +52,8 @@ pub struct Open {
 
 #[derive(Debug)]
 pub enum Cmd {
+    /// The virtual finger hovers over it.
+    Hover(crate::hover::Hover),
     /// Open on this monitor, or close if open.
     Toggle(Open),
     Close,
@@ -77,6 +79,12 @@ pub enum Reply {
 
 pub fn spawn(to: tokio::sync::mpsc::UnboundedSender<Reply>) -> anyhow::Result<channel::Sender<Cmd>> {
     let (tx, rx) = channel::channel::<Cmd>();
+    {
+        let tx = tx.clone();
+        crate::hover::sink(&["pad-shell-start"], move |h| {
+            let _ = tx.send(Cmd::Hover(h));
+        });
+    }
     let me = tx.clone();
     std::thread::Builder::new().name("start".into()).spawn(move || {
         if let Err(e) = run(rx, me, to) {
@@ -306,6 +314,7 @@ impl Start {
     fn command(&mut self, cmd: Cmd, qh: &QueueHandle<Start>) {
         self.dirty = true;
         match cmd {
+            Cmd::Hover(h) => self.hovered(h),
             Cmd::Toggle(_) if self.shown.as_ref().is_some_and(|s| s.closing.is_none()) => self.close(),
             Cmd::Toggle(o) => self.open(o, qh),
             Cmd::Close => self.close(),
@@ -732,10 +741,14 @@ impl Start {
         if let Ok(r) = Region::new(&self.compositor) {
             let size = vec2(w as f32, h as f32);
             r.add(0, 0, w as i32, h as i32);
+            let mut ops = vec![(true, [0, 0, w as i32, h as i32])];
             for q in Around::of(&s.output, size, 1.0).taken(size) {
-                r.subtract(q.left().ceil() as i32, q.top().ceil() as i32, q.width() as i32, q.height() as i32);
+                let q = [q.left().ceil() as i32, q.top().ceil() as i32, q.width() as i32, q.height() as i32];
+                r.subtract(q[0], q[1], q[2], q[3]);
+                ops.push((false, q));
             }
             wl.set_input_region(Some(r.wl_region()));
+            crate::hover::region("pad-shell-start", &s.output, ops);
         }
         wl.frame(qh, wl.clone());
         f.pending = true;
@@ -1715,6 +1728,19 @@ impl TouchHandler for Start {
 
 impl PointerHandler for Start {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        self.pointed(events);
+    }
+}
+
+impl Start {
+    /// The virtual finger's hover (src/hover.rs), as the mouse's motion.
+    fn hovered(&mut self, h: crate::hover::Hover) {
+        if let Some(surface) = self.surf.as_ref().map(|s| s.layer.wl_surface().clone()) {
+            self.pointed(&[h.event(&surface)]);
+        }
+    }
+
+    fn pointed(&mut self, events: &[PointerEvent]) {
         const LEFT: u32 = 0x110;
         const RIGHT: u32 = 0x111;
         for e in events {

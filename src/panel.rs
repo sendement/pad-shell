@@ -68,6 +68,8 @@ pub struct Open {
 
 #[derive(Debug, Clone)]
 pub enum Cmd {
+    /// The virtual finger hovers over it.
+    Hover(crate::hover::Hover),
     Open(Open),
     /// To this section, if it is up.
     At(&'static str),
@@ -494,6 +496,12 @@ struct Panel {
 
 pub fn spawn(reply: UnboundedSender<Reply>) -> anyhow::Result<channel::Sender<Cmd>> {
     let (tx, rx) = channel::channel::<Cmd>();
+    {
+        let tx = tx.clone();
+        crate::hover::sink(&["pad-shell-panel"], move |h| {
+            let _ = tx.send(Cmd::Hover(h));
+        });
+    }
     let (ok_tx, ok_rx) = std::sync::mpsc::channel();
     let news = tx.clone();
     let quick = Quick::new(move |n| {
@@ -744,6 +752,7 @@ impl Panel {
     fn command(&mut self, cmd: Cmd, qh: &QueueHandle<Panel>) {
         self.dirty = true;
         match cmd {
+            Cmd::Hover(h) => self.hovered(h),
             Cmd::Open(o) => self.open(o, qh),
             Cmd::Redraw => {}
             Cmd::At(page) => self.go(page),
@@ -4946,6 +4955,19 @@ impl TouchHandler for Panel {
 
 impl PointerHandler for Panel {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        self.pointed(events);
+    }
+}
+
+impl Panel {
+    /// The virtual finger's hover (src/hover.rs), as the mouse's motion.
+    fn hovered(&mut self, h: crate::hover::Hover) {
+        if let Some(surface) = self.layer.as_ref().map(|l| l.wl_surface().clone()) {
+            self.pointed(&[h.event(&surface)]);
+        }
+    }
+
+    fn pointed(&mut self, events: &[PointerEvent]) {
         const BTN_LEFT: u32 = 0x110;
         for e in events {
             if self.layer.as_ref().is_none_or(|l| *l.wl_surface() != e.surface) {

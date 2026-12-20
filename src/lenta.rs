@@ -369,6 +369,7 @@ fn touch_items(l: &Lang, cfg: &Config) -> [Value; 2] {
 fn windows_page(l: &Lang) -> Value {
     let cfg = Config::load();
     let pc = crate::profile::current() == "pc";
+    let (gi, go) = gaps();
     let mut items = vec![json!({
         "type": "choice", "id": "profile",
         "label": l.t("Profile", "Профиль"),
@@ -384,6 +385,14 @@ fn windows_page(l: &Lang) -> Value {
         json!({ "type": "toggle", "id": "pc_close_launcher",
                 "label": l.t("Close the launcher", "Закрывать лаунчер"), "value": cfg.pc_close_launcher,
                 "hint": l.t("It opens again in the game profile", "Он откроется снова в игровом профиле") }),
+        json!({ "type": "toggle", "id": "pc_resize",
+                "label": l.t("Drag the windows' joints", "Тянуть границы окон"), "value": cfg.pc_resize,
+                "hint": l.t("With the mouse, a finger or the virtual finger: the windows beside it grow or shrink",
+                            "Мышью, пальцем или виртуальным пальцем: окна по сторонам меняют размер") }),
+        json!({ "type": "slider", "id": "pc_gaps_in", "label": l.t("Between windows", "Отступ между окнами"),
+                "value": gi * 2, "min": 0, "max": 40, "step": 2, "unit": l.t(" px", " пикс") }),
+        json!({ "type": "slider", "id": "pc_gaps_out", "label": l.t("To the screen's edges", "Отступ до краёв экрана"),
+                "value": go, "min": 0, "max": 40, "step": 1, "unit": l.t(" px", " пикс") }),
         json!({ "type": "choice", "id": "pc_shot", "label": l.t("Screenshots", "Скриншоты"),
                 "value": if crate::actions::kadr().is_some() { cfg.pc_shot.as_str() } else { "own" },
                 "disabled": crate::actions::kadr().is_none(),
@@ -404,6 +413,26 @@ fn windows_page(l: &Lang) -> Value {
             "These work in the PC profile.", "Это работает в профиле ПК.") }));
     }
     json!({ "title": l.t("Windows", "Окна"), "items": items })
+}
+
+/// The PC profile's gaps as they are: between windows (Hyprland's
+/// `gaps_in`, half the space seen) and to the edges.
+fn gaps() -> (i64, i64) {
+    let cfg = Config::load();
+    let of = |key: &str| -> i64 {
+        let j: Option<Value> = crate::hypr::request_blocking(&format!("j/getoption general:{key}"))
+            .ok()
+            .and_then(|r| serde_json::from_str(&r).ok());
+        j.as_ref().and_then(gap_of).unwrap_or(0)
+    };
+    let pick = |own: i64, key: &str| if own >= 0 { own } else { of(key) };
+    (pick(cfg.pc_gaps_in, "gaps_in"), pick(cfg.pc_gaps_out, "gaps_out"))
+}
+
+/// One side of a gap as `j/getoption` gives it: four sides as "5 5 5 5".
+fn gap_of(j: &Value) -> Option<i64> {
+    let sides = j["css"].as_str().or(j["custom"].as_str());
+    sides.and_then(|c| c.split_whitespace().next()?.parse().ok()).or(j["int"].as_i64())
 }
 
 async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
@@ -517,8 +546,14 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         }
         "start_top" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(8.0).round() as i64)),
         "pc_shot" => config::set(id, toml_edit::value(v.as_str().unwrap_or("kadr"))),
-        "pc_close_launcher" => {
+        "pc_close_launcher" | "pc_resize" => {
             let r = config::set(id, toml_edit::value(v.as_bool().unwrap_or(true)));
+            crate::theme::apply_hypr();
+            r
+        }
+        "pc_gaps_in" | "pc_gaps_out" => {
+            let n = v.as_f64().unwrap_or(0.0).round().clamp(0.0, 40.0) as i64;
+            let r = config::set(id, toml_edit::value(if id == "pc_gaps_in" { n / 2 } else { n }));
             crate::theme::apply_hypr();
             r
         }
@@ -1745,4 +1780,17 @@ async fn system_page(h: &mut Hypr, l: &Lang) -> Value {
         );
     }
     json!({ "title": l.t("System", "Система"), "items": items, "refresh": 2000 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gaps_as_hyprland_tells() {
+        assert_eq!(gap_of(&json!({ "option": "general:gaps_in", "css": "4 4 4 4", "set": true })), Some(4));
+        assert_eq!(gap_of(&json!({ "option": "general:gaps_out", "custom": "12 12 12 12" })), Some(12));
+        assert_eq!(gap_of(&json!({ "option": "general:gaps_in", "int": 3 })), Some(3));
+        assert_eq!(gap_of(&json!({ "error": "no such option" })), None);
+    }
 }

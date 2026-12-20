@@ -159,6 +159,11 @@ struct Cursor {
     /// Where the shell's overlays lie on the monitor, by namespace.
     spots: std::collections::HashMap<String, (f32, f32)>,
     spots_at: Option<Instant>,
+    /// What each finger hovers over among the shell's surfaces (src/hover.rs),
+    /// and the layers over the windows there, as last read.
+    hovered: [Option<crate::hover::At>; FINGERS],
+    over: Vec<crate::hover::Layer>,
+    over_at: Option<Instant>,
 }
 
 fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()>>) -> anyhow::Result<()> {
@@ -180,6 +185,9 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
         capture_failed: false,
         spots: std::collections::HashMap::new(),
         spots_at: None,
+        hovered: Default::default(),
+        over: Vec::new(),
+        over_at: None,
     };
     let mut event_loop = EventLoop::<Cursor>::try_new()?;
     WaylandSource::new(conn.clone(), queue)
@@ -273,6 +281,11 @@ impl Cursor {
                         d.mag = None;
                     }
                 }
+                // Down, the surface has the touch itself: the hover stays.
+                if !down && i < FINGERS {
+                    let now = at.and_then(|(x, y)| self.shell_at(x, y));
+                    self.hover(i, now);
+                }
             }
             Cmd::Lens { i, on } => {
                 if i >= self.dots.len() || self.dots[i].at.is_none() {
@@ -303,6 +316,9 @@ impl Cursor {
     }
 
     fn hide(&mut self) {
+        for i in 0..FINGERS {
+            self.hover(i, None);
+        }
         // Dropping a LayerSurface destroys it.
         self.dots.clear();
         crate::peek::want(false);
@@ -448,6 +464,43 @@ impl Cursor {
             at: (c["at"][0].as_f64()? as f32 - mon["x"].as_f64()? as f32, c["at"][1].as_f64()? as f32 - mon["y"].as_f64()? as f32),
             size: (c["size"][0].as_f64()? as f32, c["size"][1].as_f64()? as f32),
         })
+    }
+
+    /// The shell's surface under the finger at (x, y), as the mouse would
+    /// find it there.
+    fn shell_at(&mut self, x: f32, y: f32) -> Option<crate::hover::At> {
+        let name = self.output.clone()?;
+        if self.over_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(120)) {
+            self.over_at = Some(Instant::now());
+            self.over = Self::over_windows(&name).unwrap_or_default();
+        }
+        crate::hover::pick(&self.over, &name, x, y)
+    }
+
+    fn over_windows(name: &str) -> Option<Vec<crate::hover::Layer>> {
+        let get = |what: &str| -> Option<serde_json::Value> { serde_json::from_str(&crate::hypr::request_blocking(what).ok()?).ok() };
+        let mons = get("j/monitors")?;
+        let mon = mons.as_array()?.iter().find(|m| m["name"].as_str() == Some(name))?;
+        let origin = (mon["x"].as_f64()? as f32, mon["y"].as_f64()? as f32);
+        let ws = crate::hypr::ws_id(&mon["activeWorkspace"]);
+        let full = get("j/workspaces")?
+            .as_array()?
+            .iter()
+            .any(|w| crate::hypr::ws_id(w) == ws && w["hasfullscreen"].as_bool() == Some(true));
+        Some(crate::hover::over_windows(&get("j/layers")?, name, origin, full))
+    }
+
+    /// Tell the modules where a finger hovers now (and the one it left).
+    fn hover(&mut self, i: usize, now: Option<crate::hover::At>) {
+        use crate::hover::{Hover, send};
+        let was = self.hovered[i].take();
+        if let Some(w) = was.as_ref().filter(|w| now.as_ref().is_none_or(|n| n.namespace != w.namespace || n.output != w.output)) {
+            send(Hover { at: w.clone(), gone: true });
+        }
+        if let Some(n) = now.as_ref().filter(|n| was.as_ref() != Some(*n)) {
+            send(Hover { at: n.clone(), gone: false });
+        }
+        self.hovered[i] = now;
     }
 
     /// Where the shell's overlays are on this monitor, logical points.

@@ -18,6 +18,8 @@ mod frames;
 mod game;
 mod gyro;
 mod hotkeys;
+mod hover;
+mod joints;
 mod hypr;
 mod lock;
 mod icons;
@@ -350,6 +352,9 @@ async fn main() -> anyhow::Result<()> {
     let (gesture_tx, mut gestures) = mpsc::unbounded_channel();
     if let Err(e) = edges::spawn(gesture_tx) {
         log::warn!("edge swipes: {e:#}");
+    }
+    if let Err(e) = joints::spawn() {
+        log::warn!("windows' joints: {e:#}");
     }
     // A guarded swipe done once, waiting for its second time.
     let mut armed: Option<(edges::Gesture, Instant)> = None;

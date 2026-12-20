@@ -785,6 +785,8 @@ pub fn redraw() {
 }
 
 enum Cmd {
+    /// The virtual finger hovers over it.
+    Hover(crate::hover::Hover),
     Data(Data),
     Redraw,
     Cover(Option<String>),
@@ -982,6 +984,12 @@ struct Dash {
 
 pub fn spawn() -> anyhow::Result<()> {
     let (tx, rx) = channel::channel::<Cmd>();
+    {
+        let tx = tx.clone();
+        crate::hover::sink(&["pad-shell-dash"], move |h| {
+            let _ = tx.send(Cmd::Hover(h));
+        });
+    }
     let _ = EDGE.set(std::sync::Mutex::new(tx.clone()));
     std::thread::Builder::new().name("dash".into()).spawn(move || {
         if let Err(e) = run(rx) {
@@ -1030,6 +1038,7 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
             match ev {
                 channel::Event::Msg(Cmd::Data(new)) => d.take(new, &qh2),
                 channel::Event::Msg(Cmd::Redraw) => d.surfs.iter_mut().for_each(|s| s.dirty = true),
+                channel::Event::Msg(Cmd::Hover(h)) => d.hovered(h),
                 channel::Event::Msg(Cmd::Cover(o)) => {
                     for s in &mut d.surfs {
                         s.bare.go(if o.as_ref() == Some(&s.output) { 0.0 } else { 1.0 });
@@ -1525,6 +1534,7 @@ impl Dash {
                     r.add(*x, *y, *w, *h);
                 }
                 wl.set_input_region(Some(r.wl_region()));
+                crate::hover::region("pad-shell-dash", &s.output, region.iter().map(|q| (true, *q)).collect());
                 s.region = region;
             }
             wl.frame(qh, wl.clone());
@@ -2001,6 +2011,19 @@ impl TouchHandler for Dash {
 
 impl PointerHandler for Dash {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        self.pointed(events);
+    }
+}
+
+impl Dash {
+    /// The virtual finger's hover (src/hover.rs), as the mouse's motion.
+    fn hovered(&mut self, h: crate::hover::Hover) {
+        if let Some(surface) = self.surfs.iter().find(|s| s.output == h.at.output).map(|s| s.layer.wl_surface().clone()) {
+            self.pointed(&[h.event(&surface)]);
+        }
+    }
+
+    fn pointed(&mut self, events: &[PointerEvent]) {
         const LEFT: u32 = 0x110;
         const RIGHT: u32 = 0x111;
         const MIDDLE: u32 = 0x112;

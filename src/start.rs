@@ -58,6 +58,8 @@ pub enum Cmd {
     Typed(crate::osk::Typed),
     /// That keyboard went.
     Untype,
+    /// A button of the pad, the shell's while the menu is open.
+    Input(crate::chord::Btn, bool),
     /// Drawn again (the magnifier wants its picture).
     Redraw,
     /// The programs read (and again with their pictures).
@@ -68,6 +70,8 @@ pub enum Cmd {
 pub enum Reply {
     /// The shell's keyboard wanted for the field, or no more.
     Keyboard(bool),
+    /// It is open, or no more.
+    Open(bool),
 }
 
 pub fn spawn(to: tokio::sync::mpsc::UnboundedSender<Reply>) -> anyhow::Result<channel::Sender<Cmd>> {
@@ -161,11 +165,25 @@ struct Shown {
     touched: bool,
     /// A finger (or the held button) dragging, and the list's run after it.
     drag: Option<Drag>,
+    pop: Option<Pop>,
     fling: f32,
     stepped: Instant,
 }
 
+/// What can be done with a program: by the right button, a finger held on
+/// it, or View on the pad.
+struct Pop {
+    app: App,
+    pinned: bool,
+    at: Pos2,
+    /// Chosen by the keys or under the mouse.
+    on: Option<usize>,
+    rows: Vec<Rect>,
+    body: Rect,
+}
+
 struct Drag {
+    since: Instant,
     start: Pos2,
     at: Pos2,
     scroll0: f32,
@@ -177,6 +195,8 @@ struct Drag {
     when: Instant,
 }
 
+/// A finger held still so long asks for the program's menu.
+const LONG: Duration = Duration::from_millis(450);
 /// Further than this, a press is a drag.
 const TAP: f32 = 10.0;
 /// So far sideways is a swipe.
@@ -266,7 +286,7 @@ fn run(rx: channel::Channel<Cmd>, me: channel::Sender<Cmd>, to: tokio::sync::mps
         })
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     loop {
-        let wait = if s.moving() { Some(Duration::from_millis(4)) } else { None };
+        let wait = if s.moving() { Some(Duration::from_millis(4)) } else { s.holding() };
         event_loop.dispatch(wait, &mut s)?;
         s.step();
         s.render(&qh);
@@ -282,7 +302,8 @@ impl Start {
             Cmd::Toggle(o) => self.open(o, qh),
             Cmd::Close => self.close(),
             Cmd::Typed(t) => self.typed(t),
-            Cmd::Redraw => {}
+            Cmd::Input(b, true) => self.button(b),
+            Cmd::Input(..) | Cmd::Redraw => {}
             Cmd::Untype => {
                 if let Some(s) = &mut self.shown {
                     s.keys = false;
@@ -340,10 +361,70 @@ impl Start {
             keys: false,
             touched: false,
             drag: None,
+            pop: None,
             fling: 0.0,
             stepped: Instant::now(),
         });
         crate::sfx::play(crate::sfx::Sound::MenuIn);
+        let _ = self.to.send(Reply::Open(true));
+    }
+
+    /// The pad's: arrows go about, A chooses, B back and out, Y types.
+    fn button(&mut self, b: crate::chord::Btn) {
+        use crate::chord::Btn;
+        let Some(s) = &mut self.shown else { return };
+        if s.closing.is_some() {
+            return;
+        }
+        let step = (b == Btn::Down) as i32 - (b == Btn::Up) as i32;
+        if self.pop_key(step, b == Btn::A, matches!(b, Btn::B | Btn::Select | Btn::Start)) {
+            return;
+        }
+        let Some(s) = &mut self.shown else { return };
+        if b == Btn::Select {
+            if let Some(k) = s.focus.clone().or_else(|| first_found(s, &self.apps))
+                && let Some(r) = s.hits.iter().find(|h| h.1 == k).map(|h| h.0)
+            {
+                self.pop(k, r.center());
+                self.pop_key(1, false, false);
+            }
+            return;
+        }
+        let dir = match b {
+            Btn::Up => (0.0, -1.0),
+            Btn::Down => (0.0, 1.0),
+            Btn::Left => (-1.0, 0.0),
+            Btn::Right => (1.0, 0.0),
+            Btn::L1 | Btn::R1 => {
+                leap(s, b == Btn::L1, &self.apps);
+                s.chase = true;
+                return crate::sfx::play(crate::sfx::Sound::Navigate);
+            }
+            Btn::A => {
+                match s.focus.clone().or_else(|| first_found(s, &self.apps)) {
+                    Some(k) => self.choose(k),
+                    // Nothing chosen yet: something to start from.
+                    None => walk(s, (0.0, 0.0), None, &self.apps),
+                }
+                return;
+            }
+            Btn::Y => return self.choose(Key::Keys),
+            Btn::X if !s.query.is_empty() => {
+                s.query.pop();
+                return;
+            }
+            Btn::B if !s.query.is_empty() => {
+                s.query.clear();
+                (s.focus, s.scroll) = (None, 0.0);
+                return;
+            }
+            Btn::B if s.view != View::Home => return to(s, View::Home),
+            Btn::B | Btn::Start => return self.close(),
+            _ => return,
+        };
+        walk(s, dir, None, &self.apps);
+        s.chase = true;
+        crate::sfx::play(crate::sfx::Sound::Navigate);
     }
 
     fn close(&mut self) {
@@ -351,6 +432,7 @@ impl Start {
             && s.closing.is_none()
         {
             s.closing = Some(Instant::now());
+            let _ = self.to.send(Reply::Open(false));
             crate::sfx::play(crate::sfx::Sound::MenuOut);
             if std::mem::take(&mut s.keys) {
                 let _ = self.to.send(Reply::Keyboard(false));
@@ -379,11 +461,65 @@ impl Start {
         }
     }
 
+    /// Till a finger held on a program asks for its menu.
+    fn holding(&self) -> Option<Duration> {
+        let s = self.shown.as_ref().filter(|s| s.touched && s.pop.is_none() && matches!(s.press, Some(Key::App(..))))?;
+        let d = s.drag.as_ref().filter(|d| !d.moved)?;
+        Some(LONG.saturating_sub(d.since.elapsed()))
+    }
+
+    /// The menu of a program, from `at`.
+    fn pop(&mut self, k: Key, at: Pos2) {
+        let Key::App(i, _) = k else { return };
+        let (Some(s), Some(a)) = (&mut self.shown, self.apps.get(i)) else { return };
+        let pinned = crate::dash::pinned(&a.id);
+        s.pop = Some(Pop { app: a.clone(), pinned, at, on: None, rows: Vec::new(), body: Rect::NOTHING });
+        (s.press, s.drag, s.fling) = (None, None, 0.0);
+        crate::sfx::play(crate::sfx::Sound::Into);
+        self.dirty = true;
+    }
+
+    /// Its row chosen: open, or to the dock and off it.
+    fn pop_do(&mut self, row: usize) {
+        let Some(p) = self.shown.as_mut().and_then(|s| s.pop.take()) else { return };
+        self.dirty = true;
+        if row == 0 {
+            std::thread::spawn(move || apps::launch(&p.app));
+            crate::sfx::play(crate::sfx::Sound::Activate);
+            self.close();
+        } else {
+            std::thread::spawn(move || crate::dash::pin(&p.app.id, !p.pinned));
+            crate::sfx::play(crate::sfx::Sound::ToggleOn);
+        }
+    }
+
+    /// The keys' and the pad's way about it; false: there is none.
+    fn pop_key(&mut self, step: i32, choose: bool, away: bool) -> bool {
+        let Some(p) = self.shown.as_mut().and_then(|s| s.pop.as_mut()) else { return false };
+        self.dirty = true;
+        if choose {
+            let row = p.on.unwrap_or(0);
+            self.pop_do(row);
+        } else if away {
+            if let Some(s) = &mut self.shown {
+                s.pop = None;
+            }
+        } else if step != 0 {
+            p.on = Some(p.on.map_or(0, |i| (i as i32 + step).rem_euclid(POP.len() as i32) as usize));
+        }
+        true
+    }
+
     fn moving(&self) -> bool {
         self.shown.as_ref().is_some_and(|s| s.closing.is_some() || s.since.elapsed().as_secs_f32() < SLIDE || s.fling != 0.0)
     }
 
     fn step(&mut self) {
+        if self.holding().is_some_and(|d| d.is_zero())
+            && let Some((k, at)) = self.shown.as_ref().and_then(|s| Some((s.press.clone()?, s.drag.as_ref()?.at)))
+        {
+            self.pop(k, at);
+        }
         if self.moving() {
             self.dirty = true;
         }
@@ -496,6 +632,12 @@ impl Start {
             return;
         }
         self.dirty = true;
+        let step = (e.keysym == Keysym::Down) as i32 - (e.keysym == Keysym::Up) as i32;
+        let enter = matches!(e.keysym, Keysym::Return | Keysym::KP_Enter);
+        if self.pop_key(step, enter, e.keysym == Keysym::Escape) {
+            return;
+        }
+        let Some(s) = &mut self.shown else { return };
         match e.keysym {
             Keysym::Escape if !s.query.is_empty() => {
                 s.query.clear();
@@ -613,13 +755,24 @@ impl Start {
         if s.closing.is_some() {
             return;
         }
+        if let Some(p) = &s.pop {
+            let row = p.rows.iter().position(|r| r.contains(at));
+            if row.is_none() && !p.body.contains(at) {
+                s.pop = None;
+            }
+            self.dirty = true;
+            if let Some(i) = row {
+                self.pop_do(i);
+            }
+            return;
+        }
         if k.is_none() && !s.body.contains(at) {
             self.close();
             return;
         }
         s.press = k;
         s.fling = 0.0;
-        s.drag = Some(Drag { start: at, at, scroll0: s.scroll, moved: false, in_list: s.list.contains(at), speed: 0.0, when: Instant::now() });
+        s.drag = Some(Drag { since: Instant::now(), start: at, at, scroll0: s.scroll, moved: false, in_list: s.list.contains(at), speed: 0.0, when: Instant::now() });
     }
 
     /// The finger (or the held button) moved.
@@ -732,13 +885,15 @@ fn first_found(s: &Shown, apps: &[App]) -> Option<Key> {
 /// The focus that way (or the next with Tab): the nearest thing there,
 /// those in line first.
 fn walk(s: &mut Shown, dir: (f32, f32), tab: Option<bool>, apps: &[App]) {
-    let all: Vec<(Rect, Key)> = s.hits.clone();
+    // Typing goes to the field anyway: nothing to do on it.
+    let all: Vec<(Rect, Key)> = s.hits.iter().filter(|h| h.1 != Key::Field).cloned().collect();
     if all.is_empty() {
         return;
     }
     let now = s.focus.clone().or_else(|| first_found(s, apps));
     let Some(i) = now.and_then(|k| all.iter().position(|h| h.1 == k)) else {
-        s.focus = Some(all[0].1.clone());
+        // Not the power button, though it may be drawn first.
+        s.focus = all.iter().find(|h| matches!(h.1, Key::App(..))).or(all.first()).map(|h| h.1.clone());
         return;
     };
     if let Some(back) = tab {
@@ -759,6 +914,32 @@ fn walk(s: &mut Shown, dir: (f32, f32), tab: Option<bool>, apps: &[App]) {
     if let Some((_, k)) = best {
         s.focus = Some(k.clone());
     }
+}
+
+/// To the next part of the menu (the list, the tiles, the buttons), or back.
+fn leap(s: &mut Shown, back: bool, apps: &[App]) {
+    let Some(now) = s.focus.clone() else { return walk(s, (0.0, 0.0), None, apps) };
+    let keys: Vec<Key> = s.hits.iter().map(|h| h.1.clone()).filter(|k| *k != Key::Field).collect();
+    if let Some(k) = leap_to(&keys, &now, back) {
+        s.focus = Some(k);
+    }
+}
+
+fn leap_to(keys: &[Key], now: &Key, back: bool) -> Option<Key> {
+    let same = |a: &Key, b: &Key| match (a, b) {
+        (Key::App(_, a), Key::App(_, b)) => a == b,
+        _ => std::mem::discriminant(a) == std::mem::discriminant(b),
+    };
+    // The first of each part, in the order drawn.
+    let mut parts: Vec<&Key> = Vec::new();
+    for k in keys {
+        if !parts.iter().any(|p| same(p, k)) {
+            parts.push(k);
+        }
+    }
+    let i = parts.iter().position(|p| same(p, now))?;
+    let n = parts.len();
+    Some(parts[if back { (i + n - 1) % n } else { (i + 1) % n }].clone())
 }
 
 // ------------------------------------------------------------ drawing
@@ -1001,6 +1182,9 @@ fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], screen: R
     // The shell's keyboard takes the lower half: the menu keeps above it.
     let whole = screen;
     let screen = if s.keys { Rect::from_min_max(screen.min, pos2(screen.right(), screen.top() + screen.height() * 0.47)) } else { screen };
+    // The apps dock that takes no place of its own (it hides otherwise).
+    let dock = crate::dash::foot(&s.output).filter(|f| !f.zone && !s.keys);
+    let screen = dock.map_or(screen, |f| crate::dash::Foot { gap: 0.0, ..f }.leave(screen, s.ui));
     let low = s.bottom && !s.keys;
     let rise = (1.0 - k) * 24.0 * if low { 1.0 } else { -1.0 };
     let mut pen = Pen { p: p.clone(), pics, hits: Vec::new(), focus: s.focus.clone(), hover: s.hover.clone(), light: false };
@@ -1241,8 +1425,41 @@ fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], screen: R
     if s.field_at != Rect::NOTHING {
         pen.hits.push((s.field_at, Key::Field));
         pen.hits.push((keys_at(s.field_at), Key::Keys));
+        if s.focus == Some(Key::Keys) {
+            pen.p.rect_stroke(keys_at(s.field_at), 8.0, Stroke::new(2.0, LIGHT), StrokeKind::Inside);
+        }
     }
     s.hits = std::mem::take(&mut pen.hits);
+    if let Some(m) = &mut s.pop {
+        pop(&p, m, whole);
+    }
+}
+
+/// The rows of a program's menu: pinned or not.
+const POP: [[&str; 2]; 2] = [["Открыть", "Открыть"], ["Закрепить в доке", "Убрать из дока"]];
+
+fn pop(p: &Painter, m: &mut Pop, screen: Rect) {
+    let (row, pad, head) = (38.0, 6.0, 30.0);
+    let size = vec2(230.0, head + row * POP.len() as f32 + pad * 2.0);
+    let at = pos2(m.at.x.min(screen.right() - size.x - 8.0).max(8.0), m.at.y.min(screen.bottom() - size.y - 8.0).max(8.0));
+    let r = Rect::from_min_size(at, size);
+    // Over other words: nothing is to show through.
+    p.rect_filled(r, 14.0, Color32::from_rgb(24, 26, 35));
+    p.rect_stroke(r, 14.0, Stroke::new(1.0, Color32::from_white_alpha(34)), StrokeKind::Inside);
+    let mut job = egui::text::LayoutJob::single_section(m.app.name.clone(), egui::TextFormat::simple(FontId::proportional(12.0), DIM));
+    job.wrap = egui::text::TextWrapping { max_width: size.x - 32.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    let name = p.layout_job(job);
+    p.galley(pos2(r.left() + 16.0, r.top() + pad + (head - name.size().y) / 2.0), name, DIM);
+    m.rows.clear();
+    for (i, words) in POP.iter().enumerate() {
+        let b = Rect::from_min_size(pos2(r.left() + pad, r.top() + pad + head + row * i as f32), vec2(size.x - pad * 2.0, row));
+        if m.on == Some(i) {
+            p.rect_filled(b, 9.0, Color32::from_white_alpha(24));
+        }
+        p.text(pos2(b.left() + 10.0, b.center().y), Align2::LEFT_CENTER, words[m.pinned as usize], FontId::proportional(14.0), FG);
+        m.rows.push(b);
+    }
+    m.body = r;
 }
 
 // ------------------------------------------------------------ Wayland
@@ -1386,6 +1603,7 @@ impl TouchHandler for Start {
 impl PointerHandler for Start {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         const LEFT: u32 = 0x110;
+        const RIGHT: u32 = 0x111;
         for e in events {
             let at = self.at(e.position);
             match e.kind {
@@ -1393,6 +1611,11 @@ impl PointerHandler for Start {
                     // Held down: the list goes with it, as with a finger.
                     self.drag_to(at);
                     if self.shown.as_ref().is_some_and(|s| s.drag.as_ref().is_some_and(|d| d.moved)) {
+                        continue;
+                    }
+                    if let Some(p) = self.shown.as_mut().and_then(|s| s.pop.as_mut()) {
+                        p.on = p.rows.iter().position(|r| r.contains(at));
+                        self.dirty = true;
                         continue;
                     }
                     let k = self.hit(at);
@@ -1414,9 +1637,18 @@ impl PointerHandler for Start {
                     }
                     self.down(at);
                 }
+                PointerEventKind::Press { button: RIGHT, .. } => {
+                    if let Some(s) = &mut self.shown {
+                        s.pop = None;
+                    }
+                    if let Some(k) = self.hit(at) {
+                        self.pop(k, at);
+                    }
+                    self.dirty = true;
+                }
                 PointerEventKind::Release { button: LEFT, .. } => self.up(at),
                 PointerEventKind::Axis { vertical, .. } => {
-                    if let Some(s) = &mut self.shown {
+                    if let Some(s) = self.shown.as_mut().filter(|s| s.pop.is_none()) {
                         let by = if vertical.discrete != 0 { vertical.discrete as f64 * 48.0 } else { vertical.absolute * 2.0 };
                         s.scroll += by as f32;
                         self.dirty = true;
@@ -1500,3 +1732,17 @@ delegate_compositor!(Start);
 delegate_output!(Start);
 delegate_layer!(Start);
 delegate_registry!(Start);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shoulders_go_by_parts() {
+        let keys = [Key::Power, Key::App(3, Place::List), Key::App(5, Place::List), Key::All];
+        assert!(leap_to(&keys, &keys[2], false) == Some(Key::All));
+        assert!(leap_to(&keys, &keys[2], true) == Some(Key::Power));
+        assert!(leap_to(&keys, &Key::Power, true) == Some(Key::All));
+        assert!(leap_to(&keys, &Key::All, true) == Some(keys[1].clone()));
+    }
+}

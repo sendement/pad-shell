@@ -235,7 +235,7 @@ pub fn apply_hypr() {
          PS_BLUR = hl.layer_rule({{ name = \"pad-shell-blur\", match = {{ namespace = \"pad-shell-(note|list|keyboard|start)\" }}, blur = true, ignore_alpha = 0.2 }}); \
          PS_BLUR:set_enabled({blur}); \
          if PS_BLUR_BAR then PS_BLUR_BAR:set_enabled(false) end; \
-         PS_BLUR_BAR = hl.layer_rule({{ name = \"pad-shell-blur-bar\", match = {{ namespace = \"pad-shell-bar\" }}, blur = true, ignore_alpha = 0.2 }}); \
+         PS_BLUR_BAR = hl.layer_rule({{ name = \"pad-shell-blur-bar\", match = {{ namespace = \"pad-shell-(bar|dash)\" }}, blur = true, ignore_alpha = 0.2 }}); \
          PS_BLUR_BAR:set_enabled({bar}); \
          if PS_BLUR_PANEL then PS_BLUR_PANEL:set_enabled(false) end; \
          PS_BLUR_PANEL = hl.layer_rule({{ name = \"pad-shell-blur-panel\", match = {{ namespace = \"pad-shell-panel\" }}, blur = true, ignore_alpha = {panel_alpha} }}); \

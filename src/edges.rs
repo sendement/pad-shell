@@ -16,6 +16,7 @@ use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::EventLoop;
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
 use smithay_client_toolkit::seat::touch::TouchHandler;
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
@@ -26,13 +27,13 @@ use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{
     delegate_compositor, delegate_layer, delegate_output, delegate_registry, delegate_seat, delegate_shm,
-    delegate_touch, registry_handlers,
+    delegate_pointer, delegate_touch, registry_handlers,
 };
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc::UnboundedSender;
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_output, wl_seat, wl_shm, wl_surface, wl_touch};
+use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface, wl_touch};
 use wayland_client::{Connection, QueueHandle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +92,10 @@ struct Track {
     still_since: Instant,
     /// The hold already opened the switcher.
     fired: bool,
+    /// Where it came down: a mere tap is the apps dock's, under the strip.
+    x: f32,
+    since: Instant,
+    output: wl_output::WlOutput,
 }
 
 struct Edges {
@@ -102,6 +107,7 @@ struct Edges {
     shm: Shm,
     pool: Option<SlotPool>,
     touch: Option<wl_touch::WlTouch>,
+    pointer: Option<wl_pointer::WlPointer>,
     strips: Vec<Strip>,
     tracks: HashMap<i32, Track>,
     tx: UnboundedSender<Gesture>,
@@ -123,6 +129,7 @@ fn run(tx: UnboundedSender<Gesture>, ok: &std::sync::mpsc::Sender<anyhow::Result
         shm: Shm::bind(&globals, &qh)?,
         pool: None,
         touch: None,
+        pointer: None,
         strips: Vec::new(),
         tracks: HashMap::new(),
         tx,
@@ -249,12 +256,19 @@ impl TouchHandler for Edges {
                 still_d: d,
                 still_since: Instant::now(),
                 fired: false,
+                x: position.0 as f32,
+                since: Instant::now(),
+                output: s.output.clone(),
             },
         );
     }
 
     fn up(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, _: u32, id: i32) {
         let Some(t) = self.tracks.remove(&id) else { return };
+        if !t.fired && (t.d - t.d0).abs() < STILL * 2.0 && t.since.elapsed() < Duration::from_millis(400) {
+            self.dock(&t.output, t.edge, crate::dash::Touch::Tap(t.x));
+            return;
+        }
         if t.fired || t.d - t.d0 < t.screen_h * SWIPE {
             return;
         }
@@ -282,6 +296,33 @@ impl TouchHandler for Edges {
     }
 }
 
+impl Edges {
+    /// Tell the apps dock what goes on over its outermost pixels.
+    fn dock(&self, output: &wl_output::WlOutput, edge: Edge, t: crate::dash::Touch) {
+        if let Some(name) = self.outputs.info(output).and_then(|i| i.name) {
+            crate::dash::at_edge(&name, edge == Edge::Bottom, t);
+        }
+    }
+}
+
+impl PointerHandler for Edges {
+    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        use crate::dash::Touch;
+        const LEFT: u32 = 0x110;
+        for e in events {
+            let Some(s) = self.strips.iter().find(|s| *s.layer.wl_surface() == e.surface) else { continue };
+            let t = match e.kind {
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => Touch::At(e.position.0 as f32),
+                PointerEventKind::Leave { .. } => Touch::Left,
+                PointerEventKind::Press { button: LEFT, .. } => Touch::Press,
+                PointerEventKind::Release { button: LEFT, .. } => Touch::Release,
+                _ => continue,
+            };
+            self.dock(&s.output, s.edge, t);
+        }
+    }
+}
+
 impl SeatHandler for Edges {
     fn seat_state(&mut self) -> &mut SeatState {
         &mut self.seats
@@ -291,6 +332,9 @@ impl SeatHandler for Edges {
         if cap == Capability::Touch && self.touch.is_none() {
             self.touch = self.seats.get_touch(qh, &seat).ok();
         }
+        if cap == Capability::Pointer && self.pointer.is_none() {
+            self.pointer = self.seats.get_pointer(qh, &seat).ok();
+        }
     }
     fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
         if cap == Capability::Touch
@@ -298,6 +342,11 @@ impl SeatHandler for Edges {
         {
             t.release();
             self.tracks.clear();
+        }
+        if cap == Capability::Pointer
+            && let Some(p) = self.pointer.take()
+        {
+            p.release();
         }
     }
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
@@ -377,6 +426,7 @@ delegate_compositor!(Edges);
 delegate_output!(Edges);
 delegate_seat!(Edges);
 delegate_touch!(Edges);
+delegate_pointer!(Edges);
 delegate_layer!(Edges);
 delegate_shm!(Edges);
 delegate_registry!(Edges);

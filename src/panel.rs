@@ -11,6 +11,7 @@
 //! and does is in `quick.rs`, the shell's actions are done by the daemon.
 
 use crate::bar::{self, PadMode};
+use crate::dash::{self, Foot, Side};
 use crate::edge::{self, Corners};
 use crate::chord::{Action, Btn};
 use crate::icons::{Pic, Textures};
@@ -964,6 +965,7 @@ impl Panel {
 
     fn gone(&mut self) {
         crate::bar::cover(None);
+        dash::cover(None);
         self.uncatch();
         notes::watch(false);
         media::watch(false);
@@ -2506,7 +2508,7 @@ impl Panel {
         }
         let at = pos2(x / s.ui, y / s.ui);
         let hit = self.hit(at);
-        let whole = if s.win { window(self.size, s.ui) } else { sheet(self.size, s.ui, s.left, 1.0) };
+        let whole = if s.win { window(self.size, s.ui, dash::foot(&s.output)) } else { sheet(self.size, s.ui, s.left, 1.0, dash::foot(&s.output)) };
         let outside = !whole.contains(at);
         if s.edit.is_some() && !matches!(hit, Some((_, W::Peek))) {
             self.untype();
@@ -2763,14 +2765,26 @@ fn rows<'a>(l: List, levels: &'a Levels, net: &'a Net) -> &'a [Row] {
 // ------------------------------------------------------------ drawing
 
 /// The sheet, `k` of the way in (points).
-fn sheet(size: (u32, u32), ui: f32, left: bool, k: f32) -> Rect {
-    let free = free(size, ui);
+fn sheet(size: (u32, u32), ui: f32, left: bool, k: f32, foot: Option<Foot>) -> Rect {
+    let mut free = free(size, ui);
+    if let Some(f) = foot.filter(|f| stands(size, ui, left, f)) {
+        // A bubble has a margin of its own there.
+        free = Foot { gap: if margin() > 0.0 { 0.0 } else { f.gap }, ..f }.leave(free, ui);
+    }
     let (w, h) = (free.width(), free.height());
     // A bubble keeps off the screen's edges, as the theme has it.
     let mg = margin().min(h / 6.0);
     let sw = WIDTH.min(w * 0.9 - mg);
     let x = if left { mg - (sw + mg) * (1.0 - k) } else { w - (sw + mg) * k };
     Rect::from_min_size(pos2(x, free.top() + mg), vec2(sw, h - mg * 2.0))
+}
+
+/// Is the apps dock over or under the sheet? Beside it there is room to the
+/// very edge.
+fn stands(size: (u32, u32), ui: f32, left: bool, f: &Foot) -> bool {
+    let (w, mg) = (size.0 as f32 / ui, margin());
+    let sw = WIDTH.min(w * 0.9 - mg) + mg * 2.0;
+    f.side.flat() && if left { f.from / ui < sw } else { f.to / ui > w - sw }
 }
 
 /// The screen but for the dock, points.
@@ -2837,9 +2851,46 @@ impl Draw<'_> {
 }
 
 /// The window, when it is one (points).
-fn window(size: (u32, u32), ui: f32) -> Rect {
-    let free = free(size, ui);
+fn window(size: (u32, u32), ui: f32, foot: Option<Foot>) -> Rect {
+    let mut free = free(size, ui);
+    if let Some(f) = foot {
+        free = f.leave(free, ui);
+    }
     Rect::from_center_size(free.center(), (free.size() - vec2(40.0, 32.0)).min(WINDOW))
+}
+
+/// How the sheet's corners at that end meet the apps dock, as radii (points).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Joint {
+    /// Flared out along what it stands on, at its inner side.
+    inner: f32,
+    /// Nothing under its inner corner: it may be as round as this.
+    air: Option<f32>,
+    /// Flared down the screen's side, where the dock ends short of it.
+    outer: f32,
+}
+
+impl Joint {
+    /// `k`: the radius wanted.
+    fn of(foot: Option<Foot>, stands: bool, r: Rect, ui: f32, width: f32, left: bool, k: f32) -> Joint {
+        let Some(f) = foot else { return Joint { inner: k, air: None, outer: 0.0 } };
+        let (l, e) = (f.from / ui, f.to / ui);
+        // What of the dock is beyond the sheet's inner side, and what is
+        // left to the screen's side on the other.
+        let (past, short, ends) = if left { (e - r.right(), l, width - e) } else { (r.left() - l, width - e, l) };
+        if !stands {
+            // Both go to the same edge: half of what is between for each.
+            let between = if left { l - r.right() } else { r.left() - e };
+            return Joint { inner: k.min(between.max(0.0) / 2.0), air: None, outer: 0.0 };
+        }
+        // The dock's own round corner wants its half.
+        let room = if ends < 0.5 { past } else { past / 2.0 };
+        Joint {
+            inner: if past > 0.5 { k.min(room) } else { 0.0 },
+            air: (past <= 0.5).then_some(-past.min(0.0) / 2.0),
+            outer: if short > 0.5 { k.min(short / 2.0) } else { 0.0 },
+        }
+    }
 }
 
 /// What there is to draw.
@@ -2857,7 +2908,8 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown, all: &All, size: (u32, u32), pics: &mu
         None => ease(s.since.elapsed().as_secs_f32() / SLIDE),
     };
     let m = s.morph();
-    let (a, b) = (sheet(size, s.ui, s.left, k), window(size, s.ui));
+    let foot = dash::foot(&s.output);
+    let (a, b) = (sheet(size, s.ui, s.left, k, foot), window(size, s.ui, foot));
     let r = Rect::from_min_max(a.min + (b.min - a.min) * m, a.max + (b.max - a.max) * m);
     let p = ui.painter().clone();
     p.rect_filled(ui.max_rect(), 0.0, Color32::from_black_alpha((BACKDROP_SHEET as f32 * k + (BACKDROP_MOST - BACKDROP_SHEET) as f32 * m) as u8));
@@ -2867,10 +2919,17 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown, all: &All, size: (u32, u32), pics: &mu
     let full = crate::bar::full_on(&s.output);
     let back = t.panel();
     crate::bar::cover(s.closing.is_none().then_some(s.output.as_str()));
+    dash::cover(s.closing.is_none().then_some(s.output.as_str()));
+    let screen = ui.max_rect();
+    // The apps dock has what the dock bar leaves, and that the corners it
+    // does not stand in.
+    let area = self::free(size, s.ui);
+    let to_bar = dash::bar_free(&s.output, s.ui);
     // Off the edges it is a card: round all the way.
     let round = if margin() > 0.0 { ROUND } else { ROUND * m };
     if margin() > 0.0 {
-        crate::bar::paint_over(ui, s.ui, full);
+        crate::bar::paint_beside(ui, s.ui, full, to_bar);
+        dash::paint_beside(&p, &s.output, s.ui, area, None, pics);
         p.rect_filled(r, round, back);
     } else {
         let r = edge::snap(&p, r);
@@ -2883,17 +2942,39 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown, all: &All, size: (u32, u32), pics: &mu
         // the panel still out, they are in the same place.
         let free = if s.left { r.right() + k..=f32::INFINITY } else { f32::NEG_INFINITY..=r.left() - k };
         let free = if t.panel_corners == Corners::Out { free } else if s.left { r.right()..=f32::INFINITY } else { f32::NEG_INFINITY..=r.left() };
-        crate::bar::paint_beside(ui, s.ui, full, if m > 0.0 { egui::Rangef::EVERYTHING } else { free.into() });
+        // The apps dock: the sheet stands on it (hangs from it), or goes to
+        // the edge beside it.
+        let on = foot.filter(|f| stands(size, s.ui, s.left, f));
+        let off_bar = on.is_some_and(|f| (f.side == Side::Bottom) == (crate::bar::strip().1 > 0.0));
+        let free: egui::Rangef = if m > 0.0 || off_bar { egui::Rangef::EVERYTHING } else { free.into() };
+        crate::bar::paint_beside(ui, s.ui, full, free.intersection(to_bar));
+        let by = (m == 0.0).then_some(dash::Sheet { left: r.left(), right: r.right(), stands: on.is_some() });
+        dash::paint_beside(&p, &s.output, s.ui, area, by, pics);
+        let j = Joint::of(foot.filter(|f| f.joins && f.side.flat()), on.is_some(), r, s.ui, screen.width(), s.left, k);
+        // The end it is at is as the dock has it, the other as before.
+        let above = foot.is_some_and(|f| f.side == Side::Top);
+        let mine = |joined: bool| if on.is_some() { on.is_some_and(|f| f.joins) && j.inner > 0.0 } else { joined };
+        let (top, bottom) = if above { (mine(top), bottom) } else { (top, mine(bottom)) };
+        let (kt, kb) = if above { (j.inner, k) } else { (k, j.inner) };
         let outer = ROUND * t.round * m;
         let inner = |joined: bool| if t.panel_corners == Corners::Square || flared(joined) { outer } else { t.edge_round * (1.0 - m) + outer };
-        let (a, b) = (inner(top), inner(bottom));
+        let (mut a, mut b) = (inner(top), inner(bottom));
+        if let Some(air) = j.air.filter(|_| m == 0.0) {
+            let c = if above { &mut a } else { &mut b };
+            *c = c.min(air);
+        }
         edge::body(&p, r, if s.left { [outer, a, b, outer] } else { [a, outer, outer, b] }, back);
         let (x, dx) = if s.left { (r.right(), 1.0) } else { (r.left(), -1.0) };
         if flared(top) {
-            edge::flare(&p, pos2(x, r.top()), vec2(dx, 1.0), k, back);
+            edge::flare(&p, pos2(x, r.top()), vec2(dx, 1.0), kt, back);
         }
         if flared(bottom) {
-            edge::flare(&p, pos2(x, r.bottom()), vec2(dx, -1.0), k, back);
+            edge::flare(&p, pos2(x, r.bottom()), vec2(dx, -1.0), kb, back);
+        }
+        // The dock ends short of the screen's side: into that, past the sheet.
+        if t.panel_corners == Corners::Out && j.outer > 0.0 {
+            let (y, dy) = if above { (r.top(), -1.0) } else { (r.bottom(), 1.0) };
+            edge::flare(&p, pos2(if s.left { screen.left() } else { screen.right() }, y), vec2(dx, dy), j.outer, back);
         }
     }
     let focus = s.pad.then(|| s.focus.clone());
@@ -4444,6 +4525,13 @@ pub fn part_icon(p: &Painter, c: Pos2, s: f32, col: Color32, page: &str) {
             p.line_segment([c + vec2(0.0, s * 0.22), c + vec2(0.0, s * 0.42)], pen(s, col));
             p.line_segment([c + vec2(-s * 0.22, s * 0.42), c + vec2(s * 0.22, s * 0.42)], pen(s, col));
         }
+        "dash" => {
+            // A bar with programs on it.
+            p.rect_stroke(Rect::from_center_size(c, vec2(s * 0.95, s * 0.5)), s * 0.14, pen(s, col), StrokeKind::Middle);
+            for dx in [-0.25, 0.0, 0.25] {
+                p.circle_filled(c + vec2(dx * s, 0.0), s * 0.075, col);
+            }
+        }
         "bar" => {
             p.rect_stroke(Rect::from_center_size(c, vec2(s * 0.94, s * 0.7)), s * 0.1, pen(s, col), StrokeKind::Inside);
             p.rect_filled(Rect::from_min_size(c - vec2(s * 0.47, s * 0.35), vec2(s * 0.94, s * 0.22)), s * 0.1, col);
@@ -4792,7 +4880,8 @@ impl LayerShellHandler for Panel {
         if let Some(s) = &mut self.shown {
             // All of it fits beside the dock and off the edges.
             let (top, bottom) = crate::bar::strip();
-            let room = self.size.1 as f32 - top - bottom;
+            let under = dash::foot(&s.output).filter(|f| stands(self.size, s.zoom, s.left, f)).map_or(0.0, |f| f.high + f.gap);
+            let room = self.size.1 as f32 - top - bottom - under;
             s.ui = s.zoom.min(room / (HEIGHT + margin() * 2.0)).max(0.1);
         }
         if self.egl_window.is_none() {
@@ -5000,6 +5089,23 @@ delegate_registry!(Panel);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sheet_meets_the_apps_dock() {
+        let foot = |left, right| Some(Foot { side: Side::Bottom, from: left, to: right, high: 60.0, gap: 0.0, zone: true, joins: true });
+        let r = Rect::from_min_max(pos2(600.0, 0.0), pos2(1000.0, 500.0));
+        let of = |f, stands| Joint::of(f, stands, r, 1.0, 1000.0, false, 16.0);
+        // Along all of the edge: a full flare.
+        assert_eq!(of(foot(0.0, 1000.0), true), Joint { inner: 16.0, air: None, outer: 0.0 });
+        // Its own corner is near: each has half.
+        assert_eq!(of(foot(580.0, 1000.0), true).inner, 10.0);
+        // Narrower than the sheet, and short of the screen's side.
+        assert_eq!(of(foot(620.0, 1000.0), true), Joint { inner: 0.0, air: Some(10.0), outer: 0.0 });
+        assert_eq!(of(foot(300.0, 900.0), true).outer, 16.0);
+        // Beside it.
+        assert_eq!(of(foot(300.0, 588.0), false).inner, 6.0);
+        assert_eq!(of(None, false).inner, 16.0);
+    }
 
     #[test]
     fn points_give_way() {

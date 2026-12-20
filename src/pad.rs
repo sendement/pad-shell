@@ -1060,7 +1060,7 @@ async fn run(
         // Steam goes by it in this window: neither keys nor the pointer.
         let ev = if ext && !held && out.buttons.steam_ui() {
             match ev.destructure() {
-                EventSummary::Key(_, k, v) if v != 0 && !matches!(btn_of(k), Some(Btn::Guide | Btn::Quick)) => continue,
+                EventSummary::Key(_, k, v) if v != 0 && !matches!(btn_of(k), Some(Btn::Guide | Btn::Quick | Btn::Center)) => continue,
                 EventSummary::AbsoluteAxis(_, a, _) => InputEvent::new(EventType::ABSOLUTE.0, a.0, 0),
                 _ => ev,
             }
@@ -1105,7 +1105,7 @@ async fn run(
                     continue;
                 }
                 if let Some(b) = b
-                    && (held || b == Btn::Guide || b == Btn::Quick)
+                    && (held || matches!(b, Btn::Guide | Btn::Quick | Btn::Center))
                 {
                     let _ = tx.send(Event::Button(b, down)).await;
                 }

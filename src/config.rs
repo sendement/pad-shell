@@ -82,6 +82,27 @@ pub struct Config {
     pub panel_as_dock: bool,
     pub panel_glass: Option<f32>,
     pub panel_blur: Option<bool>,
+    /// The apps dock (dash.rs): in which profiles, "bubble", "solid" (edge to
+    /// edge) or "compact" (on the edge, as wide as its icons), its corners
+    /// ("bar": the dock bar's, else as `bar_corners`), where
+    /// along the edge ("left", "center", "right"), its size, how much an
+    /// icon grows under the pointer (1: not), gone while there are windows,
+    /// the apps menu's button on it.
+    pub dash_pc: bool,
+    pub dash_game: bool,
+    pub dash_style: String,
+    /// "top", "bottom", "left" or "right"; never the control panel's side
+    /// (`dash_edge`).
+    pub dash_side: String,
+    pub dash_corners: String,
+    pub dash_align: String,
+    pub dash_size: f32,
+    pub dash_grow: f32,
+    pub dash_hides: bool,
+    pub dash_apps: bool,
+    /// What the left ASUS button (Command Center) does in the PC profile:
+    /// "start" (the apps menu) or "none".
+    pub pc_center: String,
     /// Where the solid dock and the panel's sheet meet the screen's edges:
     /// "square", "in" (round) or "out" (flared), and how far, points.
     pub bar_corners: String,
@@ -301,6 +322,17 @@ impl Default for Config {
             panel_as_dock: true,
             panel_glass: None,
             panel_blur: None,
+            dash_pc: true,
+            dash_game: false,
+            dash_style: "bubble".into(),
+            dash_side: "bottom".into(),
+            dash_corners: "bar".into(),
+            dash_align: "center".into(),
+            dash_size: 1.0,
+            dash_grow: 1.5,
+            dash_hides: false,
+            dash_apps: false,
+            pc_center: "start".into(),
             bar_corners: "square".into(),
             panel_corners: "square".into(),
             edge_round: 16.0,
@@ -475,6 +507,17 @@ impl Config {
     pub fn blurs(&self) -> (bool, bool) {
         let bar = self.bar_blur.unwrap_or(self.theme_blur);
         (bar, if self.panel_like_dock() { bar } else { self.panel_blur.unwrap_or(self.theme_blur) })
+    }
+
+    /// The apps dock's side: across from the control panel, should the
+    /// settings have both on one.
+    pub fn dash_edge(&self) -> &str {
+        if self.dash_side == self.panel_side { if self.panel_side == "left" { "right" } else { "left" } } else { &self.dash_side }
+    }
+
+    /// The apps menu has a button in the game profile too.
+    pub fn start_in_game(&self) -> bool {
+        self.dash_game && self.dash_apps || self.bar_side(true).items.iter().any(|i| i == "start")
     }
 
     /// The panel has the dock's background: there is a dock to have it of.

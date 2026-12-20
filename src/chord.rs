@@ -24,7 +24,8 @@ pub enum Btn {
     Select,
     /// The Ally's right ASUS button (Armoury Crate).
     Quick,
-    /// Its left one (Command Center): nothing by itself.
+    /// Its left one (Command Center): the apps menu in the PC profile (main.rs), nothing
+    /// in the game one; with Guide held, Steam's Guide.
     Center,
     Quick2,
     Osk,

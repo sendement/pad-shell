@@ -89,6 +89,14 @@ pub async fn serve() -> Result<()> {
         "press" if page == crate::off::PAGE => crate::off::press(&l, id),
         "press" if page == crate::off::SHELLS && id.starts_with("shell:") => crate::off::press(&l, id),
         "press" if page == "code" => code_press(&l, id),
+        "press" if id == "dash_swap" || id == "dash_keep" => {
+            let res = if id == "dash_swap" { dash_swap() } else { Ok(()) };
+            let _ = std::fs::remove_file(dash_wish());
+            match res {
+                Ok(()) => page_named(&mut h, &l, page).await,
+                Err(e) => json!({ "error": format!("{e:#}") }),
+            }
+        }
         "press" if page == "notes_set" && id == "sample" => notes_sample(&l),
         "set" if page == crate::storage::PAGE => crate::storage::set(&l, id, &req["value"]),
         "press" if page == crate::storage::PAGE => crate::storage::press(&l, id),
@@ -143,6 +151,7 @@ async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
             "panel_look" => panel_look_page(l),
             "paddles" => paddles_page(l),
             "bar" => bar_page(l),
+            crate::dash::PAGE => dash_page(l),
             "theme" => {
                 let mut t = theme_page(l);
                 if let Some(a) = t["items"].as_array_mut() {
@@ -271,6 +280,7 @@ fn nav(l: &Lang) -> Value {
         Some(json!({ "page": "theme", "label": l.t("Theme", "Тема"), "icon": "sliders", "group": look })),
         Some(json!({ "page": crate::wall::PAGE, "label": l.t("Wallpaper", "Обои"), "icon": "sliders", "value": crate::wall::nav_value(l), "group": look })),
         Some(json!({ "page": "bar", "label": l.t("Dock bar", "Док-панель"), "icon": "sliders", "group": look })),
+        Some(json!({ "page": crate::dash::PAGE, "label": l.t("Apps dock", "Док приложений"), "icon": "sliders", "group": look })),
         Some(json!({ "page": "panel_look", "label": l.t("Control panel", "Панель управления"), "icon": "sliders", "group": look })),
         Some(json!({ "page": "notes_set", "label": l.t("Notifications", "Уведомления"), "icon": "about", "group": look })),
         Some(json!({ "page": "sound", "label": l.t("Sounds", "Звуки"), "icon": "settings", "group": look })),
@@ -370,6 +380,12 @@ fn windows_page(l: &Lang) -> Value {
                 "value": cfg.start_style,
                 "hint": l.t("The Super key or the dock's button", "Клавиша Super или кнопка в доке"),
                 "options": crate::start::STYLES.iter().map(|(v, n)| json!({ "value": v, "label": n })).collect::<Vec<_>>() }),
+        json!({ "type": "choice", "id": "pc_center", "label": l.t("The left ASUS button (Command Center)", "Левая кнопка ASUS (Command Center)"), "value": cfg.pc_center,
+                "hint": l.t("In the PC profile; in the game one it does nothing", "В профиле ПК; в игровом она свободна"),
+                "options": [
+                    { "value": "start", "label": l.t("Apps menu", "Меню приложений") },
+                    { "value": "none", "label": l.t("Nothing", "Ничего") },
+                ] }),
         json!({ "type": "slider", "id": "start_top", "label": l.t("Most used in it", "Часто используемых в нём"),
                 "value": cfg.start_top, "min": 4, "max": 18, "step": 1 }),
         json!({ "type": "choice", "id": "pc_shot", "label": l.t("Screenshots", "Скриншоты"),
@@ -474,10 +490,14 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "idle_screen" | "idle_sleep" => config::set(id, toml_edit::value(v.as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0))),
         "lock_after" => config::set(id, toml_edit::value(v.as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0))),
         id if id == "shell_default" || id.starts_with("shell_free:") || id.starts_with("shell_shown:") => crate::off::set_shell(id, v),
-        "panel_side" => config::set(id, toml_edit::value(v.as_str().unwrap_or("right"))),
+        "panel_side" => set_side(id, v.as_str().unwrap_or("right")),
+        "dash_side" => set_side(id, v.as_str().unwrap_or("bottom")),
         "bar_edge" => config::set(id, toml_edit::value(v.as_str().unwrap_or("top"))),
         "bar_tdp" => config::set(id, toml_edit::value(v.as_str().unwrap_or("limit"))),
         "bar_size" | "bar_size_pc" => bar_split().and_then(|()| config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0))),
+        "dash_pc" | "dash_game" | "dash_hides" | "dash_apps" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(false))),
+        "dash_style" | "dash_corners" | "dash_align" | "pc_center" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())),
+        "dash_size" | "dash_grow" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0)),
         "bar_pad" | "bar_pad_pc" | "edge_round" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(0.0))),
         "bar_corners" | "panel_corners" => config::set(id, toml_edit::value(v.as_str().unwrap_or("square"))),
         "bar_glass" | "panel_glass" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0)),
@@ -988,6 +1008,7 @@ fn panel_look_page(l: &Lang) -> Value {
             { "value": "right", "label": l.t("The right", "Справа") },
             { "value": "left", "label": l.t("The left", "Слева") },
         ] }));
+    items.extend(dash_offer(l, true));
     let like = cfg.panel_like_dock();
     items.push(json!({ "type": "header", "text": l.t("Background", "Фон") }));
     items.push(json!({ "type": "toggle", "id": "panel_as_dock", "label": l.t("As the dock's", "Как у дока"), "value": cfg.panel_as_dock, "disabled": !cfg.bar,
@@ -1037,6 +1058,109 @@ fn bar_page(l: &Lang) -> Value {
     json!({ "title": l.t("Dock bar", "Док-панель"), "items": items })
 }
 
+/// The apps dock was asked for on the control panel's side, or the other way
+/// round: the page then offers to change their places.
+fn dash_wish() -> std::path::PathBuf {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(crate::profile::state_dir, Into::into);
+    dir.join("pad-shell-dash-wish")
+}
+
+/// The dock to the panel's side, the panel across from it.
+fn dash_swap() -> Result<()> {
+    let panel = if Config::load().panel_side == "left" { "left" } else { "right" };
+    config::set("dash_side", toml_edit::value(panel))?;
+    config::set("panel_side", toml_edit::value(if panel == "left" { "right" } else { "left" }))
+}
+
+/// The side of either of them: set, unless the other one is there.
+fn set_side(id: &str, to: &str) -> Result<()> {
+    let cfg = Config::load();
+    let _ = std::fs::remove_file(dash_wish());
+    let there = if id == "dash_side" { to == cfg.panel_side } else { to == cfg.dash_edge() && (cfg.dash_pc || cfg.dash_game) };
+    if there {
+        std::fs::write(dash_wish(), to)?;
+        return Ok(());
+    }
+    config::set(id, toml_edit::value(to))
+}
+
+/// The offer, for a few minutes after it was asked for.
+fn dash_offer(l: &Lang, panel: bool) -> Vec<Value> {
+    let fresh = std::fs::metadata(dash_wish()).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() < 180));
+    if !fresh {
+        return Vec::new();
+    }
+    let left = Config::load().panel_side == "left";
+    let (words, hint) = match (panel, left) {
+        (false, true) => (("The control panel is on the left", "Слева стоит панель управления"), ("The dock goes left, the panel right", "Док встанет слева, панель — справа")),
+        (false, false) => (("The control panel is on the right", "Справа стоит панель управления"), ("The dock goes right, the panel left", "Док встанет справа, панель — слева")),
+        (true, true) => (("The apps dock is on the right", "Справа стоит док приложений"), ("The panel goes right, the dock left", "Панель встанет справа, док — слева")),
+        (true, false) => (("The apps dock is on the left", "Слева стоит док приложений"), ("The panel goes left, the dock right", "Панель встанет слева, док — справа")),
+    };
+    vec![
+        json!({ "type": "button", "id": "dash_swap", "label": l.t(words.0, words.1), "hint": l.t(hint.0, hint.1), "text": l.t("Change places", "Поменять местами") }),
+        json!({ "type": "button", "id": "dash_keep", "label": l.t("Or leave them", "Или ничего не менять"), "text": l.t("Leave", "Оставить") }),
+    ]
+}
+
+/// The dock of programs on a side of the screen.
+fn dash_page(l: &Lang) -> Value {
+    let cfg = Config::load();
+    let off = !cfg.dash_pc && !cfg.dash_game;
+    let pct = |v: f32| (v * 100.0).round();
+    let side = cfg.dash_edge();
+    let flat = side == "top" || side == "bottom";
+    let mut items = vec![
+        json!({ "type": "toggle", "id": "dash_pc", "label": l.t("In the PC profile", "В профиле ПК"), "value": cfg.dash_pc,
+                "hint": l.t("Pinned and running programs along an edge of the screen", "Закреплённые и запущенные приложения у края экрана") }),
+        json!({ "type": "toggle", "id": "dash_game", "label": l.t("In the game profile", "В игровом профиле"), "value": cfg.dash_game,
+                "hint": l.t("Full-screen games cover it", "Полноэкранные игры его закрывают") }),
+        json!({ "type": "choice", "id": "dash_side", "label": l.t("Side", "Сторона"), "value": side, "disabled": off,
+                "options": [
+                    { "value": "bottom", "label": l.t("Bottom", "Снизу") },
+                    { "value": "left", "label": l.t("Left", "Слева") },
+                    { "value": "right", "label": l.t("Right", "Справа") },
+                    { "value": "top", "label": l.t("Top", "Сверху") },
+                ] }),
+        json!({ "type": "choice", "id": "dash_style", "label": l.t("Shape", "Вид"), "value": cfg.dash_style, "disabled": off,
+                "options": [
+                    { "value": "bubble", "label": l.t("Bubble", "Бабл") },
+                    { "value": "compact", "label": l.t("Compact", "Компактный") },
+                    { "value": "solid", "label": l.t("Edge to edge", "Во всю ширину") },
+                ], "hint": l.t("Compact stands on the edge and grows with its icons", "Компактный стоит на краю и расширяется вместе с иконками") }),
+        json!({ "type": "choice", "id": "dash_corners", "label": l.t("Corners", "Углы"), "value": cfg.dash_corners, "disabled": off || cfg.dash_style == "bubble",
+                "hint": l.t("Where it meets the screen's edges and the control panel", "На стыке с краями экрана и панелью управления"),
+                "options": [
+                    { "value": "bar", "label": l.t("The dock bar's", "Как у док-панели") },
+                    { "value": "square", "label": l.t("Square", "Прямые") },
+                    { "value": "in", "label": l.t("Rounded in", "Скруглены внутрь") },
+                    { "value": "out", "label": l.t("Rounded out", "Скруглены наружу") },
+                ] }),
+        json!({ "type": "slider", "id": "edge_round", "label": l.t("Corners' radius", "Радиус углов"), "value": cfg.edge_round.round(),
+                "disabled": off || cfg.dash_style == "bubble" || (if cfg.dash_corners == "bar" { &cfg.bar_corners } else { &cfg.dash_corners }) == "square",
+                "min": 4, "max": 40, "step": 2, "unit": l.t("pt", "пт"), "hint": l.t("One for both docks and the control panel", "Общий для обоих доков и панели управления") }),
+        json!({ "type": "choice", "id": "dash_align", "label": l.t("Icons", "Иконки"), "value": cfg.dash_align, "disabled": off,
+                "options": [
+                    { "value": "left", "label": if flat { l.t("Left", "Слева") } else { l.t("At the top", "Сверху") } },
+                    { "value": "center", "label": l.t("Middle", "По центру") },
+                    { "value": "right", "label": if flat { l.t("Right", "Справа") } else { l.t("At the bottom", "Снизу") } },
+                ] }),
+        json!({ "type": "slider", "id": "dash_size", "label": l.t("Size", "Размер"), "disabled": off,
+                "value": pct(cfg.dash_size), "min": 50, "max": 200, "step": 10, "unit": "%" }),
+        json!({ "type": "slider", "id": "dash_grow", "label": l.t("Icons grow", "Увеличение иконок"), "disabled": off,
+                "value": pct(cfg.dash_grow), "min": 100, "max": 220, "step": 10, "unit": "%",
+                "hint": l.t("Under the pointer or a finger; 100% is off", "Под курсором или пальцем; 100% — выключено") }),
+        json!({ "type": "toggle", "id": "dash_hides", "label": l.t("Hide while there are windows", "Прятать, когда есть окна"), "value": cfg.dash_hides, "disabled": off,
+                "hint": l.t("The pointer or a tap at the screen's edge brings it back", "Вернётся, если подвести курсор к краю или коснуться его") }),
+        json!({ "type": "toggle", "id": "dash_apps", "label": l.t("Apps menu button", "Кнопка меню приложений"), "value": cfg.dash_apps, "disabled": off }),
+        json!({ "type": "text", "text": l.t(
+            "The right button or a long touch on an icon: its windows, pin, close. Pinned ones can be dragged about. The background is the dock bar's.",
+            "Правая кнопка или долгое касание по иконке: её окна, закрепить, закрыть. Закреплённые можно перетаскивать. Фон — как у док-панели.") }),
+    ];
+    items.splice(3..3, dash_offer(l, false));
+    json!({ "title": l.t("Apps dock", "Док приложений"), "items": items })
+}
+
 /// How a bar or a sheet meets the screen's edges; the radius is one for all.
 fn corners(l: &Lang, id: &str, now: &str, round: f32, on: bool, hint: &str) -> [Value; 2] {
     [
@@ -1048,7 +1172,7 @@ fn corners(l: &Lang, id: &str, now: &str, round: f32, on: bool, hint: &str) -> [
                 { "value": "out", "label": l.t("Rounded out", "Скруглены наружу") },
             ] }),
         json!({ "type": "slider", "id": "edge_round", "label": l.t("Corners' radius", "Радиус углов"), "value": round.round(), "disabled": !on || now == "square",
-            "min": 4, "max": 40, "step": 2, "unit": l.t("pt", "пт"), "hint": l.t("One for the dock and the control panel", "Общий для дока и панели управления") }),
+            "min": 4, "max": 40, "step": 2, "unit": l.t("pt", "пт"), "hint": l.t("One for both docks and the control panel", "Общий для обоих доков и панели управления") }),
     ]
 }
 

@@ -5,7 +5,7 @@ use crate::icons::Pic;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct App {
     /// The desktop file id (its name without .desktop).
     pub id: String,
@@ -15,6 +15,8 @@ pub struct App {
     pub keywords: String,
     pub exec: String,
     pub icon: String,
+    /// Its windows' class, if it says so.
+    pub class: String,
     pub path: PathBuf,
     /// The main kind (`kind_of`).
     pub kind: &'static str,
@@ -85,6 +87,7 @@ fn read(path: &Path, id: String) -> Option<App> {
         keywords: key(&text, "Keywords"),
         exec: ini("Exec").unwrap_or_default().to_owned(),
         icon: ini("Icon").unwrap_or_default().to_owned(),
+        class: ini("StartupWMClass").unwrap_or_default().to_owned(),
         path: path.to_owned(),
         kind: kind_of(ini("Categories").unwrap_or_default()),
         pic: None,
@@ -222,6 +225,7 @@ mod tests {
             keywords: kw.into(),
             exec: String::new(),
             icon: String::new(),
+            class: String::new(),
             path: PathBuf::new(),
             kind: "other",
             pic: None,

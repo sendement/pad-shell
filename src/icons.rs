@@ -38,7 +38,7 @@ pub fn ini<'a>(text: &'a str, group: &str, key: &str) -> Option<&'a str> {
 }
 
 /// How well a .desktop file suits a window class; 0 = not at all.
-fn suits(stem: &str, wm_class: Option<&str>, class: &str) -> u8 {
+pub fn suits(stem: &str, wm_class: Option<&str>, class: &str) -> u8 {
     let (stem, class) = (stem.to_lowercase(), class.to_lowercase());
     if stem == class {
         4

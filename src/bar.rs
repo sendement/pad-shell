@@ -213,7 +213,11 @@ pub fn place_of<'a>(places: &'a std::collections::HashMap<String, String>, id: &
 static NOW: std::sync::Mutex<Option<(Data, PadMode)>> = std::sync::Mutex::new(None);
 
 fn tell(data: &Data, mode: PadMode) {
+    let before = strip();
     *NOW.lock().unwrap_or_else(|e| e.into_inner()) = Some((data.clone(), mode));
+    if strip() != before {
+        crate::dash::nudge();
+    }
 }
 
 /// What the pad does, and whether the console profile is on.
@@ -634,6 +638,13 @@ static NUDGE: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::Once
 
 static COVER: std::sync::OnceLock<std::sync::Mutex<(Option<String>, channel::Sender<Cmd>)>> = std::sync::OnceLock::new();
 
+/// Draw again: the apps dock moved, and the corners are as it leaves them.
+pub fn redraw() {
+    if let Some(c) = COVER.get() {
+        let _ = c.lock().unwrap_or_else(|e| e.into_inner()).1.send(Cmd::Own);
+    }
+}
+
 /// The dock of this monitor is drawn by something over it: the one below
 /// fades, or there would be two, one through the other.
 pub fn cover(output: Option<&str>) {
@@ -753,14 +764,14 @@ const COVERS: f32 = crate::panel::SLIDE;
 
 /// A number on its way to another.
 #[derive(Clone, Copy, Debug)]
-struct Flow {
+pub struct Flow {
     from: f32,
-    to: f32,
+    pub to: f32,
     since: Instant,
 }
 
 impl Flow {
-    fn at(v: f32) -> Flow {
+    pub fn at(v: f32) -> Flow {
         Flow { from: v, to: v, since: Instant::now() }
     }
 
@@ -774,18 +785,18 @@ impl Flow {
         self.after(self.since.elapsed().as_secs_f32() * FLOW / takes)
     }
 
-    fn now(&self) -> f32 {
+    pub fn now(&self) -> f32 {
         self.after(self.since.elapsed().as_secs_f32())
     }
 
     /// Turns on the way without a jump.
-    fn go(&mut self, to: f32) {
+    pub fn go(&mut self, to: f32) {
         if self.to != to {
             *self = Flow { from: self.now(), to, since: Instant::now() };
         }
     }
 
-    fn moving(&self) -> bool {
+    pub fn moving(&self) -> bool {
         self.from != self.to && self.since.elapsed().as_secs_f32() < FLOW
     }
 }
@@ -1169,6 +1180,7 @@ impl Bar {
             let seen = &mut s.seen;
             let first = seen.is_empty();
             PICS.with(|t| t.borrow_mut().turn());
+            let free = crate::dash::bar_free(&s.output, 1.0);
             let mut out = self.ctx.run_ui(raw, |ui| {
                 hits.clear();
                 let p = ui.painter();
@@ -1182,7 +1194,7 @@ impl Bar {
                         x.width = iw;
                     }
                 }
-                let how = How { full, show, seen: Some(seen), free: egui::Rangef::EVERYTHING };
+                let how = How { full, show, seen: Some(seen), free };
                 let mut p = p.clone();
                 p.multiply_opacity(bare);
                 draw(&p, data, mode, &clock, lk, w as f32, edge, &how, &mut hits)
@@ -1550,7 +1562,9 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
         } else {
             let r = edge::snap(p, Rect::from_center_size(pos2(w / 2.0, bar_mid), vec2(w, h)));
             let k = if d.corners == Corners::In { lk.round.min(h) } else { 0.0 };
-            edge::body(p, r, if d.bottom { [k, k, 0.0, 0.0] } else { [0.0, 0.0, k, k] }, fill);
+            // Something stands in that corner: no gap between.
+            let (a, b) = (if how.free.min > r.left() { 0.0 } else { k }, if how.free.max < r.right() { 0.0 } else { k });
+            edge::body(p, r, if d.bottom { [a, b, 0.0, 0.0] } else { [0.0, 0.0, b, a] }, fill);
             if flared {
                 let y = if d.bottom { r.top() } else { r.bottom() };
                 let p = p.with_clip_rect(p.clip_rect().intersect(Rect::from_x_y_ranges(how.free, egui::Rangef::EVERYTHING)));
@@ -1611,7 +1625,7 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
 
 /// A dot, or a dot drawn out, as one outline (a corner radius past half
 /// the height leaves seams in such small rectangles).
-fn pill(p: &egui::Painter, r: Rect, c: Color32) {
+pub fn pill(p: &egui::Painter, r: Rect, c: Color32) {
     let rad = r.height() / 2.0;
     let (a, b) = (pos2(r.left() + rad, r.center().y), pos2(r.right() - rad, r.center().y));
     if b.x - a.x < 0.5 {

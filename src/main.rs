@@ -10,6 +10,7 @@ mod config;
 mod cursor;
 mod dummy;
 mod edges;
+mod dash;
 mod edge;
 mod fans;
 mod finger;
@@ -360,6 +361,8 @@ async fn main() -> anyhow::Result<()> {
     let panel = panel::spawn(panel_tx)?;
     // The control panel is up: buttons go to it, the pad stays ours.
     let mut panel_open = false;
+    // The apps menu is open and has the pad (not while it is a mouse).
+    let mut start_open = false;
     // The keyboard is up for a field of the shell's own.
     let mut typing: Option<Field> = None;
 
@@ -446,6 +449,9 @@ async fn main() -> anyhow::Result<()> {
 
     // The dock bar, told what the pad does whenever that changes.
     let bar = bar::spawn().map_err(|e| log::warn!("dock bar: {e:#}")).ok();
+    if let Err(e) = dash::spawn() {
+        log::warn!("apps dock: {e:#}");
+    }
     let mut bar_mode = bar::PadMode::Games;
 
     loop {
@@ -473,7 +479,7 @@ async fn main() -> anyhow::Result<()> {
                 if std::mem::take(&mut screen_off) {
                     idle_dark = false;
                     screen_on(&mut hypr).await;
-                    if !locked && !ui_open && !osk_open && !panel_open && !auth_open {
+                    if !locked && !ui_open && !osk_open && !panel_open && !start_open && !auth_open {
                         input.ui(false);
                         input.pass().await;
                     }
@@ -491,7 +497,7 @@ async fn main() -> anyhow::Result<()> {
                     screen_off = false;
                     idle_dark = false;
                     screen_on(&mut hypr).await;
-                    if !locked && !ui_open && !osk_open && !panel_open && !auth_open {
+                    if !locked && !ui_open && !osk_open && !panel_open && !start_open && !auth_open {
                         input.ui(false);
                         input.pass().await;
                     }
@@ -541,7 +547,7 @@ async fn main() -> anyhow::Result<()> {
                         if locked && !opening && !lock::stays(slept) {
                             let _ = auth.send(auth::Cmd::Unlock { quiet: true });
                             locked = false;
-                            if !ui_open && !osk_open && !panel_open && !auth_open {
+                            if !ui_open && !osk_open && !panel_open && !start_open && !auth_open {
                                 input.ui(false);
                                 input.pass().await;
                             }
@@ -561,7 +567,7 @@ async fn main() -> anyhow::Result<()> {
                     log::info!("lock: opened");
                     let _ = auth.send(auth::Cmd::Unlock { quiet: false });
                     locked = false;
-                    if !ui_open && !osk_open && !panel_open && !auth_open {
+                    if !ui_open && !osk_open && !panel_open && !start_open && !auth_open {
                         input.ui(false);
                         input.pass().await;
                     }
@@ -588,7 +594,7 @@ async fn main() -> anyhow::Result<()> {
                         screen_off = false;
                         idle_dark = false;
                         screen_on(&mut hypr).await;
-                        if !locked && !ui_open && !osk_open && !panel_open && !auth_open {
+                        if !locked && !ui_open && !osk_open && !panel_open && !start_open && !auth_open {
                             input.ui(false);
                             input.pass().await;
                         }
@@ -648,6 +654,17 @@ async fn main() -> anyhow::Result<()> {
                 } else if panel_open && typing.is_none() && !matches!(b, Btn::Guide | Btn::Quick) && !chords.guide_held() {
                     let _ = panel.send(panel::Cmd::Input(b, pressed));
                     continue;
+                } else if start_open && typing.is_none() && !osk_open && !matches!(b, Btn::Guide | Btn::Quick | Btn::Center) && !chords.guide_held() {
+                    let _ = start.send(start::Cmd::Input(b, pressed));
+                    continue;
+                } else if b == Btn::Center
+                    && pressed
+                    && !panel_open
+                    && !chords.guide_held()
+                    && profile::current() == "pc"
+                    && config::Config::load().pc_center == "start"
+                {
+                    vec![Out::Do(Action::StartMenu)]
                 } else if osk_open && b != Btn::Guide && !(typing.is_some() && b == Btn::Quick) && !chords.guide_held() {
                     let _ = osk.send(osk::Cmd::Input(b, pressed));
                     continue;
@@ -772,13 +789,13 @@ async fn main() -> anyhow::Result<()> {
                             osk_open = true;
                             typing = Some(Field::Password);
                         }
-                        if !ui_open && !panel_open && !auth_open {
+                        if !ui_open && !panel_open && !start_open && !auth_open {
                             input.ui(false);
                             input.pass().await;
                         }
                     }
                     osk::Reply::Field => {
-                        if !osk_open && !ui_open && !panel_open && !auth_open && auto_osk(&mut hypr).await && open_osk(&mut hypr, &osk, true, false).await {
+                        if !osk_open && !ui_open && !panel_open && !start_open && !auth_open && auto_osk(&mut hypr).await && open_osk(&mut hypr, &osk, true, false).await {
                             osk_open = true;
                             input.hold();
                             input.ui(true);
@@ -798,6 +815,17 @@ async fn main() -> anyhow::Result<()> {
                             input.ui(true);
                         } else {
                             let _ = start.send(start::Cmd::Untype);
+                        }
+                    }
+                    Some(start::Reply::Open(on)) => {
+                        // With the pad as a mouse it goes about by that.
+                        start_open = on && !desk_on && !fingers_on;
+                        if start_open {
+                            input.hold();
+                            input.ui(true);
+                        } else if !on && !locked && !ui_open && !osk_open && !panel_open && !auth_open {
+                            input.ui(false);
+                            input.pass().await;
                         }
                     }
                     Some(start::Reply::Keyboard(false)) => {
@@ -836,7 +864,7 @@ async fn main() -> anyhow::Result<()> {
                 if typing == Some(Field::Panel) {
                     let _ = osk.send(osk::Cmd::Close);
                 }
-                if !ui_open && !osk_open && !auth_open {
+                if !ui_open && !osk_open && !start_open && !auth_open {
                     input.ui(false);
                     input.pass().await;
                 }
@@ -890,7 +918,7 @@ async fn main() -> anyhow::Result<()> {
                         }
                         if locked {
                             locked = false;
-                            if !ui_open && !osk_open && !panel_open && !auth_open {
+                            if !ui_open && !osk_open && !panel_open && !start_open && !auth_open {
                                 input.ui(false);
                                 input.pass().await;
                             }
@@ -916,7 +944,7 @@ async fn main() -> anyhow::Result<()> {
                         if typing == Some(Field::Password) {
                             let _ = osk.send(osk::Cmd::Close);
                         }
-                        if !ui_open && !osk_open && !panel_open {
+                        if !ui_open && !osk_open && !panel_open && !start_open {
                             input.ui(false);
                             input.pass().await;
                         }
@@ -966,6 +994,13 @@ async fn main() -> anyhow::Result<()> {
             _ = hup.recv() => break,
         };
         for o in outs {
+            // Whatever else opens, the apps menu makes way.
+            if let Out::Do(
+                Action::Menu | Action::QuickSettings | Action::PowerMenu | Action::Panel(_) | Action::Settings | Action::Home | Action::WsPrev | Action::WsNext,
+            ) = &o
+            {
+                let _ = start.send(start::Cmd::Close);
+            }
             match o {
                 // Locked: the power button may still put it to sleep.
                 Out::Do(a) if locked && a != Action::Sleep => log::debug!("locked: not {a:?}"),
@@ -1039,7 +1074,7 @@ async fn main() -> anyhow::Result<()> {
                 // The apps menu is the PC profile's: the game one has the
                 // launcher, unless its dock was given the button.
                 Out::Do(Action::StartMenu)
-                    if crate::profile::current() != "pc" && !config::Config::load().bar_side(true).items.iter().any(|i| i == "start") =>
+                    if crate::profile::current() != "pc" && !config::Config::load().start_in_game() =>
                 {
                     let _ = start.send(start::Cmd::Close);
                 }

@@ -623,6 +623,7 @@ impl Cursor {
         let edge = &m.edge.as_ref().unwrap().1;
         // Window pixels for monitor points: 16.16 fixed point.
         let pic = m.win.as_ref().zip(m.live.as_ref().and_then(|l| l.raw().map(|r| (r, l.k(m.win.as_ref().unwrap().size.0)))));
+        let see_through = m.live.as_ref().is_some_and(|l| l.alpha());
         let Some(pool) = ({
             let len = (side * side * 4) as usize;
             if self.pool.as_ref().is_none_or(|p| p.len() < len * 4) {
@@ -636,7 +637,9 @@ impl Cursor {
             return;
         };
         let mid = side as f32 / 2.0;
-        let bg = [32u32, 26, 24]; // BGR
+        // Where no window is: the wallpaper (else a plain dark).
+        let wall = self.output.as_deref().and_then(crate::wall::backdrop);
+        let dark = [32u32, 26, 24]; // BGR
         let side_u = side as usize;
         for y in 0..side_u {
             let row = &edge[y * side_u..][..side_u];
@@ -648,6 +651,11 @@ impl Cursor {
                 let sx0 = (fx + (0.5 - mid) / zoom - w.at.0) * k - 0.5;
                 ((sx0 * 65536.0) as i64, (k / zoom * 65536.0) as i64, (sy * 65536.0) as i64, pw, ph, rgba)
             });
+            // The wallpaper at this pixel of the magnifier.
+            let under = |x: usize| -> [u32; 3] {
+                let (px, py) = (fx + (x as f32 + 0.5 - mid) / zoom, fy + dy / zoom);
+                wall.as_ref().map_or(dark, |b| b.at(px, py))
+            };
             for x in 0..side_u {
                 let (base, w) = row[x];
                 let o = x * 4;
@@ -662,11 +670,18 @@ impl Cursor {
                         let (tx, ty) = (((sx >> 8) & 0xff) as u32, ((sy >> 8) & 0xff) as u32);
                         let at = |xx: isize, yy: isize| -> [u32; 3] {
                             if xx < 0 || yy < 0 || xx >= pw as isize || yy >= ph as isize {
-                                return bg;
+                                return under(x);
                             }
                             let i = (yy as usize * pw + xx as usize) * 4;
-                            let p = &data[i..i + 3];
-                            if rgba { [p[2] as u32, p[1] as u32, p[0] as u32] } else { [p[0] as u32, p[1] as u32, p[2] as u32] }
+                            let p = &data[i..i + 4];
+                            let c = if rgba { [p[2] as u32, p[1] as u32, p[0] as u32] } else { [p[0] as u32, p[1] as u32, p[2] as u32] };
+                            // A see-through window over the wallpaper
+                            // (premultiplied: what shows under it is added).
+                            if see_through && p[3] < 255 {
+                                let (u, keep) = (under(x), 255 - p[3] as u32);
+                                return [c[0] + u[0] * keep / 255, c[1] + u[1] * keep / 255, c[2] + u[2] * keep / 255];
+                            }
+                            c
                         };
                         let (a, b, c, d) = (at(x0, y0), at(x0 + 1, y0), at(x0, y0 + 1), at(x0 + 1, y0 + 1));
                         let mut v = [0u32; 3];
@@ -677,7 +692,7 @@ impl Cursor {
                         }
                         v
                     }
-                    _ => bg,
+                    _ => under(x),
                 };
                 // The shell's own overlays over the window.
                 let mut col = col;

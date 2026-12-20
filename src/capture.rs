@@ -241,7 +241,8 @@ impl Capture {
             bail!("capture session stopped");
         }
         let (w, h) = self.state.session.size.context("no buffer size")?;
-        let format = *[XBGR, ABGR, XRGB, ARGB]
+        // With alpha first: a see-through window shows what is under it.
+        let format = *[ABGR, ARGB, XBGR, XRGB]
             .iter()
             .find(|f| self.state.session.formats.contains(f))
             .context("no usable shm format")?;
@@ -394,6 +395,11 @@ impl Live {
             let data = unsafe { std::slice::from_raw_parts(self.map as *const u8, self.len) };
             (data, self.w as usize, self.h as usize, self.format == ABGR || self.format == XBGR)
         })
+    }
+
+    /// Its pixels carry alpha (premultiplied): a see-through window.
+    pub fn alpha(&self) -> bool {
+        self.format == ARGB || self.format == ABGR
     }
 
     /// Pixels to a logical px of a window that is `logical_w` wide.

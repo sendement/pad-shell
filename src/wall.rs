@@ -38,6 +38,35 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 
 pub const PAGE: &str = "wall";
 
+/// The wallpaper of a monitor as drawn, for the magnifier (src/cursor.rs):
+/// what it shows where no window is.
+pub struct Backdrop {
+    pub w: usize,
+    pub h: usize,
+    /// Its pixels per logical point.
+    pub k: f32,
+    /// RGB, row after row.
+    pub rgb: Vec<u8>,
+}
+
+static BACKDROPS: Mutex<Option<HashMap<String, std::sync::Arc<Backdrop>>>> = Mutex::new(None);
+
+/// The wallpaper drawn on this monitor.
+pub fn backdrop(output: &str) -> Option<std::sync::Arc<Backdrop>> {
+    BACKDROPS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(output).cloned()
+}
+
+impl Backdrop {
+    /// The colour at (x, y) logical points on the monitor, BGR as the
+    /// magnifier mixes them; the edge's past the picture.
+    pub fn at(&self, x: f32, y: f32) -> [u32; 3] {
+        let px = ((x * self.k) as isize).clamp(0, self.w as isize - 1) as usize;
+        let py = ((y * self.k) as isize).clamp(0, self.h as isize - 1) as usize;
+        let i = (py * self.w + px) * 3;
+        [self.rgb[i + 2] as u32, self.rgb[i + 1] as u32, self.rgb[i] as u32]
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -891,6 +920,10 @@ impl Walls {
         let (buffer, canvas) = pool.create_buffer(iw, ih, stride, wl_shm::Format::Xrgb8888)?;
         for (to, p) in canvas.chunks_exact_mut(4).zip(fit.pixels()) {
             to.copy_from_slice(&[p[2], p[1], p[0], 255]);
+        }
+        if let Some(name) = self.outputs.info(&self.sheets[i].output).and_then(|o| o.name) {
+            let b = Backdrop { w: w as usize, h: h as usize, k: w as f32 / size.0.max(1) as f32, rgb: fit.into_raw() };
+            BACKDROPS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(name, std::sync::Arc::new(b));
         }
         let s = &mut self.sheets[i];
         let surface = s.layer.wl_surface();

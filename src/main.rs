@@ -3,6 +3,7 @@ mod apps;
 mod auth;
 mod bar;
 mod btagent;
+mod cards;
 mod capture;
 mod chord;
 mod code;

@@ -43,7 +43,13 @@ pub enum Which {
     Notes,
     /// One program of the tray (`tray::tag`), its menu unfolded.
     App(u64),
+    /// The clock's, the battery's, a workspace's (src/cards.rs).
+    Card(crate::cards::Card),
 }
+
+/// A card waits so long under the mouse before it shows: one only passed
+/// over shows nothing.
+const CARD_WAIT: Duration = Duration::from_millis(400);
 
 /// Where on the dock it is.
 #[derive(Debug, Clone)]
@@ -115,6 +121,9 @@ const PEEK: f32 = 9.0;
 const CARD: Vec2 = Vec2::new(400.0, 78.0);
 const CARD_GAP: f32 = 8.0;
 const LIST_W: f32 = 340.0;
+/// The clock's month: where its first row of days is, and the rows' step.
+const MONTH_TOP: f32 = 130.0;
+const MONTH_ROW: f32 = 28.0;
 /// The mouse may be off the icon and the list for so long.
 const GRACE: Duration = Duration::from_millis(350);
 const TAP: f32 = 12.0;
@@ -328,6 +337,8 @@ struct Popup {
     press: Option<Press>,
     dirty: bool,
     last: Instant,
+    /// A card to show once the mouse has stayed on its item.
+    waiting: Option<(Which, Place, Instant)>,
 }
 
 fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
@@ -366,6 +377,7 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
         press: None,
         dirty: false,
         last: Instant::now(),
+        waiting: None,
     };
     let mut event_loop = EventLoop::<Popup>::try_new()?;
     WaylandSource::new(conn.clone(), queue).insert(event_loop.handle()).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -381,12 +393,15 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
     loop {
         let wait = if p.moving() {
             Some(Duration::from_millis(4))
-        } else if !p.toasts.is_empty() || p.list.is_some() {
+        } else if !p.toasts.is_empty() || p.list.is_some() || p.waiting.is_some() {
             Some(Duration::from_millis(50))
         } else {
             None
         };
         event_loop.dispatch(wait, &mut p)?;
+        if let Some((which, at, _)) = p.waiting.take_if(|w| w.2.elapsed() >= CARD_WAIT) {
+            p.open(which, at, false, &qh);
+        }
         p.step();
         p.render(&qh);
         let _ = conn.flush();
@@ -455,11 +470,13 @@ impl Popup {
                 }
             }
             Cmd::Leave => {
+                self.waiting = None;
                 if let Some(l) = &mut self.list {
                     l.on_icon = false;
                 }
             }
             Cmd::Dock { which, at, tap } => {
+                self.waiting = None;
                 if let Some(l) = self.list.as_mut().filter(|l| l.which == which && l.at.output == at.output && l.closing.is_none()) {
                     if tap && l.sticky {
                         l.closing = Some(Instant::now());
@@ -470,43 +487,58 @@ impl Popup {
                     self.region();
                     return;
                 }
-                self.drop_surf(1);
-                self.looked();
-                if which == Which::Notes {
-                    // Their cards would be in the way, and say the same.
-                    self.toasts.iter_mut().filter(|t| t.closing.is_none()).for_each(|t| t.closing = Some(Instant::now()));
-                    notes::watch(true);
+                // A card waits a moment, unless one is out already: then
+                // the mouse goes from item to item.
+                let shown = self.list.as_ref().is_some_and(|l| l.closing.is_none());
+                if matches!(which, Which::Card(_)) && !tap && !shown {
+                    self.waiting = Some((which, at, Instant::now()));
+                    return;
                 }
-                self.list = Some(List {
-                    which,
-                    stuck: crate::theme::get().lists,
-                    since: Instant::now(),
-                    closing: None,
-                    sticky: tap,
-                    on_icon: !tap,
-                    on_list: false,
-                    left: None,
-                    open: match which {
-                        Which::App(t) => tray::by_tag(t).map(|i| {
-                            if i.menu_path.is_some() && i.menu.is_none() {
-                                tray::act(tray::Do::Menu(i.svc.clone(), 0));
-                            }
-                            format!("t:{}", i.svc)
-                        }),
-                        _ => None,
-                    },
-                    scroll: 0.0,
-                    rect: Rect::NOTHING,
-                    all: 0.0,
-                    hits: Vec::new(),
-                    hover: None,
-                    at: at.clone(),
-                });
-                // All of the monitor but the dock: for a tap elsewhere.
-                let stuck = self.list.as_ref().and_then(|l| l.stuck).map(|_| (0, 0));
-                self.surfs[1] = self.surface(&at.output, "pad-shell-list", Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT, (0, 0), stuck, qh);
+                self.open(which, at, tap, qh);
             }
         }
+    }
+
+    fn open(&mut self, which: Which, at: Place, tap: bool, qh: &QueueHandle<Popup>) {
+        self.dirty = true;
+        self.drop_surf(1);
+        self.looked();
+        if let Which::Card(c) = which {
+            crate::cards::fresh(c);
+        }
+        if which == Which::Notes {
+            // Their cards would be in the way, and say the same.
+            self.toasts.iter_mut().filter(|t| t.closing.is_none()).for_each(|t| t.closing = Some(Instant::now()));
+            notes::watch(true);
+        }
+        self.list = Some(List {
+            which,
+            stuck: crate::theme::get().lists,
+            since: Instant::now(),
+            closing: None,
+            sticky: tap,
+            on_icon: !tap,
+            on_list: false,
+            left: None,
+            open: match which {
+                Which::App(t) => tray::by_tag(t).map(|i| {
+                    if i.menu_path.is_some() && i.menu.is_none() {
+                        tray::act(tray::Do::Menu(i.svc.clone(), 0));
+                    }
+                    format!("t:{}", i.svc)
+                }),
+                _ => None,
+            },
+            scroll: 0.0,
+            rect: Rect::NOTHING,
+            all: 0.0,
+            hits: Vec::new(),
+            hover: None,
+            at: at.clone(),
+        });
+        // All of the monitor but the dock: for a tap elsewhere.
+        let stuck = self.list.as_ref().and_then(|l| l.stuck).map(|_| (0, 0));
+        self.surfs[1] = self.surface(&at.output, "pad-shell-list", Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT, (0, 0), stuck, qh);
     }
 
     /// The list that was open till now: its notifications were seen.
@@ -852,6 +884,18 @@ impl Popup {
 
     /// A tap or a click on a line.
     fn first(&mut self, key: &str) {
+        // The month on the clock's card.
+        if let Some(by) = key.strip_prefix("m:").and_then(|b| b.parse().ok()) {
+            crate::cards::turn(by);
+            self.dirty = true;
+            return;
+        }
+        if crate::cards::go(key) {
+            if let Some(l) = &mut self.list {
+                l.closing = Some(Instant::now());
+            }
+            return;
+        }
         let Some(line) = self.lines().into_iter().find(|l| l.key == key && l.live()) else { return };
         let mut shut = true;
         match line.kind {
@@ -956,6 +1000,7 @@ fn lines_of(l: &List) -> Vec<Line> {
         Which::Tray => tray::page(l.open.as_deref()),
         Which::Notes => notes::page(l.open.as_deref()),
         Which::App(t) => tray::page_one(t, l.open.as_deref()),
+        Which::Card(c) => crate::cards::lines(c),
     };
     // The panel's own.
     all.retain(|l| !matches!(l.kind, Kind::Link { .. }));
@@ -1159,6 +1204,7 @@ fn list(p: &Painter, pics: &mut Textures, l: &mut List, lines: &[Line], size: Ve
             Kind::Rule => 9.0,
             Kind::Note { .. } | Kind::Item { .. } => (words + 14.0).max(44.0),
             Kind::Text => words + 18.0,
+            Kind::Month(ref m) => MONTH_TOP + ((m.skip + m.days).div_ceil(7)) as f32 * MONTH_ROW + 8.0,
             _ => 32.0,
         };
         rows.push((line, title, body, words, all, h));
@@ -1278,6 +1324,50 @@ fn list(p: &Painter, pics: &mut Textures, l: &mut List, lines: &[Line], size: Ve
             }
             Kind::Button { .. } => {
                 text(right - title_w)
+            }
+            Kind::Info(v) => {
+                text(q.left() + 10.0);
+                let room = (inner - title_w - 34.0).max(40.0);
+                let g = cut(&p, v, 12.5, DIM, room, 1);
+                p.galley(pos2(right - g.size().x, mid - g.size().y / 2.0), g, DIM);
+            }
+            Kind::Month(m) => {
+                let w = q.width();
+                let at = |x: f32, y: f32| pos2(q.left() + x, q.top() + y);
+                p.text(at(12.0, 8.0), Align2::LEFT_TOP, &m.clock, FontId::proportional(30.0), FG);
+                p.text(at(13.0, 46.0), Align2::LEFT_TOP, &m.date, FontId::proportional(12.5), DIM);
+                let mid = q.top() + 84.0;
+                p.text(pos2(q.center().x, mid), Align2::CENTER_CENTER, &m.title, FontId::proportional(14.0), FG);
+                for (x, s) in [(q.left() + 24.0, -1i32), (q.right() - 24.0, 1)] {
+                    let c = pos2(x, mid);
+                    let k = s as f32;
+                    let r = Rect::from_center_size(c, vec2(36.0, 28.0));
+                    if l.hover.is_some_and(|h| r.contains(h)) {
+                        p.rect_filled(r, 8.0, BOX);
+                    }
+                    p.add(egui::Shape::line(vec![c + vec2(-3.0 * k, -6.0), c + vec2(3.0 * k, 0.0), c + vec2(-3.0 * k, 6.0)], Stroke::new(2.0, FG)));
+                    l.hits.push((r.intersect(view), format!("m:{s}")));
+                }
+                if m.today.is_none() {
+                    // Back to this month.
+                    l.hits.push((Rect::from_center_size(pos2(q.center().x, mid), vec2(w - 100.0, 26.0)).intersect(view), "m:0".into()));
+                }
+                let one = (w - 16.0) / 7.0;
+                let cell = |i: u32, y: f32| pos2(q.left() + 8.0 + (i as f32 + 0.5) * one, y);
+                let top = q.top() + MONTH_TOP - MONTH_ROW / 2.0 - 16.0;
+                for (i, n) in ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"].iter().enumerate() {
+                    p.text(cell(i as u32, top), Align2::CENTER_CENTER, n, FontId::proportional(11.0), DIM);
+                }
+                for day in 1..=m.days {
+                    let i = m.skip + day - 1;
+                    let c = cell(i % 7, q.top() + MONTH_TOP + (i / 7) as f32 * MONTH_ROW);
+                    let now = m.today == Some(day);
+                    if now {
+                        p.circle_filled(c, 12.5, ACCENT);
+                    }
+                    let col = if now { Color32::WHITE } else if i % 7 > 4 { Color32::from_rgb(240, 160, 150) } else { FG };
+                    p.text(c, Align2::CENTER_CENTER, day.to_string(), FontId::proportional(13.0), col);
+                }
             }
             _ => text(q.left() + 10.0),
         }

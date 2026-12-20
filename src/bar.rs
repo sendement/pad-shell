@@ -10,6 +10,7 @@
 
 use crate::config::{BarSide, Config};
 use crate::edge::{self, Corners};
+use crate::cards::Card;
 use crate::popup::{self, Which};
 use crate::{notes, tray};
 use crate::switcher::{Gl, init_egl};
@@ -1650,6 +1651,9 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
         let which = match *id {
             "tray" => Hit::Pop(Which::Tray),
             "notes" => Hit::Pop(Which::Notes),
+            // Cards when pointed at (src/cards.rs).
+            "clock" => Hit::Pop(Which::Card(Card::Clock)),
+            "battery" => Hit::Pop(Which::Card(Card::Battery)),
             "start" => Hit::Start,
             "panel" => Hit::Panel,
             "layout" => Hit::Layout,
@@ -1933,6 +1937,8 @@ impl Bar {
                 PointerEventKind::Leave { .. } => None,
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => at.and_then(|(h, p)| match h {
                     Hit::Pop(w) => Some((w, p)),
+                    // A workspace's dot: what is open there.
+                    Hit::Space(ws) if ws > 0 => Some((Which::Card(Card::Desk(ws)), p)),
                     _ => None,
                 }),
                 _ => continue,

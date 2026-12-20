@@ -29,6 +29,8 @@ pub const ACCENTS: &[(&str, &str, &str, [(u8, u8, u8); 3])] = &[
     ("green", "Green", "Зелёный", [(58, 158, 88), (160, 232, 176), (150, 222, 166)]),
     ("teal", "Teal", "Бирюзовый", [(28, 148, 160), (140, 222, 228), (130, 212, 218)]),
     ("grey", "Grey", "Серый", [(104, 112, 130), (200, 206, 220), (186, 192, 206)]),
+    // Taken from the wallpaper (src/wall.rs); these while there is none.
+    ("wallpaper", "From the wallpaper", "По обоям", [(70, 120, 220), (150, 190, 255), (140, 175, 245)]),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -70,10 +72,14 @@ impl Theme {
     fn of(cfg: &Config) -> Theme {
         let bar_glass = cfg.bar_glass.unwrap_or(cfg.theme_glass).clamp(0.3, 1.0);
         let as_dock = cfg.panel_like_dock();
-        let colors = ACCENTS
-            .iter()
-            .find(|a| a.0 == cfg.theme_accent)
-            .map_or(BASE, |a| a.3.map(|(r, g, b)| Color32::from_rgb(r, g, b)));
+        let wall = (cfg.theme_accent == "wallpaper").then(|| crate::wall::accent().1).flatten();
+        let grey = || ACCENTS.iter().find(|a| a.0 == "grey").map(|a| a.3);
+        let colors = match cfg.theme_accent.as_str() {
+            // A grey wallpaper: the grey accent.
+            "wallpaper" => wall.or_else(|| crate::wall::accent().0.gt(&0).then(grey).flatten()),
+            id => ACCENTS.iter().find(|a| a.0 == id).map(|a| a.3),
+        }
+        .map_or(BASE, |c| c.map(|(r, g, b)| Color32::from_rgb(r, g, b)));
         let stick = |shape: &str, corners: &str| (shape == "stick").then(|| Corners::of(if corners == "bar" { &cfg.bar_corners } else { corners }));
         Theme {
             start: stick(&cfg.start_shape, &cfg.start_corners).filter(|_| cfg.start_style != "ubuntu"),
@@ -129,6 +135,8 @@ struct Cache {
     theme: Theme,
     checked: Instant,
     stamp: Option<SystemTime>,
+    /// The wallpaper's accent, as many times taken (src/wall.rs).
+    wall: u64,
 }
 
 static NOW: Mutex<Option<Cache>> = Mutex::new(None);
@@ -141,14 +149,15 @@ pub fn get() -> Theme {
         return c.theme;
     }
     let stamp = std::fs::metadata(crate::config::path()).and_then(|m| m.modified()).ok();
+    let wall = crate::wall::accent().0;
     match c.as_mut() {
-        Some(c) if c.stamp == stamp => {
+        Some(c) if c.stamp == stamp && c.wall == wall => {
             c.checked = Instant::now();
             c.theme
         }
         _ => {
             let theme = Theme::of(&Config::load());
-            *c = Some(Cache { theme, checked: Instant::now(), stamp });
+            *c = Some(Cache { theme, checked: Instant::now(), stamp, wall });
             theme
         }
     }
@@ -288,6 +297,25 @@ pub fn apply_hypr() {
             _ => std::thread::sleep(std::time::Duration::from_millis(400)),
         }
     }
+}
+
+/// Read the theme again at the next look: its settings changed.
+pub fn forget() {
+    *NOW.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The wallpaper's colour was taken anew: with the accent from it, the
+/// theme now, Hyprland's frames and the docks drawn again.
+pub fn wall_changed() {
+    if Config::load().theme_accent != "wallpaper" {
+        return;
+    }
+    forget();
+    let _ = std::thread::Builder::new().name("theme-wall".into()).spawn(|| {
+        apply_hypr();
+        crate::bar::redraw();
+        crate::dash::redraw();
+    });
 }
 
 /// A full-screen window is under the bar's islands somewhere.

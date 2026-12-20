@@ -734,7 +734,14 @@ fn gather_loop(tx: channel::Sender<Cmd>) {
         .name("bar-files".into())
         .spawn(move || {
             let dirs = [crate::config::path().parent().map(std::path::Path::to_owned), Some(crate::profile::state_dir())];
-            if let Err(e) = watch(dirs.into_iter().flatten(), || files.send(()).is_ok()) {
+            // The look may be what changed (the accent alone changes no
+            // data): the theme read again and the dock drawn again too.
+            let changed = || {
+                crate::theme::forget();
+                redraw();
+                files.send(()).is_ok()
+            };
+            if let Err(e) = watch(dirs.into_iter().flatten(), changed) {
                 log::warn!("dock: watching the settings: {e}");
             }
         })

@@ -697,6 +697,125 @@ pub fn behind() -> Option<Option<egui::ColorImage>> {
     lock(&BEHIND).take()
 }
 
+/// The accent taken from the wallpaper (accent, focus frame, light accent),
+/// and how many times it was taken: the theme looks again when that grows.
+static ACCENT: Mutex<(u64, Option<[(u8, u8, u8); 3]>)> = Mutex::new((0, None));
+
+pub fn accent() -> (u64, Option<[(u8, u8, u8); 3]>) {
+    let a = *lock(&ACCENT);
+    if a.0 > 0 {
+        return a;
+    }
+    // Another process (the settings' module): as the shell saved it.
+    match std::fs::read_to_string(accent_file()) {
+        Ok(t) => (1, parse_accent(&t)),
+        Err(_) => a,
+    }
+}
+
+/// Where the shell keeps it for its other processes: "r g b" three lines,
+/// or "none" for a grey picture.
+fn accent_file() -> PathBuf {
+    crate::profile::state_dir().join("wall-accent")
+}
+
+fn parse_accent(t: &str) -> Option<[(u8, u8, u8); 3]> {
+    let c: Vec<(u8, u8, u8)> = t
+        .lines()
+        .filter_map(|l| {
+            let v: Vec<u8> = l.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+            (v.len() == 3).then(|| (v[0], v[1], v[2]))
+        })
+        .collect();
+    c.try_into().ok()
+}
+
+fn take_accent(img: &DynamicImage) {
+    let a = accent_of(img);
+    {
+        let mut g = lock(&ACCENT);
+        if g.1 == a && g.0 > 0 {
+            return;
+        }
+        *g = (g.0 + 1, a);
+    }
+    let text = a.map_or("none\n".to_owned(), |c| c.iter().map(|(r, g, b)| format!("{r} {g} {b}\n")).collect());
+    let path = accent_file();
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    if let Err(e) = std::fs::write(&path, text) {
+        log::warn!("wallpaper: its colour: {e}");
+    }
+    crate::theme::wall_changed();
+}
+
+/// The wallpaper's own colour, as Material's dynamic colour does it in
+/// short: the hue that most of the colourful pixels share (grey, very dark
+/// and very light ones left out), made as light and as strong as the
+/// built-in accents are, so text on it and frames in it read the same.
+/// None for a grey picture.
+pub fn accent_of(img: &DynamicImage) -> Option<[(u8, u8, u8); 3]> {
+    let small = img.resize_exact(96, 96, FilterType::Triangle).to_rgb8();
+    const BINS: usize = 36;
+    let mut score = [0f32; BINS];
+    let mut sat = [0f32; BINS];
+    for p in small.pixels() {
+        let (h, s, v) = hsv(p[0], p[1], p[2]);
+        if s < 0.18 || !(0.18..=0.98).contains(&v) {
+            continue;
+        }
+        let w = s * v.sqrt();
+        let b = ((h / 360.0 * BINS as f32) as usize).min(BINS - 1);
+        score[b] += w;
+        sat[b] += s * w;
+    }
+    // Neighbouring bins count with each one: a hue split in two still wins.
+    let near = |i: usize| score[(i + BINS - 1) % BINS] * 0.5 + score[i] + score[(i + 1) % BINS] * 0.5;
+    let best = (0..BINS).max_by(|a, b| near(*a).total_cmp(&near(*b)))?;
+    let total: f32 = score.iter().sum();
+    // Too little colour in it: no accent of its own.
+    if total < 96.0 * 96.0 * 0.03 || score[best] <= 0.0 {
+        return None;
+    }
+    let hue = (best as f32 + 0.5) * 360.0 / BINS as f32;
+    let s = (sat[best] / score[best]).clamp(0.4, 0.72);
+    let k = s / 0.72;
+    Some([hsl(hue, s, 0.56), hsl(hue, (1.0 * k).max(0.6), 0.79), hsl(hue, (0.84 * k).max(0.5), 0.75)])
+}
+
+fn hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let (r, g, b) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let d = max - min;
+    let h = if d <= 0.0 {
+        0.0
+    } else if max == r {
+        60.0 * ((g - b) / d).rem_euclid(6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    (h, if max <= 0.0 { 0.0 } else { d / max }, max)
+}
+
+fn hsl(h: f32, s: f32, l: f32) -> (u8, u8, u8) {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r, g, b) = match (h / 60.0) as u32 % 6 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let u = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    (u(r), u(g), u(b))
+}
+
 fn tell_behind(img: Option<&DynamicImage>) {
     let img = img.map(|i| {
         let i = if i.width() > 1920 { i.resize(1920, 1920, FilterType::Triangle) } else { i.clone() }.to_rgb8();
@@ -910,6 +1029,7 @@ impl Walls {
             }
         }
         tell_behind(Some(&img));
+        take_accent(&img);
         log::info!("wallpaper {} ({}x{}, {:?})", path.display(), img.width(), img.height(), t.elapsed());
     }
 
@@ -1003,6 +1123,37 @@ delegate_noop!(Walls: ignore wp_viewport::WpViewport);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn picture(f: impl Fn(u32, u32) -> [u8; 3]) -> DynamicImage {
+        DynamicImage::ImageRgb8(image::RgbImage::from_fn(200, 120, |x, y| image::Rgb(f(x, y))))
+    }
+
+    #[test]
+    fn the_colour_kept_for_the_others() {
+        assert_eq!(parse_accent("70 120 220\n150 190 255\n140 175 245\n"), Some([(70, 120, 220), (150, 190, 255), (140, 175, 245)]));
+        assert_eq!(parse_accent("none\n"), None);
+        assert_eq!(parse_accent("1 2\n"), None);
+    }
+
+    #[test]
+    fn the_wallpapers_own_colour() {
+        let blue = accent_of(&picture(|x, _| if x < 150 { [30, 50, 200] } else { [10, 10, 12] })).unwrap();
+        let h = hsv(blue[0].0, blue[0].1, blue[0].2).0;
+        assert!((215.0..245.0).contains(&h), "{blue:?} {h}");
+        // As light as the built-in accents: text on it reads the same.
+        let (_, _, v) = hsv(blue[0].0, blue[0].1, blue[0].2);
+        assert!((0.7..0.95).contains(&v), "{blue:?}");
+        assert!(blue[1].0 > blue[0].0 && blue[1].2 >= blue[0].2, "the frame lighter: {blue:?}");
+        let orange = accent_of(&picture(|_, y| if y < 80 { [230, 120, 30] } else { [40, 40, 40] })).unwrap();
+        let h = hsv(orange[0].0, orange[0].1, orange[0].2).0;
+        assert!((15.0..40.0).contains(&h), "{orange:?} {h}");
+        // Grey: none of its own.
+        assert_eq!(accent_of(&picture(|x, y| { let g = ((x + y) % 255) as u8; [g, g, g] })), None);
+        // A little red in much grey still gives red, not grey.
+        let red = accent_of(&picture(|x, y| if x < 40 && y < 40 { [200, 30, 40] } else { [90, 92, 95] })).unwrap();
+        let h = hsv(red[0].0, red[0].1, red[0].2).0;
+        assert!(!(20.0..340.0).contains(&h), "{red:?} {h}");
+    }
 
     #[test]
     fn small_is_what_must_be_stretched() {

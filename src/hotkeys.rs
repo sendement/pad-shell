@@ -43,6 +43,7 @@ const ACTS: &[(&str, &str, &str, &str, Action)] = &[
     ("lock", "shell", "Lock", "Заблокировать", Action::Lock),
     ("screen_off", "shell", "Screen off", "Погасить экран", Action::ScreenOff),
     ("fullscreen", "windows", "Full screen", "На весь экран", Action::Fullscreen),
+    ("maximize", "windows", "Maximize, the dock stays", "Развернуть, док остаётся", Action::Maximize),
     ("float", "windows", "Floating window", "Плавающее окно", Action::FloatToggle),
     ("close", "windows", "Close the window", "Закрыть окно", Action::Close),
     ("focus_left", "windows", "To the window at the left", "К окну слева", Action::Focus(Dir::Left)),
@@ -62,7 +63,7 @@ const ACTS: &[(&str, &str, &str, &str, Action)] = &[
 ];
 
 /// The chords a keyboard has from the start; those of hyprland.lua give way.
-const KEYS_SET: [(&str, &str); 16] = [
+const KEYS_SET: [(&str, &str); 17] = [
     ("SUPER + Tab", "switcher"),
     ("SUPER + SPACE", "layout"),
     ("SUPER + A", "panel"),
@@ -75,6 +76,7 @@ const KEYS_SET: [(&str, &str); 16] = [
     ("XF86AudioNext", "track_next"),
     ("XF86AudioPrev", "track_prev"),
     ("SUPER + Q", "close"),
+    ("SUPER + M", "maximize"),
     ("SUPER + ALT + T", "terminal"),
     ("SUPER + W", "browser"),
     ("SUPER + S", "hidden"),

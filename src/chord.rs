@@ -111,6 +111,8 @@ pub enum Action {
     MoveNext,
     Focus(Dir),
     Fullscreen,
+    /// The whole workspace, the dock left in sight.
+    Maximize,
     FloatToggle,
     Close,
     Osk,

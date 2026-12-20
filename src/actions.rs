@@ -99,6 +99,10 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
             h.dispatch("hl.dsp.window.fullscreen({ mode = \"fullscreen\", action = \"toggle\" })")
                 .await
         }
+        Action::Maximize => {
+            h.dispatch("hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"toggle\" })")
+                .await
+        }
         Action::FloatToggle => h.dispatch("hl.dsp.window.float({ action = \"toggle\" })").await,
         Action::Close => {
             let w = h.json("activewindow").await?;

@@ -109,6 +109,20 @@ struct Dot {
     /// Configured; and whether it is off screen now.
     lens_ready: bool,
     lens_away: bool,
+    /// A frame asked of the compositor and not given yet, for the circle and
+    /// for the magnifier: nothing new is shown till it comes (one a refresh
+    /// of the screen). Not waited on past `FRAME_LOST` (a surface off screen
+    /// gets none).
+    dot_wait: Option<Instant>,
+    lens_wait: Option<Instant>,
+    /// Frames the magnifier got, counted for the log: since, how many.
+    lens_frames: (Option<Instant>, u32),
+}
+
+const FRAME_LOST: Duration = Duration::from_millis(100);
+
+fn waiting(w: Option<Instant>) -> bool {
+    w.is_some_and(|t| t.elapsed() < FRAME_LOST)
 }
 
 /// A magnifier (open, opening or closing).
@@ -204,8 +218,11 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let _ = ok.send(Ok(()));
     loop {
-        // Magnifiers redraw all the time (what is under them changes).
-        let wait = c.dots.iter().any(|d| d.mag.is_some()).then_some(Duration::from_millis(16));
+        // Magnifiers redraw with every frame of the screen (what is under
+        // them changes): woken by the frame itself; the timer only in case
+        // none comes.
+        let busy = c.dots.iter().any(|d| d.mag.is_some() || d.dot_wait.is_some() || d.lens_wait.is_some());
+        let wait = busy.then_some(FRAME_LOST);
         event_loop.dispatch(wait, &mut c)?;
         c.update(&qh);
         let _ = conn.flush();
@@ -215,6 +232,13 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
 /// Room around the circle for its shadow and glow.
 fn pad_for(look: &Look, size: u32) -> u32 {
     if look.shadow || look.glow { (size as f32 * 0.3).ceil() as u32 + 6 } else { 2 }
+}
+
+/// Room around the magnifier: its shadow and glow reach a quarter of its
+/// radius and 4 px past the ring (`Px::compose`), the shadow moved by
+/// (1.5, 3); and a pixel to spare.
+fn lens_pad(look: &Look, size: u32) -> u32 {
+    if look.shadow || look.glow { (size as f32 / 2.0 * 0.25 + 4.0 + 1.5f32.hypot(3.0) + 1.0).ceil() as u32 } else { 2 }
 }
 
 impl Cursor {
@@ -243,7 +267,7 @@ impl Cursor {
     }
 
     fn mag_side(&self) -> u32 {
-        self.lens.size + 2 * pad_for(&self.look, self.size)
+        self.lens.size + 2 * pad_for(&self.look, self.size).max(lens_pad(&self.look, self.lens.size))
     }
 
     fn command(&mut self, cmd: Cmd, qh: &QueueHandle<Cursor>) {
@@ -270,6 +294,9 @@ impl Cursor {
                         lens,
                         lens_ready: false,
                         lens_away: false,
+                        dot_wait: None,
+                        lens_wait: None,
+                        lens_frames: (None, 0),
                     });
                 }
             }
@@ -325,9 +352,15 @@ impl Cursor {
     }
 
     /// Bring every circle (and magnifier) to where it should be.
-    fn update(&mut self, _qh: &QueueHandle<Cursor>) {
+    fn update(&mut self, qh: &QueueHandle<Cursor>) {
         let side = self.side() as f32;
         for i in 0..self.dots.len() {
+            let d = &mut self.dots[i];
+            for w in [&mut d.dot_wait, &mut d.lens_wait] {
+                if w.is_some() && !waiting(*w) {
+                    *w = None;
+                }
+            }
             // Magnifier: grow or shrink, gone when shrunk.
             let mut mag_shown = false;
             if let Some(m) = &mut self.dots[i].mag {
@@ -347,10 +380,22 @@ impl Cursor {
                     mag_shown = true;
                 }
             }
-            if mag_shown {
-                self.draw_mag(i);
+            if mag_shown && self.dots[i].lens_wait.is_none() {
+                self.draw_mag(i, qh);
+                // Nothing new to show: still a frame asked, to look again
+                // at the next one.
+                let d = &mut self.dots[i];
+                if d.lens_wait.is_none() && d.mag.is_some() {
+                    let s = d.lens.wl_surface();
+                    s.frame(qh, s.clone());
+                    s.commit();
+                    d.lens_wait = Some(Instant::now());
+                }
             }
             let d = &self.dots[i];
+            if d.dot_wait.is_some() {
+                continue;
+            }
             let want = if mag_shown {
                 None
             } else {
@@ -366,6 +411,8 @@ impl Cursor {
             match want {
                 Some((x, y)) => {
                     self.dots[i].layer.set_margin(y, 0, 0, x);
+                    surface.frame(qh, surface.clone());
+                    self.dots[i].dot_wait = Some(Instant::now());
                     if look_changed || !shown_before {
                         self.draw_dot(&surface, down, i);
                     } else {
@@ -521,7 +568,7 @@ impl Cursor {
         out
     }
 
-    fn draw_mag(&mut self, i: usize) {
+    fn draw_mag(&mut self, i: usize, qh: &QueueHandle<Cursor>) {
         let side = self.mag_side();
         let (at, down) = (self.dots[i].at, self.dots[i].down);
         let Some((fx, fy)) = at else { return };
@@ -721,7 +768,9 @@ impl Cursor {
         d.lens.set_margin((fy - h).round() as i32, 0, 0, (fx - h).round() as i32);
         surface.damage_buffer(0, 0, side as i32, side as i32);
         if buffer.attach_to(&surface).is_ok() {
+            surface.frame(qh, surface.clone());
             surface.commit();
+            d.lens_wait = Some(Instant::now());
         }
     }
 }
@@ -964,7 +1013,28 @@ pub fn sheet(path: &std::path::Path) -> anyhow::Result<()> {
 impl CompositorHandler for Cursor {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, _: u32) {
+        // The loop draws what is new right after (see run).
+        for d in &mut self.dots {
+            if d.layer.wl_surface() == surface {
+                d.dot_wait = None;
+            }
+            if d.lens.wl_surface() == surface {
+                d.lens_wait = None;
+                if d.mag.is_some() {
+                    let (since, n) = &mut d.lens_frames;
+                    *n += 1;
+                    let t = *since.get_or_insert_with(Instant::now);
+                    if t.elapsed() >= Duration::from_secs(2) {
+                        log::debug!("lens: {:.0} frames/s", *n as f32 / t.elapsed().as_secs_f32());
+                        d.lens_frames = (Some(Instant::now()), 0);
+                    }
+                } else {
+                    d.lens_frames = (None, 0);
+                }
+            }
+        }
+    }
     fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
     fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
 }
@@ -1018,3 +1088,19 @@ delegate_output!(Cursor);
 delegate_layer!(Cursor);
 delegate_shm!(Cursor);
 delegate_registry!(Cursor);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_lens_shadow_fits() {
+        let look = Look { shadow: true, ..Look::default() };
+        let (size, r) = (336u32, 168.0f32);
+        let pad = lens_pad(&look, size) as f32;
+        // The farthest the shadow goes from the middle.
+        let far = r + 1.5f32.hypot(3.0) + r * 0.25 + 4.0;
+        assert!(r + pad >= far, "{pad}");
+        assert!(pad_for(&look, 40) < pad as u32);
+    }
+}

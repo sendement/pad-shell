@@ -105,13 +105,17 @@ impl Around {
             let beside = from < y + tall && to > y;
             if beside && into > -m {
                 let covers = f.joins && from <= y + 0.5 && to >= y + tall - 0.5;
-                let by = into + if covers { 0.0 } else { m };
+                // Along the dock from its start, and on past its end: up
+                // against it all the same, the dock's end flowing into it.
+                let after = f.joins && from <= y + 0.5 && !covers;
+                let by = into + if covers || after { 0.0 } else { m };
                 x += if lefts { by } else { -by };
                 *(if lefts { &mut left } else { &mut right }) = covers;
-                if covers {
+                if covers || after {
                     on_dock = Some(Rangef::new((y - a.top()) * z, (y + tall - a.top()) * z));
                 }
-                room[if lefts { 0 } else { 1 }] = m / 2.0;
+                // The dock fills the corner by the bar there.
+                room[if lefts { 0 } else { 1 }] = if after { 0.0 } else { m / 2.0 };
             } else if (if bottom { to > a.bottom() - round } else { from < a.top() + round }) && into <= 0.0 {
                 // It stands in that corner: half of what is between.
                 room[if lefts { 0 } else { 1 }] = -into / 2.0;
@@ -298,6 +302,12 @@ mod tests {
         assert!(!s.left && s.on && s.rect.left() == 78.0);
         let s = seat(around(Some(Foot { from: 0.0, to: 680.0, ..side })), vec2(400.0, 600.0), At::Left, false);
         assert!(s.left && s.rect.left() == 68.0 && s.on_dock.is_some());
+        // From the bar down past the dock's end: up against it, the dock
+        // flowing into it; its own corner below the dock round.
+        let s = seat(around(Some(Foot { from: 0.0, to: 300.0, ..side })), vec2(400.0, 600.0), At::Left, false);
+        assert!(!s.left && s.rect.left() == 68.0 && s.on_dock == Some(Rangef::new(0.0, 600.0)));
+        assert_eq!(s.rad(s.rect)[3], 16.0);
+        assert!(s.flares(s.rect).iter().all(|f| f.2 == 0.0 || f.0.x != 68.0 || f.0.y != 40.0));
     }
 
     #[test]

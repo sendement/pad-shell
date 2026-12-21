@@ -18,6 +18,8 @@ pub struct App {
     /// Its windows' class, if it says so.
     pub class: String,
     pub path: PathBuf,
+    /// What it opens: its MimeType, ";" between.
+    pub mimes: String,
     /// The main kind (`kind_of`).
     pub kind: &'static str,
     pub pic: Option<Pic>,
@@ -89,6 +91,7 @@ fn read(path: &Path, id: String) -> Option<App> {
         icon: ini("Icon").unwrap_or_default().to_owned(),
         class: ini("StartupWMClass").unwrap_or_default().to_owned(),
         path: path.to_owned(),
+        mimes: ini("MimeType").unwrap_or_default().to_owned(),
         kind: kind_of(ini("Categories").unwrap_or_default()),
         pic: None,
     })
@@ -227,6 +230,7 @@ mod tests {
             icon: String::new(),
             class: String::new(),
             path: PathBuf::new(),
+            mimes: String::new(),
             kind: "other",
             pic: None,
         }

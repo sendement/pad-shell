@@ -5,6 +5,7 @@ mod auth;
 mod bar;
 mod btagent;
 mod cards;
+mod defaults;
 mod dnd;
 mod night;
 mod pointer;

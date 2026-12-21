@@ -1,6 +1,7 @@
 mod actions;
 mod apps;
 mod autostart;
+mod awake;
 mod auth;
 mod backup;
 mod bar;
@@ -406,6 +407,8 @@ async fn main() -> anyhow::Result<()> {
     // Just woken: the press that woke it is not a new "sleep".
     let mut back_at: Option<Instant> = None;
     let mut idle_slept = false;
+    // Who keeps it awake, as last told in the log.
+    let mut kept_said: Option<String> = None;
     idle::spawn();
     night::spawn();
     autostart::spawn();
@@ -428,6 +431,7 @@ async fn main() -> anyhow::Result<()> {
         log::warn!("popups: {e:#}");
     }
     notes::spawn();
+    awake::spawn();
     steamnotes::spawn();
     tray::spawn();
     media::spawn();
@@ -536,12 +540,34 @@ async fn main() -> anyhow::Result<()> {
                 }
                 let cfg = config::Config::load();
                 let after = |m: u32| m > 0 && away >= Duration::from_secs(m as u64 * 60);
-                if !screen_off && after(cfg.idle_screen) {
+                // Programs that asked to stay awake (a video, a download):
+                // the screen stays lit for some, the machine up for more.
+                let dark_due = !screen_off && after(cfg.idle_screen);
+                let sleep_due = !idle_slept && after(cfg.idle_sleep);
+                let (kept_lit, kept_up) = if dark_due || sleep_due {
+                    tokio::task::spawn_blocking(move || {
+                        let lit = if dark_due { awake::kept(false) } else { None };
+                        let up = if sleep_due { lit.clone().or_else(|| awake::kept(true)) } else { None };
+                        (lit, up)
+                    })
+                    .await
+                    .unwrap_or_default()
+                } else {
+                    (None, None)
+                };
+                let kept = kept_up.clone().or(kept_lit.clone());
+                if kept != kept_said {
+                    if let Some(k) = &kept {
+                        log::info!("idle for {away:.0?}, kept awake by {k}");
+                    }
+                    kept_said = kept;
+                }
+                if dark_due && kept_lit.is_none() {
                     log::info!("idle for {away:.0?}: the screen goes dark");
                     screen_dark(&mut hypr, &mut screen_off, &input).await;
                     idle_dark = screen_off;
                 }
-                if !idle_slept && after(cfg.idle_sleep) {
+                if sleep_due && kept_up.is_none() {
                     idle_slept = true;
                     log::info!("idle for {away:.0?}: sleep");
                     if let Err(e) = off::sleep().await {

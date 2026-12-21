@@ -4202,7 +4202,12 @@ fn quick_section(d: &mut Draw, s: &mut Shown, levels: &Levels, net: &Net, body: 
     // The window is a little lower than the sheet: the big tiles give way.
     // The window is wide: all the small ones in one line.
     let wide = body.width() > 560.0;
-    let rest = if wide { 366.0 } else { 434.0 };
+    let (first, second) = small_tiles(levels);
+    // Rows and lines not there give their room to the big tiles.
+    let rows = |n: usize, cols: usize| n.div_ceil(cols);
+    let missing_rows = (if wide { 1 } else { 2 } + 1) as f32 - (rows(first.len(), if wide { 8 } else { 4 }) + rows(second.len(), 4)) as f32;
+    let missing_lines = [levels.brightness.is_none(), levels.speaker.is_none(), levels.mic.is_none(), levels.outputs.is_empty()].iter().filter(|m| **m).count() as f32;
+    let rest = if wide { 366.0 } else { 434.0 } - missing_rows.max(0.0) * (SMALL_H + 10.0) - missing_lines * LINE_H;
     // On a small screen everything is a little lower.
     let k = ((rest + 84.0 - body.height()) / 66.0).clamp(0.0, 1.0);
     let (small_h, line_h, between) = (SMALL_H - 10.0 * k, LINE_H - 6.0 * k, 10.0 - 2.0 * k);
@@ -4233,65 +4238,26 @@ fn quick_section(d: &mut Draw, s: &mut Shown, levels: &Levels, net: &Net, body: 
         d.hit(out, W::Output, 12.0);
         y += line_h + 6.0;
     }
-    let (mode, console) = bar::state();
-    let small: [(Action, &str, bool, fn(&Painter, Pos2, f32, Color32)); 4] = [
-        (Action::PointerMode, "Стики", mode == PadMode::Sticks, target_icon),
-        (Action::Desk, "Режим ПК", mode == PadMode::Desk, mouse_icon),
-        (Action::ProfileToggle, if console { "Консоль" } else { "ПК" }, false, if console { screen_icon } else { windows_icon }),
-        (Action::Screenshot, "Снимок", false, camera_icon),
-    ];
-    let w = if wide { (body.width() - gap() * 7.0) / 8.0 } else { (body.width() - gap() * 3.0) / 4.0 };
-    let place = |i: usize, y: f32| Rect::from_min_size(pos2(body.left() + i as f32 * (w + gap()), y), vec2(w, small_h));
-    // Without a gamepad (or touchscreen) its tiles are left out.
-    let (pad, touch) = (crate::devices::pad(), crate::devices::touchscreen());
-    let small = small.into_iter().filter(|t| pad || !matches!(t.0, Action::PointerMode | Action::Desk));
-    for (i, (a, name, on, icon)) in small.enumerate() {
-        small_tile(d, place(i, y), W::Do(a), name, on, icon);
-    }
-    if !wide {
-        y += small_h + between;
-    }
-    let f = levels.flips;
-    let rate = f.hz.map(|(hz, _)| format!("{hz} Гц")).unwrap_or_default();
-    let flips: [(Flip, &str, Option<bool>, fn(&Painter, Pos2, f32, Color32)); 4] = [
-        (Flip::Hz, &rate, f.hz.map(|h| h.1), rate_icon),
-        (Flip::Vrr, "VRR", f.vrr, vrr_icon),
-        (Flip::Lights, "Подсветка", f.lights, ring_icon),
-        (Flip::Saver, "Экономия", Some(f.saver), leaf_icon),
-    ];
-    for (i, (f, name, on, icon)) in flips.into_iter().filter_map(|f| Some((f.0, f.1, f.2?, f.3))).enumerate() {
-        small_tile(d, place(i + if wide { 4 } else { 0 }, y), W::Flip(f), name, on, icon);
-    }
-    // Of the section "Управление": on and off here, or straight there.
-    y += small_h + between;
-    let w = (body.width() - gap() * 3.0) / 4.0;
-    let frames = f.frames.map(|(_, n)| format!("Кадры {n}×")).unwrap_or_default();
-    // In a game with frame generation its switch takes the hotkeys' place:
-    // they are for programs.
-    let second: (W, &str, bool, fn(&Painter, Pos2, f32, Color32)) = match f.frames {
-        Some((on, _)) => (W::Flip(Flip::Frames), &frames, on, frames_icon),
-        None => (W::Jump(crate::hotkeys::PAGE), "Клавиши", false, |p, c, s, col| part_icon(p, c, s, col, crate::hotkeys::PAGE)),
-    };
-    let last: [(W, &str, bool, fn(&Painter, Pos2, f32, Color32)); 4] = [
-        (W::Jump(crate::remap::PAGE), "Геймпад", false, crate::bar::pad_icon),
-        second,
-        (W::Flip(Flip::Keyboard), "Клавиатура", f.keyboard, |p, c, s, col| part_icon(p, c, s, col, "keyboard")),
-        (W::Flip(Flip::Gestures), "Жесты", f.gestures, |p, c, s, col| part_icon(p, c, s, col, "touch")),
-    ];
-    let last = last.into_iter().filter(|t| match t.0 {
-        W::Jump(p) if p == crate::remap::PAGE => pad,
-        W::Flip(Flip::Gestures) => touch,
-        _ => true,
-    });
-    for (i, (what, name, on, icon)) in last.enumerate() {
-        let r = Rect::from_min_size(pos2(body.left() + i as f32 * (w + gap()), y), vec2(w, small_h));
-        let there = matches!(what, W::Jump(_));
-        small_tile(d, r, what, name, on, icon);
-        if there {
-            let at = pos2(r.right() - 12.0, r.top() + 13.0);
-            d.p.add(egui::Shape::line(vec![at + vec2(-2.0, -4.0), at + vec2(2.0, 0.0), at + vec2(-2.0, 4.0)], Stroke::new(1.6, DIM)));
+    // In rows, without holes where a tile is not there; a row not full
+    // shares its width among those in it.
+    let flow = |d: &mut Draw, tiles: &[Small], cols: usize, mut y: f32| -> f32 {
+        for row in tiles.chunks(cols.max(1)) {
+            let n = if row.len() < cols { row.len() } else { cols };
+            let w = (body.width() - gap() * (n as f32 - 1.0)) / n as f32;
+            for (i, t) in row.iter().enumerate() {
+                let r = Rect::from_min_size(pos2(body.left() + i as f32 * (w + gap()), y), vec2(w, small_h));
+                small_tile(d, r, t.what.clone(), &t.name, t.on, t.icon);
+                if matches!(t.what, W::Jump(_)) {
+                    let at = pos2(r.right() - 12.0, r.top() + 13.0);
+                    d.p.add(egui::Shape::line(vec![at + vec2(-2.0, -4.0), at + vec2(2.0, 0.0), at + vec2(-2.0, 4.0)], Stroke::new(1.6, DIM)));
+                }
+            }
+            y += small_h + between;
         }
-    }
+        y
+    };
+    let y = flow(d, &first, if wide { 8 } else { 4 }, y);
+    flow(d, &second, 4, y);
     d.p = base;
     if !live {
         d.hits.truncate(kept);
@@ -4396,6 +4362,55 @@ fn tile(d: &mut Draw, r: Rect, w: W, name: &str, on: Option<bool>, to: &str, ico
     };
     line(&d.p, pos2(x, r.bottom() - up), Align2::LEFT_BOTTOM, note, 12.0, dim, room);
     d.hit(r, w, 18.0);
+}
+
+/// A small tile of the quick section.
+struct Small {
+    what: W,
+    name: String,
+    on: bool,
+    icon: fn(&Painter, Pos2, f32, Color32),
+}
+
+/// The small tiles there are here: the modes and switches, then those of
+/// control. Without a gamepad (or touchscreen) theirs are left out.
+fn small_tiles(levels: &Levels) -> (Vec<Small>, Vec<Small>) {
+    let (pad, touch) = (crate::devices::pad(), crate::devices::touchscreen());
+    let t = |what: W, name: &str, on: bool, icon: fn(&Painter, Pos2, f32, Color32)| Small { what, name: name.to_owned(), on, icon };
+    let (mode, console) = bar::state();
+    let mut first = Vec::new();
+    if pad {
+        first.push(t(W::Do(Action::PointerMode), "Стики", mode == PadMode::Sticks, target_icon));
+        first.push(t(W::Do(Action::Desk), "Режим ПК", mode == PadMode::Desk, mouse_icon));
+    }
+    first.push(t(W::Do(Action::ProfileToggle), if console { "Консоль" } else { "ПК" }, false, if console { screen_icon } else { windows_icon }));
+    first.push(t(W::Do(Action::Screenshot), "Снимок", false, camera_icon));
+    let f = levels.flips;
+    if let Some((hz, on)) = f.hz {
+        first.push(t(W::Flip(Flip::Hz), &format!("{hz} Гц"), on, rate_icon));
+    }
+    if let Some(on) = f.vrr {
+        first.push(t(W::Flip(Flip::Vrr), "VRR", on, vrr_icon));
+    }
+    if let Some(on) = f.lights {
+        first.push(t(W::Flip(Flip::Lights), "Подсветка", on, ring_icon));
+    }
+    first.push(t(W::Flip(Flip::Saver), "Экономия", f.saver, leaf_icon));
+    let mut second = Vec::new();
+    if pad {
+        second.push(t(W::Jump(crate::remap::PAGE), "Геймпад", false, crate::bar::pad_icon));
+    }
+    // In a game with frame generation its switch takes the hotkeys' place:
+    // they are for programs.
+    match f.frames {
+        Some((on, n)) => second.push(t(W::Flip(Flip::Frames), &format!("Кадры {n}×"), on, frames_icon)),
+        None => second.push(t(W::Jump(crate::hotkeys::PAGE), "Клавиши", false, |p, c, s, col| part_icon(p, c, s, col, crate::hotkeys::PAGE))),
+    }
+    second.push(t(W::Flip(Flip::Keyboard), "Клавиатура", f.keyboard, |p, c, s, col| part_icon(p, c, s, col, "keyboard")));
+    if touch {
+        second.push(t(W::Flip(Flip::Gestures), "Жесты", f.gestures, |p, c, s, col| part_icon(p, c, s, col, "touch")));
+    }
+    (first, second)
 }
 
 fn small_tile(d: &mut Draw, r: Rect, w: W, name: &str, on: bool, icon: fn(&Painter, Pos2, f32, Color32)) {

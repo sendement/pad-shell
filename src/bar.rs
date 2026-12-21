@@ -1056,7 +1056,7 @@ fn now_tick(secs: bool) -> i64 {
 }
 
 /// Local time now.
-fn local() -> libc::tm {
+pub fn local() -> libc::tm {
     unsafe {
         let t = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();

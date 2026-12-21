@@ -2,6 +2,7 @@ mod actions;
 mod apps;
 mod autostart;
 mod auth;
+mod backup;
 mod bar;
 mod btagent;
 mod cards;

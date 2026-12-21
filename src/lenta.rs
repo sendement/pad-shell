@@ -114,6 +114,8 @@ pub async fn serve() -> Result<()> {
         "press" if crate::presets::ours(page) => crate::presets::press(page, id),
         "set" if crate::hotkeys::ours(page) => crate::hotkeys::set(&l, page, id, &req["value"]),
         "press" if crate::autostart::ours(page) => crate::autostart::press(&l, page, id),
+        "press" if page == crate::updates::PAGE => crate::updates::press(id),
+        "set" if page == crate::updates::PAGE => crate::updates::set(id, &req["value"]),
         "press" if page == crate::backup::PAGE => crate::backup::press(id),
         "set" if page == crate::defaults::PAGE => crate::defaults::set(id, &req["value"]),
         "press" if crate::hotkeys::ours(page) => crate::hotkeys::press(&l, page, id),
@@ -188,6 +190,7 @@ async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
             p if crate::autostart::ours(p) => crate::autostart::page(l, p),
             crate::defaults::PAGE => crate::defaults::page(l),
             crate::backup::PAGE => crate::backup::page(l),
+            crate::updates::PAGE => crate::updates::page(l),
             p => match crate::lenta_net::page(l, p) {
                 Some(a) => a,
                 // "main" too: the list of sections is all it is asked for.
@@ -306,6 +309,7 @@ fn nav(l: &Lang) -> Value {
                      "value": match Config::load().autostart.len() { 0 => String::new(), n => n.to_string() } })),
         Some(json!({ "page": crate::storage::PAGE, "label": l.t("Memory and disk", "Память и диск"), "icon": "settings", "group": system })),
         crate::off::has_shells().then(|| json!({ "page": crate::off::SHELLS, "label": l.t("Shells", "Оболочки"), "icon": "sliders", "group": system })),
+        Some(json!({ "page": crate::updates::PAGE, "label": l.t("Updates", "Обновления"), "icon": "about", "group": system, "value": crate::updates::nav_value(l) })),
         Some(json!({ "page": crate::backup::PAGE, "label": l.t("Backup", "Резервная копия"), "icon": "settings", "group": system })),
         Some(json!({ "page": "code", "label": l.t("Security", "Безопасность"), "icon": "about", "group": system })),
         Some(json!({ "page": "system", "label": l.t("About", "Об устройстве"), "icon": "about", "group": system })),

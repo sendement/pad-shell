@@ -315,7 +315,7 @@ fn key_set(target: &str) -> Option<&'static str> {
     KEYS_SET.iter().find(|k| k.1 == target).map(|k| k.0)
 }
 
-fn terminals() -> Vec<&'static str> {
+pub fn terminals() -> Vec<&'static str> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
     TERMINALS.into_iter().filter(|t| dirs.iter().any(|d| d.join(t).is_file())).collect()

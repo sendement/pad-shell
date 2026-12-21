@@ -73,6 +73,7 @@ mod steampad;
 mod storage;
 mod switcher;
 mod tune;
+mod updates;
 mod wall;
 
 use chord::{Action, Btn, Chords, Out};
@@ -407,6 +408,7 @@ async fn main() -> anyhow::Result<()> {
     idle::spawn();
     night::spawn();
     autostart::spawn();
+    updates::spawn();
     let mut idle_tick = tokio::time::interval(Duration::from_secs(2));
     idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // logind waits for the lock before the machine sleeps.

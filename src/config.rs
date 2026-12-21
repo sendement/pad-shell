@@ -190,6 +190,9 @@ pub struct Config {
     /// The pointer (src/pointer.rs): a cursor theme's folder name, its size;
     /// "" and 0 leave hyprland.lua's.
     pub cursor_theme: String,
+    /// Updates (src/updates.rs): checked by itself, a note on new ones.
+    pub updates_check: bool,
+    pub updates_note: bool,
     pub cursor_size: i64,
     /// Mice, touchpads and keys plugged in (none: as hyprland.lua has it):
     /// pointer speed -1..1, natural scrolling, tap to click, the delay
@@ -445,6 +448,8 @@ impl Default for Config {
             pc_resize: true,
             pc_border: 1,
             cursor_theme: String::new(),
+            updates_check: true,
+            updates_note: true,
             cursor_size: 0,
             mouse_speed_hl: None,
             mouse_natural: None,

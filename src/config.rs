@@ -199,6 +199,9 @@ pub struct Config {
     /// Updates (src/updates.rs): checked by itself, a note on new ones.
     pub updates_check: bool,
     pub updates_note: bool,
+    /// "Update all" builds the AUR's packages too (their build files are not
+    /// shown).
+    pub updates_aur: bool,
     pub cursor_size: i64,
     /// Mice, touchpads and keys plugged in (none: as hyprland.lua has it):
     /// pointer speed -1..1, natural scrolling, tap to click, the delay
@@ -470,6 +473,7 @@ impl Default for Config {
             cursor_theme: String::new(),
             updates_check: true,
             updates_note: true,
+            updates_aur: true,
             cursor_size: 0,
             mouse_speed_hl: None,
             mouse_natural: None,

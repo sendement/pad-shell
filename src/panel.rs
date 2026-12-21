@@ -654,6 +654,7 @@ impl Shown {
         self.win_from = self.morph();
         self.win_since = Instant::now();
         self.win = win;
+        WHERE.store(if win { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
         self.nav_view = None;
         self.nav_at = None;
     }
@@ -937,6 +938,7 @@ impl Panel {
             found: Vec::new(),
             found_at: 0,
         });
+        WHERE.store(1, std::sync::atomic::Ordering::Relaxed);
         // One just came: to it.
         if let Some(page) = o.at.or(notes::fresh().then_some(notes::PAGE)) {
             self.go(page);
@@ -973,6 +975,7 @@ impl Panel {
     }
 
     fn gone(&mut self) {
+        WHERE.store(0, std::sync::atomic::Ordering::Relaxed);
         crate::bar::cover(None);
         dash::cover(None);
         self.uncatch();
@@ -3849,6 +3852,51 @@ fn field(d: &mut Draw, e: &Edit, body: Rect, keys: bool) {
     line(&p, pos2(r.left() + 4.0, r.bottom() + 10.0), Align2::LEFT_TOP, &words, 12.0, DIM, r.width());
 }
 
+/// 0: put away, 1: at the side, 2: a window.
+static WHERE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Is it open, and as a window?
+pub fn where_open() -> Option<bool> {
+    match WHERE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        w => Some(w == 2),
+    }
+}
+
+const LOG_ROW: f32 = 14.0;
+const LOG_BAR: f32 = 24.0;
+
+fn log_h(rows: usize) -> f32 {
+    LOG_BAR + rows.max(3) as f32 * LOG_ROW + 12.0
+}
+
+/// A terminal's window, with the lines of it that are in sight.
+fn terminal(p: &Painter, lines: &[String], r: Rect, view: Rect) {
+    p.rect_filled(r, 12.0, Color32::from_rgb(9, 11, 16));
+    for (i, c) in [Color32::from_rgb(236, 106, 94), Color32::from_rgb(244, 191, 79), Color32::from_rgb(98, 197, 84)].into_iter().enumerate() {
+        p.circle_filled(r.min + vec2(16.0 + 14.0 * i as f32, 13.0), 4.0, c.gamma_multiply(0.8));
+    }
+    let q = p.with_clip_rect(r.shrink2(vec2(12.0, 0.0)).intersect(p.clip_rect()));
+    let top = r.top() + LOG_BAR;
+    let first = ((view.top() - top) / LOG_ROW).floor().max(0.0) as usize;
+    for (i, l) in lines.iter().enumerate().skip(first) {
+        let y = top + i as f32 * LOG_ROW;
+        if y > view.bottom() {
+            break;
+        }
+        let c = if l.starts_with("error") || l.starts_with("==> ERROR") {
+            Color32::from_rgb(255, 120, 110)
+        } else if l.starts_with("warning") || l.starts_with("==> WARNING") {
+            Color32::from_rgb(244, 200, 110)
+        } else if l.starts_with("::") || l.starts_with("==>") {
+            Color32::from_rgb(140, 175, 245)
+        } else {
+            Color32::from_rgb(196, 202, 214)
+        };
+        q.text(pos2(r.left() + 14.0, y), Align2::LEFT_TOP, l, FontId::monospace(10.5), c);
+    }
+}
+
 /// A page of settings.
 fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
     s.tops.clear();
@@ -3986,6 +4034,16 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
             y += h + LINE_GAP + 2.0;
             // Drawn or not, the pad may walk over it.
             board(d, s, l, Rect::from_min_size(pos2(view.left(), top), vec2(w, h)), view);
+            continue;
+        }
+        if let Kind::Log(lines) = &l.kind {
+            let h = log_h(lines.len());
+            let r = Rect::from_min_size(pos2(view.left(), top), vec2(w, h));
+            s.tops.push((l.key.clone(), y, h, false));
+            y += h + LINE_GAP;
+            if r.intersects(view) {
+                terminal(&d.p, lines, r, view);
+            }
             continue;
         }
         if l.kind == Kind::Rule {
@@ -4159,7 +4217,7 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
                 line(&d.p, pos2(right, mid), Align2::RIGHT_CENTER, t, 13.0, if on { FOCUS } else { dim }, w - share - 30.0);
             }
             // Drawn above.
-            Kind::Header | Kind::Text | Kind::Tiles { .. } | Kind::Pictures { .. } | Kind::Screens { .. } | Kind::Board { .. } | Kind::Note { .. } | Kind::Item { .. } | Kind::Act { .. } | Kind::Rule | Kind::Curve { .. } | Kind::Player(_) | Kind::Month(_) | Kind::Graph { .. } => {}
+            Kind::Header | Kind::Text | Kind::Tiles { .. } | Kind::Pictures { .. } | Kind::Screens { .. } | Kind::Board { .. } | Kind::Note { .. } | Kind::Item { .. } | Kind::Act { .. } | Kind::Rule | Kind::Curve { .. } | Kind::Player(_) | Kind::Month(_) | Kind::Graph { .. } | Kind::Log(_) => {}
         }
         if l.live() {
             d.hit(r, W::Line(l.key.clone()), 12.0);

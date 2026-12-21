@@ -172,6 +172,8 @@ pub enum Kind {
     Player(Box<crate::media::Player>),
     Month(crate::today::Month),
     Graph { value: String, points: Vec<f32> },
+    /// What a program said in its terminal.
+    Log(Vec<String>),
 }
 
 /// A picture file to choose ("": none of them), its name, a word on it.
@@ -216,7 +218,7 @@ pub struct Line {
 impl Line {
     /// Can it be chosen?
     pub fn live(&self) -> bool {
-        !self.off && !matches!(self.kind, Kind::Header | Kind::Text | Kind::Info(_) | Kind::Progress(_) | Kind::Rule | Kind::Graph { .. })
+        !self.off && !matches!(self.kind, Kind::Header | Kind::Text | Kind::Info(_) | Kind::Progress(_) | Kind::Rule | Kind::Graph { .. } | Kind::Log(_))
     }
 
     /// Is this key in it? (Its own, or one of its tiles'.)
@@ -352,6 +354,7 @@ pub fn lines(page: &Value, set: &[(String, Value)], open: Option<&str>) -> Vec<L
                 key = format!("link:{}", s(&i["page"]));
                 Kind::Link { page: s(&i["page"]), value: s(v) }
             }
+            "log" => Kind::Log(v.as_str().unwrap_or_default().lines().map(str::to_owned).collect()),
             "progress" => Kind::Progress(v.as_f64().unwrap_or_default() as f32),
             "curve" => {
                 let pair = |x: &Value, or: [f64; 2]| [x[0].as_f64().unwrap_or(or[0]), x[1].as_f64().unwrap_or(or[1])];

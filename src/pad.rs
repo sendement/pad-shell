@@ -533,6 +533,10 @@ fn used() {
 
 /// How long since a button was pressed or a stick moved.
 pub fn used_ago() -> std::time::Duration {
+    // Not since the shell began.
+    if USED.load(Ordering::Relaxed) == 0 {
+        return std::time::Duration::MAX;
+    }
     std::time::Duration::from_millis(now_ms().saturating_sub(USED.load(Ordering::Relaxed)))
 }
 

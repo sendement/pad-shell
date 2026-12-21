@@ -114,7 +114,7 @@ pub async fn serve() -> Result<()> {
         "press" if crate::presets::ours(page) => crate::presets::press(page, id),
         "set" if crate::hotkeys::ours(page) => crate::hotkeys::set(&l, page, id, &req["value"]),
         "press" if crate::autostart::ours(page) => crate::autostart::press(&l, page, id),
-        "press" if page == crate::updates::PAGE => crate::updates::press(id),
+        "press" if page == crate::updates::PAGE => crate::updates::press(&l, id),
         "set" if page == crate::updates::PAGE => crate::updates::set(id, &req["value"]),
         "press" if page == crate::backup::PAGE => crate::backup::press(id),
         "set" if page == crate::defaults::PAGE => crate::defaults::set(id, &req["value"]),
@@ -191,6 +191,7 @@ async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
             crate::defaults::PAGE => crate::defaults::page(l),
             crate::backup::PAGE => crate::backup::page(l),
             crate::updates::PAGE => crate::updates::page(l),
+            crate::updates::LOG => crate::updates::log_page(l),
             p => match crate::lenta_net::page(l, p) {
                 Some(a) => a,
                 // "main" too: the list of sections is all it is asked for.
@@ -201,7 +202,8 @@ async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
 }
 
 /// Pages reached from a section's page, and the section.
-const SUBPAGES: [(&str, &str); 21] = [
+const SUBPAGES: [(&str, &str); 22] = [
+    (crate::updates::LOG, crate::updates::PAGE),
     (crate::presets::PAGE, "finger"),
     ("desk", "finger"),
     ("finger_set", "finger"),

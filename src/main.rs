@@ -1,5 +1,6 @@
 mod actions;
 mod apps;
+mod askpass;
 mod autostart;
 mod awake;
 mod auth;
@@ -37,6 +38,7 @@ mod icons;
 mod idle;
 mod iio;
 mod theme;
+mod term;
 mod today;
 mod lenta;
 mod lights;
@@ -78,6 +80,7 @@ mod storage;
 mod switcher;
 mod tune;
 mod updates;
+mod updating;
 mod wall;
 
 use chord::{Action, Btn, Chords, Out};
@@ -90,6 +93,15 @@ use tokio::sync::mpsc;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,usvg=error")).init();
+    if askpass::called() {
+        return askpass::client().await;
+    }
+    if std::env::args().nth(1).as_deref() == Some("update-ask") {
+        return askpass::first().await;
+    }
+    if std::env::args().nth(1).as_deref() == Some("update-run") {
+        return updating::run().await;
+    }
     // The login session: which shell (see select.rs).
     if std::env::args().nth(1).as_deref() == Some("do") {
         return actions::tell(&std::env::args().nth(2).unwrap_or_default());
@@ -391,6 +403,7 @@ async fn main() -> anyhow::Result<()> {
     let (auth_tx, mut auth_replies) = mpsc::unbounded_channel();
     let auth = auth::spawn(auth_tx)?;
     polkit::spawn(auth.clone());
+    askpass::listen(auth.clone());
     btagent::spawn(auth.clone());
     // The password window is up: over all the rest, buttons go to it.
     let mut auth_open = false;

@@ -27,10 +27,11 @@ const POLKIT: &str = "org.freedesktop.PolicyKit1";
 /// pam_faillock's own limit is three by default.
 const TRIES: u32 = 3;
 
+/// One window at a time; the others wait their turn.
+pub static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct Agent {
     window: Sender<Cmd>,
-    /// One window at a time; the others wait their turn.
-    turn: tokio::sync::Mutex<()>,
     /// By cookie: polkit changed its mind.
     waiting: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
 }
@@ -66,7 +67,7 @@ impl Agent {
         self.waiting.lock().expect("not poisoned").insert(cookie.clone(), stop.clone());
         let done = tokio::select! {
             d = async {
-                let _turn = self.turn.lock().await;
+                let _turn = TURN.lock().await;
                 let d = self.ask(message, &details, &cookie, &identities).await;
                 let _ = self.window.send(Cmd::Done);
                 d
@@ -375,7 +376,7 @@ async fn serve(window: Sender<Cmd>) -> Result<()> {
         bail!("no {HELPER}: this polkit has no helper we can talk to");
     }
     let conn = Connection::system().await?;
-    let agent = Agent { window, turn: tokio::sync::Mutex::new(()), waiting: Arc::default() };
+    let agent = Agent { window, waiting: Arc::default() };
     conn.object_server().at(PATH, agent).await?;
     let polkit = Proxy::new(&conn, POLKIT, "/org/freedesktop/PolicyKit1/Authority", "org.freedesktop.PolicyKit1.Authority").await?;
     // Again when polkit itself starts anew: it forgets us.

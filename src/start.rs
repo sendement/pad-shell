@@ -80,8 +80,24 @@ pub enum Reply {
     Open(bool),
 }
 
+/// The menu's, for those who need it shut (a card tapped open).
+static TO: std::sync::Mutex<Option<channel::Sender<Cmd>>> = std::sync::Mutex::new(None);
+static OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Is the menu out (or coming out)?
+pub fn open() -> bool {
+    OPEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn close() {
+    if let Some(t) = &*TO.lock().unwrap_or_else(|e| e.into_inner()) {
+        let _ = t.send(Cmd::Close);
+    }
+}
+
 pub fn spawn(to: tokio::sync::mpsc::UnboundedSender<Reply>) -> anyhow::Result<channel::Sender<Cmd>> {
     let (tx, rx) = channel::channel::<Cmd>();
+    *TO.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
     {
         let tx = tx.clone();
         crate::hover::sink(&["pad-shell-start"], move |h| {
@@ -394,6 +410,9 @@ impl Start {
         });
         crate::sfx::play(crate::sfx::Sound::MenuIn);
         let _ = self.to.send(Reply::Open(true));
+        // A card out would be under it, or over it: it goes.
+        OPEN.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::popup::send(crate::popup::Cmd::Hide);
     }
 
     /// The pad's: arrows go about, A chooses, B back and out, Y types.
@@ -459,6 +478,7 @@ impl Start {
             && s.closing.is_none()
         {
             s.closing = Some(Instant::now());
+            OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
             let _ = self.to.send(Reply::Open(false));
             crate::sfx::play(crate::sfx::Sound::MenuOut);
             if std::mem::take(&mut s.keys) {
@@ -478,6 +498,7 @@ impl Start {
         crate::stick::leave("start");
         let Some(mut s) = self.surf.take() else { return };
         crate::glass::gone_all("start");
+        OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
         if let Some(e) = s.egl.take() {
             let _ = self.gl.egl.destroy_surface(self.gl.display, e);
         }

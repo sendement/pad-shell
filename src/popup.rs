@@ -79,6 +79,8 @@ pub enum Cmd {
     Hint { what: Said, at: Option<Place> },
     /// The glass under the docks changed (src/glass.rs).
     Glass,
+    /// The list or card out goes (the apps menu comes).
+    Hide,
 }
 
 /// What a chip says.
@@ -591,6 +593,13 @@ impl Popup {
                     l.on_icon = false;
                 }
             }
+            Cmd::Hide => {
+                self.waiting = None;
+                if let Some(l) = self.list.as_mut().filter(|l| l.closing.is_none()) {
+                    l.closing = Some(Instant::now());
+                    self.dirty = true;
+                }
+            }
             Cmd::Glass => {
                 let want = crate::glass::outputs();
                 for i in (3..self.surfs.len()).rev() {
@@ -623,7 +632,13 @@ impl Popup {
                 self.hint = Some(hint);
                 self.dirty = true;
             }
+            // The apps menu is out: the mouse passing by opens nothing, a
+            // tap shuts the menu for the card.
+            Cmd::Dock { tap: false, .. } if crate::start::open() => self.waiting = None,
             Cmd::Dock { which, at, tap } => {
+                if tap {
+                    crate::start::close();
+                }
                 self.waiting = None;
                 if let Some(l) = self.list.as_mut().filter(|l| l.which == which && l.at.output == at.output && l.closing.is_none()) {
                     if tap && l.sticky {

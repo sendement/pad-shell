@@ -13,6 +13,7 @@ use crate::chord::Btn;
 use crate::osk::Typed;
 use crate::osk::vk::Special;
 use crate::settings::{Did, Edit};
+use crate::lock::look::{self, Pics, Place, View};
 use crate::shapes::Shapes;
 use crate::switcher::{Gl, init_egl};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
@@ -133,10 +134,10 @@ pub enum Cmd {
     Input(Btn, bool),
     Typed(Typed),
     Peek,
-    /// Lock the screen: the screen as it was (blurred), the shell's zoom;
+    /// Lock the screen: what it is drawn from, the shell's zoom;
     /// `cover`: black over it till [`Cmd::Reveal`] (going to sleep: on
     /// waking it may open again unseen).
-    Lock { bg: Option<egui::ColorImage>, ui: f32, cover: bool },
+    Lock { scene: Box<crate::lock::Scene>, ui: f32, cover: bool },
     /// The lock shows (out of the black).
     Reveal,
     /// Open it again; `quiet`: unseen (a short sleep), no sound.
@@ -209,6 +210,8 @@ struct Shown {
     hits: Vec<(Rect, W)>,
     touch: Option<(i32, W)>,
     hover: Option<Pos2>,
+    /// Where the row of shapes begins on the lock; it glides.
+    row: Option<f32>,
     /// On the lock with no keyboard of ours: a real one types.
     by_keys: bool,
 }
@@ -308,8 +311,19 @@ struct Locking {
     /// The compositor said so.
     locked: bool,
     surfaces: Vec<LockSurf>,
-    bg: Option<egui::ColorImage>,
-    tex: Option<egui::TextureHandle>,
+    /// Not made into textures yet.
+    scene: Option<Box<crate::lock::Scene>>,
+    backs: Vec<Back>,
+    wall: bool,
+    sigma: f32,
+    /// The windows' pictures, for what lives behind it; when they were last
+    /// drawn.
+    feed: Option<crate::feed::Feed>,
+    fed: Option<Instant>,
+    view: View,
+    drawn: Option<Instant>,
+    /// A button of the player's held.
+    tap: Option<(i32, &'static str)>,
     ui: f32,
     say: Option<String>,
     /// The keyboard for the password.
@@ -322,9 +336,38 @@ struct Locking {
     revealed: Option<Instant>,
 }
 
-/// Black over all, for opening the lock unseen: drawn, then the lock goes,
-/// then it fades.
+/// What is behind the lock on one monitor.
+struct Back {
+    shot: Option<egui::TextureHandle>,
+    sharp: Option<egui::TextureHandle>,
+    soft: Option<egui::TextureHandle>,
+    desk: Option<crate::lock::Desk>,
+    /// Its windows in the feed: their key, which it is.
+    keys: Vec<(u64, usize)>,
+    live: Option<crate::soft::Soft>,
+    /// All there at least once.
+    ready: bool,
+}
+
+impl Back {
+    fn pics(&self, wall: bool) -> Pics {
+        let of = |t: &Option<egui::TextureHandle>| t.as_ref().map(|t| (t.id(), t.size_vec2()));
+        let live = self.live.as_ref().filter(|_| self.ready).map(|l| (l.id, self.desk.as_ref().map_or(vec2(16.0, 10.0), |d| vec2(d.size.0, d.size.1))));
+        Pics { shot: of(&self.shot), sharp: of(&self.sharp), soft: of(&self.soft), live, wall }
+    }
+}
+
+/// The living blur so many times a second.
+const LIVE: Duration = Duration::from_millis(32);
+
+/// Over all for opening the lock: black, unseen, or the lock's own picture:
+/// drawn, then the lock goes, then it fades.
 struct Shade {
+    /// The lock's picture, with what was asked on it.
+    pic: Option<(Option<Shown>, Option<crate::osk::Embedded>)>,
+    quiet: bool,
+    scale: f64,
+    viewport: Option<wp_viewport::WpViewport>,
     layer: LayerSurface,
     egl_window: Option<wayland_egl::WlEglSurface>,
     egl_surface: Option<egl::Surface>,
@@ -332,6 +375,7 @@ struct Shade {
     /// Drawn black once: the lock may go.
     shown: bool,
     fading: Option<Instant>,
+    last: Instant,
     frame_pending: bool,
     asked: Instant,
 }
@@ -340,6 +384,8 @@ struct Shade {
 const FADE: f32 = 0.5;
 
 struct LockSurf {
+    output: String,
+    wl_output: wl_output::WlOutput,
     surface: SessionLockSurface,
     viewport: Option<wp_viewport::WpViewport>,
     frac: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
@@ -422,18 +468,15 @@ fn run(
     let _ = ok.send(Ok(()));
     loop {
         let wait = match &p.shown {
+            _ if p.lock.lock.is_some() => Some(p.lock_wait()),
             Some(s) if s.moving() => Some(Duration::from_millis(4)),
             // The caret blinks.
             Some(_) => Some(Duration::from_millis(250)),
-            _ if p.shade.is_some() || p.lock.revealed.is_some_and(|t| t.elapsed().as_secs_f32() < FADE + 0.05) => {
-                Some(Duration::from_millis(8))
-            }
-            // The clock goes on.
-            None if p.lock.lock.is_some() => Some(Duration::from_millis(1000)),
+            _ if p.shade.is_some() => Some(Duration::from_millis(4)),
             None => None,
         };
         event_loop.dispatch(wait, &mut p)?;
-        p.dirty |= p.shown.is_some() || p.lock.lock.is_some();
+        p.dirty |= if p.lock.lock.is_some() { p.lock_due() } else { p.shown.is_some() };
         if p.shown.as_ref().is_some_and(|s| s.closing.is_some() && s.here() <= 0.0) {
             p.gone();
             if let Some(a) = p.next.take() {
@@ -453,18 +496,22 @@ fn run(
 impl Window {
     fn command(&mut self, cmd: Cmd, qh: &QueueHandle<Window>) {
         match cmd {
-            Cmd::Lock { bg, ui, cover } => {
+            Cmd::Lock { scene, ui, cover } => {
                 // Locked again before the black came off: the lock stays
                 // (if it was still up), the black goes.
                 self.shade_down();
-                self.lock_now(bg, ui, qh);
+                self.lock_now(scene, ui, qh);
                 self.lock.cover = cover;
                 self.lock.revealed = None;
             }
             Cmd::Reveal => self.reveal(),
             // Black over it: opened under black, which then fades.
             Cmd::Unlock { quiet: true } if self.lock.cover && self.lock.revealed.is_none() && self.lock.lock.is_some() => {
-                self.shade_up(qh);
+                self.shade_up(qh, true);
+            }
+            // Its picture stays over the screen, and fades.
+            Cmd::Unlock { quiet: false } if self.lock.locked && self.shade.is_none() && (!self.lock.cover || self.lock.revealed.is_some()) => {
+                self.shade_up(qh, false);
             }
             Cmd::Unlock { quiet } => self.unlock(quiet),
             // Still black (the wake was not told): a button shows it.
@@ -472,9 +519,15 @@ impl Window {
             Cmd::LockSay(say) => self.lock.say = say,
             // On the lock: its keyboard, and A asks to open it.
             Cmd::Input(b, true) if self.lock.lock.is_some() && self.shown.is_none() => {
-                if matches!(b, Btn::A | Btn::Start | Btn::R2) {
-                    self.lock.say = None;
-                    let _ = self.reply.send(Reply::Unlock);
+                match b {
+                    Btn::A | Btn::Start | Btn::R2 => {
+                        self.lock.say = None;
+                        let _ = self.reply.send(Reply::Unlock);
+                    }
+                    Btn::Y => self.play("play"),
+                    Btn::L1 => self.play("prev"),
+                    Btn::R1 => self.play("next"),
+                    _ => {}
                 }
             }
             Cmd::Input(b, true)
@@ -615,6 +668,7 @@ impl Window {
             hits: Vec::new(),
             touch: None,
             hover: None,
+            row: None,
             by_keys: false,
             ask,
         });
@@ -667,6 +721,7 @@ impl Window {
             hits: Vec::new(),
             touch: None,
             hover: None,
+            row: None,
             by_keys,
             ask,
         });
@@ -678,7 +733,7 @@ impl Window {
         self.dirty = true;
     }
 
-    fn lock_now(&mut self, bg: Option<egui::ColorImage>, ui: f32, qh: &QueueHandle<Window>) {
+    fn lock_now(&mut self, scene: Box<crate::lock::Scene>, ui: f32, qh: &QueueHandle<Window>) {
         if self.lock.lock.is_some() {
             let _ = self.reply.send(Reply::Locked);
             return;
@@ -696,12 +751,18 @@ impl Window {
             let _ = self.reply.send(Reply::LockGone);
             return;
         };
-        for output in self.outputs.outputs() {
+        // The one in use asks: it is the first.
+        let mut outputs: Vec<_> =
+            self.outputs.outputs().map(|o| (self.outputs.info(&o).and_then(|i| i.name).unwrap_or_default(), o)).collect();
+        outputs.sort_by_key(|o| o.0 != scene.output);
+        for (name, output) in outputs {
             let surface = self.compositor.create_surface(qh);
             let frac = self.fractional.as_ref().map(|f| f.get_fractional_scale(&surface, qh, ()));
             let viewport = if frac.is_some() { self.viewporter.as_ref().map(|v| v.get_viewport(&surface, qh, ())) } else { None };
             let surface = lock.create_lock_surface(surface, &output, qh);
             self.lock.surfaces.push(LockSurf {
+                output: name,
+                wl_output: output,
                 surface,
                 viewport,
                 frac,
@@ -715,8 +776,10 @@ impl Window {
         }
         self.lock.lock = Some(lock);
         self.lock.locked = false;
-        self.lock.bg = bg;
-        self.lock.tex = None;
+        self.lock.drawn = None;
+        self.drop_backs();
+        self.lock.scene = Some(scene);
+        self.lock.view = View::default();
         self.lock.ui = ui.max(0.1);
         self.lock.say = None;
         self.dirty = true;
@@ -725,6 +788,7 @@ impl Window {
     fn reveal(&mut self) {
         if self.lock.cover && self.lock.revealed.is_none() {
             self.lock.revealed = Some(Instant::now());
+            self.lock.view.begin();
             self.dirty = true;
         }
     }
@@ -741,18 +805,29 @@ impl Window {
     }
 
     fn shade_down(&mut self) {
-        if let Some(mut sh) = self.shade.take()
-            && let Some(s) = sh.egl_surface.take()
-        {
+        let Some(mut sh) = self.shade.take() else { return };
+        if let Some(s) = sh.egl_surface.take() {
             let _ = self.gl.egl.destroy_surface(self.gl.display, s);
+        }
+        if let Some(v) = sh.viewport.take() {
+            v.destroy();
+        }
+        if sh.pic.is_some() && self.lock.lock.is_none() {
+            self.drop_backs();
         }
     }
 
-    fn shade_up(&mut self, qh: &QueueHandle<Window>) {
+    fn shade_up(&mut self, qh: &QueueHandle<Window>, quiet: bool) {
         // One left from before: a new one.
         self.shade_down();
         let surface = self.compositor.create_surface(qh);
-        let layer = self.layer_shell.create_layer_surface(qh, surface, Layer::Overlay, Some("pad-shell-shade"), None);
+        // The lock's picture: as sharp as the lock, where the lock asks.
+        let on = self.lock.surfaces.first().filter(|_| !quiet);
+        let scale = on.map_or(1.0, |l| l.scale);
+        let viewport = on.and(self.viewporter.as_ref()).map(|v| v.get_viewport(&surface, qh, ()));
+        let scale = if viewport.is_some() { scale } else { 1.0 };
+        let output = on.map(|l| l.wl_output.clone());
+        let layer = self.layer_shell.create_layer_surface(qh, surface, Layer::Overlay, Some("pad-shell-shade"), output.as_ref());
         layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
         layer.set_exclusive_zone(-1);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
@@ -761,27 +836,29 @@ impl Window {
             layer.wl_surface().set_input_region(Some(region.wl_region()));
         }
         layer.commit();
-        self.shade = Some(Shade { layer, egl_window: None, egl_surface: None, size: (0, 0), shown: false, fading: None, frame_pending: false, asked: Instant::now() });
+        let pic = (!quiet).then_some((None, None));
+        self.shade = Some(Shade { pic, quiet, scale, viewport, layer, egl_window: None, egl_surface: None, size: (0, 0), shown: false, fading: None, last: Instant::now(), frame_pending: false, asked: Instant::now() });
     }
 
     /// The black layer: drawn; once it is, the lock goes; then it fades.
     fn render_shade(&mut self, qh: &QueueHandle<Window>) {
         let Some(sh) = &mut self.shade else { return };
+        let quiet = sh.quiet;
         let Some(surf) = sh.egl_surface else {
             // Never made ready: open anyway, a lock is not to stay for it.
             if sh.asked.elapsed() > Duration::from_millis(600) {
-                self.shade = None;
-                self.unlock(true);
+                self.unlock(quiet);
+                self.shade_down();
             }
             return;
         };
         // Never left up: frames may not come (the screen off), so it goes
         // by the clock, not by them.
         if sh.asked.elapsed() > Duration::from_secs(3) {
-            self.shade_down();
-            if self.lock.lock.is_some() && self.lock.cover {
-                self.unlock(true);
+            if self.lock.lock.is_some() {
+                self.unlock(quiet);
             }
+            self.shade_down();
             return;
         }
         let a = match sh.fading {
@@ -789,17 +866,38 @@ impl Window {
             Some(t) => 1.0 - ease(t.elapsed().as_secs_f32() / FADE),
         };
         if a <= 0.0 {
-            if let Some(s) = sh.egl_surface.take() {
-                let _ = self.gl.egl.destroy_surface(self.gl.display, s);
-            }
-            self.shade = None;
+            self.shade_down();
             return;
         }
+        // Each frame once, but never waiting long for its word.
+        if sh.frame_pending && sh.fading.is_some_and(|t| t.elapsed() > Duration::from_millis(60)) && sh.last.elapsed() < Duration::from_millis(30) {
+            return;
+        }
+        sh.last = Instant::now();
         if self.gl.egl.make_current(self.gl.display, Some(surf), Some(surf), Some(self.gl.context)).is_err() {
             return;
         }
         let wl = sh.layer.wl_surface().clone();
-        egui_glow::painter::clear(&self.gl.gl, [sh.size.0.max(1), sh.size.1.max(1)], [0.0, 0.0, 0.0, a]);
+        let gone = sh.fading.map_or(0.0, |t| (t.elapsed().as_secs_f32() / FADE).min(1.0));
+        if let Some((shown, keys)) = &mut sh.pic {
+            if !sh.shown {
+                (*shown, *keys) = (self.shown.take(), self.lock.keys.take());
+                if let Some(s) = shown {
+                    let _ = s.ask.answer.send(Answer::No);
+                    let _ = self.reply.send(Reply::Closed);
+                    s.closing.get_or_insert_with(Instant::now);
+                }
+            }
+            let (ui, scale, size) = (self.lock.ui, sh.scale, sh.size);
+            let lock = &mut self.lock;
+            let pics = lock.backs.first().map(|b| b.pics(lock.wall)).unwrap_or_default();
+            lock.view.step(&self.ctx, false, false, pics.live.is_some());
+            if let Some(p) = &mut self.painter {
+                paint(&self.ctx, p, &self.gl, size, scale, ui, 0.0, |eui| on_lock(eui, &mut lock.view, &pics, ui, true, shown.as_mut(), keys.as_mut(), None, gone));
+            }
+        } else {
+            egui_glow::painter::clear(&self.gl.gl, [sh.size.0.max(1), sh.size.1.max(1)], [0.0, 0.0, 0.0, a]);
+        }
         wl.frame(qh, wl.clone());
         sh.frame_pending = true;
         let _ = self.gl.egl.swap_buffers(self.gl.display, surf);
@@ -809,7 +907,7 @@ impl Window {
             sh.shown = true;
             sh.frame_pending = false;
             sh.fading = Some(Instant::now());
-            self.unlock(true);
+            self.unlock(quiet);
         }
     }
 
@@ -824,8 +922,10 @@ impl Window {
         self.drop_lock_surfaces();
         self.lock.locked = false;
         self.lock.keys = None;
-        self.lock.tex = None;
-        self.lock.bg = None;
+        if self.shade.as_ref().is_none_or(|s| s.pic.is_none()) {
+            self.drop_backs();
+        }
+        crate::media::watch(false);
         self.lock.cover = false;
         self.lock.revealed = None;
         if !quiet {
@@ -847,16 +947,167 @@ impl Window {
         }
     }
 
+    /// The player on the lock: play or pause, the next, the one before.
+    fn play(&mut self, what: &'static str) {
+        if let Some(bus) = self.lock.view.plays() {
+            crate::media::act(bus, what);
+            self.lock.view.look();
+        }
+    }
+
+    /// Something on the lock is on its way somewhere.
+    fn lock_moves(&self) -> bool {
+        self.lock.view.moving()
+            || self.shown.as_ref().is_some_and(Shown::moving)
+            || self.lock.revealed.is_some_and(|t| t.elapsed().as_secs_f32() < FADE + 0.05)
+    }
+
+    /// Till the next frame of a lock at rest: the caret, the clock, what
+    /// lives behind it.
+    fn lock_rests(&self) -> Duration {
+        if self.lock.feed.is_some() {
+            LIVE
+        } else if self.shown.is_some() {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(1)
+        }
+    }
+
+    fn lock_due(&self) -> bool {
+        self.lock_moves() || self.lock.drawn.is_none_or(|t| t.elapsed() >= self.lock_rests())
+    }
+
+    fn lock_wait(&self) -> Duration {
+        if self.shade.is_some() {
+            return Duration::from_millis(4);
+        }
+        // The screen may be off: its frames wake us when they come.
+        if self.lock.surfaces.iter().all(|l| l.frame_pending || !l.configured) {
+            return Duration::from_millis(250);
+        }
+        if self.lock_moves() {
+            return Duration::from_millis(4);
+        }
+        self.lock.drawn.map_or(Duration::ZERO, |t| self.lock_rests().saturating_sub(t.elapsed())) + Duration::from_millis(1)
+    }
+
+    fn drop_backs(&mut self) {
+        if self.lock.backs.is_empty() && self.lock.feed.is_none() {
+            return;
+        }
+        let backs = std::mem::take(&mut self.lock.backs);
+        let feed = self.lock.feed.take();
+        if self.gl.egl.make_current(self.gl.display, None, None, Some(self.gl.context)).is_err() {
+            return;
+        }
+        let Some(p) = &mut self.painter else { return };
+        if let Some(mut f) = feed {
+            f.clear(&self.gl, p);
+        }
+        for b in backs {
+            if let Some(l) = b.live {
+                l.free(&self.gl.gl, p);
+            }
+        }
+        // Their textures go now, not with the next window.
+        let mut out = self.ctx.run_ui(egui::RawInput::default(), |_| {});
+        for (id, all) in out.textures_delta.set.drain() {
+            all.iter().for_each(|d| p.set_texture(id, d));
+        }
+        for id in out.textures_delta.free.drain() {
+            p.free_texture(id);
+        }
+    }
+
+    /// The scene as textures. Locked before the wallpaper was there (after
+    /// a fall): made when it is.
+    fn unpack(&mut self) {
+        let late = self.lock.scene.is_none() && self.lock.backs.is_empty() && self.lock.drawn.is_none_or(|t| t.elapsed() > Duration::from_millis(500));
+        if late && !crate::wall::backdrops().is_empty() {
+            self.lock.scene = Some(Box::new(crate::lock::scene(String::new(), true, Vec::new())));
+        }
+        let Some(mut sc) = self.lock.scene.take() else { return };
+        (self.lock.wall, self.lock.sigma) = (sc.wall, sc.sigma);
+        let load = |i: egui::ColorImage| self.ctx.load_texture("lock", i, egui::TextureOptions::LINEAR);
+        let take = |v: &mut Vec<(String, egui::ColorImage)>, name: &str| v.iter().position(|p| p.0 == name).map(|i| v.swap_remove(i).1);
+        let mut backs = Vec::new();
+        for l in &self.lock.surfaces {
+            let shot = if l.output == sc.output { sc.shot.take() } else { None };
+            backs.push(Back {
+                shot: shot.map(load),
+                sharp: take(&mut sc.sharp, &l.output).map(load),
+                soft: take(&mut sc.soft, &l.output).map(load),
+                desk: sc.live.iter().find(|d| d.output == l.output).cloned(),
+                keys: Vec::new(),
+                live: None,
+                ready: false,
+            });
+        }
+        if backs.iter().all(|b| b.sharp.is_none() && b.soft.is_none()) {
+            return;
+        }
+        if !sc.live.is_empty() {
+            self.lock.feed = crate::feed::Feed::connect(&self.gl).map_err(|e| log::warn!("lock: not live: {e:#}")).ok();
+        }
+        if let Some(feed) = &mut self.lock.feed {
+            for b in &mut backs {
+                let wins = b.desk.iter().flat_map(|d| &d.windows).enumerate();
+                b.keys = wins.filter_map(|(n, w)| Some((feed.add(&w.stable_id, true)?, n))).collect();
+            }
+        }
+        self.lock.backs = backs;
+    }
+
+    /// What lives behind the lock, as it is now. The GL context is current.
+    fn live(&mut self) {
+        let lock = &mut self.lock;
+        let (Some(feed), Some(painter)) = (&mut lock.feed, &mut self.painter) else { return };
+        if lock.fed.is_some_and(|t| t.elapsed() < LIVE - Duration::from_millis(4)) {
+            return;
+        }
+        lock.fed = Some(Instant::now());
+        let mut going = feed.poll(&self.gl, painter, true, |_| Some(Duration::from_millis(25)));
+        for b in &mut lock.backs {
+            let (Some(d), Ok(())) = (&b.desk, &going) else { continue };
+            // The wallpaper is a texture once it was drawn with, or here.
+            let Some((wall, size)) = b.sharp.as_ref().and_then(|t| Some((painter.texture(t.id())?, t.size()))) else { continue };
+            if b.live.is_none() {
+                match crate::soft::Soft::new(&self.gl.gl, painter, (size[0] as u32, size[1] as u32), lock.sigma) {
+                    Ok(l) => b.live = Some(l),
+                    Err(e) => {
+                        going = Err(e);
+                        continue;
+                    }
+                }
+            }
+            let mut parts = vec![(wall, (size[0] as i32, size[1] as i32), Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)))];
+            for (key, n) in &b.keys {
+                let w = &d.windows[*n];
+                let Some((id, px, true)) = feed.picture(*key) else { continue };
+                let Some(tex) = painter.texture(id) else { continue };
+                let at = Rect::from_min_size(pos2(w.at.0 / d.size.0, w.at.1 / d.size.1), vec2(w.size.0 / d.size.0, w.size.1 / d.size.1));
+                parts.push((tex, (px.x as i32, px.y as i32), at));
+            }
+            if let Some(l) = &b.live {
+                l.draw(&self.gl.gl, &parts);
+            }
+            b.ready |= b.keys.iter().all(|k| feed.settled(k.0));
+        }
+        if let Err(e) = going {
+            log::warn!("lock: not live from now on: {e:#}");
+            feed.clear(&self.gl, painter);
+            lock.feed = None;
+            lock.backs.iter_mut().for_each(|b| b.ready = false);
+        }
+    }
+
     fn render_lock(&mut self, qh: &QueueHandle<Window>) {
         if !self.dirty {
             return;
         }
         self.dirty = false;
-        if self.lock.tex.is_none()
-            && let Some(img) = self.lock.bg.take()
-        {
-            self.lock.tex = Some(self.ctx.load_texture("lock-bg", img, egui::TextureOptions::LINEAR));
-        }
+        self.unpack();
         for i in 0..self.lock.surfaces.len() {
             let l = &self.lock.surfaces[i];
             if !l.configured || l.frame_pending {
@@ -867,45 +1118,35 @@ impl Window {
             if self.gl.egl.make_current(self.gl.display, Some(surf), Some(surf), Some(self.gl.context)).is_err() {
                 continue;
             }
-            let (w, h) = l.size;
-            let scale = l.scale;
+            let (size, scale) = (l.size, l.scale);
             let wl = l.surface.wl_surface().clone();
             // The first screen asks; the others only show the lock.
             let main = i == 0;
-            let ui = self.shown.as_ref().filter(|_| main).map_or(self.lock.ui, |s| s.ui);
-            let ppp = scale as f32 * ui;
-            let mut raw = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w as f32 / ui, h as f32 / ui))),
-                max_texture_side: self.painter.as_ref().map(|p| p.max_texture_side()),
-                ..Default::default()
-            };
-            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+            if main {
+                if self.lock.drawn.is_none() {
+                    // It comes from its first frame on, not from the asking.
+                    self.lock.view.begin();
+                }
+                let asking = self.shown.as_ref().is_some_and(|s| s.closing.is_none());
+                let live = self.lock.backs.iter().any(|b| b.ready);
+                self.lock.view.step(&self.ctx, asking, asking && self.lock.keys.is_some(), live);
+                self.lock.drawn = Some(Instant::now());
+            }
+            self.live();
             let covered = self.covered();
             let lock = &mut self.lock;
-            let shown = &mut self.shown;
-            let mut out = self.ctx.run_ui(raw, |eui| {
-                let asking = main && shown.is_some();
-                crate::lock::draw(eui, lock.tex.as_ref(), lock.ui, asking, lock.say.as_deref());
-                if let Some(s) = shown.as_mut().filter(|_| main) {
-                    draw(eui, s);
-                    if let Some(k) = &mut lock.keys {
-                        let screen = eui.ctx().content_rect();
-                        k.draw(eui, (screen.width(), screen.height()));
-                    }
-                }
+            let ui = lock.ui;
+            let pics = lock.backs.get(i).map(|b| b.pics(lock.wall)).unwrap_or_default();
+            let shown = self.shown.as_mut().filter(|_| main);
+            let keys = lock.keys.as_mut().filter(|_| main);
+            let Some(p) = &mut self.painter else { continue };
+            paint(&self.ctx, p, &self.gl, size, scale, ui, 1.0, |eui| {
+                on_lock(eui, &mut lock.view, &pics, ui, main, shown, keys, lock.say.as_deref(), 0.0);
                 if covered > 0.0 {
                     let screen = eui.ctx().content_rect();
                     eui.painter().rect_filled(screen, 0.0, Color32::BLACK.gamma_multiply(covered));
                 }
             });
-            crate::theme::reshape(&mut out.shapes);
-            let mut prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
-            crate::theme::recolor(&mut prims);
-            let px = [(w as f64 * scale).round() as u32, (h as f64 * scale).round() as u32];
-            if let Some(p) = &mut self.painter {
-                egui_glow::painter::clear(&self.gl.gl, px, [0.0, 0.0, 0.0, 1.0]);
-                p.paint_and_update_textures(px, ppp, &prims, &mut out.textures_delta);
-            }
             wl.frame(qh, wl.clone());
             self.lock.surfaces[i].frame_pending = true;
             let _ = self.gl.egl.swap_buffers(self.gl.display, surf);
@@ -1035,6 +1276,10 @@ impl Window {
         if self.lock.lock.is_some() {
             let ui = self.shown.as_ref().map_or(self.lock.ui, |s| s.ui);
             let at = pos2(x / ui, y / ui);
+            if let Some(h) = self.lock.view.hits.iter().find(|h| h.0.contains(at)) {
+                self.lock.tap = Some((id, h.1));
+                return;
+            }
             if self.shown.is_none() {
                 // A tap on the lock: open it.
                 self.lock.touch = Some((id, None));
@@ -1073,6 +1318,10 @@ impl Window {
     }
 
     fn touch_up(&mut self, id: i32) {
+        if let Some((_, what)) = self.lock.tap.take_if(|t| t.0 == id) {
+            self.play(what);
+            return;
+        }
         if let Some((_, key)) = self.lock.touch.take_if(|t| t.0 == id) {
             match key {
                 None if self.shown.is_none() => {
@@ -1181,6 +1430,154 @@ fn text(p: &Painter, t: &str, font: FontId, c: Color32, width: f32, rows: usize)
     p.layout_job(job)
 }
 
+/// One frame of a surface so big (logical px), `ui` of them to a point.
+#[allow(clippy::too_many_arguments)]
+fn paint(ctx: &egui::Context, painter: &mut egui_glow::Painter, gl: &Gl, (w, h): (u32, u32), scale: f64, ui: f32, clear: f32, draw: impl FnOnce(&mut egui::Ui)) {
+    let ppp = scale as f32 * ui;
+    let mut raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w as f32 / ui, h as f32 / ui))),
+        max_texture_side: Some(painter.max_texture_side()),
+        ..Default::default()
+    };
+    raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+    let mut draw = Some(draw);
+    let mut out = ctx.run_ui(raw, |ui| {
+        if let Some(d) = draw.take() {
+            d(ui);
+        }
+    });
+    crate::theme::reshape(&mut out.shapes);
+    let mut prims = ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+    crate::theme::recolor(&mut prims);
+    let px = [(w as f64 * scale).round() as u32, (h as f64 * scale).round() as u32];
+    egui_glow::painter::clear(&gl.gl, px, [0.0, 0.0, 0.0, clear]);
+    painter.paint_and_update_textures(px, ppp, &prims, &mut out.textures_delta);
+}
+
+/// The lock with what is asked on it.
+#[allow(clippy::too_many_arguments)]
+fn on_lock(
+    ui: &mut egui::Ui,
+    v: &mut View,
+    pics: &Pics,
+    zoom: f32,
+    main: bool,
+    shown: Option<&mut Shown>,
+    keys: Option<&mut crate::osk::Embedded>,
+    say: Option<&str>,
+    gone: f32,
+) {
+    let screen = ui.ctx().content_rect();
+    let mut keys = keys;
+    let top = keys.as_mut().map_or(screen.height(), |k| k.top((screen.width(), screen.height())));
+    let place = look::draw(ui, v, pics, zoom, main, top, say, gone);
+    let Some(s) = shown else { return };
+    if s.ask.id == "lock" { lock_field(ui, s, place) } else { draw(ui, s) }
+    if let Some(k) = keys {
+        // Up from under the edge.
+        let layer = ui.layer_id();
+        let from = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+        k.draw(ui, (screen.width(), screen.height()));
+        let down = (1.0 - v.keys) * (screen.height() - top + 20.0);
+        if down > 0.1 {
+            ui.ctx().graphics_mut(|g| {
+                let l = g.entry(layer);
+                let to = l.next_idx();
+                l.transform_range(from, to, egui::emath::TSTransform::from_translation(vec2(0.0, down)));
+            });
+        }
+    }
+}
+
+/// The password's field on the lock: see-through, in the middle.
+fn lock_field(ui: &mut egui::Ui, s: &mut Shown, place: Place) {
+    s.hits.clear();
+    let k = place.k.min(s.here());
+    if k <= 0.0 {
+        return;
+    }
+    let mut p = ui.painter().clone();
+    p.multiply_opacity(k);
+    let screen = ui.ctx().content_rect();
+    let code = s.ask.kind.code();
+    const H: f32 = 56.0;
+    // It opens out from its middle.
+    let w = 380.0f32.min(screen.width() - 40.0) * (0.45 + 0.55 * place.k);
+    let r = Rect::from_center_size(place.at + vec2(s.shapes.shake(), 0.0), vec2(w, H));
+    look::glass(&p, r, H / 2.0);
+    if s.say.is_some() {
+        p.rect_stroke(r, H / 2.0, Stroke::new(1.5, BAD), StrokeKind::Inside);
+    }
+    s.hits.push((r, W::Field));
+    lock_icon(&p, pos2(r.left() + 29.0, r.center().y), 19.0, FG);
+    let eye = s.edit.secret && !code;
+    let q = Rect::from_min_max(r.min + vec2(52.0, 9.0), r.max - vec2(52.0, 9.0));
+    let caret = if s.edit.secret && !s.edit.peek {
+        // The row grows from the middle.
+        let wide = s.shapes.width(q.height()).min(q.width());
+        let from = q.center().x - wide / 2.0;
+        let x = s.row.map_or(from, |x| x + (from - x) * 0.25);
+        s.row = Some(if (x - from).abs() < 0.3 { from } else { x });
+        s.shapes.draw(&p, Rect::from_min_max(pos2(x, q.top()), q.max), s.edit.at)
+    } else {
+        let font = FontId::proportional(20.0);
+        let before: String = s.edit.text.chars().take(s.edit.at).collect();
+        let to = p.layout_no_wrap(before, font.clone(), FG).size().x;
+        let g = p.layout_no_wrap(s.edit.text.clone(), font, FG);
+        let from = q.center().x - g.size().x.min(q.width()) / 2.0;
+        let shift = (to - q.width() + 6.0).max(0.0);
+        p.with_clip_rect(q).galley(pos2(from - shift, q.center().y - g.size().y / 2.0), g, FG);
+        from - shift + to
+    };
+    let empty = !s.typed() && !s.shapes.moving();
+    if empty {
+        let words = if code { "Код с геймпада" } else { "Пароль" };
+        line(&p, q.center(), Align2::CENTER_CENTER, words, 16.0, FG.gamma_multiply(0.6), q.width());
+    } else if !s.busy && s.closing.is_none() && s.since.elapsed().as_millis() % 1000 < 620 {
+        p.rect_filled(Rect::from_center_size(pos2(caret + 1.0, q.center().y), vec2(2.0, 24.0)), 1.0, FG);
+    }
+    if eye {
+        let b = Rect::from_center_size(pos2(r.right() - 30.0, r.center().y), vec2(46.0, 46.0));
+        eye_icon(&p, b.center(), 21.0, if s.edit.peek { FG } else { FG.gamma_multiply(0.6) }, !s.edit.peek);
+        s.hits.push((b, W::Peek));
+    }
+
+    // Under it: what went wrong or is wanted, then the keys.
+    let at = |y: f32| pos2(place.at.x, r.bottom() + y);
+    let usual = label(&s.ask);
+    let (words, c) = match (&s.say, s.busy) {
+        (Some(t), _) => (t.as_str(), BAD),
+        (None, true) if code && !s.shapes.waits => ("Секунду…", FG),
+        (None, true) => ("Проверяю…", FG),
+        // Something else than the password (a second step).
+        (None, false) if s.edit.label != usual => (s.edit.label.as_str(), FG),
+        (None, false) => ("", FG),
+    };
+    let keys = match s.ask.kind {
+        Kind::Password if s.by_keys => "Enter открыть    Esc назад",
+        Kind::Password => "RT открыть    X стереть    R3 показать    B назад",
+        _ => "Menu готово    View стереть    Xbox обычный пароль",
+    };
+    let (words, c, size) = if words.is_empty() { (keys, DIM, 12.5) } else { (words, c, 14.5) };
+    look::shaded(&p, at(22.0), Align2::CENTER_CENTER, words, size, c);
+    // By a finger or the mouse: the password, or the shell's keyboard.
+    let more = match s.ask.kind {
+        Kind::Code { .. } => Some(("Ввести обычный пароль", W::No)),
+        Kind::Password if s.by_keys => Some(("Экранная клавиатура", W::Field)),
+        _ => None,
+    };
+    if let Some((words, w)) = more {
+        let g = p.layout_no_wrap(words.to_owned(), FontId::proportional(13.0), FG);
+        let b = Rect::from_center_size(at(60.0), g.size() + vec2(30.0, 16.0));
+        look::glass(&p, b, b.height() / 2.0);
+        if s.hover.is_some_and(|h| b.contains(h)) {
+            p.rect_stroke(b, b.height() / 2.0, Stroke::new(1.5, FG.gamma_multiply(0.6)), StrokeKind::Inside);
+        }
+        p.galley(b.center() - g.size() / 2.0, g, FG);
+        s.hits.push((b, w));
+    }
+}
+
 fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     let p = ui.painter().clone();
     let screen = ui.ctx().content_rect();
@@ -1195,24 +1592,20 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     let bt = s.ask.kind.bt();
     let number = matches!(s.ask.kind, Kind::BtConfirm | Kind::BtShow);
     let new = s.ask.kind == Kind::Code { new: true };
-    let on_lock = s.ask.id == "lock";
     let title = if bt {
         "Сопряжение Bluetooth"
     } else if new {
         "Код с геймпада для sudo"
-    } else if on_lock {
-        "Экран заблокирован"
     } else {
         "Нужны права администратора"
     };
     let message = text(&p, &s.ask.message, FontId::proportional(15.0), fade(FG), inner, 3);
     let who = s.ask.who.as_ref().map(|n| text(&p, &format!("Просит программа: {n}"), FontId::proportional(13.0), fade(DIM), inner, 1));
     let command = s.ask.command.as_ref().filter(|_| !bt).map(|c| text(&p, c, FontId::monospace(13.0), fade(FG), inner - 24.0, 2));
-    let message = (!on_lock).then_some(message);
-    let mut h = pad() + 34.0 + 12.0 + message.as_ref().map_or(0.0, |m| m.size().y + 12.0);
+    let mut h = pad() + 34.0 + 12.0 + message.size().y + 12.0;
     h += who.as_ref().map_or(0.0, |g| g.size().y + 8.0);
     h += command.as_ref().map_or(0.0, |g| g.size().y + 16.0 + 10.0);
-    h += 22.0 + 58.0 + 26.0 + if on_lock { 0.0 } else { 46.0 } + pad();
+    h += 22.0 + 58.0 + 26.0 + 46.0 + pad();
     // High up: the keyboard takes the lower part.
     let top = screen.top() + if code || number { (screen.height() - h) * 0.4 } else { ((screen.height() - h) * 0.12).clamp(8.0, 70.0) } + (1.0 - here) * -26.0;
     let card = Rect::from_min_size(pos2(screen.center().x - w / 2.0, top), vec2(w, h));
@@ -1226,11 +1619,9 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     lock_icon(&p, pos2(x + 13.0, y + 14.0), 26.0, fade(ACCENT));
     line(&p, pos2(x + 38.0, y + 14.0), Align2::LEFT_CENTER, title, 20.0, fade(FG), inner - 38.0);
     y += 34.0 + 12.0;
-    if let Some(message) = message {
-        let g = message.size().y;
-        p.galley(pos2(x, y), message, FG);
-        y += g + 12.0;
-    }
+    let g = message.size().y;
+    p.galley(pos2(x, y), message, FG);
+    y += g + 12.0;
     if let Some(g) = who {
         let h = g.size().y;
         p.galley(pos2(x, y), g, DIM);
@@ -1289,7 +1680,6 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     y += 58.0;
     let words = match s.ask.kind {
         Kind::Password if s.by_keys => "Enter открыть    Esc назад    Нажать на поле: экранная клавиатура",
-        Kind::Password if on_lock => "RT открыть    X стереть    R3 показать    B назад",
         Kind::Password => "A клавиатура    R3 показать    B или X стереть",
         Kind::Code { new: false } => "Menu готово    View стереть    Xbox обычный пароль",
         Kind::Code { new: true } => "Menu готово    View стереть    Xbox отмена",
@@ -1301,8 +1691,6 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     y += 26.0;
 
     let buttons: &[(&str, &str, W)] = match s.ask.kind {
-        // The keyboard's own keys say it.
-        Kind::Password if on_lock => &[],
         Kind::Password => &[("B", "Отказать", W::No), ("RT", "Разрешить", W::Yes)],
         Kind::Code { new: false } => &[("Xbox", "Ввести обычный пароль", W::No)],
         Kind::Code { new: true } => &[("Xbox", "Отмена", W::No)],
@@ -1457,13 +1845,16 @@ impl LayerShellHandler for Window {
         if let Some(sh) = self.shade.as_mut().filter(|sh| sh.layer == *layer) {
             sh.size = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
             if sh.egl_window.is_none()
-                && let Ok(win) = wayland_egl::WlEglSurface::new(layer.wl_surface().id(), sh.size.0 as i32, sh.size.1 as i32)
+                && let Ok(win) = wayland_egl::WlEglSurface::new(layer.wl_surface().id(), (sh.size.0 as f64 * sh.scale).round() as i32, (sh.size.1 as f64 * sh.scale).round() as i32)
                 && let Ok(surf) = unsafe {
                     self.gl.egl.create_window_surface(self.gl.display, self.gl.config, win.ptr() as egl::NativeWindowType, None)
                 }
             {
                 sh.egl_window = Some(win);
                 sh.egl_surface = Some(surf);
+                if let Some(v) = &sh.viewport {
+                    v.set_destination(sh.size.0 as i32, sh.size.1 as i32);
+                }
                 // Never waiting on frames: none come while the lock is up.
                 let _ = self.gl.egl.make_current(self.gl.display, Some(surf), Some(surf), Some(self.gl.context));
                 let _ = self.gl.egl.swap_interval(self.gl.display, 0);

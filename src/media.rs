@@ -79,6 +79,14 @@ pub fn watch(on: bool) {
     }
 }
 
+/// The one that plays; paused, the one that did (`last`), while it is there.
+pub fn now(last: Option<&str>) -> Option<Player> {
+    let all = lock(&ALL);
+    let p = all.iter().find(|p| p.playing).or_else(|| all.iter().find(|p| Some(p.bus.as_str()) == last))?;
+    let pic = lock(&COVERS).iter().find(|c| c.0 == p.url).and_then(|c| c.1.clone());
+    Some(Player { pic, ..p.clone() })
+}
+
 pub fn hear(f: impl Fn() + Send + 'static) {
     *lock(&EAR) = Some(Box::new(f));
 }

@@ -145,6 +145,15 @@ pub fn lock_items(l: &Lang, items: &mut Vec<Value>) {
             { "value": "15", "label": l.t("After 15 min", "Если спал 15 мин") },
             { "value": "60", "label": l.t("After an hour", "Если спал час") },
         ] }));
+    let cfg = Config::load();
+    items.push(json!({ "type": "toggle", "id": "lock_wall", "label": l.t("Wallpaper on the lock screen", "Обои на экране блокировки"), "value": cfg.lock_wall,
+        "hint": l.t("Without it: what was on the screen, blurred", "Без них: то, что было на экране, размытое") }));
+    items.push(json!({ "type": "slider", "id": "lock_blur", "label": l.t("Its blur", "Размытие блокировки"),
+        "value": (cfg.lock_blur * 100.0).round(), "min": 10, "max": 100, "step": 10, "unit": "%",
+        "hint": l.t("The wallpaper blurs when the password is asked. Windows are always blurred enough not to be read",
+                    "Обои размываются при вводе пароля. Окна всегда размыты так, чтобы их было не прочесть") }));
+    items.push(json!({ "type": "toggle", "id": "lock_live", "label": l.t("Live blur", "Живое размытие"), "value": cfg.lock_live, "disabled": cfg.lock_wall,
+        "hint": l.t("The windows go on moving behind the lock; takes more of the battery", "Окна продолжают двигаться за блокировкой; сильнее расходует батарею") }));
 }
 
 /// A setting of the shells' part.

@@ -1410,6 +1410,12 @@ impl Embedded {
         self.0.geo().key_at(at)
     }
 
+    /// Its top on a screen so big.
+    pub fn top(&mut self, screen: (f32, f32)) -> f32 {
+        self.0.screen = screen;
+        self.0.geo().o.y
+    }
+
     /// Drawn at the bottom of what `ui` is, `screen` big.
     pub fn draw(&mut self, ui: &mut egui::Ui, screen: (f32, f32)) {
         self.0.screen = screen;

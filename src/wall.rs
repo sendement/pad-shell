@@ -51,6 +51,12 @@ pub struct Backdrop {
 
 static BACKDROPS: Mutex<Option<HashMap<String, std::sync::Arc<Backdrop>>>> = Mutex::new(None);
 
+/// Every monitor's.
+pub fn backdrops() -> Vec<(String, std::sync::Arc<Backdrop>)> {
+    let all = BACKDROPS.lock().unwrap_or_else(|e| e.into_inner());
+    all.iter().flatten().map(|(n, b)| (n.clone(), b.clone())).collect()
+}
+
 /// The wallpaper drawn on this monitor.
 pub fn backdrop(output: &str) -> Option<std::sync::Arc<Backdrop>> {
     BACKDROPS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(output).cloned()

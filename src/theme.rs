@@ -59,7 +59,7 @@ pub struct Theme {
     pub start: Option<Corners>,
     pub notes: Option<Corners>,
     pub lists: Option<Corners>,
-    colors: [Color32; 3],
+    pub colors: [Color32; 3],
 }
 
 impl Default for Theme {
@@ -339,6 +339,8 @@ pub fn apply_hypr() {
     // ring of light specks. Only nearly as solid as the fill itself.
     let edge = |a: u8| (a as f32 / 255.0 * 0.85).clamp(0.2, 0.9);
     let (own_alpha, dock_alpha) = (edge(t.alpha(240)), edge(t.dock().a().min(t.alpha(240))));
+    // Those that begin as a picture of the screen (`PS_STILL`) come at once:
+    // the compositor would slide that picture in like a sheet.
     let lua = format!(
         "if {full} then PS_OVER = true end; \
          if PS_BLUR then PS_BLUR:set_enabled(false) end; \
@@ -353,6 +355,7 @@ pub fn apply_hypr() {
          if PS_GLASS then PS_GLASS:set_enabled(false) end; \
          PS_GLASS = hl.layer_rule({{ name = \"pad-shell-glass\", match = {{ namespace = \"pad-shell-glass\" }}, blur = true, xray = false, ignore_alpha = 0.008, order = 100, no_anim = true }}); \
          PS_GLASS:set_enabled({glass}); \
+         if not PS_STILL then PS_STILL = hl.layer_rule({{ name = \"pad-shell-still\", match = {{ namespace = \"pad-shell-(shade|switcher)\" }}, no_anim = true }}) end; \
          if PS_BLUR_OVER then PS_BLUR_OVER:set_enabled(false) end; \
          PS_BLUR_OVER = hl.layer_rule({{ name = \"pad-shell-blur-over\", match = {{ namespace = \"pad-shell-({docks})\" }}, blur = true, xray = false, ignore_alpha = {dock_alpha} }}); \
          PS_BLUR_OVER:set_enabled({bar_over} and PS_OVER == true); \

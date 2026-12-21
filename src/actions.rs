@@ -422,6 +422,28 @@ fn windows_seen(clients: &[serde_json::Value], ws: i64, (mx, my): (f64, f64)) ->
     (wins, fullscreen)
 }
 
+/// What is on each monitor now, for the lock.
+pub async fn desks(h: &mut Hypr) -> Result<Vec<crate::lock::Desk>> {
+    let mons = h.json("monitors").await?;
+    let clients = h.json("clients").await?;
+    let clients = clients.as_array().cloned().unwrap_or_default();
+    let of = |m: &serde_json::Value| {
+        let f = |k: &str| m[k].as_f64().unwrap_or(0.0);
+        let scale = f("scale").max(0.1);
+        let (mut w, mut h) = (f("width") / scale, f("height") / scale);
+        if m["transform"].as_i64().unwrap_or(0) % 2 == 1 {
+            (w, h) = (h, w);
+        }
+        let ws = m["activeWorkspace"]["id"].as_i64().unwrap_or(1);
+        crate::lock::Desk {
+            output: m["name"].as_str().unwrap_or_default().to_owned(),
+            size: (w as f32, h as f32),
+            windows: windows_seen(&clients, ws, (f("x"), f("y"))).0,
+        }
+    };
+    Ok(mons.as_array().into_iter().flatten().map(of).collect())
+}
+
 fn desk_mon(m: &serde_json::Value) -> crate::switcher::DeskMon {
     let f = |k: &str| m[k].as_f64().unwrap_or(0.0);
     let scale = f("scale").max(0.1);

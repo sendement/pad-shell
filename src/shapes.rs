@@ -91,6 +91,12 @@ impl Shapes {
         }
     }
 
+    /// How wide the row is in one so high.
+    pub fn width(&self, h: f32) -> f32 {
+        let n = self.row.iter().filter(|s| s.gone.is_none()).count() as f32;
+        (n * 0.76 - 0.14).max(0.0) * h
+    }
+
     /// Wrong: shake, and all of them go.
     pub fn wrong(&mut self) {
         self.shaken = Some(Instant::now());

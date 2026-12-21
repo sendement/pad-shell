@@ -72,6 +72,7 @@ mod screen;
 mod select;
 mod select_ui;
 mod sfx;
+mod soft;
 mod sonypad;
 mod start;
 mod steamnotes;
@@ -470,7 +471,7 @@ async fn main() -> anyhow::Result<()> {
         input.hold();
         input.ui(true);
         let zoom = actions::finger_setup(&mut hypr).await.map_or(1.0, |s| s.ui);
-        let _ = auth.send(auth::Cmd::Lock { bg: None, ui: zoom, cover: false });
+        let _ = auth.send(auth::Cmd::Lock { scene: Default::default(), ui: zoom, cover: false });
     }
     // Darkened by the shell that ran before (it fell or was updated): only
     // it would have lit them again.
@@ -1374,16 +1375,17 @@ async fn lock_screen(
         Ok(s) => (s.output, s.ui),
         Err(_) => (String::new(), 1.0),
     };
-    let shot = tokio::task::spawn_blocking(move || crate::capture::Capture::connect().and_then(|mut c| c.output(&output)));
-    let bg = match tokio::time::timeout(Duration::from_millis(800), shot).await {
-        Ok(Ok(Ok(img))) => Some(lock::backdrop(&img)),
-        _ => None,
-    };
     let cover = dark.is_some();
+    let desks = actions::desks(hypr).await.unwrap_or_default();
+    let t = Instant::now();
+    let making = tokio::task::spawn_blocking(move || lock::scene(output, cover, desks));
+    let scene = tokio::time::timeout(Duration::from_millis(900), making).await;
+    let scene = Box::new(scene.ok().and_then(|s| s.ok()).unwrap_or_default());
+    log::debug!("lock: its picture in {:?}", t.elapsed());
     if let Some(off) = dark {
         screen_dark(hypr, off, input).await;
     }
-    let _ = auth.send(auth::Cmd::Lock { bg, ui: zoom, cover });
+    let _ = auth.send(auth::Cmd::Lock { scene, ui: zoom, cover });
 }
 
 /// Whose field the shell's keyboard types into.
@@ -1723,10 +1725,12 @@ async fn lock_demo() -> anyhow::Result<()> {
     let (tx, mut replies) = mpsc::unbounded_channel();
     let w = auth::spawn(tx)?;
     let s = actions::finger_setup(&mut hypr::Hypr::new()).await?;
-    let img = capture::Capture::connect()?.output(&s.output)?;
+    // The wallpaper is this process's to know.
+    wall::spawn()?;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
     // "cover": as going to sleep, black; then opened unseen.
     let cover = std::env::args().nth(2).as_deref() == Some("cover");
-    w.send(auth::Cmd::Lock { bg: Some(lock::backdrop(&img)), ui: s.ui, cover })?;
+    w.send(auth::Cmd::Lock { scene: Box::new(lock::scene(s.output.clone(), cover, actions::desks(&mut hypr::Hypr::new()).await?)), ui: s.ui, cover })?;
     let shot = |name: &str| -> anyhow::Result<()> {
         let path = format!("{}/.cache/pad-shell/lock-{name}.png", std::env::var("HOME")?);
         capture::save_png(&capture::Capture::connect()?.output(&s.output)?, std::path::Path::new(&path))?;
@@ -1741,7 +1745,11 @@ async fn lock_demo() -> anyhow::Result<()> {
                 _ => {}
             }
         }
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        for n in 0..4 {
+            shot(&format!("comes{n}"))?;
+            tokio::time::sleep(Duration::from_millis(70)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
         shot("screen")?;
         if cover {
             w.send(auth::Cmd::Unlock { quiet: true })?;
@@ -1771,11 +1779,18 @@ async fn lock_demo() -> anyhow::Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
         shot("password")?;
+        w.send(auth::Cmd::Wrong("Неверный пароль".into()))?;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        shot("wrong")?;
         anyhow::Ok(())
     };
     let r = tokio::time::timeout(Duration::from_secs(12), run).await;
     w.send(auth::Cmd::Unlock { quiet: false })?;
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    for n in 0..4 {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = shot(&format!("goes{n}"));
+    }
+    tokio::time::sleep(Duration::from_millis(800)).await;
     r??;
     Ok(())
 }
@@ -1819,7 +1834,7 @@ async fn rescue() -> anyhow::Result<()> {
     };
     let (tx, mut replies) = mpsc::unbounded_channel();
     let auth = auth::spawn(tx)?;
-    auth.send(auth::Cmd::Lock { bg: None, ui: zoom, cover: false })?;
+    auth.send(auth::Cmd::Lock { scene: Default::default(), ui: zoom, cover: false })?;
     // The gamepad code's window (the root service reads the pad itself).
     tokio::spawn(code::serve(auth.clone(), |_| {}, code::SOCKET.into(), 0));
     let (ptx, mut pads) = mpsc::unbounded_channel();

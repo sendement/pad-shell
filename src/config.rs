@@ -282,6 +282,11 @@ pub struct Config {
     /// The lock after sleep: -1 never, 0 after any, else after a sleep of
     /// at least so many minutes.
     pub lock_after: i64,
+    /// The lock shows the wallpaper; else what was on the screen, blurred,
+    /// and as it goes on, if so set. How blurred, 0 to 1.
+    pub lock_wall: bool,
+    pub lock_live: bool,
+    pub lock_blur: f32,
     /// Nobody about for so many minutes: the screen goes dark, then the
     /// machine sleeps (0: never).
     pub idle_screen: u32,
@@ -529,6 +534,9 @@ impl Default for Config {
             paddle2: "previous".into(),
             power_button: "sleep".into(),
             lock_after: 0,
+            lock_wall: true,
+            lock_live: false,
+            lock_blur: 0.5,
             idle_screen: 5,
             idle_sleep: 20,
             hz: Default::default(),

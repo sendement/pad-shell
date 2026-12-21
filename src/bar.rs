@@ -341,6 +341,24 @@ impl Blurred {
     }
 }
 
+/// The layout, the headphones and the battery alone, in the upper right
+/// corner: what the lock shows of the bar.
+pub fn corner(p: &egui::Painter, screen: Rect, z: f32) {
+    let Some((data, mode)) = NOW.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+    let ui = data.zoom() * 1.15 / z;
+    let lk = Look { ui, pad: data.side().pad, round: 0.0, big: 0.0, mon: data.focused };
+    let y = screen.top() + 26.0 * ui;
+    let mut x = screen.right() - 22.0 * ui;
+    for id in ["battery", "devices", "layout"] {
+        let w = item(p, id, &data, mode, "", lk, 0.0, y, true);
+        if w > 0.0 {
+            x -= w;
+            item(p, id, &data, mode, "", lk, x, y, false);
+            x -= 16.0 * ui;
+        }
+    }
+}
+
 /// Does what lies between the docks' strips reach the top and the bottom of
 /// this monitor with nothing between: the solid dock, or the screen's edge?
 pub fn joins(output: &str) -> (bool, bool) {

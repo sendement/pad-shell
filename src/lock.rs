@@ -8,14 +8,13 @@
 //! nothing of what was on it shows on waking; after a sleep shorter than
 //! the setting it opens again by itself.
 
+pub mod look;
+
 use crate::auth::{self, Answer, Ask, Kind};
-use egui::{Align2, Color32, FontId, Pos2, Rect, pos2, vec2};
+use egui::Color32;
 use smithay_client_toolkit::reexports::calloop::channel;
 use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc::{self, UnboundedSender};
-
-const FG: Color32 = Color32::from_rgb(236, 238, 244);
-const DIM: Color32 = Color32::from_rgb(176, 182, 196);
 
 // ---------------------------------------------------------------- staying locked
 
@@ -225,39 +224,75 @@ pub async fn open(auth: channel::Sender<auth::Cmd>, output: String, ui: f32) -> 
 
 // ---------------------------------------------------------------- the picture
 
-/// The screen as it was, blurred and darkened, small (it is stretched).
-pub fn backdrop(img: &crate::capture::Rgba) -> egui::ColorImage {
-    const K: usize = 12;
-    let (w, h) = (img.w as usize, img.h as usize);
-    let (sw, sh) = ((w / K).max(1), (h / K).max(1));
-    // Averages of K×K blocks.
-    let mut small = vec![[0f32; 3]; sw * sh];
-    for y in 0..sh {
-        for x in 0..sw {
-            let mut acc = [0f32; 3];
-            let mut n = 0.0f32;
-            for yy in (y * K..((y + 1) * K).min(h)).step_by(2) {
-                for xx in (x * K..((x + 1) * K).min(w)).step_by(2) {
-                    let i = (yy * w + xx) * 4;
-                    for c in 0..3 {
-                        acc[c] += img.data[i + c] as f32;
-                    }
-                    n += 1.0;
-                }
-            }
-            small[y * sw + x] = acc.map(|v| v / n.max(1.0));
+/// What the lock is drawn from, made before it comes.
+#[derive(Debug, Clone, Default)]
+pub struct Scene {
+    /// The monitor in use: it asks.
+    pub output: String,
+    /// The screen as it was, on that one; not when it goes dark first.
+    pub shot: Option<egui::ColorImage>,
+    /// Each monitor's wallpaper, and what is blurred there (it, or the
+    /// screen as it was).
+    pub sharp: Vec<(String, egui::ColorImage)>,
+    pub soft: Vec<(String, egui::ColorImage)>,
+    /// The wallpaper at rest, not only something blurred.
+    pub wall: bool,
+    /// The windows on each monitor, to be blurred as they go on.
+    pub live: Vec<Desk>,
+    /// Of the screen's width.
+    pub sigma: f32,
+}
+
+/// A monitor's size (logical px) and the windows on it, the topmost last.
+#[derive(Debug, Clone)]
+pub struct Desk {
+    pub output: String,
+    pub size: (f32, f32),
+    pub windows: Vec<crate::switcher::Win>,
+}
+
+/// So much of the width at the most blurred.
+const MOST_BLUR: f32 = 0.03;
+
+/// How blurred, as set. What was on the screen is never to be read.
+fn sigma(blur: f32, wall: bool) -> f32 {
+    MOST_BLUR * blur.clamp(if wall { 0.05 } else { 0.4 }, 1.0)
+}
+
+/// Make it. Takes a while: not on a thread that is waited for. `dark`: the
+/// screen goes dark first, nothing of it is to be seen.
+pub fn scene(output: String, dark: bool, live: Vec<Desk>) -> Scene {
+    let cfg = crate::config::Config::load();
+    let walls = crate::wall::backdrops();
+    let wall = cfg.lock_wall && !walls.is_empty();
+    let live = if wall || !cfg.lock_live { Vec::new() } else { live };
+    let sigma = sigma(cfg.lock_blur, wall);
+    let shot = if (dark && wall) || output.is_empty() {
+        None
+    } else {
+        let of = |mut c: crate::capture::Capture| c.output(&output);
+        crate::capture::Capture::connect().and_then(of).map_err(|e| log::warn!("lock: the screen's picture: {e:#}")).ok()
+    };
+    let shot = shot.map(|i| {
+        let px = i.data.chunks_exact(4).map(|c| Color32::from_rgb(c[0], c[1], c[2]));
+        egui::ColorImage::new([i.w as usize, i.h as usize], px.collect())
+    });
+    let soften = |i: &egui::ColorImage| crate::wall::soften(i, sigma * i.size[0] as f32);
+    let (mut sharp, mut soft) = (Vec::new(), Vec::new());
+    for (name, b) in walls {
+        let img = egui::ColorImage::from_rgb([b.w, b.h], &b.rgb);
+        soft.push((name.clone(), match &shot {
+            Some(s) if !wall && name == output => soften(s),
+            _ => soften(&img),
+        }));
+        if wall || !live.is_empty() {
+            sharp.push((name, img));
         }
     }
-    // Box blur, twice each way.
-    for _ in 0..2 {
-        small = blur_pass(&small, sw, sh, 3, true);
-        small = blur_pass(&small, sw, sh, 3, false);
+    if let Some(s) = shot.as_ref().filter(|_| soft.iter().all(|s| s.0 != output)) {
+        soft.push((output.clone(), soften(s)));
     }
-    let pixels = small.iter().map(|p| {
-        let [r, g, b] = p.map(|v| (v * 0.45) as u8);
-        Color32::from_rgb(r, g, b)
-    });
-    egui::ColorImage::new([sw, sh], pixels.collect())
+    Scene { output, shot: shot.filter(|_| !dark), sharp, soft, wall, live, sigma }
 }
 
 pub fn blur_pass(src: &[[f32; 3]], w: usize, h: usize, r: isize, across: bool) -> Vec<[f32; 3]> {
@@ -305,59 +340,15 @@ fn notes_word(n: usize) -> &'static str {
     }
 }
 
-/// The lock's own picture, under the password window if that is up.
-/// `ui`: the shell's zoom (points of `ui` are that many logical px).
-pub fn draw(ui: &mut egui::Ui, bg: Option<&egui::TextureHandle>, zoom: f32, asking: bool, say: Option<&str>) {
-    let p = ui.painter().clone();
-    let screen = ui.ctx().content_rect();
-    match bg {
-        Some(t) => {
-            p.image(t.id(), screen, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
-        }
-        None => {
-            p.rect_filled(screen, 0.0, Color32::from_rgb(14, 16, 22));
-        }
-    }
-    let below = crate::bar::paint_over(ui, zoom, 1.0, None);
-    if asking {
-        return;
-    }
-    let tm = now();
-    let top = screen.top() + screen.height() * 0.2;
-    p.text(pos2(screen.center().x, top), Align2::CENTER_TOP, format!("{:02}:{:02}", tm.tm_hour, tm.tm_min), FontId::proportional(110.0), FG);
-    let date = format!(
-        "{}, {} {}",
-        DAYS[tm.tm_wday.clamp(0, 6) as usize],
-        tm.tm_mday,
-        MONTHS[tm.tm_mon.clamp(0, 11) as usize]
-    );
-    p.text(pos2(screen.center().x, top + 140.0), Align2::CENTER_TOP, date, FontId::proportional(24.0), DIM);
-
-    // What came meanwhile: how many, from whom; never what.
-    let apps = crate::notes::unread_by_app();
-    let n: usize = apps.iter().map(|a| a.1).sum();
-    if n > 0 {
-        let mut who: Vec<String> = apps.iter().take(3).map(|(a, c)| if *c > 1 { format!("{a} ({c})") } else { a.clone() }).collect();
-        if apps.len() > 3 {
-            who.push("…".into());
-        }
-        let words = format!("{n} {}: {}", notes_word(n), who.join(", "));
-        let g = p.layout_no_wrap(words, FontId::proportional(17.0), FG);
-        let r = Rect::from_center_size(pos2(screen.center().x, top + 210.0), g.size() + vec2(36.0, 18.0));
-        p.rect_filled(r, r.height() / 2.0, Color32::from_black_alpha(110));
-        p.galley(r.min + vec2(18.0, 9.0), g, FG);
-    }
-
-    let (words, c) = match say {
-        Some(s) => (s, Color32::from_rgb(255, 140, 130)),
-        None => ("A  разблокировать", DIM),
-    };
-    p.text(pos2(screen.center().x, screen.bottom() - 40.0 - below), Align2::CENTER_BOTTOM, words, FontId::proportional(18.0), c);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_are_never_to_be_read() {
+        assert_eq!(sigma(0.0, false), sigma(0.4, false));
+        assert!(sigma(0.0, true) < sigma(0.4, true) && sigma(1.0, false) == MOST_BLUR);
+    }
 
     #[test]
     fn words_for_counts() {

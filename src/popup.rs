@@ -77,6 +77,8 @@ pub enum Cmd {
     /// A chip for a moment: under the dock's item, or at the bottom of the
     /// screen in focus without one.
     Hint { what: Said, at: Option<Place> },
+    /// The glass under the docks changed (src/glass.rs).
+    Glass,
 }
 
 /// What a chip says.
@@ -203,17 +205,20 @@ fn hint(p: &Painter, h: &Hint, size: Vec2) {
             p.set_clip_rect(out);
             seat.slid(k)
         }
-        Some(_) => {
-            p.multiply_opacity(k);
-            seat.paint(&p, seat.rect, theme.dock());
-            seat.rect
-        }
-        None => {
-            p.multiply_opacity(k);
-            let r = seat.rect.translate(vec2(0.0, (1.0 - k) * if h.bottom { 10.0 } else { -10.0 }));
+        // Off the edge: out from under it (the dock, or the screen's).
+        stuck => {
+            let edge = if h.bottom { around.area.bottom() } else { around.area.top() };
+            let r = seat.rect;
+            let far = if h.bottom { edge - r.top() } else { r.bottom() - edge };
+            let r = r.translate(vec2(0.0, (1.0 - k) * if h.bottom { far } else { -far }));
+            p.set_clip_rect(if h.bottom { Rect::everything_above(edge) } else { Rect::everything_below(edge) }.intersect(p.clip_rect()));
             let rr = 12.0 * theme.round;
-            p.rect_filled(r, rr, back());
-            p.rect_stroke(r, rr, Stroke::new(1.0, Color32::from_white_alpha(28)), StrokeKind::Inside);
+            if stuck.is_some() {
+                seat.paint(&p, r, theme.dock());
+            } else {
+                p.rect_filled(r, rr, back());
+                p.rect_stroke(r, rr, Stroke::new(1.0, Color32::from_white_alpha(28)), StrokeKind::Inside);
+            }
             r
         }
     };
@@ -410,7 +415,7 @@ struct Popup {
     fractional: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     viewporter: Option<wp_viewporter::WpViewporter>,
     gl: Gl,
-    brushes: [Brush; 3],
+    brushes: [Brush; 4],
     toasts: Vec<Toast>,
     look: Look,
     /// They lie in a stack, and it is spread out now.
@@ -424,8 +429,9 @@ struct Popup {
     time: f32,
     sliding: bool,
     list: Option<List>,
-    /// 0: cards, 1: the list, 2: the hint.
-    surfs: [Option<Surf>; 3],
+    /// 0: cards, 1: the list, 2: the hint; then the glass of each output
+    /// that has some.
+    surfs: Vec<Option<Surf>>,
     press: Option<Press>,
     dirty: bool,
     last: Instant,
@@ -444,7 +450,7 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
         ctx: crate::osk::fonted(),
         pics: Textures::default(),
     };
-    let brushes = [brush(), brush(), brush()];
+    let brushes = [brush(), brush(), brush(), brush()];
     let mut p = Popup {
         registry: RegistryState::new(&globals),
         outputs: OutputState::new(&globals, &qh),
@@ -466,7 +472,7 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
         time: 5.0,
         sliding: false,
         list: None,
-        surfs: [None, None, None],
+        surfs: vec![None, None, None],
         press: None,
         dirty: false,
         last: Instant::now(),
@@ -584,6 +590,22 @@ impl Popup {
                 if let Some(l) = &mut self.list {
                     l.on_icon = false;
                 }
+            }
+            Cmd::Glass => {
+                let want = crate::glass::outputs();
+                for i in (3..self.surfs.len()).rev() {
+                    if self.surfs[i].as_ref().is_none_or(|s| !want.contains(&s.output)) {
+                        self.drop_surf(i);
+                        self.surfs.remove(i);
+                    }
+                }
+                for o in want {
+                    if !self.surfs[3..].iter().flatten().any(|s| s.output == o) {
+                        let s = self.surface(&o, "pad-shell-glass", Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT, (0, 0), Some((0, 0)), qh);
+                        self.surfs.push(s);
+                    }
+                }
+                self.dirty = true;
             }
             Cmd::Hint { what, at } => {
                 let cfg = crate::config::Config::load();
@@ -756,7 +778,9 @@ impl Popup {
         if let Ok(r) = Region::new(&self.compositor) {
             surface.set_input_region(Some(r.wl_region()));
         }
-        let layer = self.layer_shell.create_layer_surface(qh, surface.clone(), Layer::Overlay, Some(name.to_owned()), out.as_ref());
+        // The glass is under the docks (and ordered under them on its level).
+        let level = if name == "pad-shell-glass" { Layer::Top } else { Layer::Overlay };
+        let layer = self.layer_shell.create_layer_surface(qh, surface.clone(), level, Some(name.to_owned()), out.as_ref());
         layer.set_anchor(anchor);
         layer.set_size(size.0, size.1);
         // Clear of the dock.
@@ -775,7 +799,12 @@ impl Popup {
         if i == 1 {
             crate::peek::gone("pad-shell-list");
         }
-        crate::stick::leave(["note", "list", "hint"][i]);
+        if let Some(who) = ["note", "list", "hint"].get(i) {
+            crate::stick::leave(who);
+            if let Some(s) = &self.surfs[i] {
+                crate::glass::gone(who, &s.output);
+            }
+        }
         let Some(mut s) = self.surfs[i].take() else { return };
         if let Some(e) = s.egl.take() {
             let _ = self.gl.egl.destroy_surface(self.gl.display, e);
@@ -1094,18 +1123,29 @@ impl Popup {
             let folded = self.folded();
             let (toasts, press, look) = (&self.toasts, &self.press, &self.look);
             let surf = self.surfs[0].as_mut().expect("there");
-            paint(&self.gl, &mut self.brushes[0], surf, look.ui, qh, None, |p, pics| cards(p, pics, look, toasts, press, folded));
+            let ((), backs) = crate::glass::record(|| paint(&self.gl, &mut self.brushes[0], surf, look.ui, qh, None, |p, pics| cards(p, pics, look, toasts, press, folded)));
+            crate::glass::put("note", &surf.output, look.ui, backs);
         }
         if let (Some(s), Some(l)) = (&mut self.surfs[1], &mut self.list) {
             let ui = list_ui(&l.at);
             let size = vec2(s.size.0 as f32, s.size.1 as f32) / ui;
             let lines = lines_of(l);
             let output = l.at.output.clone();
-            paint(&self.gl, &mut self.brushes[1], s, ui, qh, Some(("pad-shell-list", &output)), |p, pics| list(p, pics, l, &lines, size));
+            let ((), backs) = crate::glass::record(|| paint(&self.gl, &mut self.brushes[1], s, ui, qh, Some(("pad-shell-list", &output)), |p, pics| list(p, pics, l, &lines, size)));
+            crate::glass::put("list", &output, ui, backs);
         }
         if let (Some(s), Some(h)) = (&mut self.surfs[2], &self.hint) {
             let size = vec2(s.size.0 as f32, s.size.1 as f32) / h.ui;
-            paint(&self.gl, &mut self.brushes[2], s, h.ui, qh, None, |p, _| hint(p, h, size));
+            let ((), backs) = crate::glass::record(|| paint(&self.gl, &mut self.brushes[2], s, h.ui, qh, None, |p, _| hint(p, h, size)));
+            crate::glass::put("hint", &s.output, h.ui, backs);
+        }
+        for s in self.surfs[3..].iter_mut().flatten() {
+            let shapes = crate::glass::shapes(&s.output);
+            paint(&self.gl, &mut self.brushes[3], s, 1.0, qh, None, |p, _| {
+                for c in shapes {
+                    p.with_clip_rect(c.clip_rect).add(c.shape);
+                }
+            });
         }
         // For the next frame, or at once if there is none to come.
         self.region();
@@ -1592,6 +1632,7 @@ impl LayerShellHandler for Popup {
                 self.toasts.clear();
                 self.drop_surf(0);
             }
+            Some(i) if i >= 3 => self.drop_surf(i),
             Some(i) => {
                 self.looked();
                 self.list = None;

@@ -1517,7 +1517,9 @@ impl Dash {
             self.pics.turn();
             let (data, live, pics) = (&self.data, &self.live, &mut self.pics);
             let mut region = Vec::new();
-            let mut out = self.ctx.run_ui(raw, |u| region = draw(&faded(u.painter(), s.bare.now()), data, live, s, pics, vec2(w as f32, h as f32)));
+            let (mut out, backs) =
+                crate::glass::record(|| self.ctx.run_ui(raw, |u| region = draw(&faded(u.painter(), s.bare.now()), data, live, s, pics, vec2(w as f32, h as f32))));
+            crate::glass::put("dash", &s.output, 1.0, backs);
             crate::theme::reshape(&mut out.shapes);
             let mut prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
             crate::theme::recolor(&mut prims);
@@ -1716,7 +1718,7 @@ fn paint(p: &egui::Painter, d: &Data, live: &[Live], s: &View, pics: &mut Textur
     let body = map.rect(from, to, mg, mg + thick);
     let seen = !live.is_empty() && show > 0.0;
     if seen && d.style == Style::Bubble {
-        p.rect_filled(body, 14.0 * u, t.dock());
+        crate::glass::filled(p, body, 14.0 * u, t.dock());
         p.rect_stroke(body, 14.0 * u, Stroke::new(1.0, Color32::from_white_alpha(28)), StrokeKind::Inside);
     } else if seen {
         let b = edge::snap(p, body);
@@ -1829,7 +1831,7 @@ fn paint(p: &egui::Painter, d: &Data, live: &[Live], s: &View, pics: &mut Textur
             vec2(0.0, keep(r.top(), r.bottom(), area.top(), area.bottom()))
         });
         let p = faded(p, s.hot * show);
-        p.rect_filled(r, 8.0 * u, Color32::from_rgba_unmultiplied(14, 16, 22, 240));
+        crate::glass::filled(&p, r, 8.0 * u, Color32::from_rgba_unmultiplied(14, 16, 22, 240));
         p.galley(r.center() - g.size() / 2.0, g, FG);
     }
     (body, hits)
@@ -1854,7 +1856,7 @@ fn menu(p: &egui::Painter, m: &mut Menu, ui: f32, side: Side, foot: Pos2, size: 
     let r = Rect::from_min_size(at, vec2(w, h));
     let mut p = p.clone();
     p.multiply_opacity(k);
-    p.rect_filled(r, 14.0 * ui, t.back(18, 20, 27, 246));
+    crate::glass::filled(&p, r, 14.0 * ui, t.back(18, 20, 27, 246));
     p.rect_stroke(r, 14.0 * ui, Stroke::new(1.0, Color32::from_white_alpha(28)), StrokeKind::Inside);
     let mut y = r.top() + pad;
     m.at.clear();

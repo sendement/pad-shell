@@ -477,6 +477,7 @@ impl Start {
         crate::peek::gone("pad-shell-start");
         crate::stick::leave("start");
         let Some(mut s) = self.surf.take() else { return };
+        crate::glass::gone_all("start");
         if let Some(e) = s.egl.take() {
             let _ = self.gl.egl.destroy_surface(self.gl.display, e);
         }
@@ -731,10 +732,13 @@ impl Start {
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
         self.pics.turn();
         let (pics, apps, usual) = (&mut self.pics, &self.apps, &self.usual);
-        let mut out = self.ctx.run_ui(raw, |u| {
-            let p = u.painter().clone();
-            draw(&p, pics, s, apps, usual, u.max_rect());
+        let (mut out, backs) = crate::glass::record(|| {
+            self.ctx.run_ui(raw, |u| {
+                let p = u.painter().clone();
+                draw(&p, pics, s, apps, usual, u.max_rect());
+            })
         });
+        crate::glass::put("start", &s.output, ui, backs);
         crate::theme::reshape(&mut out.shapes);
         let mut prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
         crate::theme::recolor(&mut prims);

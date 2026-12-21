@@ -288,6 +288,10 @@ pub fn apply_hypr() {
     // with the thinnest card on it.
     let panel_alpha = if backdrop { 0.05 } else { (crate::panel::BACKDROP_MOST as f32 + 7.0) / 255.0 };
     let (bar, panel) = cfg.blurs();
+    // The docks' blur all in one layer under them (a test, src/glass.rs).
+    let glass = bar && cfg.blur_glass;
+    crate::glass::set_on(glass);
+    let (bar, bar_over) = (bar && !glass, bar);
     let rounding = (WINDOW_ROUND * t.round).round() as i64;
     // The focused window's frame in the accent (frames show in the PC
     // profile only).
@@ -322,6 +326,9 @@ pub fn apply_hypr() {
          if PS_BLUR_BAR then PS_BLUR_BAR:set_enabled(false) end; \
          PS_BLUR_BAR = hl.layer_rule({{ name = \"pad-shell-blur-bar\", match = {{ namespace = \"pad-shell-({docks})\" }}, blur = true, xray = true, ignore_alpha = {dock_alpha} }}); \
          PS_BLUR_BAR:set_enabled({bar}); \
+         if PS_GLASS then PS_GLASS:set_enabled(false) end; \
+         PS_GLASS = hl.layer_rule({{ name = \"pad-shell-glass\", match = {{ namespace = \"pad-shell-glass\" }}, blur = true, xray = false, ignore_alpha = 0.008, order = 100, no_anim = true }}); \
+         PS_GLASS:set_enabled({glass}); \
          if PS_BLUR_OVER then PS_BLUR_OVER:set_enabled(false) end; \
          PS_BLUR_OVER = hl.layer_rule({{ name = \"pad-shell-blur-over\", match = {{ namespace = \"pad-shell-({docks})\" }}, blur = true, xray = false, ignore_alpha = {dock_alpha} }}); \
          PS_BLUR_OVER:set_enabled({over}); \
@@ -350,7 +357,8 @@ pub fn apply_hypr() {
             .map(|(k, v)| format!("padshell.pc_look.{k} = {}; ", (*v).min(200)))
             .collect::<String>(),
         blur = t.blur,
-        over = bar && OVER.load(std::sync::atomic::Ordering::Relaxed),
+        glass = glass,
+        over = bar_over && OVER.load(std::sync::atomic::Ordering::Relaxed),
         panel = panel || backdrop,
     );
     // Hyprland may be busy a moment (loading the shell's module at start).

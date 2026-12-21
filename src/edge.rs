@@ -53,7 +53,9 @@ pub fn fit(v: u32, scale: f32, up: bool) -> u32 {
 /// the theme's corners are.
 pub fn body(p: &Painter, r: Rect, rad: [f32; 4], fill: Color32) {
     if rad.iter().all(|v| *v < 0.5) {
-        p.rect_filled(r, 0.0, fill);
+        let s = egui::Shape::rect_filled(r, 0.0, fill);
+        crate::glass::note(p, &s);
+        p.add(s);
         return;
     }
     let most = r.width().min(r.height()).max(0.0) / 2.0;
@@ -76,7 +78,9 @@ pub fn body(p: &Painter, r: Rect, rad: [f32; 4], fill: Color32) {
             pts.push(c + vec2(a.cos(), a.sin()) * k);
         }
     }
-    p.add(egui::Shape::convex_polygon(pts, fill, Stroke::NONE));
+    let s = egui::Shape::convex_polygon(pts, fill, Stroke::NONE);
+    crate::glass::note(p, &s);
+    p.add(s);
 }
 
 /// The flare in a corner two edges make: `into` (±1, ±1) is where the open
@@ -85,7 +89,9 @@ pub fn flare(p: &Painter, corner: Pos2, into: Vec2, rad: f32, fill: Color32) {
     if rad < 0.5 || fill.a() == 0 {
         return;
     }
-    p.add(flare_mesh(corner, into, rad, fill, 0.5 / p.pixels_per_point()));
+    let s = egui::Shape::mesh(flare_mesh(corner, into, rad, fill, 0.5 / p.pixels_per_point()));
+    crate::glass::note(p, &s);
+    p.add(s);
 }
 
 fn flare_mesh(corner: Pos2, into: Vec2, rad: f32, fill: Color32, soft: f32) -> egui::Mesh {

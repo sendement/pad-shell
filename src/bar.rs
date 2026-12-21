@@ -1305,7 +1305,7 @@ impl Bar {
             let first = seen.is_empty();
             PICS.with(|t| t.borrow_mut().turn());
             let free = crate::dash::bar_free(&s.output, 1.0).intersection(crate::stick::free(&s.output));
-            let mut out = self.ctx.run_ui(raw, |ui| {
+            let (mut out, backs) = crate::glass::record(|| self.ctx.run_ui(raw, |ui| {
                 hits.clear();
                 let p = ui.painter();
                 // Items come and go by widths of their own.
@@ -1322,7 +1322,8 @@ impl Bar {
                 let mut p = p.clone();
                 p.multiply_opacity(bare);
                 draw(&p, data, mode, &clock, lk, w as f32, edge, &how, &mut hits)
-            });
+            }));
+            crate::glass::put("bar", &s.output, 1.0, backs);
             self.flowing |= s.seen.values().any(|s| s.k.moving());
             crate::theme::reshape(&mut out.shapes);
             let mut prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
@@ -1710,7 +1711,7 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
         let fill = t.dock().gamma_multiply(how.full);
         if d.bubble {
             let r = Rect::from_center_size(pos2(w / 2.0, bar_mid), vec2(w - mg * 2.0, h));
-            p.rect_filled(r, h / 2.0, fill);
+            crate::glass::filled(p, r, h / 2.0, fill);
             p.rect_stroke(r, h / 2.0, Stroke::new(1.0, Color32::from_white_alpha((28.0 * how.full) as u8)), egui::StrokeKind::Inside);
         } else {
             let r = edge::snap(p, Rect::from_center_size(pos2(w / 2.0, bar_mid), vec2(w, h)));
@@ -1743,7 +1744,7 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
             let mut p = p.clone();
             p.multiply_opacity(1.0 - how.full);
             let r = Rect::from_min_size(pos2(x - h * 0.45, y - h / 2.0), vec2(iw + h * 0.9, h));
-            p.rect_filled(r, h / 2.0, crate::theme::get().back(10, 12, 18, 190));
+            crate::glass::filled(&p, r, h / 2.0, crate::theme::get().back(10, 12, 18, 190));
             p.rect_stroke(r, h / 2.0, Stroke::new(1.0, Color32::from_white_alpha(28)), egui::StrokeKind::Inside);
         }
         item(&p, id, d, mode, clock, lk, x, y, false);

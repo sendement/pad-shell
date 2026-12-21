@@ -215,6 +215,9 @@ pub struct Config {
     /// how strong round the focused one (0..1; the others weaker), and its
     /// colour: "accent" or "dark" (a plain shadow).
     pub pc_glow: bool,
+    /// One blur under the docks and what sticks to them (src/glass.rs), of
+    /// what is really under them; off: theirs, of the wallpaper.
+    pub blur_glass: bool,
     pub pc_glow_size: i64,
     pub pc_glow_strength: f32,
     pub pc_glow_color: String,
@@ -477,6 +480,7 @@ impl Default for Config {
             pc_inactive: 1.0,
             pc_dim: 0.0,
             pc_glow: true,
+            blur_glass: true,
             pc_glow_size: 9,
             pc_glow_strength: 0.44,
             pc_glow_color: "accent".into(),

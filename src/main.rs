@@ -30,6 +30,7 @@ mod hotkeys;
 mod hover;
 mod joints;
 mod hypr;
+mod glass;
 mod lock;
 mod locks;
 mod icons;

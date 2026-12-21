@@ -211,6 +211,13 @@ pub struct Config {
     pub key_rate: Option<i64>,
     pub pc_inactive: f32,
     pub pc_dim: f32,
+    /// The glow round the windows in the PC profile: on, its reach (px),
+    /// how strong round the focused one (0..1; the others weaker), and its
+    /// colour: "accent" or "dark" (a plain shadow).
+    pub pc_glow: bool,
+    pub pc_glow_size: i64,
+    pub pc_glow_strength: f32,
+    pub pc_glow_color: String,
     pub anim: bool,
     /// The apps menu: "win11", "win10", "win7", "kde", "ubuntu", "spotlight".
     pub start_style: String,
@@ -469,6 +476,10 @@ impl Default for Config {
             key_rate: None,
             pc_inactive: 1.0,
             pc_dim: 0.0,
+            pc_glow: true,
+            pc_glow_size: 9,
+            pc_glow_strength: 0.44,
+            pc_glow_color: "accent".into(),
             anim: true,
             start_style: "win11".into(),
             start_top: 8,

@@ -262,6 +262,23 @@ fn input_lua(cfg: &Config) -> String {
     )
 }
 
+/// The windows' glow (Hyprland's shadow) as Lua.
+fn glow(cfg: &Config, accent: egui::Color32) -> String {
+    if !cfg.pc_glow {
+        return "{ enabled = false }".into();
+    }
+    let c = if cfg.pc_glow_color == "dark" { egui::Color32::BLACK } else { accent };
+    let strong = cfg.pc_glow_strength.clamp(0.05, 1.0);
+    let rgba = |a: f32| format!("rgba({:02x}{:02x}{:02x}{:02x})", c.r(), c.g(), c.b(), (a * 255.0).round() as u8);
+    // The others' as before: 0x2c to the focused one's 0x70.
+    format!(
+        "{{ enabled = true, range = {}, render_power = 3, color = \"{}\", color_inactive = \"{}\" }}",
+        cfg.pc_glow_size.clamp(1, 60),
+        rgba(strong),
+        rgba(strong * 0x2c as f32 / 0x70 as f32)
+    )
+}
+
 pub fn apply_hypr() {
     let cfg = Config::load();
     crate::pointer::apply(&cfg);
@@ -277,13 +294,9 @@ pub fn apply_hypr() {
     let [a, ..] = t.colors;
     let rgba = |alpha: u8| format!("rgba({:02x}{:02x}{:02x}{alpha:02x})", a.r(), a.g(), a.b());
     let border = rgba(0xee);
-    // Where the PC profile is: a frame of one pixel, a soft shadow of the accent
-    // around the windows (stronger round the focused one).
-    let shadow = format!(
-        "{{ enabled = true, range = 9, render_power = 3, color = \"{}\", color_inactive = \"{}\" }}",
-        rgba(0x70),
-        rgba(0x2c)
-    );
+    // Where the PC profile is: a soft glow round the windows, of the accent
+    // or dark (stronger round the focused one), as the settings have it.
+    let shadow = glow(&cfg, a);
     // What sticks to the docks is as they are. Only the wallpaper is blurred
     // under them (`xray`): else each has its neighbour's dark edge smeared
     // into its own, a band along the joint. Not over a full-screen window
@@ -387,6 +400,17 @@ const WINDOW_ROUND: f32 = 14.0;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_glow() {
+        let mut cfg = Config::default();
+        let blue = egui::Color32::from_rgb(0x40, 0x80, 0xff);
+        assert_eq!(glow(&cfg, blue), "{ enabled = true, range = 9, render_power = 3, color = \"rgba(4080ff70)\", color_inactive = \"rgba(4080ff2c)\" }");
+        cfg.pc_glow_color = "dark".into();
+        assert!(glow(&cfg, blue).contains("rgba(00000070)"));
+        cfg.pc_glow = false;
+        assert_eq!(glow(&cfg, blue), "{ enabled = false }");
+    }
 
     #[test]
     fn input_left_alone_till_set() {

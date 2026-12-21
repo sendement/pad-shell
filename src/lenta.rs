@@ -413,6 +413,17 @@ fn windows_page(l: &Lang) -> Value {
         json!({ "type": "slider", "id": "pc_border", "label": l.t("Frame", "Рамка окна"),
                 "value": cfg.pc_border, "min": 0, "max": 5, "step": 1, "unit": l.t(" px", " пикс"),
                 "hint": l.t("In the accent's colour round the window in focus", "Цвета акцента вокруг окна в фокусе") }),
+        json!({ "type": "toggle", "id": "pc_glow", "label": l.t("Glow round the windows", "Ореол вокруг окон"), "value": cfg.pc_glow,
+                "hint": l.t("Brighter round the window in focus", "Ярче вокруг окна в фокусе") }),
+        json!({ "type": "slider", "id": "pc_glow_size", "label": l.t("Its size", "Размер ореола"), "disabled": !cfg.pc_glow,
+                "value": cfg.pc_glow_size, "min": 2, "max": 40, "step": 1, "unit": l.t(" px", " пикс") }),
+        json!({ "type": "slider", "id": "pc_glow_strength", "label": l.t("Its strength", "Яркость ореола"), "disabled": !cfg.pc_glow,
+                "value": (cfg.pc_glow_strength * 100.0).round(), "min": 10, "max": 100, "step": 5, "unit": "%" }),
+        json!({ "type": "choice", "id": "pc_glow_color", "label": l.t("Its colour", "Цвет ореола"), "disabled": !cfg.pc_glow,
+                "value": cfg.pc_glow_color, "options": [
+                    { "value": "accent", "label": l.t("The accent", "Акцент") },
+                    { "value": "dark", "label": l.t("Dark, a shadow", "Тёмный, как тень") },
+                ] }),
         json!({ "type": "slider", "id": "pc_inactive", "label": l.t("Windows out of focus show", "Непрозрачность неактивных окон"),
                 "value": (cfg.pc_inactive * 100.0).round(), "min": 50, "max": 100, "step": 5, "unit": "%" }),
         json!({ "type": "slider", "id": "pc_dim", "label": l.t("Windows out of focus darker", "Затемнение неактивных окон"),
@@ -608,6 +619,26 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         }
         "pc_border" => {
             let r = config::set(id, toml_edit::value(v.as_f64().unwrap_or(1.0).round().clamp(0.0, 5.0) as i64));
+            crate::theme::apply_hypr();
+            r
+        }
+        "pc_glow" => {
+            let r = config::set(id, toml_edit::value(v.as_bool().unwrap_or(true)));
+            crate::theme::apply_hypr();
+            r
+        }
+        "pc_glow_size" => {
+            let r = config::set(id, toml_edit::value(v.as_f64().unwrap_or(9.0).round().clamp(2.0, 40.0) as i64));
+            crate::theme::apply_hypr();
+            r
+        }
+        "pc_glow_strength" => {
+            let r = config::set(id, toml_edit::value(v.as_f64().unwrap_or(44.0).clamp(10.0, 100.0) / 100.0));
+            crate::theme::apply_hypr();
+            r
+        }
+        "pc_glow_color" => {
+            let r = config::set(id, toml_edit::value(if v.as_str() == Some("dark") { "dark" } else { "accent" }));
             crate::theme::apply_hypr();
             r
         }

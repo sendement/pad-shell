@@ -495,12 +495,17 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "notes_game_pos" | "notes_pc_pos" => config::set(id, toml_edit::value(v.as_str().unwrap_or("top"))),
         "notes_game_size" | "notes_pc_size" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0).round() / 100.0)),
         "notes_time" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(5.0).round())),
+        "dnd" | "dnd_full" | "dnd_night" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(false))),
+        "dnd_from" | "dnd_to" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(0.0).round().clamp(0.0, 23.0) as i64)),
         "saver" => crate::saver::set(v.as_bool() == Some(true)).map_err(Into::into),
         id if id.starts_with("fan_") => crate::fans::set(id, v, l),
         "saver_below" => config::set(id, toml_edit::value(v.as_i64().unwrap_or(0))),
         "saver_level" | "lights_level" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(25.0).round() / 100.0)),
         "saver_tdp" | "saver_light" | "saver_hz" | "saver_lights" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))),
         "lights" | "lights_color" | "vrr" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())),
+        "night" | "night_auto" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(false))),
+        "night_from" | "night_to" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(0.0).round().clamp(0.0, 23.0) as i64)),
+        "night_temp" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(4000.0).round().clamp(2000.0, 6500.0) as i64)),
         "own_screen_off" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(false))),
         id if id.starts_with("place:") => config::set_place(&id["place:".len()..], v.as_str().unwrap_or("right")),
         id if id.starts_with("profile_on:") => {
@@ -519,6 +524,8 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "dash_side" => set_side(id, v.as_str().unwrap_or("bottom")),
         "bar_edge" => config::set(id, toml_edit::value(v.as_str().unwrap_or("top"))),
         "bar_tdp" => config::set(id, toml_edit::value(v.as_str().unwrap_or("limit"))),
+        "clock_12" | "clock_secs" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(false))),
+        "clock_date" => config::set(id, toml_edit::value(v.as_str().unwrap_or("none"))),
         "bar_size" | "bar_size_pc" => bar_split().and_then(|()| config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0))),
         "dash_pc" | "dash_game" | "dash_hides" | "dash_apps" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(false))),
         "dash_style" | "dash_corners" | "dash_align" | "pc_center" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())),
@@ -865,6 +872,14 @@ fn screen_page(l: &Lang) -> Value {
             items.push(i);
         }
     }
+    items.push(json!({ "type": "header", "text": l.t("Night light", "Ночной свет") }));
+    items.push(json!({ "type": "text", "text": l.t("The screens warmer: less blue light in the evening.", "Экраны теплее: меньше синего света вечером.") }));
+    items.push(json!({ "type": "toggle", "id": "night", "label": l.t("Now", "Сейчас"), "value": cfg.night }));
+    items.push(json!({ "type": "toggle", "id": "night_auto", "label": l.t("By the clock", "По расписанию"), "value": cfg.night_auto }));
+    items.push(json!({ "type": "slider", "id": "night_from", "label": l.t("From", "С"), "value": cfg.night_from, "min": 0, "max": 23, "step": 1, "unit": ":00", "disabled": !cfg.night_auto }));
+    items.push(json!({ "type": "slider", "id": "night_to", "label": l.t("Till", "До"), "value": cfg.night_to, "min": 0, "max": 23, "step": 1, "unit": ":00", "disabled": !cfg.night_auto }));
+    items.push(json!({ "type": "slider", "id": "night_temp", "label": l.t("Warmth", "Теплота"), "value": cfg.night_temp, "min": 2500, "max": 6000, "step": 100, "unit": " K",
+        "hint": l.t("Lower is warmer", "Чем меньше, тем теплее") }));
     items.push(json!({ "type": "header", "text": l.t("All screens", "Все экраны") }));
     items.push(json!({ "type": "choice", "id": "vrr", "label": l.t("Changing refresh rate (VRR)", "Переменная частота (VRR)"), "value": cfg.vrr, "options": [
         { "value": "", "label": l.t("As Hyprland has it", "Как настроено в Hyprland") },
@@ -931,6 +946,16 @@ fn notes_page(l: &Lang) -> Value {
         { "type": "toggle", "id": "notes_by_app", "label": l.t("One card a program", "Одна карточка на программу"), "value": cfg.notes_by_app,
           "hint": l.t("A new one takes the place of the last, with how many there are", "Новое встаёт на место прошлого, со счётчиком") },
         { "type": "toggle", "id": "notes_steam", "label": l.t("Steam's too", "Показывать уведомления Steam"), "value": cfg.notes_steam, "hint": steam },
+        { "type": "header", "text": l.t("Do not disturb", "Не беспокоить") },
+        { "type": "text", "text": l.t(
+            "They are kept in the list without coming up or sounding; important ones still come.",
+            "Уведомления копятся в списке, не всплывая и без звука; важные всё равно приходят.") },
+        { "type": "toggle", "id": "dnd", "label": l.t("Now", "Сейчас"), "value": cfg.dnd,
+          "hint": l.t("Also in the notifications' list", "Есть и в списке уведомлений") },
+        { "type": "toggle", "id": "dnd_full", "label": l.t("Over full-screen games", "Поверх полноэкранных игр"), "value": cfg.dnd_full },
+        { "type": "toggle", "id": "dnd_night", "label": l.t("At night", "Ночью"), "value": cfg.dnd_night },
+        { "type": "slider", "id": "dnd_from", "label": l.t("From", "С"), "value": cfg.dnd_from, "min": 0, "max": 23, "step": 1, "unit": ":00", "disabled": !cfg.dnd_night },
+        { "type": "slider", "id": "dnd_to", "label": l.t("Till", "До"), "value": cfg.dnd_to, "min": 0, "max": 23, "step": 1, "unit": ":00", "disabled": !cfg.dnd_night },
         { "type": "toggle", "id": "steam_guard", "label": l.t("Guard of port 8080", "Защита порта 8080"), "value": cfg.steam_guard, "hint": guard },
         look, corners, round,
         { "type": "header", "text": l.t("In the game profile", "В игровом профиле") },
@@ -1324,6 +1349,17 @@ fn bar_side_page(l: &Lang, game: bool) -> Value {
         let (value, options) = bar_spots(l, &side, id);
         items.push(json!({ "type": "choice", "id": format!("{at}{id}"), "label": l.t(en, ru),
                            "value": value, "options": options, "disabled": !cfg.bar }));
+        if *id == "clock" {
+            items.push(json!({ "type": "choice", "id": "clock_date", "label": l.t("Beside the time", "Рядом со временем"), "value": cfg.clock_date, "disabled": !cfg.bar,
+                "options": [
+                    { "value": "none", "label": l.t("Nothing", "Ничего") },
+                    { "value": "weekday", "label": l.t("The weekday", "День недели") },
+                    { "value": "date", "label": l.t("The date", "Дата") },
+                    { "value": "full", "label": l.t("Weekday and date", "День недели и дата") },
+                ] }));
+            items.push(json!({ "type": "toggle", "id": "clock_12", "label": l.t("12 hours (AM/PM)", "12 часов (AM/PM)"), "value": cfg.clock_12, "disabled": !cfg.bar }));
+            items.push(json!({ "type": "toggle", "id": "clock_secs", "label": l.t("Seconds", "Секунды"), "value": cfg.clock_secs, "disabled": !cfg.bar }));
+        }
         if *id == "tdp" {
             items.push(json!({ "type": "choice", "id": "bar_tdp", "label": l.t("TDP shows", "TDP показывает"), "value": cfg.bar_tdp, "disabled": !cfg.bar,
                 "hint": l.t("The chip's watts; the screen and the rest are on top", "Ватты процессора с графикой, без экрана и остального"),

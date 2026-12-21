@@ -111,6 +111,11 @@ pub struct Config {
     /// The power on it: "limit" (what the chip may take), "draw" (what it
     /// takes now) or "both".
     pub bar_tdp: String,
+    /// The dock's clock: 12 hours (AM/PM), seconds, and the date beside it
+    /// ("none", "weekday", "date", "full").
+    pub clock_12: bool,
+    pub clock_secs: bool,
+    pub clock_date: String,
     pub bar_items: Vec<String>,
     /// The game profile's own (`bar_items` is the PC one's); None: the same
     /// but for those made for the mouse. With their places and order.
@@ -129,6 +134,13 @@ pub struct Config {
     pub notes_by_app: bool,
     /// Steam's are shown here in place of its own (steamnotes.rs).
     pub notes_steam: bool,
+    /// Do not disturb (src/dnd.rs): by hand, over full-screen games, and at
+    /// night from one hour to another.
+    pub dnd: bool,
+    pub dnd_full: bool,
+    pub dnd_night: bool,
+    pub dnd_from: i64,
+    pub dnd_to: i64,
     /// The guard of Steam's port, as wanted: the truth is the kernel's.
     pub steam_guard: bool,
     /// The look (theme.rs): accent colour id, corners and room (times the
@@ -237,6 +249,13 @@ pub struct Config {
     /// The device's own screen off while another is plugged in.
     pub own_screen_off: bool,
     pub vrr: String,
+    /// Night light (src/night.rs): by hand, or from one hour to another,
+    /// this warm, K.
+    pub night: bool,
+    pub night_auto: bool,
+    pub night_from: i64,
+    pub night_to: i64,
+    pub night_temp: i64,
     /// The lights round the sticks: "" (the device's own), "off" or "color";
     /// which (lights::COLORS), how bright (0..1).
     pub lights: String,
@@ -366,6 +385,9 @@ impl Default for Config {
             bar_place_game: None,
             bar_order_game: None,
             bar_tdp: "limit".into(),
+            clock_12: false,
+            clock_secs: false,
+            clock_date: "none".into(),
             bar_items: ["start", "spaces", "mode", "clock", "tray", "layout", "notes", "devices", "tdp", "battery", "panel"].map(String::from).to_vec(),
             bar_islands: ["clock", "battery"].map(String::from).to_vec(),
             notes_toast: "all".into(),
@@ -374,6 +396,11 @@ impl Default for Config {
             notes_stack: true,
             notes_by_app: true,
             notes_steam: false,
+            dnd: false,
+            dnd_full: false,
+            dnd_night: false,
+            dnd_from: 23,
+            dnd_to: 8,
             steam_guard: true,
             theme_accent: "blue".into(),
             pad_look: "auto".into(),
@@ -430,6 +457,11 @@ impl Default for Config {
             place: Default::default(),
             own_screen_off: false,
             vrr: String::new(),
+            night: false,
+            night_auto: false,
+            night_from: 21,
+            night_to: 7,
+            night_temp: 4000,
             lights: String::new(),
             lights_color: "white".into(),
             lights_was: String::new(),

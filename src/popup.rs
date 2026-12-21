@@ -562,7 +562,8 @@ impl Popup {
         let Some(note) = notes::get(id) else { return };
         let cfg = Config::load();
         let rule = |full| if full { &cfg.notes_full } else { &cfg.notes_toast };
-        let show = screen(&cfg).filter(|s| note.sample || (wanted(rule(s.1), note.urgency) && !notes::watched()));
+        let quiet = |full: bool| note.urgency < 2 && crate::dnd::active(&cfg, full);
+        let show = screen(&cfg).filter(|s| note.sample || (wanted(rule(s.1), note.urgency) && !notes::watched() && !quiet(s.1)));
         let Some((look, _)) = show else {
             notes::act(notes::Do::Shown(id));
             return;
@@ -909,6 +910,14 @@ impl Popup {
         let Some(line) = self.lines().into_iter().find(|l| l.key == key && l.live()) else { return };
         let mut shut = true;
         match line.kind {
+            Kind::Toggle(on) if key == "dnd" => {
+                if let Err(e) = crate::config::set("dnd", toml_edit::value(!on)) {
+                    log::warn!("do not disturb: {e:#}");
+                }
+                crate::bar::redraw();
+                self.dirty = true;
+                return;
+            }
             Kind::Button { .. } => notes::act(notes::Do::Clear),
             Kind::Note { .. } => {
                 if let Some((id, _)) = notes::parse(key) {
@@ -1361,6 +1370,12 @@ fn list(p: &Painter, pics: &mut Textures, l: &mut List, lines: &[Line], size: Ve
                     [at] => _ = p.circle_filled(at, 2.0, ACCENT),
                     _ => _ = p.add(egui::Shape::line(path, Stroke::new(1.8, ACCENT))),
                 }
+            }
+            Kind::Toggle(on) => {
+                text(q.left() + 10.0);
+                let r = Rect::from_center_size(pos2(right - 18.0, mid), vec2(34.0, 20.0));
+                p.rect_filled(r, 10.0, if *on { ACCENT } else { Color32::from_white_alpha(40) });
+                p.circle_filled(pos2(if *on { r.right() - 10.0 } else { r.left() + 10.0 }, mid), 7.0, Color32::WHITE);
             }
             Kind::Info(v) => {
                 text(q.left() + 10.0);

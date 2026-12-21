@@ -156,6 +156,12 @@ pub struct Data {
     pub margin: f32,
     /// The workspaces' dots, times their size.
     pub spaces_size: f32,
+    /// The clock: 12 hours, seconds, the date beside it.
+    pub clock_12: bool,
+    pub clock_secs: bool,
+    pub clock_date: String,
+    /// Do not disturb is on (by hand or by the clock).
+    pub dnd: bool,
     /// The keyboards' layouts ("EN", "RU") and the one in use.
     pub layouts: Vec<String>,
     pub layout: usize,
@@ -326,7 +332,7 @@ pub fn paint_beside(ui: &mut egui::Ui, z: f32, full: f32, free: egui::Rangef) ->
     };
     let edge = if data.bottom { screen.bottom() } else { screen.top() };
     let how = How { full, show: 1.0, seen: None, free };
-    draw(ui.painter(), &data, mode, &clock(), lk, screen.width(), edge, &how, &mut Vec::new());
+    draw(ui.painter(), &data, mode, &clock(&data), lk, screen.width(), edge, &how, &mut Vec::new());
     if data.bottom { bar as f32 / z * full } else { 0.0 }
 }
 
@@ -622,6 +628,10 @@ fn gather(devices: Vec<Device>) -> Data {
         bubble: cfg.bar_style == "bubble",
         margin: cfg.theme_margin.clamp(0.0, 60.0),
         spaces_size: cfg.bar_spaces_size.clamp(0.5, 2.5),
+        clock_12: cfg.clock_12,
+        clock_secs: cfg.clock_secs,
+        clock_date: cfg.clock_date.clone(),
+        dnd: crate::dnd::shown(&cfg),
         layouts,
         layout,
     }
@@ -1024,10 +1034,12 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let _ = ok.send(Ok(()));
     loop {
-        let wait = if b.flowing { Duration::from_millis(4) } else { Duration::from_secs(1) };
+        // Woken as the next second begins: a clock with seconds steps evenly.
+        let to_next: f64 = 1.0 - SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.subsec_nanos() as f64 / 1e9).unwrap_or(0.0);
+        let wait = if b.flowing { Duration::from_millis(4) } else { Duration::from_secs_f64(to_next.clamp(0.01, 1.0) + 0.005) };
         event_loop.dispatch(Some(wait), &mut b)?;
         b.step(&qh);
-        let m = now_minute();
+        let m = now_tick(b.data.clock_secs);
         if m != b.minute {
             b.minute = m;
             b.dirty_all();
@@ -1037,17 +1049,47 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
     }
 }
 
-fn now_minute() -> i64 {
-    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as i64 / 60).unwrap_or(0)
+/// The minute now, or the second when the clock shows seconds.
+fn now_tick(secs: bool) -> i64 {
+    let s = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    if secs { s } else { s / 60 }
 }
 
-/// "HH:MM", local time.
-fn clock() -> String {
+/// Local time now.
+fn local() -> libc::tm {
     unsafe {
         let t = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
         libc::localtime_r(&t, &mut tm);
-        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+        tm
+    }
+}
+
+/// The clock as set: "14:05", "2:05 PM", "14:05:09", "Пн, 21 дек 14:05".
+fn clock(d: &Data) -> String {
+    clock_of(&local(), d.clock_12, d.clock_secs, &d.clock_date)
+}
+
+pub fn clock_of(tm: &libc::tm, h12: bool, secs: bool, date: &str) -> String {
+    const DAYS: [&str; 7] = ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"];
+    const MONTHS: [&str; 12] = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
+    let s = if secs { format!(":{:02}", tm.tm_sec) } else { String::new() };
+    let time = if h12 {
+        let h = match tm.tm_hour % 12 {
+            0 => 12,
+            h => h,
+        };
+        format!("{h}:{:02}{s} {}", tm.tm_min, if tm.tm_hour < 12 { "AM" } else { "PM" })
+    } else {
+        format!("{:02}:{:02}{s}", tm.tm_hour, tm.tm_min)
+    };
+    let day = DAYS[tm.tm_wday.rem_euclid(7) as usize];
+    let when = format!("{} {}", tm.tm_mday, MONTHS[tm.tm_mon.rem_euclid(12) as usize]);
+    match date {
+        "weekday" => format!("{day} {time}"),
+        "date" => format!("{when} {time}"),
+        "full" => format!("{day}, {when} {time}"),
+        _ => time,
     }
 }
 
@@ -1221,7 +1263,7 @@ impl Bar {
     }
 
     fn render(&mut self, qh: &QueueHandle<Bar>) {
-        let clock = clock();
+        let clock = clock(&self.data);
         for s in &mut self.surfs {
             if !s.dirty || !s.configured || s.frame_pending {
                 continue;
@@ -1513,6 +1555,15 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
         }
         "notes" => {
             let n = notes::unread();
+            // Do not disturb: the bell crossed out, there even with none new.
+            if d.dnd {
+                let c = pos2(x + icon * 0.5, y);
+                if !measure {
+                    crate::panel::bell_icon(p, c, icon * 1.1, DIM);
+                    p.line_segment([c + vec2(-icon * 0.55, -icon * 0.55), c + vec2(icon * 0.55, icon * 0.55)], Stroke::new(icon * 0.11, DIM));
+                }
+                return if n == 0 { icon } else { icon + gap * 0.7 + text(&n.to_string(), x + icon + gap * 0.7, DIM) };
+            }
             if n == 0 {
                 return 0.0;
             }
@@ -2039,6 +2090,20 @@ delegate_pointer!(Bar);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_clock_as_set() {
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        (tm.tm_hour, tm.tm_min, tm.tm_sec, tm.tm_mday, tm.tm_mon, tm.tm_wday) = (14, 5, 9, 21, 11, 1);
+        assert_eq!(clock_of(&tm, false, false, "none"), "14:05");
+        assert_eq!(clock_of(&tm, true, false, "none"), "2:05 PM");
+        assert_eq!(clock_of(&tm, false, true, "none"), "14:05:09");
+        assert_eq!(clock_of(&tm, false, false, "weekday"), "Пн 14:05");
+        assert_eq!(clock_of(&tm, false, false, "date"), "21 дек 14:05");
+        assert_eq!(clock_of(&tm, true, true, "full"), "Пн, 21 дек 2:05:09 PM");
+        tm.tm_hour = 0;
+        assert_eq!(clock_of(&tm, true, false, "none"), "12:05 AM");
+    }
 
     #[test]
     fn power_words() {

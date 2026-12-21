@@ -4,6 +4,8 @@ mod auth;
 mod bar;
 mod btagent;
 mod cards;
+mod dnd;
+mod night;
 mod capture;
 mod chord;
 mod code;
@@ -399,6 +401,7 @@ async fn main() -> anyhow::Result<()> {
     let mut back_at: Option<Instant> = None;
     let mut idle_slept = false;
     idle::spawn();
+    night::spawn();
     let mut idle_tick = tokio::time::interval(Duration::from_secs(2));
     idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // logind waits for the lock before the machine sleeps.

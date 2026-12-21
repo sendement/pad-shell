@@ -507,10 +507,10 @@ pub fn page(open: Option<&str>) -> Vec<Line> {
         let s = store();
         (s.list.clone(), s.to.is_some())
     };
-    page_of(list, ours, open)
+    page_of(list, ours, open, crate::config::Config::load().dnd)
 }
 
-fn page_of(mut list: Vec<Note>, ours: bool, open: Option<&str>) -> Vec<Line> {
+fn page_of(mut list: Vec<Note>, ours: bool, open: Option<&str>, dnd: bool) -> Vec<Line> {
     let line = |key: String, label: &str, hint: &str, kind| Line { key, label: label.into(), hint: hint.into(), off: false, kind };
     let mut out = Vec::new();
     if !ours {
@@ -519,6 +519,8 @@ fn page_of(mut list: Vec<Note>, ours: bool, open: Option<&str>) -> Vec<Line> {
         out.push(line("#no".into(), "Новых уведомлений нет.", "", Kind::Text));
     }
     list.sort_by_key(|n| std::cmp::Reverse((n.at, n.id)));
+    // Do not disturb, on by hand (the clock's and a game's are settings).
+    out.push(line("dnd".into(), "Не беспокоить", "Всплывают только важные", Kind::Toggle(dnd)));
     if list.len() > 1 {
         out.push(line("clear".into(), "Все уведомления", "Или держать X", Kind::Button { text: "Очистить".into(), danger: false }));
     }
@@ -597,9 +599,10 @@ mod tests {
 
     #[test]
     fn listed_by_program_latest_first() {
-        let l = page_of(vec![note(1, "A", 10), note(2, "B", 20), note(3, "A", 30)], true, Some("n:2"));
+        let l = page_of(vec![note(1, "A", 10), note(2, "B", 20), note(3, "A", 30)], true, Some("n:2"), true);
         let keys: Vec<&str> = l.iter().map(|l| l.key.as_str()).collect();
-        assert_eq!(keys, ["clear", "#app:A", "n:3", "n:1", "#app:B", "n:2", "n:2:reply", "n:2:", "link:notes_set"]);
+        assert_eq!(l[0].kind, Kind::Toggle(true));
+        assert_eq!(keys, ["dnd", "clear", "#app:A", "n:3", "n:1", "#app:B", "n:2", "n:2:reply", "n:2:", "link:notes_set"]);
         assert_eq!(parse("n:2:reply"), Some((2, Some("reply"))));
         assert_eq!(parse("n:2:"), Some((2, Some(""))));
         assert_eq!(parse("n:2"), Some((2, None)));

@@ -433,6 +433,8 @@ fn windows_page(l: &Lang) -> Value {
                 "hint": l.t("Only while some screen is in the PC profile: games are left as they are", "Только пока какой-то экран в профиле ПК: игры не трогаются") }),
         json!({ "type": "toggle", "id": "anim", "label": l.t("Animations", "Анимации"), "value": cfg.anim,
                 "hint": l.t("Windows and workspaces move and fade; off, everything is at once", "Окна и столы плавно двигаются и появляются; без них всё сразу") }),
+        json!({ "type": "slider", "id": "switcher_blur", "label": l.t("Blur behind the app switcher", "Размытие фона переключателя"),
+                "value": (cfg.switcher_blur * 100.0).round(), "min": 0, "max": 100, "step": 10, "unit": "%" }),
         json!({ "type": "choice", "id": "switcher_live", "label": l.t("Live windows in the app switcher", "Живые окна в переключателе"),
                 "value": cfg.switcher_live.to_string(), "options": [
                     { "value": "0", "label": l.t("No", "Нет") },
@@ -610,6 +612,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
             r
         }
         "start_top" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(8.0).round() as i64)),
+        "switcher_blur" => config::set(id, toml_edit::value((v.as_f64().unwrap_or(0.0) / 100.0).clamp(0.0, 1.0))),
         "switcher_live" => config::set(id, toml_edit::value(v.as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0))),
         "pc_shot" => config::set(id, toml_edit::value(v.as_str().unwrap_or("kadr"))),
         "mouse_speed_hl" => {

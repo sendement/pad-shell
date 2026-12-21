@@ -260,7 +260,7 @@ pub fn backdrop(img: &crate::capture::Rgba) -> egui::ColorImage {
     egui::ColorImage::new([sw, sh], pixels.collect())
 }
 
-fn blur_pass(src: &[[f32; 3]], w: usize, h: usize, r: isize, across: bool) -> Vec<[f32; 3]> {
+pub fn blur_pass(src: &[[f32; 3]], w: usize, h: usize, r: isize, across: bool) -> Vec<[f32; 3]> {
     let mut out = vec![[0f32; 3]; w * h];
     for y in 0..h {
         for x in 0..w {
@@ -318,7 +318,7 @@ pub fn draw(ui: &mut egui::Ui, bg: Option<&egui::TextureHandle>, zoom: f32, aski
             p.rect_filled(screen, 0.0, Color32::from_rgb(14, 16, 22));
         }
     }
-    let below = crate::bar::paint_over(ui, zoom, 1.0);
+    let below = crate::bar::paint_over(ui, zoom, 1.0, None);
     if asking {
         return;
     }

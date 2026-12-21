@@ -821,7 +821,7 @@ pub(super) fn draw(
     ui: &mut egui::Ui,
     s: &Shown,
     g: &Grid,
-    wall: Option<(egui::TextureId, egui::Vec2)>,
+    walls: Walls,
     icons: &HashMap<String, Option<egui::TextureHandle>>,
     z: f32,
 ) {
@@ -842,7 +842,8 @@ pub(super) fn draw(
     // (One on another monitor changes nothing here.)
     let elsewhere = matches!(s.phase, Phase::Zooming(_, _, false) | Phase::Held(_))
         && g.leave.as_ref().is_some_and(|(_, ws, _)| *ws != g.cur && g.mon_of(*ws) == 0);
-    backdrop(ui, screen, wall, if elsewhere { 1.0 } else { k }, k);
+    let wall = walls.sharp;
+    backdrop(ui, screen, walls, if elsewhere { 1.0 } else { k }, k, k);
     let p = ui.painter().clone();
     let accent = Color32::from_rgb(150, 190, 255);
     let (_, sh) = s.screen_size;
@@ -1065,7 +1066,7 @@ pub(super) fn draw(
         (_, Some(q)) if chosen.and_then(|i| s.cards.get(i)).is_some_and(|c| c.fullscreen) => 1.0 - q,
         _ => 1.0,
     };
-    crate::bar::paint_over(ui, z, full);
+    crate::bar::paint_over(ui, z, full, walls.under_dock(screen, full, k));
     if k > 0.0 {
         let hint = if g.carry.is_some() {
             if s.keys { "←→ стол    Enter положить сюда    Esc отмена" } else { "←→ стол    A положить сюда    B отмена" }

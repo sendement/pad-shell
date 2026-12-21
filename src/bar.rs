@@ -303,8 +303,42 @@ pub fn edges(output: &str) -> ((f32, f32), (bool, bool)) {
 /// `z`: logical pixels to a point of `ui`;
 /// `full`: 1 = the bar, 0 = islands, between = one turning into the other.
 /// Returns how much of the bottom edge it takes, in points.
-pub fn paint_over(ui: &mut egui::Ui, z: f32, full: f32) -> f32 {
-    paint_beside(ui, z, full, egui::Rangef::EVERYTHING)
+pub fn paint_over(ui: &mut egui::Ui, z: f32, full: f32, blur: Option<Blurred>) -> f32 {
+    paint(ui, z, full, egui::Rangef::EVERYTHING, blur)
+}
+
+/// What is under the bar, blurred already: a texture and where on it is what
+/// (`uv` of `screen`), and how much of it shows. For where the compositor
+/// has nothing to blur: the overlay's own background.
+#[derive(Clone, Copy)]
+pub struct Blurred {
+    pub tex: egui::TextureId,
+    pub screen: Rect,
+    pub uv: Rect,
+    pub k: f32,
+}
+
+impl Blurred {
+    /// Under these backs, as they are cut.
+    fn under(&self, p: &egui::Painter, mut backs: Vec<egui::epaint::ClippedShape>) -> egui::Shape {
+        crate::theme::reshape(&mut backs);
+        let mut out = Vec::new();
+        for prim in p.ctx().tessellate(backs, p.pixels_per_point()) {
+            let egui::epaint::Primitive::Mesh(mut m) = prim.primitive else { continue };
+            let most = m.vertices.iter().map(|v| v.color.a()).max().unwrap_or(0);
+            if most == 0 {
+                continue;
+            }
+            for v in &mut m.vertices {
+                // Soft edges stay soft.
+                v.color = Color32::from_white_alpha((v.color.a() as f32 / most as f32 * self.k * 255.0).round() as u8);
+                v.uv = self.uv.min + (v.pos - self.screen.min) / self.screen.size() * self.uv.size();
+            }
+            m.texture_id = self.tex;
+            out.push(egui::Shape::mesh(m));
+        }
+        egui::Shape::Vec(out)
+    }
 }
 
 /// Does what lies between the docks' strips reach the top and the bottom of
@@ -323,6 +357,10 @@ pub fn joins(output: &str) -> (bool, bool) {
 /// The same with its flares only within `free` (across): the rest is for
 /// something that joins it.
 pub fn paint_beside(ui: &mut egui::Ui, z: f32, full: f32, free: egui::Rangef) -> f32 {
+    paint(ui, z, full, free, None)
+}
+
+fn paint(ui: &mut egui::Ui, z: f32, full: f32, free: egui::Rangef, blur: Option<Blurred>) -> f32 {
     let Some((data, mode)) = NOW.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return 0.0 };
     if !data.on {
         return 0.0;
@@ -338,7 +376,7 @@ pub fn paint_beside(ui: &mut egui::Ui, z: f32, full: f32, free: egui::Rangef) ->
         mon: data.focused,
     };
     let edge = if data.bottom { screen.bottom() } else { screen.top() };
-    let how = How { full, show: 1.0, seen: None, free };
+    let how = How { full, show: 1.0, seen: None, free, blur };
     draw(ui.painter(), &data, mode, &clock(&data), lk, screen.width(), edge, &how, &mut Vec::new());
     if data.bottom { bar as f32 / z * full } else { 0.0 }
 }
@@ -1325,7 +1363,7 @@ impl Bar {
                         x.width = iw;
                     }
                 }
-                let how = How { full, show, seen: Some(seen), free };
+                let how = How { full, show, seen: Some(seen), free, blur: None };
                 let mut p = p.clone();
                 p.multiply_opacity(bare);
                 draw(&p, data, mode, &clock, lk, w as f32, edge, &how, &mut hits)
@@ -1483,6 +1521,8 @@ struct How<'a> {
     seen: Option<&'a HashMap<String, Seen>>,
     /// Where its flares may be, across.
     free: egui::Rangef,
+    /// To be drawn under it.
+    blur: Option<Blurred>,
 }
 
 const FG: Color32 = Color32::from_rgb(232, 234, 240);
@@ -1726,22 +1766,32 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
     let isl = place(&on_isl, pad + h * 0.45, h + gap * 0.5);
     if how.full > 0.0 {
         let fill = t.dock().gamma_multiply(how.full);
-        if d.bubble {
-            let r = Rect::from_center_size(pos2(w / 2.0, bar_mid), vec2(w - mg * 2.0, h));
-            crate::glass::filled(p, r, h / 2.0, fill);
-            p.rect_stroke(r, h / 2.0, Stroke::new(1.0, Color32::from_white_alpha((28.0 * how.full) as u8)), egui::StrokeKind::Inside);
-        } else {
-            let r = edge::snap(p, Rect::from_center_size(pos2(w / 2.0, bar_mid), vec2(w, h)));
-            let k = if d.corners == Corners::In { lk.round.min(h) } else { 0.0 };
-            // Something stands in that corner: no gap between.
-            let (a, b) = (if how.free.min > r.left() { 0.0 } else { k }, if how.free.max < r.right() { 0.0 } else { k });
-            edge::body(p, r, if d.bottom { [a, b, 0.0, 0.0] } else { [0.0, 0.0, b, a] }, fill);
-            if flared {
-                let y = if d.bottom { r.top() } else { r.bottom() };
-                let p = p.with_clip_rect(p.clip_rect().intersect(Rect::from_x_y_ranges(how.free, egui::Rangef::EVERYTHING)));
-                edge::flare(&p, pos2(r.left(), y), vec2(1.0, into), lk.round, fill);
-                edge::flare(&p, pos2(r.right(), y), vec2(-1.0, into), lk.round, fill);
+        let back = || {
+            if d.bubble {
+                let r = Rect::from_center_size(pos2(w / 2.0, bar_mid), vec2(w - mg * 2.0, h));
+                crate::glass::filled(p, r, h / 2.0, fill);
+                p.rect_stroke(r, h / 2.0, Stroke::new(1.0, Color32::from_white_alpha((28.0 * how.full) as u8)), egui::StrokeKind::Inside);
+            } else {
+                let r = edge::snap(p, Rect::from_center_size(pos2(w / 2.0, bar_mid), vec2(w, h)));
+                let k = if d.corners == Corners::In { lk.round.min(h) } else { 0.0 };
+                // Something stands in that corner: no gap between.
+                let (a, b) = (if how.free.min > r.left() { 0.0 } else { k }, if how.free.max < r.right() { 0.0 } else { k });
+                edge::body(p, r, if d.bottom { [a, b, 0.0, 0.0] } else { [0.0, 0.0, b, a] }, fill);
+                if flared {
+                    let y = if d.bottom { r.top() } else { r.bottom() };
+                    let p = p.with_clip_rect(p.clip_rect().intersect(Rect::from_x_y_ranges(how.free, egui::Rangef::EVERYTHING)));
+                    edge::flare(&p, pos2(r.left(), y), vec2(1.0, into), lk.round, fill);
+                    edge::flare(&p, pos2(r.right(), y), vec2(-1.0, into), lk.round, fill);
+                }
             }
+        };
+        match &how.blur {
+            Some(b) => {
+                let under = p.add(egui::Shape::Noop);
+                let ((), backs) = crate::glass::keep(back);
+                p.set(under, b.under(p, backs));
+            }
+            None => back(),
         }
     }
     for (id, k, iw) in &seen {

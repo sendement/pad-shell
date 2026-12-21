@@ -53,6 +53,11 @@ pub fn record<T>(f: impl FnOnce() -> T) -> (T, Vec<ClippedShape>) {
     if !on() {
         return (f(), Vec::new());
     }
+    keep(f)
+}
+
+/// The same whether there is the one blur or not.
+pub fn keep<T>(f: impl FnOnce() -> T) -> (T, Vec<ClippedShape>) {
     REC.with(|r| *r.borrow_mut() = Some(Vec::new()));
     let out = f();
     (out, REC.with(|r| r.borrow_mut().take()).unwrap_or_default())

@@ -693,6 +693,37 @@ pub fn press(l: &Lang, id: &str) -> Value {
 /// For the app switcher's background: `Some` once, when it changed.
 static BEHIND: Mutex<Option<Option<egui::ColorImage>>> = Mutex::new(None);
 
+/// The picture blurred by `sigma` of its pixels, and small: it is stretched
+/// back when drawn.
+pub fn soften(img: &egui::ColorImage, sigma: f32) -> egui::ColorImage {
+    let [w, h] = img.size;
+    // So much smaller first: less to do, and not to be seen after the blur.
+    let k = ((sigma / 3.0).round() as usize).clamp(1, w.min(h).max(1));
+    let (sw, sh) = (w.div_ceil(k), h.div_ceil(k));
+    let mut px = Vec::with_capacity(sw * sh);
+    for y in 0..sh {
+        for x in 0..sw {
+            let (mut sum, mut n) = ([0f32; 3], 0f32);
+            for yy in y * k..((y + 1) * k).min(h) {
+                for c in &img.pixels[yy * w + x * k..yy * w + ((x + 1) * k).min(w)] {
+                    sum = [sum[0] + c.r() as f32, sum[1] + c.g() as f32, sum[2] + c.b() as f32];
+                    n += 1.0;
+                }
+            }
+            px.push(sum.map(|v| v / n));
+        }
+    }
+    // Three boxes make a bell: so wide each.
+    let s = sigma / k as f32;
+    let r = (((4.0 * s * s + 1.0).sqrt() - 1.0) / 2.0).round().max(1.0) as isize;
+    for _ in 0..3 {
+        px = crate::lock::blur_pass(&px, sw, sh, r, true);
+        px = crate::lock::blur_pass(&px, sw, sh, r, false);
+    }
+    let px = px.iter().map(|p| egui::Color32::from_rgb(p[0].round() as u8, p[1].round() as u8, p[2].round() as u8));
+    egui::ColorImage::new([sw, sh], px.collect())
+}
+
 pub fn behind() -> Option<Option<egui::ColorImage>> {
     lock(&BEHIND).take()
 }
@@ -1126,6 +1157,22 @@ mod tests {
 
     fn picture(f: impl Fn(u32, u32) -> [u8; 3]) -> DynamicImage {
         DynamicImage::ImageRgb8(image::RgbImage::from_fn(200, 120, |x, y| image::Rgb(f(x, y))))
+    }
+
+    #[test]
+    fn softened_is_as_bright_and_without_edges() {
+        let px = (0..200 * 100).map(|i| if i % 200 < 100 { egui::Color32::BLACK } else { egui::Color32::WHITE });
+        let img = egui::ColorImage::new([200, 100], px.collect());
+        for sigma in [1.5, 4.0, 12.0] {
+            let s = soften(&img, sigma);
+            let row = &s.pixels[..s.size[0]];
+            assert!(row[0].r() == 0 && row[s.size[0] - 1].r() == 255, "{sigma}: the far sides stay");
+            assert!(row.windows(2).all(|p| p[0].r() <= p[1].r()));
+            let step = row.windows(2).map(|p| p[1].r() - p[0].r()).max().unwrap();
+            assert!(step < 100, "{sigma}: {step}");
+            let mean = row.iter().map(|p| p.r() as f32).sum::<f32>() / row.len() as f32;
+            assert!((mean - 127.5).abs() < 4.0, "{sigma}: {mean}");
+        }
     }
 
     #[test]

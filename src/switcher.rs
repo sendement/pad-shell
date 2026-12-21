@@ -72,6 +72,12 @@ type Placed = (Rgba, (f32, f32), (f32, f32));
 /// A window's pictures of the feed's: their key, and which it is of the
 /// card's windows.
 type Fed = (u64, usize);
+/// The blurs, to the wallpaper's width: Hyprland's own under the dock, and
+/// the most of the one behind it all.
+const DOCK_BLUR: f32 = 0.004;
+const MOST_BLUR: f32 = 0.02;
+/// No wider than this twice over is what is blurred.
+const SMALL: usize = 1000;
 /// The first frame waits so long for the windows on screen.
 const WAIT: Duration = Duration::from_millis(120);
 
@@ -310,6 +316,11 @@ struct Ui {
     reply: UnboundedSender<Reply>,
     /// The wallpaper, as `wall.rs` last gave it.
     wall: Option<egui::TextureHandle>,
+    /// It smaller, to blur; blurred for under the dock, and for behind it
+    /// all: that much.
+    wall_small: Option<egui::ColorImage>,
+    wall_dock: Option<egui::TextureHandle>,
+    wall_back: Option<(f32, egui::TextureHandle)>,
     // The overlay while shown.
     layer: Option<LayerSurface>,
     viewport: Option<wp_viewport::WpViewport>,
@@ -388,6 +399,9 @@ fn run(
         ppp: 1.0,
         reply,
         wall: None,
+        wall_small: None,
+        wall_dock: None,
+        wall_back: None,
         layer: None,
         viewport: None,
         frac: None,
@@ -476,6 +490,8 @@ impl Ui {
             return;
         }
         let t = Instant::now();
+        let cfg = crate::config::Config::load();
+        self.blur_walls(&cfg);
         let mut first = Vec::new();
         // Those on screen before the others.
         let on_screen = |i: usize, c: &Card| o.grid.as_ref().map_or(i == o.current, |g| c.ws == g.cur);
@@ -521,7 +537,7 @@ impl Ui {
             grid,
             pics: (0..n).map(|_| Vec::new()).collect(),
             fed,
-            live: crate::config::Config::load().switcher_live.min(240),
+            live: cfg.switcher_live.min(240),
             opened: t,
             drawn: false,
             sel: o.current.min(n.saturating_sub(1)),
@@ -960,11 +976,49 @@ impl Ui {
         }
     }
 
+    /// Another wallpaper, if there is one.
+    fn new_wall(&mut self) -> bool {
+        let Some(img) = crate::wall::behind() else { return false };
+        self.wall_small = img.as_ref().map(|i| if i.size[0] > SMALL { half(i) } else { i.clone() });
+        self.wall = img.map(|i| self.ctx.load_texture("wallpaper", i, egui::TextureOptions::LINEAR));
+        (self.wall_dock, self.wall_back) = (None, None);
+        self.blur_walls(&crate::config::Config::load());
+        true
+    }
+
+    /// The blurred ones as set, where they are not yet.
+    fn blur_walls(&mut self, cfg: &crate::config::Config) {
+        let back = cfg.switcher_blur.clamp(0.0, 1.0);
+        if !cfg.blurs().0 {
+            self.wall_dock = None;
+        }
+        if self.wall_back.as_ref().is_some_and(|b| b.0 != back) {
+            self.wall_back = None;
+        }
+        let Some(img) = &self.wall_small else { return };
+        let t = Instant::now();
+        let make = |sigma: f32| {
+            let soft = crate::wall::soften(img, sigma * img.size[0] as f32);
+            self.ctx.load_texture("wallpaper, blurred", soft, egui::TextureOptions::LINEAR)
+        };
+        let mut new = false;
+        if self.wall_dock.is_none() && cfg.blurs().0 {
+            (self.wall_dock, new) = (Some(make(DOCK_BLUR)), true);
+        }
+        if self.wall_back.is_none() && back > 0.0 {
+            (self.wall_back, new) = (Some((back, make(back * MOST_BLUR))), true);
+        }
+        if new {
+            log::debug!("switcher: wallpaper blurred in {:?}", t.elapsed());
+        }
+    }
+
     /// While there is nothing to do: the wallpaper to the graphics card, not
     /// on the first frame.
     fn warm(&mut self) {
-        let Some(img) = crate::wall::behind() else { return };
-        self.wall = img.map(|i| self.ctx.load_texture("wallpaper", i, egui::TextureOptions::LINEAR));
+        if !self.new_wall() {
+            return;
+        }
         let mut raw = egui::RawInput::default();
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(self.ppp);
         let mut out = self.ctx.run_ui(raw, |_| {});
@@ -1043,14 +1097,13 @@ impl Ui {
             }
         }
         self.load_pictures();
-        if let Some(img) = crate::wall::behind() {
-            self.wall = img.map(|i| self.ctx.load_texture("wallpaper", i, egui::TextureOptions::LINEAR));
-        }
+        self.new_wall();
         while let Ok((class, img)) = self.icons_rx.try_recv() {
             let tex = img.map(|i| self.ctx.load_texture(&class, i, egui::TextureOptions::LINEAR));
             self.icons.insert(class, tex);
         }
-        let wall = self.wall.as_ref().map(|t| (t.id(), t.size_vec2()));
+        let of = |t: &egui::TextureHandle| (t.id(), t.size_vec2());
+        let walls = Walls { sharp: self.wall.as_ref().map(of), back: self.wall_back.as_ref().map(|b| of(&b.1)), dock: self.wall_dock.as_ref().map(of) };
         let Some(s) = &self.shown else { return };
         let (w, h) = self.size;
         // Our zoom: fewer, bigger points on the same pixels.
@@ -1063,7 +1116,7 @@ impl Ui {
             ..Default::default()
         };
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
-        let mut out = self.ctx.run_ui(raw, |ui| draw(ui, s, wall, &self.icons, z));
+        let mut out = self.ctx.run_ui(raw, |ui| draw(ui, s, walls, &self.icons, z));
         crate::theme::reshape(&mut out.shapes);
         let mut prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
         crate::theme::recolor(&mut prims);
@@ -1125,16 +1178,59 @@ impl Shown {
     }
 }
 
-/// The wallpaper (cover-fitted and dimmed by `dim`) or a dark gradient, `k` shown.
-fn backdrop(ui: &mut egui::Ui, screen: Rect, wall: Option<(egui::TextureId, egui::Vec2)>, k: f32, dim: f32) {
+/// The wallpaper as textures: their id and size.
+#[derive(Clone, Copy, Default)]
+struct Walls {
+    sharp: Option<(egui::TextureId, egui::Vec2)>,
+    /// Blurred as set, if it is.
+    back: Option<(egui::TextureId, egui::Vec2)>,
+    /// Blurred for under the dock.
+    dock: Option<(egui::TextureId, egui::Vec2)>,
+}
+
+impl Walls {
+    /// What the dock has under it (`full` as it is drawn with). With the
+    /// background blurred that is its blur too: its own one goes as that
+    /// comes (`soft`), and is there again as the real dock takes over.
+    fn under_dock(&self, screen: Rect, full: f32, soft: f32) -> Option<crate::bar::Blurred> {
+        let ((tex, _), (_, size)) = (self.dock?, self.sharp?);
+        let k = if self.back.is_some() { full * (1.0 - soft) } else { full };
+        (k > 0.0).then(|| crate::bar::Blurred { tex, screen, uv: cover(screen, size), k })
+    }
+}
+
+/// The picture half as big.
+fn half(i: &egui::ColorImage) -> egui::ColorImage {
+    let [w, h] = [i.size[0] / 2, i.size[1] / 2];
+    let px = (0..w * h).map(|n| {
+        let at = (n / w * 2) * i.size[0] + n % w * 2;
+        let four = [at, at + 1, at + i.size[0], at + i.size[0] + 1].map(|a| i.pixels[a]);
+        let mid = |c: fn(&Color32) -> u8| (four.iter().map(|p| c(p) as u32).sum::<u32>() / 4) as u8;
+        Color32::from_rgb(mid(Color32::r), mid(Color32::g), mid(Color32::b))
+    });
+    egui::ColorImage::new([w, h], px.collect())
+}
+
+/// Cover: fill the screen, crop the overflow evenly.
+fn cover(screen: Rect, size: egui::Vec2) -> Rect {
+    let f = (screen.width() / size.x).max(screen.height() / size.y);
+    Rect::from_center_size(pos2(0.5, 0.5), vec2(screen.width() / (size.x * f), screen.height() / (size.y * f)))
+}
+
+/// The wallpaper (cover-fitted and dimmed by `dim`) or a dark gradient, `k`
+/// shown; `soft` of it blurred, if it is to be.
+fn backdrop(ui: &mut egui::Ui, screen: Rect, walls: Walls, k: f32, dim: f32, soft: f32) {
     let a = (255.0 * k) as u8;
-    match wall {
+    match walls.sharp {
         Some((id, size)) => {
-            // Cover: fill the screen, crop the overflow evenly.
-            let f = (screen.width() / size.x).max(screen.height() / size.y);
-            let shown = vec2(screen.width() / (size.x * f), screen.height() / size.y / f);
-            let uv = Rect::from_center_size(pos2(0.5, 0.5), shown);
-            ui.painter().image(id, screen, uv, Color32::from_white_alpha(a));
+            let uv = cover(screen, size);
+            // The blurred one alone comes over the screen as it was.
+            if walls.back.is_none() || soft < k {
+                ui.painter().image(id, screen, uv, Color32::from_white_alpha(a));
+            }
+            if let Some((id, _)) = walls.back {
+                ui.painter().image(id, screen, uv, Color32::from_white_alpha((255.0 * soft) as u8));
+            }
             ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha((90.0 * dim) as u8));
         }
         None => {
@@ -1191,12 +1287,12 @@ fn texture(ctx: &egui::Context, name: &str, img: &Rgba) -> egui::TextureHandle {
 fn draw(
     ui: &mut egui::Ui,
     s: &Shown,
-    wall: Option<(egui::TextureId, egui::Vec2)>,
+    walls: Walls,
     icons: &HashMap<String, Option<egui::TextureHandle>>,
     z: f32,
 ) {
     if let Some(g) = &s.grid {
-        return grid::draw(ui, s, g, wall, icons, z);
+        return grid::draw(ui, s, g, walls, icons, z);
     }
     let screen = ui.max_rect();
     let (sw, sh) = (screen.width(), screen.height());
@@ -1213,7 +1309,9 @@ fn draw(
         Phase::Zooming(t, i, _) => (1.0, Some((i, ease(t.elapsed().as_secs_f32() / ZOOM)))),
         Phase::Held(i) => (1.0, Some((i, 1.0))),
     };
-    backdrop(ui, screen, wall, k, k);
+    // Gone when the picture of the app is all there is.
+    let soft = k * (1.0 - zoom.map_or(0.0, |(_, z)| z));
+    backdrop(ui, screen, walls, k, k, soft);
     let p = ui.painter().clone();
     let strip = crate::bar::strip();
     let others = k * (1.0 - zoom.map_or(0.0, |(_, z)| z));
@@ -1330,7 +1428,7 @@ fn draw(
         (_, Some((i, z))) if fs(Some(i)) => 1.0 - z,
         _ => 1.0,
     };
-    let below = crate::bar::paint_over(ui, z, full);
+    let below = crate::bar::paint_over(ui, z, full, walls.under_dock(screen, full, soft));
     if k > 0.0 && zoom.is_none() {
         p.text(
             pos2(sw / 2.0, sh - 14.0 - below),

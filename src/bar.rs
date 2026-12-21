@@ -682,11 +682,23 @@ fn layouts_of(devices: &serde_json::Value, last: &str) -> Option<Keyboards> {
     })
 }
 
-/// The next layout, on all the keyboards alike.
+/// The next layout, on all the keyboards alike; a chip "EN → RU" comes out
+/// under the dock's item for a moment (at the bottom without one).
 pub fn next_layout() {
     let Some(k) = keyboards() else { return };
-    to_layout(&k, (k.on + 1) % k.codes.len());
+    let to = (k.on + 1) % k.codes.len();
+    to_layout(&k, to);
+    let focused = crate::hypr::request_blocking("j/monitors")
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.as_array()?.iter().find(|m| m["focused"] == true)?["name"].as_str().map(str::to_owned));
+    let at = focused.and_then(|f| LAYOUT_AT.lock().unwrap_or_else(|e| e.into_inner()).get(&f).cloned());
+    let what = popup::Said::Layout(k.codes[k.on].clone(), k.codes[to].clone());
+    popup::send(popup::Cmd::Hint { what, at });
 }
+
+/// Where the layout's item is on each monitor's dock, for its card.
+static LAYOUT_AT: std::sync::Mutex<std::collections::BTreeMap<String, popup::Place>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// This layout (its number), on all the keyboards alike.
 pub fn set_layout(to: usize) {
@@ -1334,6 +1346,17 @@ impl Bar {
                     hits.iter().map(|(_, r)| (true, [r.left() as i32, r.top() as i32, r.width().ceil() as i32, r.height().ceil() as i32])).collect(),
                 );
                 log::debug!("dock: {hits:?}");
+                {
+                    let mut at = LAYOUT_AT.lock().unwrap_or_else(|e| e.into_inner());
+                    match hits.iter().find(|h| h.0 == Hit::Layout) {
+                        Some((_, r)) => {
+                            at.insert(s.output.clone(), popup::Place { output: s.output.clone(), ui: s.ui, x: r.center().x, bottom: s.bottom });
+                        }
+                        None => {
+                            at.remove(&s.output);
+                        }
+                    }
+                }
                 s.hits = hits;
             }
             wl.frame(qh, wl.clone());

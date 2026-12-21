@@ -297,24 +297,33 @@ pub fn apply_hypr() {
     // Where the PC profile is: a soft glow round the windows, of the accent
     // or dark (stronger round the focused one), as the settings have it.
     let shadow = glow(&cfg, a);
-    // What sticks to the docks is as they are. Only the wallpaper is blurred
-    // under them (`xray`): else each has its neighbour's dark edge smeared
-    // into its own, a band along the joint. Not over a full-screen window
-    // (`over`).
-    let (mut own, mut docks) = (vec!["keyboard"], vec!["bar", "dash"]);
-    for (name, stuck) in [("start", t.start), ("note", t.notes), ("list", t.lists)] {
-        if stuck.is_some() { docks.push(name) } else { own.push(name) }
+    // The docks and what sticks to them blur only the wallpaper (`xray`):
+    // with what is really under them each smears its neighbour's dark edge
+    // into its own (a band along the joint), they come out darker than the
+    // dock, and all flicker while the panel slides. Not over a full-screen
+    // window (`over`). Cards on their own blur what is under them.
+    let (mut own, mut docks) = (Vec::<&str>::new(), vec!["bar", "dash"]);
+    for (names, stuck) in [(&["start"][..], t.start), (&["note"], t.notes), (&["list", "hint"], t.lists)] {
+        if stuck.is_some() { docks.extend(names) } else { own.extend(names) }
     }
     let (own, docks) = (own.join("|"), docks.join("|"));
+    // Hyprland blurs fully under each pixel above the threshold: the
+    // rounded edges' half-see-through pixels would show the blur bare, a
+    // ring of light specks. Only nearly as solid as the fill itself.
+    let edge = |a: u8| (a as f32 / 255.0 * 0.85).clamp(0.2, 0.9);
+    let (own_alpha, dock_alpha) = (edge(t.alpha(240)), edge(t.dock().a().min(t.alpha(240))));
     let lua = format!(
         "if PS_BLUR then PS_BLUR:set_enabled(false) end; \
-         PS_BLUR = hl.layer_rule({{ name = \"pad-shell-blur\", match = {{ namespace = \"pad-shell-({own})\" }}, blur = true, ignore_alpha = 0.2 }}); \
+         PS_BLUR = hl.layer_rule({{ name = \"pad-shell-blur\", match = {{ namespace = \"pad-shell-({own})\" }}, blur = true, ignore_alpha = {own_alpha} }}); \
          PS_BLUR:set_enabled({blur}); \
+         if PS_BLUR_KEYS then PS_BLUR_KEYS:set_enabled(false) end; \
+         PS_BLUR_KEYS = hl.layer_rule({{ name = \"pad-shell-blur-keys\", match = {{ namespace = \"pad-shell-keyboard\" }}, blur = true, ignore_alpha = 0.2 }}); \
+         PS_BLUR_KEYS:set_enabled({blur}); \
          if PS_BLUR_BAR then PS_BLUR_BAR:set_enabled(false) end; \
-         PS_BLUR_BAR = hl.layer_rule({{ name = \"pad-shell-blur-bar\", match = {{ namespace = \"pad-shell-({docks})\" }}, blur = true, xray = true, ignore_alpha = 0.2 }}); \
+         PS_BLUR_BAR = hl.layer_rule({{ name = \"pad-shell-blur-bar\", match = {{ namespace = \"pad-shell-({docks})\" }}, blur = true, xray = true, ignore_alpha = {dock_alpha} }}); \
          PS_BLUR_BAR:set_enabled({bar}); \
          if PS_BLUR_OVER then PS_BLUR_OVER:set_enabled(false) end; \
-         PS_BLUR_OVER = hl.layer_rule({{ name = \"pad-shell-blur-over\", match = {{ namespace = \"pad-shell-({docks})\" }}, blur = true, xray = false, ignore_alpha = 0.2 }}); \
+         PS_BLUR_OVER = hl.layer_rule({{ name = \"pad-shell-blur-over\", match = {{ namespace = \"pad-shell-({docks})\" }}, blur = true, xray = false, ignore_alpha = {dock_alpha} }}); \
          PS_BLUR_OVER:set_enabled({over}); \
          if PS_BLUR_PANEL then PS_BLUR_PANEL:set_enabled(false) end; \
          PS_BLUR_PANEL = hl.layer_rule({{ name = \"pad-shell-blur-panel\", match = {{ namespace = \"pad-shell-panel\" }}, blur = true, ignore_alpha = {panel_alpha} }}); \

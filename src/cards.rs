@@ -300,7 +300,7 @@ fn devices() -> Vec<Line> {
 
 // ------------------------------------------------------------ layouts
 
-fn layout_name(xkb: &str) -> String {
+pub fn layout_name(xkb: &str) -> String {
     match xkb {
         "us" => "English (US)",
         "gb" => "English (UK)",

@@ -74,6 +74,33 @@ pub enum Cmd {
     Changed,
     /// Drawn again (the magnifier wants its picture).
     Redraw,
+    /// A chip for a moment: under the dock's item, or at the bottom of the
+    /// screen in focus without one.
+    Hint { what: Said, at: Option<Place> },
+}
+
+/// What a chip says.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Said {
+    /// Caps Lock and such: on or off.
+    Lock(String, bool),
+    /// The layout: from, to.
+    Layout(String, String),
+}
+
+/// How long a chip stays.
+const FLASH: Duration = Duration::from_millis(1500);
+
+struct Hint {
+    what: Said,
+    since: Instant,
+    output: String,
+    /// Its scale; the dock's (for the corners' size).
+    ui: f32,
+    dock_ui: f32,
+    /// Its middle, logical px (None: the screen's), and at the bottom.
+    mid: Option<f32>,
+    bottom: bool,
 }
 
 static TO: Mutex<Option<channel::Sender<Cmd>>> = Mutex::new(None);
@@ -141,6 +168,71 @@ const BOX: Color32 = Color32::from_rgb(38, 42, 54);
 const ACCENT: Color32 = Color32::from_rgb(70, 120, 220);
 const BLUE: Color32 = Color32::from_rgb(140, 175, 245);
 const BAD: Color32 = Color32::from_rgb(255, 120, 110);
+
+/// How long a chip slides or fades.
+const HINT_FADE: Duration = Duration::from_millis(220);
+
+/// A chip: stuck to the dock (or the edge) as the lists are set, or a card
+/// of its own off it.
+fn hint(p: &Painter, h: &Hint, size: Vec2) {
+    let t = h.since.elapsed().as_secs_f32();
+    let fade = HINT_FADE.as_secs_f32();
+    let k = ease((t / fade).min(((FLASH + HINT_FADE).as_secs_f32() - t) / fade).clamp(0.0, 1.0));
+    let theme = crate::theme::get();
+    let font = FontId::proportional(17.0);
+    let parts: Vec<(String, Color32)> = match &h.what {
+        Said::Lock(name, on) => vec![(name.clone(), if *on { FG } else { DIM })],
+        Said::Layout(from, to) => vec![(from.clone(), DIM), ("  →  ".into(), DIM), (to.clone(), FG)],
+    };
+    let galleys: Vec<_> = parts.into_iter().map(|(t, c)| p.layout_no_wrap(t, font.clone(), c)).collect();
+    let text_w: f32 = galleys.iter().map(|g| g.size().x).sum();
+    let dot = matches!(h.what, Said::Lock(..));
+    let w = text_w + 36.0 + if dot { 22.0 } else { 0.0 };
+    let high = 40.0;
+    let mid = h.mid.map_or(size.x / 2.0, |m| m / h.ui);
+    let around = Around::of(&h.output, size * h.ui, h.ui);
+    let round = theme.edge_round * h.dock_ui / h.ui;
+    let corners = theme.lists.unwrap_or(Corners::In);
+    let seat = around.seat(vec2(w, high), At::Mid(mid), h.bottom, corners, round, theme.margin.max(8.0));
+    let mut p = p.clone();
+    let r = match theme.lists {
+        Some(_) if seat.on => {
+            let out = seat.grown(high * k);
+            seat.paint(&p, out, theme.dock());
+            seat.sit("hint", &h.output);
+            p.set_clip_rect(out);
+            seat.slid(k)
+        }
+        Some(_) => {
+            p.multiply_opacity(k);
+            seat.paint(&p, seat.rect, theme.dock());
+            seat.rect
+        }
+        None => {
+            p.multiply_opacity(k);
+            let r = seat.rect.translate(vec2(0.0, (1.0 - k) * if h.bottom { 10.0 } else { -10.0 }));
+            let rr = 12.0 * theme.round;
+            p.rect_filled(r, rr, back());
+            p.rect_stroke(r, rr, Stroke::new(1.0, Color32::from_white_alpha(28)), StrokeKind::Inside);
+            r
+        }
+    };
+    let mut x = r.center().x - (w - 36.0) / 2.0;
+    if let Said::Lock(_, on) = h.what {
+        let c = pos2(x + 6.0, r.center().y);
+        if on {
+            p.circle_filled(c, 5.5, BLUE);
+        } else {
+            p.circle_stroke(c, 5.5, Stroke::new(1.5, DIM));
+        }
+        x += 22.0;
+    }
+    for g in galleys {
+        let gw = g.size().x;
+        p.galley(pos2(x, r.center().y - g.size().y / 2.0), g, FG);
+        x += gw;
+    }
+}
 
 fn ease(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
@@ -318,7 +410,7 @@ struct Popup {
     fractional: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     viewporter: Option<wp_viewporter::WpViewporter>,
     gl: Gl,
-    brushes: [Brush; 2],
+    brushes: [Brush; 3],
     toasts: Vec<Toast>,
     look: Look,
     /// They lie in a stack, and it is spread out now.
@@ -332,13 +424,14 @@ struct Popup {
     time: f32,
     sliding: bool,
     list: Option<List>,
-    /// 0: cards, 1: the list.
-    surfs: [Option<Surf>; 2],
+    /// 0: cards, 1: the list, 2: the hint.
+    surfs: [Option<Surf>; 3],
     press: Option<Press>,
     dirty: bool,
     last: Instant,
     /// A card to show once the mouse has stayed on its item.
     waiting: Option<(Which, Place, Instant)>,
+    hint: Option<Hint>,
 }
 
 fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
@@ -351,7 +444,7 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
         ctx: crate::osk::fonted(),
         pics: Textures::default(),
     };
-    let brushes = [brush(), brush()];
+    let brushes = [brush(), brush(), brush()];
     let mut p = Popup {
         registry: RegistryState::new(&globals),
         outputs: OutputState::new(&globals, &qh),
@@ -373,11 +466,12 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
         time: 5.0,
         sliding: false,
         list: None,
-        surfs: [None, None],
+        surfs: [None, None, None],
         press: None,
         dirty: false,
         last: Instant::now(),
         waiting: None,
+        hint: None,
     };
     let mut event_loop = EventLoop::<Popup>::try_new()?;
     WaylandSource::new(conn.clone(), queue).insert(event_loop.handle()).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -394,7 +488,7 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
     loop {
         let wait = if p.moving() {
             Some(Duration::from_millis(4))
-        } else if !p.toasts.is_empty() || p.list.is_some() || p.waiting.is_some() {
+        } else if !p.toasts.is_empty() || p.list.is_some() || p.waiting.is_some() || p.hint.is_some() {
             Some(Duration::from_millis(50))
         } else {
             None
@@ -410,6 +504,13 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
         crate::load::card(p.list.as_ref().is_some_and(|l| l.which == Which::Card(crate::cards::Card::Tdp) && l.closing.is_none()));
         if let Some((which, at, _)) = p.waiting.take_if(|w| w.2.elapsed() >= CARD_WAIT) {
             p.open(which, at, false, &qh);
+        }
+        if let Some(h) = &p.hint {
+            p.dirty = true;
+            if h.since.elapsed() >= FLASH + HINT_FADE {
+                p.hint = None;
+                p.drop_surf(2);
+            }
         }
         p.step();
         p.render(&qh);
@@ -483,6 +584,22 @@ impl Popup {
                 if let Some(l) = &mut self.list {
                     l.on_icon = false;
                 }
+            }
+            Cmd::Hint { what, at } => {
+                let cfg = crate::config::Config::load();
+                let hint = match at {
+                    Some(at) => Hint { what, since: Instant::now(), output: at.output, ui: at.ui * cfg.card_zoom, dock_ui: at.ui, mid: Some(at.x), bottom: at.bottom },
+                    None => {
+                        let Some((look, _)) = screen(&cfg) else { return };
+                        Hint { what, since: Instant::now(), output: look.output, ui: look.ui * cfg.card_zoom, dock_ui: look.ui, mid: None, bottom: true }
+                    }
+                };
+                if self.surfs[2].as_ref().is_none_or(|s| s.output != hint.output) {
+                    self.drop_surf(2);
+                    self.surfs[2] = self.surface(&hint.output, "pad-shell-hint", Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT, (0, 0), Some((0, 0)), qh);
+                }
+                self.hint = Some(hint);
+                self.dirty = true;
             }
             Cmd::Dock { which, at, tap } => {
                 self.waiting = None;
@@ -658,7 +775,7 @@ impl Popup {
         if i == 1 {
             crate::peek::gone("pad-shell-list");
         }
-        crate::stick::leave(if i == 0 { "note" } else { "list" });
+        crate::stick::leave(["note", "list", "hint"][i]);
         let Some(mut s) = self.surfs[i].take() else { return };
         if let Some(e) = s.egl.take() {
             let _ = self.gl.egl.destroy_surface(self.gl.display, e);
@@ -670,7 +787,7 @@ impl Popup {
         if let Some(f) = s.frac.take() {
             f.destroy();
         }
-        if self.press.as_ref().is_some_and(|p| p.toast == (i == 0)) {
+        if i < 2 && self.press.as_ref().is_some_and(|p| p.toast == (i == 0)) {
             self.press = None;
         }
     }
@@ -985,6 +1102,10 @@ impl Popup {
             let lines = lines_of(l);
             let output = l.at.output.clone();
             paint(&self.gl, &mut self.brushes[1], s, ui, qh, Some(("pad-shell-list", &output)), |p, pics| list(p, pics, l, &lines, size));
+        }
+        if let (Some(s), Some(h)) = (&mut self.surfs[2], &self.hint) {
+            let size = vec2(s.size.0 as f32, s.size.1 as f32) / h.ui;
+            paint(&self.gl, &mut self.brushes[2], s, h.ui, qh, None, |p, _| hint(p, h, size));
         }
         // For the next frame, or at once if there is none to come.
         self.region();

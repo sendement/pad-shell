@@ -31,6 +31,7 @@ mod hover;
 mod joints;
 mod hypr;
 mod lock;
+mod locks;
 mod icons;
 mod idle;
 mod iio;
@@ -432,6 +433,7 @@ async fn main() -> anyhow::Result<()> {
     }
     notes::spawn();
     awake::spawn();
+    locks::spawn();
     steamnotes::spawn();
     tray::spawn();
     media::spawn();

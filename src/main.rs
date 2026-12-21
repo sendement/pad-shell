@@ -451,6 +451,14 @@ async fn main() -> anyhow::Result<()> {
         let zoom = actions::finger_setup(&mut hypr).await.map_or(1.0, |s| s.ui);
         let _ = auth.send(auth::Cmd::Lock { bg: None, ui: zoom, cover: false });
     }
+    // Darkened by the shell that ran before (it fell or was updated): only
+    // it would have lit them again.
+    if let Ok(all) = hypr.json("monitors").await
+        && all.as_array().is_some_and(|a| a.iter().any(|m| m["dpmsStatus"] == false))
+    {
+        log::info!("screens left dark: lit");
+        screen_on(&mut hypr).await;
+    }
     profile::install(&mut hypr).await;
     // Monitors are laid out anew: the sticks' modes must know their sizes.
     let (resized_tx, mut resized) = mpsc::unbounded_channel();

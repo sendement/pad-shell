@@ -227,6 +227,41 @@ fn swap(c: Color32, to: &[Color32; 3], fill: f32) -> Color32 {
 /// (layer rules, made again each time; the control panel's own, so that its
 /// dim backdrop is blurred only when asked), and the windows' corners in the
 /// PC profile as round as the shell's.
+/// Mice, touchpads and keys as set (those unset left to hyprland.lua); the
+/// sticks' own mouse keeps its speed and its way of scrolling.
+fn input_lua(cfg: &Config) -> String {
+    let mut set = Vec::new();
+    let mut pad = Vec::new();
+    if let Some(s) = cfg.mouse_speed_hl {
+        set.push(format!("sensitivity = {}", s.clamp(-1.0, 1.0)));
+    }
+    if let Some(n) = cfg.mouse_natural {
+        set.push(format!("natural_scroll = {n}"));
+    }
+    if let Some(d) = cfg.key_delay {
+        set.push(format!("repeat_delay = {}", d.clamp(150, 1000)));
+    }
+    if let Some(r) = cfg.key_rate {
+        set.push(format!("repeat_rate = {}", r.clamp(5, 60)));
+    }
+    if let Some(n) = cfg.touchpad_natural {
+        pad.push(format!("natural_scroll = {n}"));
+    }
+    if let Some(t) = cfg.touchpad_tap {
+        pad.push(format!("[\"tap-to-click\"] = {t}"));
+    }
+    if !pad.is_empty() {
+        set.push(format!("touchpad = {{ {} }}", pad.join(", ")));
+    }
+    if set.is_empty() {
+        return String::new();
+    }
+    format!(
+        "hl.config({{ input = {{ {} }} }}); pcall(hl.device, {{ name = \"pad-shell-mouse\", sensitivity = 0, natural_scroll = false }})",
+        set.join(", ")
+    )
+}
+
 pub fn apply_hypr() {
     let cfg = Config::load();
     let t = Theme::of(&cfg);
@@ -273,9 +308,16 @@ pub fn apply_hypr() {
          hl.config({{ general = {{ col = {{ active_border = \"{border}\" }} }} }}); \
          if padshell then padshell.pc_close_launcher = {close}; padshell.layout_per_window = {layouts} end; \
          if padshell and padshell.pc_look then \
-         padshell.pc_look.rounding = {rounding}; padshell.pc_look.border_size = 1; padshell.pc_look.shadow = {shadow}; \
+         padshell.pc_look.rounding = {rounding}; padshell.pc_look.border_size = {border_size}; padshell.pc_look.shadow = {shadow}; \
+         padshell.pc_look.inactive_opacity = {inactive}; padshell.pc_look.dim = {dim}; \
          {gaps}if padshell.look then padshell.look() end end; \
-         hl.config({{ general = {{ resize_on_border = {resize} }} }})",
+         hl.config({{ general = {{ resize_on_border = {resize} }}, animations = {{ enabled = {anim} }} }}); \
+         {input}",
+        input = input_lua(&cfg),
+        border_size = cfg.pc_border.clamp(0, 5),
+        inactive = cfg.pc_inactive.clamp(0.5, 1.0),
+        dim = cfg.pc_dim.clamp(0.0, 0.6),
+        anim = cfg.anim,
         close = cfg.pc_close_launcher,
         resize = cfg.pc_resize,
         layouts = cfg.layout_per_window,
@@ -344,6 +386,16 @@ const WINDOW_ROUND: f32 = 14.0;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_left_alone_till_set() {
+        let mut cfg = Config::default();
+        assert_eq!(input_lua(&cfg), "");
+        (cfg.mouse_speed_hl, cfg.touchpad_tap, cfg.key_rate) = (Some(-0.3), Some(false), Some(40));
+        let lua = input_lua(&cfg);
+        assert!(lua.contains("sensitivity = -0.3") && lua.contains("repeat_rate = 40") && lua.contains("touchpad = { [\"tap-to-click\"] = false }"), "{lua}");
+        assert!(lua.contains("name = \"pad-shell-mouse\", sensitivity = 0"), "{lua}");
+    }
 
     #[test]
     fn the_thinnest_panel_is_told_from_its_backdrop() {

@@ -113,6 +113,7 @@ pub async fn serve() -> Result<()> {
         "set" if crate::presets::ours(page) => crate::presets::set(&l, page, id, &req["value"]),
         "press" if crate::presets::ours(page) => crate::presets::press(page, id),
         "set" if crate::hotkeys::ours(page) => crate::hotkeys::set(&l, page, id, &req["value"]),
+        "press" if crate::autostart::ours(page) => crate::autostart::press(&l, page, id),
         "press" if crate::hotkeys::ours(page) => crate::hotkeys::press(&l, page, id),
         "set" => match crate::lenta_net::set(&l, page, id, &req["value"]) {
             Some(a) => a,
@@ -177,10 +178,12 @@ async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
             crate::lights::PAGE => crate::lights::page(l),
             crate::sfx::PAGE => crate::sfx::page(l),
             "keyboard" => keyboard_page(l),
+            "input" => input_page(l),
             crate::storage::PAGE => crate::storage::page(l),
             p if crate::remap::ours(p) => crate::remap::page(l, p),
             p if crate::presets::ours(p) => crate::presets::page(l, p),
             p if crate::hotkeys::ours(p) => crate::hotkeys::page(l, p),
+            p if crate::autostart::ours(p) => crate::autostart::page(l, p),
             p => match crate::lenta_net::page(l, p) {
                 Some(a) => a,
                 // "main" too: the list of sections is all it is asked for.
@@ -284,6 +287,7 @@ fn nav(l: &Lang) -> Value {
         Some(json!({ "page": crate::hotkeys::PAGE, "label": l.t("Hotkeys", "Горячие клавиши"), "icon": "play", "group": control })),
         Some(json!({ "page": "paddles", "label": l.t("Paddles", "Лепестки"), "icon": "play", "group": control })),
         Some(json!({ "page": "keyboard", "label": l.t("Keyboard", "Клавиатура"), "icon": "settings", "group": control })),
+        Some(json!({ "page": "input", "label": l.t("Mouse, touchpad and keys", "Мышь, тачпад и клавиши"), "icon": "settings", "group": control })),
         Some(json!({ "page": "theme", "label": l.t("Theme", "Тема"), "icon": "sliders", "group": look })),
         Some(json!({ "page": crate::wall::PAGE, "label": l.t("Wallpaper", "Обои"), "icon": "sliders", "value": crate::wall::nav_value(l), "group": look })),
         Some(json!({ "page": "bar", "label": l.t("Dock bar", "Док-панель"), "icon": "sliders", "group": look })),
@@ -293,6 +297,8 @@ fn nav(l: &Lang) -> Value {
         Some(json!({ "page": "notes_set", "label": l.t("Notifications", "Уведомления"), "icon": "about", "group": look })),
         Some(json!({ "page": "sound", "label": l.t("Sounds", "Звуки"), "icon": "settings", "group": look })),
         Some(json!({ "page": "windows", "label": l.t("Windows", "Окна"), "icon": "sliders", "group": system })),
+        Some(json!({ "page": crate::autostart::PAGE, "label": l.t("Autostart", "Автозапуск"), "icon": "play", "group": system,
+                     "value": match Config::load().autostart.len() { 0 => String::new(), n => n.to_string() } })),
         Some(json!({ "page": crate::storage::PAGE, "label": l.t("Memory and disk", "Память и диск"), "icon": "settings", "group": system })),
         crate::off::has_shells().then(|| json!({ "page": crate::off::SHELLS, "label": l.t("Shells", "Оболочки"), "icon": "sliders", "group": system })),
         Some(json!({ "page": "code", "label": l.t("Security", "Безопасность"), "icon": "about", "group": system })),
@@ -393,6 +399,16 @@ fn windows_page(l: &Lang) -> Value {
                 "value": gi * 2, "min": 0, "max": 40, "step": 2, "unit": l.t(" px", " пикс") }),
         json!({ "type": "slider", "id": "pc_gaps_out", "label": l.t("To the screen's edges", "Отступ до краёв экрана"),
                 "value": go, "min": 0, "max": 40, "step": 1, "unit": l.t(" px", " пикс") }),
+        json!({ "type": "slider", "id": "pc_border", "label": l.t("Frame", "Рамка окна"),
+                "value": cfg.pc_border, "min": 0, "max": 5, "step": 1, "unit": l.t(" px", " пикс"),
+                "hint": l.t("In the accent's colour round the window in focus", "Цвета акцента вокруг окна в фокусе") }),
+        json!({ "type": "slider", "id": "pc_inactive", "label": l.t("Windows out of focus show", "Непрозрачность неактивных окон"),
+                "value": (cfg.pc_inactive * 100.0).round(), "min": 50, "max": 100, "step": 5, "unit": "%" }),
+        json!({ "type": "slider", "id": "pc_dim", "label": l.t("Windows out of focus darker", "Затемнение неактивных окон"),
+                "value": (cfg.pc_dim * 100.0).round(), "min": 0, "max": 60, "step": 5, "unit": "%",
+                "hint": l.t("Only while some screen is in the PC profile: games are left as they are", "Только пока какой-то экран в профиле ПК: игры не трогаются") }),
+        json!({ "type": "toggle", "id": "anim", "label": l.t("Animations", "Анимации"), "value": cfg.anim,
+                "hint": l.t("Windows and workspaces move and fade; off, everything is at once", "Окна и столы плавно двигаются и появляются; без них всё сразу") }),
         json!({ "type": "choice", "id": "pc_shot", "label": l.t("Screenshots", "Скриншоты"),
                 "value": if crate::actions::kadr().is_some() { cfg.pc_shot.as_str() } else { "own" },
                 "disabled": crate::actions::kadr().is_none(),
@@ -553,7 +569,34 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         }
         "start_top" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(8.0).round() as i64)),
         "pc_shot" => config::set(id, toml_edit::value(v.as_str().unwrap_or("kadr"))),
-        "pc_close_launcher" | "pc_resize" | "layout_per_window" => {
+        "mouse_speed_hl" => {
+            let r = config::set(id, toml_edit::value((v.as_f64().unwrap_or(0.0).clamp(-100.0, 100.0)).round() / 100.0));
+            crate::theme::apply_hypr();
+            r
+        }
+        "mouse_natural" | "touchpad_natural" | "touchpad_tap" => {
+            let r = config::set(id, toml_edit::value(v.as_bool().unwrap_or(false)));
+            crate::theme::apply_hypr();
+            r
+        }
+        "key_delay" | "key_rate" => {
+            let (lo, hi) = if id == "key_delay" { (150.0, 1000.0) } else { (5.0, 60.0) };
+            let r = config::set(id, toml_edit::value(v.as_f64().unwrap_or(lo).round().clamp(lo, hi) as i64));
+            crate::theme::apply_hypr();
+            r
+        }
+        "pc_border" => {
+            let r = config::set(id, toml_edit::value(v.as_f64().unwrap_or(1.0).round().clamp(0.0, 5.0) as i64));
+            crate::theme::apply_hypr();
+            r
+        }
+        "pc_inactive" | "pc_dim" => {
+            let (lo, hi) = if id == "pc_dim" { (0.0, 60.0) } else { (50.0, 100.0) };
+            let r = config::set(id, toml_edit::value(v.as_f64().unwrap_or(hi).clamp(lo, hi) / 100.0));
+            crate::theme::apply_hypr();
+            r
+        }
+        "pc_close_launcher" | "pc_resize" | "layout_per_window" | "anim" => {
             let r = config::set(id, toml_edit::value(v.as_bool().unwrap_or(true)));
             crate::theme::apply_hypr();
             r
@@ -632,6 +675,39 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         Ok(()) => json!({}),
         Err(e) => json!({ "error": format!("{}: {e:#}", l.t("Not saved", "Не сохранено")) }),
     }
+}
+
+/// One of Hyprland's options as `j/getoption` gives it.
+fn hl_option(key: &str) -> Value {
+    crate::hypr::request_blocking(&format!("j/getoption {key}")).ok().and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default()
+}
+
+/// Mice, touchpads and keyboards plugged in: ours where set, else as now.
+fn input_page(l: &Lang) -> Value {
+    let cfg = Config::load();
+    let num = |k: &str| hl_option(k).as_object().and_then(|o| o.get("float").or(o.get("int")).and_then(Value::as_f64)).unwrap_or(0.0);
+    let flag = |k: &str| {
+        let j = hl_option(k);
+        j["bool"].as_bool().or_else(|| j["int"].as_i64().map(|n| n != 0)).unwrap_or(false)
+    };
+    let speed = cfg.mouse_speed_hl.unwrap_or_else(|| num("input:sensitivity"));
+    json!({ "title": l.t("Mouse, touchpad and keys", "Мышь, тачпад и клавиши"), "items": [
+        { "type": "text", "text": l.t(
+            "For those plugged in. Until changed here they are as hyprland.lua sets them. The sticks' mouse keeps its own speed.",
+            "Для подключённых устройств. Пока не изменены здесь, действует hyprland.lua. Мышь на стиках сохраняет свою скорость.") },
+        { "type": "header", "text": l.t("Mouse", "Мышь") },
+        { "type": "slider", "id": "mouse_speed_hl", "label": l.t("Pointer speed", "Скорость указателя"), "value": (speed * 100.0).round(), "min": -100, "max": 100, "step": 10, "unit": "%" },
+        { "type": "toggle", "id": "mouse_natural", "label": l.t("Natural scrolling", "Естественная прокрутка"), "value": cfg.mouse_natural.unwrap_or_else(|| flag("input:natural_scroll")),
+          "hint": l.t("The content follows the fingers, as on a phone", "Содержимое едет за пальцами, как на телефоне") },
+        { "type": "header", "text": l.t("Touchpad", "Тачпад") },
+        { "type": "toggle", "id": "touchpad_natural", "label": l.t("Natural scrolling", "Естественная прокрутка"), "value": cfg.touchpad_natural.unwrap_or_else(|| flag("input:touchpad:natural_scroll")) },
+        { "type": "toggle", "id": "touchpad_tap", "label": l.t("Tap to click", "Нажатие касанием"), "value": cfg.touchpad_tap.unwrap_or_else(|| flag("input:touchpad:tap-to-click")) },
+        { "type": "header", "text": l.t("Keys held", "Удержание клавиш") },
+        { "type": "slider", "id": "key_delay", "label": l.t("Repeat after", "Повтор через"), "value": cfg.key_delay.unwrap_or_else(|| num("input:repeat_delay") as i64),
+          "min": 150, "max": 1000, "step": 50, "unit": l.t(" ms", " мс") },
+        { "type": "slider", "id": "key_rate", "label": l.t("Repeats a second", "Повторов в секунду"), "value": cfg.key_rate.unwrap_or_else(|| num("input:repeat_rate") as i64),
+          "min": 5, "max": 60, "step": 5, "unit": "" },
+    ] })
 }
 
 fn keyboard_page(l: &Lang) -> Value {

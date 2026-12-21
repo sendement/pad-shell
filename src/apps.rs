@@ -5,7 +5,7 @@ use crate::icons::Pic;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct App {
     /// The desktop file id (its name without .desktop).
     pub id: String,

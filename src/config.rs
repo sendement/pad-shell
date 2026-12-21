@@ -183,6 +183,22 @@ pub struct Config {
     /// The joints of windows side by side are dragged (mouse, touch, the
     /// virtual finger).
     pub pc_resize: bool,
+    /// Windows in the PC profile: the frame's width, px; how much of an
+    /// inactive one shows (0.5..1) and how much it is darkened (0..0.6);
+    /// Hyprland's animations at all.
+    pub pc_border: i64,
+    /// Mice, touchpads and keys plugged in (none: as hyprland.lua has it):
+    /// pointer speed -1..1, natural scrolling, tap to click, the delay
+    /// before keys repeat (ms) and how fast they do (a second).
+    pub mouse_speed_hl: Option<f64>,
+    pub mouse_natural: Option<bool>,
+    pub touchpad_natural: Option<bool>,
+    pub touchpad_tap: Option<bool>,
+    pub key_delay: Option<i64>,
+    pub key_rate: Option<i64>,
+    pub pc_inactive: f32,
+    pub pc_dim: f32,
+    pub anim: bool,
     /// The apps menu: "win11", "win10", "win7", "kde", "ubuntu", "spotlight".
     pub start_style: String,
     /// How many of the most used it shows before anything is typed.
@@ -249,6 +265,8 @@ pub struct Config {
     /// The device's own screen off while another is plugged in.
     pub own_screen_off: bool,
     pub vrr: String,
+    /// Desktop ids started with the session (src/autostart.rs).
+    pub autostart: Vec<String>,
     /// Night light (src/night.rs): by hand, or from one hour to another,
     /// this warm, K.
     pub night: bool,
@@ -421,6 +439,16 @@ impl Default for Config {
             pc_gaps_in: -1,
             pc_gaps_out: -1,
             pc_resize: true,
+            pc_border: 1,
+            mouse_speed_hl: None,
+            mouse_natural: None,
+            touchpad_natural: None,
+            touchpad_tap: None,
+            key_delay: None,
+            key_rate: None,
+            pc_inactive: 1.0,
+            pc_dim: 0.0,
+            anim: true,
             start_style: "win11".into(),
             start_top: 8,
             start_size: 1.0,
@@ -457,6 +485,7 @@ impl Default for Config {
             place: Default::default(),
             own_screen_off: false,
             vrr: String::new(),
+            autostart: Vec::new(),
             night: false,
             night_auto: false,
             night_from: 21,

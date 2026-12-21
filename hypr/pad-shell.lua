@@ -408,9 +408,20 @@ end
 -- the shadow, src/theme.rs); the monitors with the game profile without it.
 function P.look()
     local l = P.pc_look
+    -- See-through and darker windows out of focus are Hyprland's for all
+    -- the windows: only while some monitor is in the PC profile.
+    local any_pc = false
+    for _, m in ipairs(hl.get_monitors()) do
+        if not is_game(m) then any_pc = true end
+    end
+    local dim = any_pc and (l.dim or 0) or 0
     hl.config({
         general = { gaps_in = l.gaps_in, gaps_out = l.gaps_out, border_size = l.border_size },
-        decoration = { rounding = l.rounding, shadow = l.shadow or { enabled = true } },
+        decoration = {
+            rounding = l.rounding, shadow = l.shadow or { enabled = true },
+            inactive_opacity = any_pc and (l.inactive_opacity or 1) or 1,
+            dim_inactive = dim > 0, dim_strength = dim > 0 and dim or 0.5,
+        },
     })
     P.rules = P.rules or {}
     for _, m in ipairs(hl.get_monitors()) do

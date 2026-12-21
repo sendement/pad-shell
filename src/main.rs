@@ -1,5 +1,6 @@
 mod actions;
 mod apps;
+mod autostart;
 mod auth;
 mod bar;
 mod btagent;
@@ -402,6 +403,7 @@ async fn main() -> anyhow::Result<()> {
     let mut idle_slept = false;
     idle::spawn();
     night::spawn();
+    autostart::spawn();
     let mut idle_tick = tokio::time::interval(Duration::from_secs(2));
     idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // logind waits for the lock before the machine sleeps.

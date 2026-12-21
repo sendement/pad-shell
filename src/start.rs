@@ -613,7 +613,7 @@ impl Start {
             }
             Key::Field => {
                 // A finger or the pad: no keyboard at hand, most likely.
-                if !s.keys && (s.touched || crate::pad::used_ago() < Duration::from_secs(20)) {
+                if !s.keys && (s.touched || crate::pad::used_ago() < Duration::from_secs(20)) && !crate::devices::at_keys() {
                     s.keys = true;
                     let _ = self.to.send(Reply::Keyboard(true));
                 }

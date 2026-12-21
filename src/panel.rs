@@ -2217,6 +2217,12 @@ impl Panel {
         if s.keys {
             return;
         }
+        // One is there: its keys to us (in the game profile too).
+        if crate::devices::at_keys() {
+            (s.keys, s.board) = (true, true);
+            self.board(true);
+            return;
+        }
         self.board(false);
         let _ = self.reply.send(Reply::Keyboard(true));
     }

@@ -83,6 +83,12 @@ pub fn keyboard() -> bool {
     cached(2, || typing(Path::new("/sys/class/input"), Path::new("/run/udev/data")))
 }
 
+/// Our own fields leave the on-screen keyboard down: there is a real one
+/// (and the setting for it), and no pad in the hands just now.
+pub fn at_keys() -> bool {
+    crate::pad::used_ago() >= Duration::from_secs(20) && crate::config::Config::load().osk_auto_keys && keyboard()
+}
+
 fn typing(class: &Path, udev: &Path) -> bool {
     let all = real_devices(class, udev);
     let has = |d: &Dev, p: &str| d.props.lines().any(|l| l == format!("E:{p}=1"));

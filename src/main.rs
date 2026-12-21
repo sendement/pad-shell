@@ -937,6 +937,7 @@ async fn main() -> anyhow::Result<()> {
                 match r {
                     None => break,
                     Some(auth::Reply::Opened { types }) => {
+                        let types = types && !devices::at_keys();
                         auth_open = true;
                         input.hold();
                         input.ui(true);

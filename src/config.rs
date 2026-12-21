@@ -187,6 +187,10 @@ pub struct Config {
     /// inactive one shows (0.5..1) and how much it is darkened (0..0.6);
     /// Hyprland's animations at all.
     pub pc_border: i64,
+    /// The pointer (src/pointer.rs): a cursor theme's folder name, its size;
+    /// "" and 0 leave hyprland.lua's.
+    pub cursor_theme: String,
+    pub cursor_size: i64,
     /// Mice, touchpads and keys plugged in (none: as hyprland.lua has it):
     /// pointer speed -1..1, natural scrolling, tap to click, the delay
     /// before keys repeat (ms) and how fast they do (a second).
@@ -440,6 +444,8 @@ impl Default for Config {
             pc_gaps_out: -1,
             pc_resize: true,
             pc_border: 1,
+            cursor_theme: String::new(),
+            cursor_size: 0,
             mouse_speed_hl: None,
             mouse_natural: None,
             touchpad_natural: None,

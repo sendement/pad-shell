@@ -264,6 +264,7 @@ fn input_lua(cfg: &Config) -> String {
 
 pub fn apply_hypr() {
     let cfg = Config::load();
+    crate::pointer::apply(&cfg);
     let t = Theme::of(&cfg);
     let backdrop = cfg.theme_backdrop_blur;
     // More than the panel's dim backdrop ever covers by itself, less than

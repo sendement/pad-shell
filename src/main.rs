@@ -7,6 +7,7 @@ mod btagent;
 mod cards;
 mod dnd;
 mod night;
+mod pointer;
 mod capture;
 mod chord;
 mod code;

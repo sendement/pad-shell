@@ -585,6 +585,15 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
             crate::theme::apply_hypr();
             r
         }
+        "cursor_theme" | "cursor_size" => {
+            let r = if id == "cursor_theme" {
+                config::set(id, toml_edit::value(v.as_str().unwrap_or("")))
+            } else {
+                config::set(id, toml_edit::value(v.as_f64().unwrap_or(24.0).round().clamp(16.0, 64.0) as i64))
+            };
+            crate::pointer::apply(&Config::load());
+            r
+        }
         "pc_border" => {
             let r = config::set(id, toml_edit::value(v.as_f64().unwrap_or(1.0).round().clamp(0.0, 5.0) as i64));
             crate::theme::apply_hypr();
@@ -1147,6 +1156,8 @@ fn theme_page(l: &Lang) -> Value {
     let cfg = Config::load();
     let accents: Vec<Value> = crate::theme::ACCENTS.iter().map(|(id, en, ru, _)| json!({ "value": id, "label": l.t(en, ru) })).collect();
     let pct = |v: f32| (v * 100.0).round();
+    let mut cursors = vec![json!({ "value": "", "label": l.t("As the system has it", "Как в системе") })];
+    cursors.extend(crate::pointer::themes().into_iter().map(|(id, name)| json!({ "value": id, "label": name })));
     json!({ "title": l.t("Theme", "Тема"), "items": [
         { "type": "header", "text": l.t("Colour", "Цвет") },
         { "type": "choice", "look": "tiles", "id": "theme_accent", "value": cfg.theme_accent, "options": accents },
@@ -1163,6 +1174,11 @@ fn theme_page(l: &Lang) -> Value {
         { "type": "toggle", "id": "theme_blur", "label": l.t("Blur under panels", "Размытие под панелями"), "value": cfg.theme_blur,
           "hint": l.t("The dock, the control panel, notifications; costs a little power", "Док, панель управления, уведомления; немного расходует энергию") },
         { "type": "toggle", "id": "theme_backdrop_blur", "label": l.t("Blur the screen behind the control panel", "Размывать экран за панелью управления"), "value": cfg.theme_backdrop_blur },
+        { "type": "header", "text": l.t("Pointer", "Курсор") },
+        { "type": "choice", "id": "cursor_theme", "label": l.t("Look", "Вид"), "value": cfg.cursor_theme, "options": cursors,
+          "hint": l.t("Open programs take it once opened again", "Открытые программы примут его после перезапуска") },
+        { "type": "slider", "id": "cursor_size", "label": l.t("Size", "Размер"), "value": if cfg.cursor_size > 0 { cfg.cursor_size } else { 24 },
+          "min": 16, "max": 64, "step": 4, "unit": l.t(" px", " пикс") },
     ] })
 }
 

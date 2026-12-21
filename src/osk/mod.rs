@@ -282,6 +282,8 @@ struct Shown {
     x: f32,
     y: f32,
     theme: String,
+    /// Blurred under: seen through a bit.
+    blur: bool,
     hints: bool,
     /// "off", "edges" or "grid" (`grid` across × `grid_rows` up).
     snap: String,
@@ -667,6 +669,7 @@ impl Osk {
             width: width.clamp(MIN_W, MAX_W),
             x: x.clamp(0.0, 1.0),
             y: y.clamp(0.0, 1.0),
+            blur: cfg.osk_blurred(),
             theme: cfg.osk_theme,
             hints: cfg.osk_hints,
             snap: cfg.osk_snap,
@@ -1189,7 +1192,11 @@ fn fit(ui: &egui::Ui, s: &Shown) -> Widths {
 }
 
 fn draw(ui: &mut egui::Ui, s: &Shown) {
-    let t = theme(&s.theme);
+    let mut t = theme(&s.theme);
+    if s.blur {
+        let [r, g, b, a] = t.bg.to_srgba_unmultiplied();
+        t.bg = Color32::from_rgba_unmultiplied(r, g, b, a.min(165));
+    }
     let g = s.geo();
     let p = ui.painter();
     let all = g.all();
@@ -1316,6 +1323,8 @@ impl Embedded {
             width: crate::screen::named("").map_or(cfg.osk_width, |m| m.osk(&cfg)[0]).clamp(MIN_W, MAX_W),
             x: 0.5,
             y: 0.0,
+            // Nothing is blurred on the lock.
+            blur: false,
             theme: cfg.osk_theme,
             hints: cfg.osk_hints,
             snap: "off".into(),
@@ -1419,6 +1428,7 @@ pub fn bar_point(screen: (f32, f32)) -> (f32, f32) {
         width: cfg.osk_width.clamp(MIN_W, MAX_W),
         x: cfg.osk_x.clamp(0.0, 1.0),
         y: cfg.osk_y.clamp(0.0, 1.0),
+        blur: false,
         theme: String::new(),
         hints: false,
         snap: String::new(),

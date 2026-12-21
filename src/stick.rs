@@ -210,13 +210,19 @@ impl Seat {
 
     /// Those who draw the docks leave it its corners, till [`leave`].
     pub fn sit(&self, who: &'static str, output: &str) {
-        let new = Sitting { output: output.to_owned(), free: self.free, dock: self.on_dock };
-        let mut all = SITTING.lock().unwrap_or_else(|e| e.into_inner());
-        let all = all.get_or_insert_default();
-        if all.get(who) != Some(&new) {
-            all.insert(who, new);
-            stir();
-        }
+        sit(who, output, self.free, self.on_dock.map(|r| (r, true)));
+    }
+}
+
+/// The same by hand: what is left of the bar's corners (across), and what of
+/// the apps dock's length has the sheet on it (true) or beside it; logical px.
+pub fn sit(who: &'static str, output: &str, free: Rangef, dock: Option<(Rangef, bool)>) {
+    let new = Sitting { output: output.to_owned(), free, dock };
+    let mut all = SITTING.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_default();
+    if all.get(who) != Some(&new) {
+        all.insert(who, new);
+        stir();
     }
 }
 
@@ -224,7 +230,7 @@ impl Seat {
 struct Sitting {
     output: String,
     free: Rangef,
-    dock: Option<Rangef>,
+    dock: Option<(Rangef, bool)>,
 }
 
 static SITTING: Mutex<Option<HashMap<&'static str, Sitting>>> = Mutex::new(None);
@@ -251,8 +257,9 @@ pub fn free(output: &str) -> Rangef {
     sitting(|all| all.filter(|s| s.output == output).fold(Rangef::EVERYTHING, |a, s| a.intersection(s.free)))
 }
 
-/// What of the apps dock's length is under a sheet, logical px.
-pub fn on_dock(output: &str) -> Option<Rangef> {
+/// What of the apps dock's length is under a sheet (or beside it: false),
+/// logical px.
+pub fn on_dock(output: &str) -> Option<(Rangef, bool)> {
     sitting(|all| all.filter(|s| s.output == output).find_map(|s| s.dock))
 }
 

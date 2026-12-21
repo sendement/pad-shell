@@ -71,6 +71,7 @@ pub const ITEMS: &[(&str, &str, &str)] = &[
     ("clock", "Clock", "Часы"),
     ("tray", "Background programs", "Лоток"),
     ("layout", "Keyboard layout", "Раскладка клавиатуры"),
+    ("update", "System update (while it runs)", "Обновление системы (пока идёт)"),
     ("notes", "Notifications", "Уведомления"),
     ("devices", "Bluetooth gear", "Bluetooth-аксессуары"),
     ("tdp", "TDP", "TDP"),
@@ -88,6 +89,8 @@ pub enum Hit {
     /// Unfolds a list of the popups'.
     Pop(Which),
     Start,
+    /// The page of the update that runs.
+    Update,
     Panel,
     /// The next keyboard layout.
     Layout,
@@ -167,6 +170,8 @@ pub struct Data {
     /// The keyboards' layouts ("EN", "RU") and the one in use.
     pub layouts: Vec<String>,
     pub layout: usize,
+    /// The update that runs: percent, and whether it asks something.
+    pub update: Option<(u8, bool)>,
 }
 
 impl Data {
@@ -637,6 +642,7 @@ fn gather(devices: Vec<Device>) -> Data {
         dnd: crate::dnd::shown(&cfg),
         layouts,
         layout,
+        update: crate::updating::load().filter(|r| r.running()).map(|r| ((r.part() * 100.0) as u8, r.question.is_some())),
     }
 }
 
@@ -783,6 +789,7 @@ fn gather_loop(tx: channel::Sender<Cmd>) {
             // data): the theme read again and the dock drawn again too.
             let changed = || {
                 crate::theme::forget();
+                crate::theme::blurs_known(&Config::load());
                 redraw();
                 files.send(()).is_ok()
             };
@@ -1584,6 +1591,16 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
             }
             all.last().map_or(0.0, |l| l.1.right() - x)
         }
+        "update" => {
+            let Some((pct, asks)) = d.update else { return 0.0 };
+            let col = if asks { Color32::from_rgb(255, 200, 110) } else { Color32::from_rgb(150, 190, 255) };
+            if !measure {
+                update_icon(p, pos2(x + icon * 0.6, y), icon * 1.2, pct, col);
+            }
+            // As wide at any percent, or its neighbours would creep.
+            text(&if asks { "?".to_owned() } else { format!("{pct} %") }, x + icon * 1.2 + gap * 0.7, col);
+            icon * 1.2 + gap * 0.7 + text_w("00 %")
+        }
         "notes" => {
             let n = notes::unread();
             // Do not disturb: the bell crossed out, there even with none new.
@@ -1752,6 +1769,7 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
         let which = match *id {
             "tray" => Hit::Pop(Which::Tray),
             "notes" => Hit::Pop(Which::Notes),
+            "update" => Hit::Update,
             // Cards when pointed at (src/cards.rs).
             "clock" => Hit::Pop(Which::Card(Card::Clock)),
             "battery" => Hit::Pop(Which::Card(Card::Battery)),
@@ -1781,6 +1799,21 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
             hits.push((which, Rect::from_center_size(pos2(x + iw / 2.0, y), vec2(iw + gap, h))));
         }
     }
+}
+
+/// An arrow down in a ring, the ring filled so far.
+fn update_icon(p: &egui::Painter, c: egui::Pos2, s: f32, pct: u8, col: Color32) {
+    let (r, w) = (s * 0.42, s * 0.09);
+    p.circle_stroke(c, r, Stroke::new(w, col.gamma_multiply(0.3)));
+    let end = pct.min(100) as f32 / 100.0;
+    let n = (end * 40.0).ceil() as usize;
+    if n > 0 {
+        let at = |i: usize| c + r * egui::Vec2::angled(std::f32::consts::TAU * (end * i as f32 / n as f32 - 0.25));
+        p.add(egui::Shape::line((0..=n).map(at).collect(), Stroke::new(w, col)));
+    }
+    let v = |x: f32, y: f32| c + vec2(x, y) * s;
+    p.line_segment([v(0.0, -0.2), v(0.0, 0.17)], Stroke::new(w, col));
+    p.add(egui::Shape::line(vec![v(-0.15, 0.03), v(0.0, 0.18), v(0.15, 0.03)], Stroke::new(w, col)));
 }
 
 /// A dot, or a dot drawn out, as one outline (a corner radius past half
@@ -1944,7 +1977,7 @@ impl Bar {
     fn click(&self, h: Hit, output: &str) {
         use crate::chord::Action;
         // A tap leaves the focus where it was: what opens is to open here.
-        if matches!(h, Hit::Start | Hit::Panel | Hit::Space(..0)) {
+        if matches!(h, Hit::Start | Hit::Panel | Hit::Update | Hit::Space(..0)) {
             let lua = format!("hl.dsp.focus({{ monitor = {} }})", crate::hypr::lua_str(output));
             let there = self.data.monitors.get(self.data.focused).is_some_and(|m| m.name == output);
             if !there && let Err(e) = crate::hypr::request_blocking(&format!("dispatch {lua}")) {
@@ -1954,6 +1987,7 @@ impl Bar {
         let a = match h {
             Hit::Start => Action::StartMenu,
             Hit::Panel => Action::QuickSettings,
+            Hit::Update => Action::Panel(crate::updates::PAGE),
             Hit::Space(..0) => Action::Hidden,
             Hit::Space(ws) => Action::WsGo(ws),
             Hit::Layout => return next_layout(),
@@ -2171,7 +2205,7 @@ mod tests {
     fn a_new_item_goes_by_its_neighbour() {
         let order: Vec<String> = ["spaces", "clock", "tray", "notes", "devices", "tdp", "battery", "start", "mode", "panel"].map(String::from).to_vec();
         let o = in_order(&order);
-        assert_eq!(o[2..5], ["tray", "layout", "notes"]);
+        assert_eq!(o[2..6], ["tray", "layout", "update", "notes"]);
         assert_eq!(o.len(), ITEMS.len());
         assert_eq!(in_order(&[]), ITEMS.iter().map(|i| i.0).collect::<Vec<_>>());
     }

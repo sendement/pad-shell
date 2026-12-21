@@ -460,7 +460,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut hypr = hypr::Hypr::new();
     lock::allow_restore(&mut hypr).await;
-    tokio::task::spawn_blocking(theme::apply_hypr);
+    tokio::task::spawn_blocking(theme::begin);
     lock::guard();
     // Gone down locked: locked again before anything shows.
     if lock::was_locked() {

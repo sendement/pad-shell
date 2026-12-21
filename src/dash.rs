@@ -1656,7 +1656,7 @@ fn end(corners: Corners, round: f32, thick: f32, x: f32, out: f32, width: f32, j
 fn draw(p: &egui::Painter, d: &Data, live: &[Live], s: &mut Surf, pics: &mut Textures, size: egui::Vec2) -> Vec<[i32; 4]> {
     let u = s.ui * d.size;
     let show = s.show.now();
-    let sheet = crate::stick::on_dock(&s.output).map(|r| Sheet { left: r.min, right: r.max, stands: true });
+    let sheet = crate::stick::on_dock(&s.output).map(|(r, stands)| Sheet { left: r.min, right: r.max, stands });
     let v = View { ui: s.ui, show, hot: s.hot.now(), names: s.hot.to > 0.0 && s.menu.is_none(), at: s.at, press: s.press.as_ref(), sheet };
     let map = s.map();
     let (body, hits) = paint(p, d, live, &v, pics, map.area);

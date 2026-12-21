@@ -355,6 +355,9 @@ pub struct Config {
     pub osk_y: f32,
     /// "dark", "light", "glass" or "black".
     pub osk_theme: String,
+    /// Blurred under the on-screen keyboard; None: where its look is glass,
+    /// as all the panels.
+    pub osk_blur: Option<bool>,
     /// Pad buttons drawn on its keys.
     pub osk_hints: bool,
     /// Where it comes to rest when let go: "off", "edges" (pulled to the
@@ -436,7 +439,7 @@ impl Default for Config {
             clock_12: false,
             clock_secs: false,
             clock_date: "none".into(),
-            bar_items: ["start", "spaces", "mode", "clock", "tray", "layout", "notes", "devices", "tdp", "battery", "panel"].map(String::from).to_vec(),
+            bar_items: ["start", "spaces", "mode", "clock", "tray", "layout", "update", "notes", "devices", "tdp", "battery", "panel"].map(String::from).to_vec(),
             bar_islands: ["clock", "battery"].map(String::from).to_vec(),
             notes_toast: "all".into(),
             notes_full: "important".into(),
@@ -561,6 +564,7 @@ impl Default for Config {
             osk_x: 0.5,
             osk_y: 0.0,
             osk_theme: "dark".into(),
+            osk_blur: None,
             osk_hints: true,
             osk_snap: "grid".into(),
             osk_grid: 3,
@@ -631,7 +635,7 @@ pub struct Preset {
 }
 
 /// Dock items that came after users had their own lists.
-const NEW_ITEMS: [&str; 4] = ["start", "spaces", "panel", "layout"];
+const NEW_ITEMS: [&str; 5] = ["start", "spaces", "panel", "layout", "update"];
 
 /// The dock as one of the profiles has it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -649,6 +653,11 @@ impl Config {
     pub fn blurs(&self) -> (bool, bool) {
         let bar = self.bar_blur.unwrap_or(self.theme_blur);
         (bar, if self.panel_like_dock() { bar } else { self.panel_blur.unwrap_or(self.theme_blur) })
+    }
+
+    /// The blur under the on-screen keyboard (the black one covers all).
+    pub fn osk_blurred(&self) -> bool {
+        self.osk_theme != "black" && self.osk_blur.unwrap_or(self.theme_blur && self.osk_theme == "glass")
     }
 
     /// The apps dock's side: across from the control panel, should the
@@ -710,6 +719,12 @@ impl Config {
                 for id in NEW_ITEMS {
                     if !c.bar_seen.iter().any(|s| s == id) && !c.bar_items.iter().any(|s| s == id) {
                         c.bar_items.push(id.to_string());
+                    }
+                    if let Some(game) = c.bar_items_game.as_mut().filter(|_| !crate::bar::FOR_MOUSE.contains(&id))
+                        && !c.bar_seen.iter().any(|s| s == id)
+                        && !game.iter().any(|s| s == id)
+                    {
+                        game.push(id.to_string());
                     }
                 }
                 c

@@ -494,7 +494,16 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
             }
         }
         id if id.starts_with("menu_zoom:") => config::set_menu_zoom(&id["menu_zoom:".len()..], v.as_f64().unwrap_or(100.0) / 100.0),
-        "osk_theme" => config::set("osk_theme", toml_edit::value(v.as_str().unwrap_or("dark"))),
+        "osk_theme" => {
+            let r = config::set("osk_theme", toml_edit::value(v.as_str().unwrap_or("dark")));
+            crate::theme::apply_hypr();
+            r
+        }
+        "osk_blur" => {
+            let r = config::set(id, toml_edit::value(v.as_bool().unwrap_or(false)));
+            crate::theme::apply_hypr();
+            r
+        }
         "osk_snap" => config::set("osk_snap", toml_edit::value(v.as_str().unwrap_or("grid"))),
         "osk_grid" => config::set("osk_grid", toml_edit::value(v.as_i64().or(v.as_f64().map(|f| f as i64)).unwrap_or(3))),
         "osk_grid_rows" => config::set("osk_grid_rows", toml_edit::value(v.as_i64().or(v.as_f64().map(|f| f as i64)).unwrap_or(3))),
@@ -804,6 +813,12 @@ fn keyboard_page(l: &Lang) -> Value {
                 { "value": "black", "label": l.t("Black", "Чёрная") },
             ]
         }),
+        json!({ "type": "toggle", "id": "osk_blur", "label": l.t("Blur", "Размытие"), "value": cfg.osk_blurred(), "disabled": cfg.osk_theme == "black",
+                "hint": if cfg.osk_theme == "black" {
+                    l.t("Nothing shows through the black one", "Сквозь чёрную тему ничего не видно")
+                } else {
+                    l.t("What is behind the keyboard shows through it, blurred", "Сквозь клавиатуру видно размытый фон")
+                } }),
         json!({ "type": "toggle", "id": "osk_hints", "label": l.t("Pad buttons on the keys", "Кнопки пада на клавишах"), "value": cfg.osk_hints }),
     ];
     let on: Vec<&str> = OSK_LANGS.iter().zip(crate::osk::keys::CODES).filter(|(_, c)| cfg.osk_layouts.iter().any(|x| x == c)).map(|(n, _)| l.t(n.0, n.1)).collect();
@@ -1152,6 +1167,9 @@ fn seen_all() -> anyhow::Result<()> {
     // Those that showed by themselves, being new, are there to stay.
     let now = Config::load().bar_items;
     config::set("bar_items", toml_edit::value(now.iter().map(String::as_str).collect::<toml_edit::Array>()))?;
+    if let Some(game) = Config::load().bar_items_game {
+        config::set("bar_items_game", toml_edit::value(game.iter().map(String::as_str).collect::<toml_edit::Array>()))?;
+    }
     config::set("bar_seen", toml_edit::value(bar::ITEMS.iter().map(|i| i.0).collect::<toml_edit::Array>()))
 }
 

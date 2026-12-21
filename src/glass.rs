@@ -29,6 +29,17 @@ pub fn set_on(on: bool) {
     }
 }
 
+/// The control panel's back is in it too: no blur of its own.
+static PANEL: AtomicBool = AtomicBool::new(false);
+
+pub fn set_panel(on: bool) {
+    PANEL.store(on, Ordering::Relaxed);
+}
+
+pub fn panel() -> bool {
+    on() && PANEL.load(Ordering::Relaxed)
+}
+
 pub fn on() -> bool {
     ON.load(Ordering::Relaxed)
 }

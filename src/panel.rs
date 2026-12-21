@@ -983,6 +983,8 @@ impl Panel {
         media::watch(false);
         load::watch(load::Watch::No);
         crate::peek::gone("pad-shell-panel");
+        crate::stick::leave("panel");
+        crate::glass::gone_all("panel");
         let then = self.shown.take().and_then(|s| s.closing).and_then(|c| c.1);
         if let Some(surf) = self.egl_surface.take() {
             let _ = self.gl.egl.destroy_surface(self.gl.display, surf);
@@ -2936,8 +2938,21 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown, all: &All, size: (u32, u32), pics: &mu
     let t = crate::theme::get();
     let full = crate::bar::full_on(&s.output);
     let back = t.panel();
-    crate::bar::cover(s.closing.is_none().then_some(s.output.as_str()));
-    dash::cover(s.closing.is_none().then_some(s.output.as_str()));
+    // All behind it is blurred, the docks as well: drawn again over it, the
+    // ones below fading. Else they stay as they are, and only dim.
+    let again = crate::theme::backdrop_blur();
+    let by = (again && s.closing.is_none()).then_some(s.output.as_str());
+    crate::bar::cover(by);
+    dash::cover(by);
+    // Its back, for the blur it shares with the docks.
+    let mut backs = Vec::new();
+    let mut back_of = |f: &mut dyn FnMut()| {
+        if crate::glass::panel() {
+            backs.extend(crate::glass::record(f).1);
+        } else {
+            f();
+        }
+    };
     let screen = ui.max_rect();
     // The apps dock has what the dock bar leaves, and that the corners it
     // does not stand in.
@@ -2946,9 +2961,11 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown, all: &All, size: (u32, u32), pics: &mu
     // Off the edges it is a card: round all the way.
     let round = if margin() > 0.0 { ROUND } else { ROUND * m };
     if margin() > 0.0 {
-        crate::bar::paint_beside(ui, s.ui, full, to_bar);
-        dash::paint_beside(&p, &s.output, s.ui, area, None, pics);
-        p.rect_filled(r, round, back);
+        if again {
+            crate::bar::paint_beside(ui, s.ui, full, to_bar);
+            dash::paint_beside(&p, &s.output, s.ui, area, None, pics);
+        }
+        back_of(&mut || crate::glass::filled(&p, r, round, back));
     } else {
         let r = edge::snap(&p, r);
         // Flares go as soon as it leaves the edges.
@@ -2965,9 +2982,16 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown, all: &All, size: (u32, u32), pics: &mu
         let on = foot.filter(|f| stands(size, s.ui, s.left, f));
         let off_bar = on.is_some_and(|f| (f.side == Side::Bottom) == (crate::bar::strip().1 > 0.0));
         let free: egui::Rangef = if m > 0.0 || off_bar { egui::Rangef::EVERYTHING } else { free.into() };
-        crate::bar::paint_beside(ui, s.ui, full, free.intersection(to_bar));
         let by = (m == 0.0).then_some(dash::Sheet { left: r.left(), right: r.right(), stands: on.is_some() });
-        dash::paint_beside(&p, &s.output, s.ui, area, by, pics);
+        if again {
+            crate::bar::paint_beside(ui, s.ui, full, free.intersection(to_bar));
+            dash::paint_beside(&p, &s.output, s.ui, area, by, pics);
+        } else {
+            // They leave it its corners themselves.
+            let flat = foot.is_some_and(|f| f.side.flat());
+            let dock = by.filter(|_| flat).map(|b| (egui::Rangef::new(b.left * s.ui, b.right * s.ui), b.stands));
+            crate::stick::sit("panel", &s.output, egui::Rangef::new(free.min * s.ui, free.max * s.ui), dock);
+        }
         let j = Joint::of(foot.filter(|f| f.joins && f.side.flat()), on.is_some(), r, s.ui, screen.width(), s.left, k);
         // The end it is at is as the dock has it, the other as before.
         let above = foot.is_some_and(|f| f.side == Side::Top);
@@ -2981,20 +3005,21 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown, all: &All, size: (u32, u32), pics: &mu
             let c = if above { &mut a } else { &mut b };
             *c = c.min(air);
         }
-        edge::body(&p, r, if s.left { [outer, a, b, outer] } else { [a, outer, outer, b] }, back);
+        back_of(&mut || edge::body(&p, r, if s.left { [outer, a, b, outer] } else { [a, outer, outer, b] }, back));
         let (x, dx) = if s.left { (r.right(), 1.0) } else { (r.left(), -1.0) };
         if flared(top) {
-            edge::flare(&p, pos2(x, r.top()), vec2(dx, 1.0), kt, back);
+            back_of(&mut || edge::flare(&p, pos2(x, r.top()), vec2(dx, 1.0), kt, back));
         }
         if flared(bottom) {
-            edge::flare(&p, pos2(x, r.bottom()), vec2(dx, -1.0), kb, back);
+            back_of(&mut || edge::flare(&p, pos2(x, r.bottom()), vec2(dx, -1.0), kb, back));
         }
         // The dock ends short of the screen's side: into that, past the sheet.
         if t.panel_corners == Corners::Out && j.outer > 0.0 {
             let (y, dy) = if above { (r.top(), -1.0) } else { (r.bottom(), 1.0) };
-            edge::flare(&p, pos2(if s.left { screen.left() } else { screen.right() }, y), vec2(dx, dy), j.outer, back);
+            back_of(&mut || edge::flare(&p, pos2(if s.left { screen.left() } else { screen.right() }, y), vec2(dx, dy), j.outer, back));
         }
     }
+    crate::glass::put("panel", &s.output, s.ui, backs);
     let focus = s.pad.then(|| s.focus.clone());
     let mut d = Draw { p: p.with_clip_rect(r), hits: Vec::new(), focus: focus.as_ref(), hover: s.hover, clip: r, pics };
     // One fades into the other on the way, each laid out as it will stand.

@@ -279,6 +279,27 @@ fn glow(cfg: &Config, accent: egui::Color32) -> String {
     )
 }
 
+/// The shell starts: nothing is known of what the one before it left.
+pub fn begin() {
+    let _ = crate::hypr::request_blocking(&format!("eval PS_OVER = {}", OVER.load(std::sync::atomic::Ordering::Relaxed)));
+    apply_hypr();
+}
+
+/// What the drawing has to know of the blurs. The settings' pages are a
+/// process of their own: the shell itself learns it when the file changes.
+pub fn blurs_known(cfg: &Config) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (bar, panel) = cfg.blurs();
+    let glass = bar && cfg.blur_glass;
+    BACKDROP.store(cfg.theme_backdrop_blur, Relaxed);
+    // The panel's too, when it has one: not a second one over the docks',
+    // smearing them along the joint. Over a full-screen window the shared
+    // one is behind that window.
+    PANEL_GLASS.store(glass && panel && !cfg.theme_backdrop_blur, Relaxed);
+    crate::glass::set_panel(PANEL_GLASS.load(Relaxed) && !OVER.load(Relaxed));
+    crate::glass::set_on(glass);
+}
+
 pub fn apply_hypr() {
     let cfg = Config::load();
     crate::pointer::apply(&cfg);
@@ -290,7 +311,9 @@ pub fn apply_hypr() {
     let (bar, panel) = cfg.blurs();
     // The docks' blur all in one layer under them (a test, src/glass.rs).
     let glass = bar && cfg.blur_glass;
-    crate::glass::set_on(glass);
+    blurs_known(&cfg);
+    let shared = PANEL_GLASS.load(std::sync::atomic::Ordering::Relaxed);
+    let keys = cfg.osk_blurred();
     let (bar, bar_over) = (bar && !glass, bar);
     let rounding = (WINDOW_ROUND * t.round).round() as i64;
     // The focused window's frame in the accent (frames show in the PC
@@ -317,12 +340,13 @@ pub fn apply_hypr() {
     let edge = |a: u8| (a as f32 / 255.0 * 0.85).clamp(0.2, 0.9);
     let (own_alpha, dock_alpha) = (edge(t.alpha(240)), edge(t.dock().a().min(t.alpha(240))));
     let lua = format!(
-        "if PS_BLUR then PS_BLUR:set_enabled(false) end; \
+        "if {full} then PS_OVER = true end; \
+         if PS_BLUR then PS_BLUR:set_enabled(false) end; \
          PS_BLUR = hl.layer_rule({{ name = \"pad-shell-blur\", match = {{ namespace = \"pad-shell-({own})\" }}, blur = true, ignore_alpha = {own_alpha} }}); \
          PS_BLUR:set_enabled({blur}); \
          if PS_BLUR_KEYS then PS_BLUR_KEYS:set_enabled(false) end; \
          PS_BLUR_KEYS = hl.layer_rule({{ name = \"pad-shell-blur-keys\", match = {{ namespace = \"pad-shell-keyboard\" }}, blur = true, ignore_alpha = 0.2 }}); \
-         PS_BLUR_KEYS:set_enabled({blur}); \
+         PS_BLUR_KEYS:set_enabled({keys}); \
          if PS_BLUR_BAR then PS_BLUR_BAR:set_enabled(false) end; \
          PS_BLUR_BAR = hl.layer_rule({{ name = \"pad-shell-blur-bar\", match = {{ namespace = \"pad-shell-({docks})\" }}, blur = true, xray = true, ignore_alpha = {dock_alpha} }}); \
          PS_BLUR_BAR:set_enabled({bar}); \
@@ -331,10 +355,10 @@ pub fn apply_hypr() {
          PS_GLASS:set_enabled({glass}); \
          if PS_BLUR_OVER then PS_BLUR_OVER:set_enabled(false) end; \
          PS_BLUR_OVER = hl.layer_rule({{ name = \"pad-shell-blur-over\", match = {{ namespace = \"pad-shell-({docks})\" }}, blur = true, xray = false, ignore_alpha = {dock_alpha} }}); \
-         PS_BLUR_OVER:set_enabled({over}); \
+         PS_BLUR_OVER:set_enabled({bar_over} and PS_OVER == true); \
          if PS_BLUR_PANEL then PS_BLUR_PANEL:set_enabled(false) end; \
          PS_BLUR_PANEL = hl.layer_rule({{ name = \"pad-shell-blur-panel\", match = {{ namespace = \"pad-shell-panel\" }}, blur = true, ignore_alpha = {panel_alpha} }}); \
-         PS_BLUR_PANEL:set_enabled({panel}); \
+         PS_BLUR_PANEL:set_enabled({panel_any} and (not {shared} or PS_OVER == true)); \
          hl.config({{ general = {{ col = {{ active_border = \"{border}\" }} }} }}); \
          if padshell then padshell.pc_close_launcher = {close}; padshell.layout_per_window = {layouts} end; \
          if padshell and padshell.pc_look then \
@@ -358,8 +382,9 @@ pub fn apply_hypr() {
             .collect::<String>(),
         blur = t.blur,
         glass = glass,
-        over = bar_over && OVER.load(std::sync::atomic::Ordering::Relaxed),
-        panel = panel || backdrop,
+        // Only the shell knows; the settings' process leaves it as it is.
+        full = OVER.load(std::sync::atomic::Ordering::Relaxed),
+        panel_any = panel || backdrop,
     );
     // Hyprland may be busy a moment (loading the shell's module at start).
     for left in (0..6).rev() {
@@ -393,6 +418,14 @@ pub fn wall_changed() {
 
 /// A full-screen window is under the bar's islands somewhere.
 static OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BACKDROP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The control panel's blur is the docks' one (src/glass.rs) where it can be.
+static PANEL_GLASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// All behind the open control panel is blurred.
+pub fn backdrop_blur() -> bool {
+    BACKDROP.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Over a full-screen window the docks blur what is under them, as it moves:
 /// a game or a video, not the wallpaper behind it. There are no dock bars
@@ -404,7 +437,11 @@ pub fn over(now: bool) {
     let on = now && Config::load().blurs().0;
     // Not on the bar's thread: Hyprland may take a moment.
     std::thread::spawn(move || {
-        let lua = format!("if PS_BLUR_OVER then PS_BLUR_OVER:set_enabled({on}) end");
+        let mut lua = format!("PS_OVER = {now}; if PS_BLUR_OVER then PS_BLUR_OVER:set_enabled({on}) end");
+        if PANEL_GLASS.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::glass::set_panel(!now);
+            lua += &format!("; if PS_BLUR_PANEL then PS_BLUR_PANEL:set_enabled({now}) end");
+        }
         if let Err(e) = crate::hypr::request_blocking(&format!("eval {lua}")) {
             log::warn!("theme: hyprland: {e:#}");
         }

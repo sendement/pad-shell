@@ -209,6 +209,8 @@ struct Shown {
     hits: Vec<(Rect, W)>,
     touch: Option<(i32, W)>,
     hover: Option<Pos2>,
+    /// On the lock with no keyboard of ours: a real one types.
+    by_keys: bool,
 }
 
 impl Shown {
@@ -485,6 +487,12 @@ impl Window {
                     self.typed(t);
                 }
             }
+            // The pad in the hands after all: its keyboard.
+            Cmd::Input(b, true)
+                if self.lock.lock.is_some() && self.shown.as_ref().is_some_and(|s| s.by_keys) && !matches!(b, Btn::B | Btn::R3 | Btn::R2 | Btn::Start) =>
+            {
+                self.lock_keys();
+            }
             Cmd::Input(b, false) if self.lock.keys.is_some() => {
                 if let Some(k) = &mut self.lock.keys {
                     k.release(b);
@@ -607,6 +615,7 @@ impl Window {
             hits: Vec::new(),
             touch: None,
             hover: None,
+            by_keys: false,
             ask,
         });
         let types = self.shown.as_ref().is_some_and(|s| s.ask.kind.types());
@@ -614,6 +623,19 @@ impl Window {
         if let Some(s) = self.shown.as_ref().filter(|s| s.ask.kind.code()) {
             let _ = s.ask.answer.send(Answer::Shown);
         }
+    }
+
+    /// The keyboard drawn on the lock, for the password.
+    fn lock_keys(&mut self) {
+        self.lock.keys = Some(crate::osk::Embedded::new((1.0, 1.0)));
+        if !self.lock.fonts {
+            crate::osk::fonts(&self.ctx);
+            self.lock.fonts = true;
+        }
+        if let Some(s) = &mut self.shown {
+            s.by_keys = false;
+        }
+        self.dirty = true;
     }
 
     /// On the lock: drawn on it, the lock's keyboard for a password.
@@ -626,10 +648,11 @@ impl Window {
         sfx::play(Sound::Show);
         let ui = self.lock.ui;
         let password = ask.kind == Kind::Password;
-        self.lock.keys = password.then(|| crate::osk::Embedded::new((1.0, 1.0)));
-        if password && !self.lock.fonts {
-            crate::osk::fonts(&self.ctx);
-            self.lock.fonts = true;
+        // Not at a real keyboard: a tap on the field or the pad brings it.
+        let by_keys = password && crate::devices::at_keys();
+        self.lock.keys = None;
+        if password && !by_keys {
+            self.lock_keys();
         }
         let busy = !password;
         self.shown = Some(Shown {
@@ -644,6 +667,7 @@ impl Window {
             hits: Vec::new(),
             touch: None,
             hover: None,
+            by_keys,
             ask,
         });
         // The shell's keyboard does not show over the lock: never asked for.
@@ -958,6 +982,11 @@ impl Window {
             }
             // Being checked, or pressed on the pad.
             _ if s.busy || !s.ask.kind.types() => {}
+            W::Field if self.lock.lock.is_some() => {
+                if s.by_keys {
+                    self.lock_keys();
+                }
+            }
             W::Field => {
                 let _ = self.reply.send(Reply::Keyboard(true));
             }
@@ -1259,6 +1288,7 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     }
     y += 58.0;
     let words = match s.ask.kind {
+        Kind::Password if s.by_keys => "Enter открыть    Esc назад    Нажать на поле: экранная клавиатура",
         Kind::Password if on_lock => "RT открыть    X стереть    R3 показать    B назад",
         Kind::Password => "A клавиатура    R3 показать    B или X стереть",
         Kind::Code { new: false } => "Menu готово    View стереть    Xbox обычный пароль",

@@ -170,13 +170,25 @@ pub fn launch(a: &App) {
 
 /// The most used first (then the latest); `n` of them. Never used ones
 /// fill in by name, so the menu is never empty.
-pub fn top(apps: &[App], counts: &HashMap<String, (u32, u64)>, n: usize) -> Vec<usize> {
+/// The most used, then the usual ones (the default programs), then the rest
+/// by name.
+pub fn top(apps: &[App], counts: &HashMap<String, (u32, u64)>, usual: &[String], n: usize) -> Vec<usize> {
     let mut used: Vec<usize> = (0..apps.len()).filter(|&i| counts.contains_key(&apps[i].id)).collect();
     used.sort_by_key(|&i| {
         let (k, t) = counts[&apps[i].id];
         (std::cmp::Reverse(k), std::cmp::Reverse(t))
     });
     used.truncate(n);
+    for id in usual {
+        if used.len() >= n {
+            break;
+        }
+        if let Some(i) = apps.iter().position(|a| &a.id == id)
+            && !used.contains(&i)
+        {
+            used.push(i);
+        }
+    }
     for i in 0..apps.len() {
         if used.len() >= n {
             break;
@@ -240,8 +252,11 @@ mod tests {
     fn the_most_used_come_first_then_the_rest() {
         let apps = [app("a", "A", ""), app("b", "B", ""), app("c", "C", "")];
         let c = HashMap::from([("c".to_owned(), (5, 1)), ("b".to_owned(), (5, 9))]);
-        assert_eq!(top(&apps, &c, 3), vec![1, 2, 0]);
-        assert_eq!(top(&apps, &HashMap::new(), 2), vec![0, 1]);
+        assert_eq!(top(&apps, &c, &[], 3), vec![1, 2, 0]);
+        assert_eq!(top(&apps, &HashMap::new(), &[], 2), vec![0, 1]);
+        // The usual ones before the rest, not twice.
+        let usual = [apps[2].id.clone(), apps[1].id.clone(), "gone".to_owned()];
+        assert_eq!(top(&apps, &HashMap::new(), &usual, 3), vec![2, 1, 0]);
     }
 
     #[test]

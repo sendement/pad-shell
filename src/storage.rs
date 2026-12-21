@@ -173,7 +173,7 @@ pub fn page(l: &Lang) -> Value {
     items.push(json!({ "type": "header", "text": "" }));
     items.push(json!({ "type": "button", "id": "apply", "label": l.t("Put it in force", "Применить выбранное"), "text": l.t("Apply", "Применить"), "disabled": args.is_empty() || !here,
         "hint": match () {
-            _ if !here => l.t("The root part is not installed (packaging/install-system.sh)", "Не установлена часть с правами root (packaging/install-system.sh)"),
+            _ if !here => l.t("Its root part is not installed: the pad-shell installer adds it", "Не установлена часть с правами root: её ставит установщик pad-shell"),
             _ if args.is_empty() => l.t("Nothing is changed", "Изменений нет"),
             _ => l.t("Asks for the password", "Спросит пароль"),
         } }));

@@ -52,6 +52,31 @@ fn types_for(r: &Role, mimes: &str) -> Vec<String> {
     all
 }
 
+/// The programs one uses every day, by id: the default browser, files,
+/// terminal, then text, pictures, video, music and PDF.
+pub fn usual(apps: &[crate::apps::App]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |id: String| {
+        if !id.is_empty() && !out.contains(&id) && apps.iter().any(|a| a.id == id) {
+            out.push(id);
+        }
+    };
+    for r in ["browser", "files"] {
+        add(role(r).map(|r| now(r.main)).unwrap_or_default());
+    }
+    // The terminal the hotkey starts: its program by the command it runs.
+    if let Some(t) = crate::hotkeys::terminals().first() {
+        let exec = |a: &&crate::apps::App| a.exec.split_whitespace().next().is_some_and(|c| c.rsplit('/').next() == Some(*t));
+        if let Some(a) = apps.iter().find(exec) {
+            add(a.id.clone());
+        }
+    }
+    for r in ["text", "image", "video", "audio", "pdf"] {
+        add(role(r).map(|r| now(r.main)).unwrap_or_default());
+    }
+    out
+}
+
 fn now(main: &str) -> String {
     std::process::Command::new("xdg-mime")
         .args(["query", "default", main])

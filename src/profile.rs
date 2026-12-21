@@ -35,6 +35,7 @@ pub async fn install(h: &mut Hypr) {
                 Ok(Err(e)) => log::warn!("hotkeys: {e:#}"),
                 Err(e) => log::warn!("hotkeys: {e}"),
             }
+            starting_profile(h).await;
             // Not in a PC profile that keeps it closed.
             let lua = "if padshell.any_game() or not padshell.pc_close_launcher then padshell.ensure_launcher(true) end";
             if let Err(e) = h.eval(lua).await {
@@ -43,6 +44,39 @@ pub async fn install(h: &mut Hypr) {
         }
         Err(e) => log::warn!("loading {}: {e:#}", path.display()),
     }
+}
+
+/// The profile chosen for the session's start, once per Hyprland session
+/// (the shell started again keeps what was switched meanwhile).
+async fn starting_profile(h: &mut Hypr) {
+    let Some(mark) = session_mark() else { return };
+    if mark.exists() {
+        return;
+    }
+    let _ = std::fs::write(&mark, "");
+    let want = crate::config::Config::load().start_profile;
+    let Some(p) = start_with(&want, crate::devices::pad()) else { return };
+    log::info!("starting in the {p} profile ({want})");
+    let lua = format!("padshell.profile = \"{p}\"; for _, m in ipairs(hl.get_monitors()) do padshell.set_profile(\"{p}\", m.name) end");
+    if let Err(e) = h.eval(&lua).await {
+        log::warn!("starting profile: {e:#}");
+    }
+}
+
+/// What to start in; None: as it was.
+fn start_with(want: &str, pad: bool) -> Option<&'static str> {
+    match want {
+        "game" => Some("game"),
+        "pc" => Some("pc"),
+        "auto" if !pad => Some("pc"),
+        _ => None,
+    }
+}
+
+fn session_mark() -> Option<PathBuf> {
+    let run = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
+    Some(PathBuf::from(run).join(format!("pad-shell-profile-{sig}")))
 }
 
 /// Where the module saves it.
@@ -78,6 +112,15 @@ pub fn current() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_start_profile() {
+        assert_eq!(super::start_with("auto", false), Some("pc"));
+        assert_eq!(super::start_with("auto", true), None);
+        assert_eq!(super::start_with("last", false), None);
+        assert_eq!(super::start_with("game", false), Some("game"));
+        assert_eq!(super::start_with("pc", true), Some("pc"));
+    }
+
     #[test]
     fn each_monitor_its_own() {
         let all = "game\tBOE 0x0C33\npc\tXiaomi Corporation Mi monitor 7094\n";

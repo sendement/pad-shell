@@ -4242,7 +4242,10 @@ fn quick_section(d: &mut Draw, s: &mut Shown, levels: &Levels, net: &Net, body: 
     ];
     let w = if wide { (body.width() - gap() * 7.0) / 8.0 } else { (body.width() - gap() * 3.0) / 4.0 };
     let place = |i: usize, y: f32| Rect::from_min_size(pos2(body.left() + i as f32 * (w + gap()), y), vec2(w, small_h));
-    for (i, (a, name, on, icon)) in small.into_iter().enumerate() {
+    // Without a gamepad (or touchscreen) its tiles are left out.
+    let (pad, touch) = (crate::devices::pad(), crate::devices::touchscreen());
+    let small = small.into_iter().filter(|t| pad || !matches!(t.0, Action::PointerMode | Action::Desk));
+    for (i, (a, name, on, icon)) in small.enumerate() {
         small_tile(d, place(i, y), W::Do(a), name, on, icon);
     }
     if !wide {
@@ -4275,7 +4278,12 @@ fn quick_section(d: &mut Draw, s: &mut Shown, levels: &Levels, net: &Net, body: 
         (W::Flip(Flip::Keyboard), "Клавиатура", f.keyboard, |p, c, s, col| part_icon(p, c, s, col, "keyboard")),
         (W::Flip(Flip::Gestures), "Жесты", f.gestures, |p, c, s, col| part_icon(p, c, s, col, "touch")),
     ];
-    for (i, (what, name, on, icon)) in last.into_iter().enumerate() {
+    let last = last.into_iter().filter(|t| match t.0 {
+        W::Jump(p) if p == crate::remap::PAGE => pad,
+        W::Flip(Flip::Gestures) => touch,
+        _ => true,
+    });
+    for (i, (what, name, on, icon)) in last.enumerate() {
         let r = Rect::from_min_size(pos2(body.left() + i as f32 * (w + gap()), y), vec2(w, small_h));
         let there = matches!(what, W::Jump(_));
         small_tile(d, r, what, name, on, icon);

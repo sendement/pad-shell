@@ -39,8 +39,9 @@ pub struct Handle {
     held: Arc<AtomicBool>,
     wake: Arc<Notify>,
     fingers: mpsc::UnboundedSender<FingerCmd>,
-    /// The virtual pad's /dev/input/event*, to see who reads it.
-    node: Option<PathBuf>,
+    /// The virtual pad's /dev/input/event*, to see who reads it (once it
+    /// is made: when a real pad is first there).
+    node: Arc<std::sync::OnceLock<PathBuf>>,
 }
 
 pub enum FingerCmd {
@@ -122,7 +123,7 @@ impl Handle {
 
     /// Programs listening to our virtual pad now, by name.
     pub fn listeners(&self) -> Vec<String> {
-        let Some(node) = &self.node else { return Vec::new() };
+        let Some(node) = self.node.get() else { return Vec::new() };
         let me = std::process::id().to_string();
         let mut names: Vec<String> = std::fs::read_dir("/proc")
             .into_iter()
@@ -165,23 +166,18 @@ pub fn spawn(
     tx: mpsc::Sender<Event>,
     cursor: smithay_client_toolkit::reexports::calloop::channel::Sender<crate::cursor::Cmd>,
 ) -> Result<Handle> {
-    let mut virt = make_virtual().context("virtual pad (is /dev/uinput writable?)")?;
     let fingers = Fingers::new(cursor).context("virtual touch screen")?;
-    let node = virt
-        .enumerate_dev_nodes_blocking()
-        .ok()
-        .and_then(|mut n| n.find_map(|p| p.ok().filter(|p| p.to_string_lossy().contains("/event"))));
     let (ftx, frx) = mpsc::unbounded_channel();
     let _ = RAISE.set(ftx.clone());
     let handle = Handle {
         held: Arc::new(AtomicBool::new(false)),
         wake: Arc::new(Notify::new()),
         fingers: ftx,
-        node,
+        node: Default::default(),
     };
     let h = handle.clone();
     tokio::spawn(async move {
-        if let Err(e) = run(virt, fingers, frx, tx, h).await {
+        if let Err(e) = run(fingers, frx, tx, h).await {
             log::error!("pad: {e:#}");
         }
     });
@@ -260,6 +256,51 @@ fn find_paddles() -> Option<evdev::EventStream> {
         return dev.into_event_stream().ok();
     }
     None
+}
+
+/// The pad programs see: made when a real one is first there, so that a
+/// machine without one shows games no pad at all.
+struct Virt {
+    stream: Option<evdev::uinput::VirtualEventStream>,
+    node: Arc<std::sync::OnceLock<PathBuf>>,
+    failed: bool,
+}
+
+impl Virt {
+    fn ensure(&mut self) {
+        if self.stream.is_some() || self.failed {
+            return;
+        }
+        let made = make_virtual().context("virtual pad (is /dev/uinput writable?)").and_then(|mut v| {
+            let node = v.enumerate_dev_nodes_blocking().ok().and_then(|mut n| n.find_map(|p| p.ok().filter(|p| p.to_string_lossy().contains("/event"))));
+            if let Some(n) = node {
+                let _ = self.node.set(n);
+            }
+            Ok(v.into_event_stream()?)
+        });
+        match made {
+            Ok(s) => {
+                log::info!("virtual pad made");
+                self.stream = Some(s);
+            }
+            Err(e) => {
+                log::error!("pad: {e:#}");
+                self.failed = true;
+            }
+        }
+    }
+
+    fn dev(&mut self) -> Option<&mut VirtualDevice> {
+        self.stream.as_mut().map(|s| s.device_mut())
+    }
+
+    /// What games ask of it (rumble); never, while it isn't there.
+    async fn next(&mut self) -> std::io::Result<InputEvent> {
+        match self.stream.as_mut() {
+            Some(s) => s.next_event().await,
+            None => std::future::pending().await,
+        }
+    }
 }
 
 fn make_virtual() -> Result<VirtualDevice> {
@@ -534,7 +575,7 @@ struct Out {
 }
 
 impl Out {
-    fn act(&mut self, virt: &mut VirtualDevice, acts: Vec<Act>) {
+    fn act(&mut self, virt: Option<&mut VirtualDevice>, acts: Vec<Act>) {
         let mut pad = Vec::new();
         for a in acts {
             match a {
@@ -549,13 +590,13 @@ impl Out {
                 Act::Ring(open, chose) => self.ring.push((open, chose)),
             }
         }
-        if !pad.is_empty() {
+        if let Some(virt) = virt.filter(|_| !pad.is_empty()) {
             let _ = virt.emit(&pad);
         }
     }
 
     /// Lets go of everything programs see as held (the shell took the pad).
-    fn rest(&mut self, virt: &mut VirtualDevice) {
+    fn rest(&mut self, virt: Option<&mut VirtualDevice>) {
         let acts = self.buttons.rest();
         self.act(virt, acts);
     }
@@ -613,13 +654,12 @@ impl StickDirs {
 }
 
 async fn run(
-    virt: VirtualDevice,
     mut fingers: Fingers,
     mut finger_cmds: mpsc::UnboundedReceiver<FingerCmd>,
     tx: mpsc::Sender<Event>,
     h: Handle,
 ) -> Result<()> {
-    let mut virt = virt.into_event_stream()?;
+    let mut virt = Virt { stream: None, node: h.node.clone(), failed: false };
     let mut src: Option<Source> = None;
     let mut out = Out { buttons: Default::default(), keys: make_keys().context("virtual keyboard")?, clicks: Vec::new(), usual: Vec::new(), ring: Vec::new() };
     // What of the open ring is shown as pointed at; None: it is not up.
@@ -708,7 +748,7 @@ async fn run(
         gyro::AIM.store(aims, Ordering::SeqCst);
         if held != was_held {
             if held {
-                out.rest(virt.device_mut());
+                out.rest(virt.dev());
             }
             was_held = held;
         }
@@ -737,7 +777,7 @@ async fn run(
                         for (_, (_, real)) in effects.iter_mut() {
                             *real = None;
                         }
-                        out.rest(virt.device_mut());
+                        out.rest(virt.dev());
                         axes[0].clear();
                         continue;
                     }
@@ -753,7 +793,10 @@ async fn run(
                 got = Some((ev, false));
             }
             ev = ext_rx.recv() => match ev {
-                Some(steampad::Ev::Input(ev)) => got = Some((ev, true)),
+                Some(steampad::Ev::Input(ev)) => {
+                    virt.ensure();
+                    got = Some((ev, true));
+                }
                 Some(steampad::Ev::Paddle(b, down)) => paddle = Some((b, down, true)),
                 Some(steampad::Ev::Touch(i, at)) => {
                     // A program that gets Steam's copy has them from Steam.
@@ -789,17 +832,18 @@ async fn run(
                         used();
                         let (by, acts) = out.buttons.turned(x, y, dt);
                         fingers.shift(by);
-                        out.act(virt.device_mut(), acts);
+                        out.act(virt.dev(), acts);
                     }
                 }
                 // Its thread is no more.
                 None => std::future::pending().await,
             },
-            ev = virt.next_event() => {
+            ev = virt.next() => {
                 let Ok(ev) = ev else { continue };
                 match ev.destructure() {
                     EventSummary::UInput(ev, UInputCode::UI_FF_UPLOAD, _) => {
-                        let mut up = virt.device_mut().process_ff_upload(ev)?;
+                        let Some(dev) = virt.dev() else { continue };
+                        let mut up = dev.process_ff_upload(ev)?;
                         let mut id = up.effect_id();
                         if id < 0 {
                             id = (0..16).find(|i| !effects.contains_key(i)).unwrap_or(15);
@@ -817,7 +861,8 @@ async fn run(
                         up.set_retval(0);
                     }
                     EventSummary::UInput(ev, UInputCode::UI_FF_ERASE, _) => {
-                        let er = virt.device_mut().process_ff_erase(ev)?;
+                        let Some(dev) = virt.dev() else { continue };
+                        let er = dev.process_ff_erase(ev)?;
                         effects.remove(&(er.effect_id() as i16));
                     }
                     EventSummary::ForceFeedback(_, code, v) => {
@@ -870,7 +915,7 @@ async fn run(
                     fingers.set_desk(desk.is_some());
                     fingers.set(desk.clone().or(want.clone()));
                     if desk.is_some() {
-                        out.rest(virt.device_mut());
+                        out.rest(virt.dev());
                     }
                 }
                 Some(FingerCmd::Aimed) => fingers.aimed(),
@@ -884,7 +929,7 @@ async fn run(
                     fingers.set(setup);
                     if on {
                         // Its sticks and bumpers no longer reach games: let go of them there.
-                        out.rest(virt.device_mut());
+                        out.rest(virt.dev());
                     }
                 }
                 Some(FingerCmd::Click(b)) => fingers.click_now(b),
@@ -905,7 +950,7 @@ async fn run(
                     lent = away;
                     regrab = false;
                     if away {
-                        out.rest(virt.device_mut());
+                        out.rest(virt.dev());
                         fingers.lift_all();
                         if let Some(s) = src.as_mut()
                             && let Err(e) = s.stream.device_mut().ungrab()
@@ -927,7 +972,7 @@ async fn run(
                     if out.buttons.ring().is_some() {
                         fingers.ring_ready();
                     }
-                    out.act(virt.device_mut(), acts);
+                    out.act(virt.dev(), acts);
                 }
                 Some(FingerCmd::Ring(setup, words)) => {
                     // Closed before it was there.
@@ -952,11 +997,11 @@ async fn run(
             // A button held long enough, or not pressed again in time.
             _ = async { tokio::time::sleep_until(out.buttons.due().unwrap().into()).await }, if out.buttons.due().is_some() => {
                 let acts = out.buttons.tick(std::time::Instant::now());
-                out.act(virt.device_mut(), acts);
+                out.act(virt.dev(), acts);
             }
             _ = async { tokio::time::sleep_until(script[0].0).await }, if !script.is_empty() => {
                 if let Some((_, k, down)) = script.pop_front() {
-                    let _ = virt.device_mut().emit(&[InputEvent::new(EventType::KEY.0, k.0, down as i32)]);
+                    let _ = virt.dev().map(|d| d.emit(&[InputEvent::new(EventType::KEY.0, k.0, down as i32)]));
                 }
             }
             _ = async { tokio::time::sleep_until(raise_at.unwrap()).await }, if raise_at.is_some() => {
@@ -1002,6 +1047,9 @@ async fn run(
                 }
                 if src.is_none() && !lent {
                     src = find_source();
+                    if src.is_some() {
+                        virt.ensure();
+                    }
                 }
                 if paddles.is_none() {
                     paddles = find_paddles();
@@ -1020,7 +1068,7 @@ async fn run(
             if out.buttons.holds(b) || (down && games && out.buttons.maps(b)) {
                 used();
                 let acts = out.buttons.press(b, down);
-                out.act(virt.device_mut(), acts);
+                out.act(virt.dev(), acts);
             } else {
                 let _ = tx.send(Event::Button(b, down)).await;
             }
@@ -1078,7 +1126,7 @@ async fn run(
                 if b == Some(Btn::Guide) && down {
                     // Guide: the shell has the pad until it gives it back.
                     h.held.store(true, Ordering::SeqCst);
-                    out.rest(virt.device_mut());
+                    out.rest(virt.dev());
                     was_held = true;
                 }
                 let held = h.held.load(Ordering::SeqCst);
@@ -1114,7 +1162,7 @@ async fn run(
                     // release always, if they saw the press.
                     if (down && !held && desk.is_none() && !steams) || (!down && out.buttons.holds(b)) {
                         let acts = out.buttons.press(b, down);
-                        out.act(virt.device_mut(), acts);
+                        out.act(virt.dev(), acts);
                     }
                 } else if b.is_none() {
                     log::debug!("pad: key {k:?} {v}");
@@ -1236,7 +1284,7 @@ async fn run(
                             None => Vec::new(),
                         },
                     };
-                    out.act(virt.device_mut(), acts);
+                    out.act(virt.dev(), acts);
                 }
             }
             _ => {}

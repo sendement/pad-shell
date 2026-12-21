@@ -258,6 +258,20 @@ pub(crate) fn ask(c: &Change) -> Result<()> {
 const PPD: [&str; 3] =
     ["org.freedesktop.UPower.PowerProfiles", "/org/freedesktop/UPower/PowerProfiles", "org.freedesktop.UPower.PowerProfiles"];
 
+/// The profile shown: the one chosen, or while none is, the system's own.
+fn shown_profile(chosen: &str, system: Option<String>) -> String {
+    if !chosen.is_empty() {
+        return chosen.to_owned();
+    }
+    match system.as_deref() {
+        Some("power-saver") => "quiet",
+        Some("performance") => "fast",
+        Some("balanced") => "balanced",
+        _ => "",
+    }
+    .to_owned()
+}
+
 /// power-profiles-daemon's profile, if it is there.
 fn base() -> Option<String> {
     let out = crate::lenta_net::run("busctl", &["--system", "get-property", PPD[0], PPD[1], PPD[2], "ActiveProfile"]);
@@ -288,7 +302,7 @@ fn limits(want: &Change) -> Result<()> {
         return Ok(());
     }
     if !helper() {
-        bail!("the power helper is not installed (packaging/pad-shell-power.*)");
+        bail!("the power service is not installed (the pad-shell installer adds it)");
     }
     log::info!("power: {}", serde_json::to_string(&c)?);
     ask(&c)
@@ -435,7 +449,7 @@ pub fn page(l: &Lang) -> Value {
         Ok(s) => s,
         Err(e) => return json!({ "title": l.t("Performance", "Производительность"), "items": [{ "type": "text", "text": format!("{e:#}") }] }),
     };
-    let mut page = page_of(l, &store, &machine::state(Path::new("/")), front(), helper());
+    let mut page = page_of(l, &store, &machine::state(Path::new("/")), front(), helper(), base());
     // The watts and the frames are chosen together.
     if let (Some(link), Some(items)) = (crate::frames::link(l), page["items"].as_array_mut()) {
         let at = items.iter().position(|i| i["type"] == "header").unwrap_or(items.len());
@@ -444,7 +458,7 @@ pub fn page(l: &Lang) -> Value {
     page
 }
 
-fn page_of(l: &Lang, store: &Store, s: &State, front: Option<(String, String)>, helper: bool) -> Value {
+fn page_of(l: &Lang, store: &Store, s: &State, front: Option<(String, String)>, helper: bool, system: Option<String>) -> Value {
     let class = front.as_ref().map(|f| f.0.as_str());
     let choice = store.choice(class);
     let p = plan(choice, s);
@@ -473,7 +487,7 @@ fn page_of(l: &Lang, store: &Store, s: &State, front: Option<(String, String)>, 
         })
         .collect();
     items.push(json!({ "type": "choice", "look": "tiles", "id": "profile", "label": l.t("Profile", "Профиль"),
-                       "value": choice.profile, "options": options }));
+                       "value": shown_profile(&choice.profile, system), "options": options }));
     if let Some((class, name)) = &front {
         let on = store.apps.contains_key(class);
         items.push(json!({ "type": "toggle", "id": "pin", "label": format!("{} {name}", l.t("Remember for", "Запомнить для")), "value": on,
@@ -727,8 +741,16 @@ mod tests {
     }
 
     #[test]
+    fn the_systems_profile_until_one_is_chosen() {
+        assert_eq!(shown_profile("", Some("performance".into())), "fast");
+        assert_eq!(shown_profile("", Some("power-saver".into())), "quiet");
+        assert_eq!(shown_profile("", None), "");
+        assert_eq!(shown_profile("own", Some("balanced".into())), "own");
+    }
+
+    #[test]
     fn the_page_without_the_helper() {
-        let v = page_of(&Lang(true), &Store::default(), &ally(false), game(), false);
+        let v = page_of(&Lang(true), &Store::default(), &ally(false), game(), false, None);
         let items = v["items"].as_array().unwrap();
         let get = |id: &str| items.iter().find(|i| i["id"] == id).unwrap();
         assert_eq!(get("tdp")["disabled"], true);

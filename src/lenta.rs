@@ -272,6 +272,7 @@ fn nav(l: &Lang) -> Value {
     let (wifi, bt) = crate::lenta_net::nav_values(l);
     let fans = crate::fans::here();
     let lights = crate::lights::find().is_some();
+    let (pad, touch) = (crate::devices::pad(), crate::devices::touchscreen());
     let (net, device, control, look, system) = (
         l.t("Connections", "Подключения"),
         l.t("Device", "Устройство"),
@@ -289,10 +290,10 @@ fn nav(l: &Lang) -> Value {
         Some(json!({ "page": "saver", "label": l.t("Saver", "Экономия"), "icon": "sliders", "value": crate::saver::nav_value(l), "group": device })),
         fans.then(|| json!({ "page": crate::fans::PAGE, "label": l.t("Cooling", "Охлаждение"), "icon": "settings", "value": crate::fans::nav_value(l), "group": device })),
         lights.then(|| json!({ "page": crate::lights::PAGE, "label": l.t("Lights", "Подсветка"), "icon": "settings", "group": device })),
-        Some(json!({ "page": crate::remap::PAGE, "label": l.t("Gamepad in games", "Геймпад в играх"), "icon": "play", "group": control })),
-        Some(json!({ "page": "finger", "label": l.t("Sticks and touch", "Стики и касания"), "icon": "play", "group": control })),
+        pad.then(|| json!({ "page": crate::remap::PAGE, "label": l.t("Gamepad in games", "Геймпад в играх"), "icon": "play", "group": control })),
+        (pad || touch).then(|| json!({ "page": "finger", "label": l.t("Sticks and touch", "Стики и касания"), "icon": "play", "group": control })),
         Some(json!({ "page": crate::hotkeys::PAGE, "label": l.t("Hotkeys", "Горячие клавиши"), "icon": "play", "group": control })),
-        Some(json!({ "page": "paddles", "label": l.t("Paddles", "Лепестки"), "icon": "play", "group": control })),
+        crate::devices::paddles().then(|| json!({ "page": "paddles", "label": l.t("Paddles", "Лепестки"), "icon": "play", "group": control })),
         Some(json!({ "page": "keyboard", "label": l.t("Keyboard", "Клавиатура"), "icon": "settings", "group": control })),
         Some(json!({ "page": "input", "label": l.t("Mouse, touchpad and keys", "Мышь, тачпад и клавиши"), "icon": "settings", "group": control })),
         Some(json!({ "page": "theme", "label": l.t("Theme", "Тема"), "icon": "sliders", "group": look })),
@@ -554,7 +555,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "clock_date" => config::set(id, toml_edit::value(v.as_str().unwrap_or("none"))),
         "bar_size" | "bar_size_pc" => bar_split().and_then(|()| config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0))),
         "dash_pc" | "dash_game" | "dash_hides" | "dash_apps" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(false))),
-        "dash_style" | "dash_corners" | "dash_align" | "pc_center" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())),
+        "dash_style" | "dash_corners" | "dash_align" | "pc_center" | "start_profile" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())),
         "dash_size" | "dash_grow" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0)),
         "bar_pad" | "bar_pad_pc" | "edge_round" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(0.0))),
         "bar_corners" | "panel_corners" => config::set(id, toml_edit::value(v.as_str().unwrap_or("square"))),
@@ -976,6 +977,12 @@ fn screen_page(l: &Lang) -> Value {
     items.push(json!({ "type": "slider", "id": "night_temp", "label": l.t("Warmth", "Теплота"), "value": cfg.night_temp, "min": 2500, "max": 6000, "step": 100, "unit": " K",
         "hint": l.t("Lower is warmer", "Чем меньше, тем теплее") }));
     items.push(json!({ "type": "header", "text": l.t("All screens", "Все экраны") }));
+    items.push(json!({ "type": "choice", "id": "start_profile", "label": l.t("Profile at login", "Профиль при входе"), "value": cfg.start_profile, "options": [
+        { "value": "auto", "label": l.t("Auto", "Авто") },
+        { "value": "last", "label": l.t("As it was", "Как был") },
+        { "value": "game", "label": l.t("Game", "Игровой") },
+        { "value": "pc", "label": l.t("PC", "ПК") },
+    ], "hint": l.t("Auto: the PC one when no gamepad is there, else as it was", "Авто: без геймпада — ПК, с ним — как был") }));
     items.push(json!({ "type": "choice", "id": "vrr", "label": l.t("Changing refresh rate (VRR)", "Переменная частота (VRR)"), "value": cfg.vrr, "options": [
         { "value": "", "label": l.t("As Hyprland has it", "Как настроено в Hyprland") },
         { "value": "off", "label": l.t("Off", "Выключена") },
@@ -1008,7 +1015,7 @@ fn notes_page(l: &Lang) -> Value {
     use crate::steamnotes as sn;
     let guarded = sn::guarded();
     let steam = if !sn::here() {
-        l.t("Needs its helper: install-steam.sh", "Нужен помощник: install-steam.sh")
+        l.t("Needs the Steam helper: the pad-shell installer adds it", "Нужен помощник для Steam: его ставит установщик pad-shell")
     } else if !guarded {
         l.t("Turns the guard of port 8080 on too, which asks for the password", "Включит и защиту порта 8080, для неё нужен пароль")
     } else if cfg.notes_steam && !sn::port_open() {
@@ -1205,7 +1212,11 @@ fn panel_look_page(l: &Lang) -> Value {
     items.extend(corners(l, "panel_corners", &cfg.panel_corners, cfg.edge_round, true,
         l.t("Where the sheet meets the screen's edges, and the list of sections in the window", "У панели на стыке с краями экрана, в окне — у списка разделов")));
     items.push(json!({ "type": "choice", "id": "panel_side", "label": l.t("Comes from", "Выезжает"), "value": cfg.panel_side,
-        "hint": l.t("The right ASUS button, Xbox + Menu or a swipe down from the top", "Правая кнопка ASUS, Xbox + Menu или свайп сверху вниз"),
+        "hint": if crate::devices::ally() {
+            l.t("The right ASUS button, Xbox + Menu or a swipe down from the top", "Правая кнопка ASUS, Xbox + Menu или свайп сверху вниз")
+        } else {
+            l.t("Super + A or Xbox + Menu", "Super + A или Xbox + Menu")
+        },
         "options": [
             { "value": "right", "label": l.t("The right", "Справа") },
             { "value": "left", "label": l.t("The left", "Слева") },
@@ -1260,16 +1271,17 @@ fn start_page(l: &Lang) -> Value {
     ];
     items.extend(shape(l, "start", &cfg.start_shape, &cfg.start_corners, &cfg,
         if whole { l.t("This look takes the whole screen", "Это оформление занимает весь экран") } else { l.t("One with the dock bar and the side it is at", "Одно целое с док-панелью и краем экрана") }, !whole));
-    items.extend([
-        json!({ "type": "slider", "id": "start_top", "label": l.t("Most used in it", "Часто используемых в нём"),
-                "value": cfg.start_top, "min": 4, "max": 18, "step": 1 }),
+    items.push(json!({ "type": "slider", "id": "start_top", "label": l.t("Most used in it", "Часто используемых в нём"),
+                "value": cfg.start_top, "min": 4, "max": 18, "step": 1 }));
+    // Its own button is the Ally's.
+    items.extend(crate::devices::ally().then(|| [
         json!({ "type": "choice", "id": "pc_center", "label": l.t("The left ASUS button (Command Center)", "Левая кнопка ASUS (Command Center)"), "value": cfg.pc_center,
                 "hint": l.t("In the PC profile; in the game one it does nothing", "В профиле ПК; в игровом она свободна"),
                 "options": [
                     { "value": "start", "label": l.t("Apps menu", "Меню приложений") },
                     { "value": "none", "label": l.t("Nothing", "Ничего") },
                 ] }),
-    ]);
+    ]).into_iter().flatten());
     json!({ "title": l.t("Apps menu", "Меню приложений"), "items": items })
 }
 
@@ -1607,7 +1619,7 @@ fn finger_page(l: &Lang) -> Value {
             { "value": "scroll", "label": l.t("Scroll", "Прокрутка") },
         ])
     };
-    let mut items = vec![
+    let mut items: Vec<Value> = vec![
         json!({ "type": "text", "text": l.t(
             "Xbox + R3 turns stick modes on and off. Finger: a circle, the bumper on its side touches (tap, hold, drag; two fingers with both sticks). Mouse: the pointer, the bumper clicks, pressing the stick is the right button. Scroll: a wheel both ways. Nothing: the stick stays the game's.",
             "Xbox + R3 включает и выключает режимы стиков. Палец — кружок, верхний курок с той же стороны касается (тап, удержание, перетаскивание; с двумя стиками — два пальца). Мышь — курсор, верхний курок кликает, нажатие стика — правая кнопка. Прокрутка — колёсико в обе стороны. Ничего — стик остаётся у игры.") }),
@@ -1623,9 +1635,18 @@ fn finger_page(l: &Lang) -> Value {
             _ => l.t("Nothing", "Ничего"),
         } }),
         json!({ "type": "link", "page": "finger_mouse", "label": l.t("Mouse and scroll", "Мышь и прокрутка"), "value": "", "hint": l.t("Speeds and precision", "Скорость и точность") }),
-        json!({ "type": "header", "text": l.t("Touch screen", "Касания экрана") }),
     ];
-    items.extend(touch_items(l, &cfg));
+    // What isn't there is left out (with neither, all is shown).
+    let (pad, touch) = (crate::devices::pad(), crate::devices::touchscreen());
+    if touch && !pad {
+        items.clear();
+    }
+    if touch || !pad {
+        if !items.is_empty() {
+            items.push(json!({ "type": "header", "text": l.t("Touch screen", "Касания экрана") }));
+        }
+        items.extend(touch_items(l, &cfg));
+    }
     json!({ "title": l.t("Sticks and touch", "Стики и касания"), "items": items })
 }
 

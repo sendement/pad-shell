@@ -100,7 +100,7 @@ fn debugged(cmdline: &[u8]) -> bool {
 /// The two switches of the settings.
 pub fn set(l: &Lang, id: &str, on: bool) -> Result<()> {
     if on && !here() {
-        bail!("{}", l.t("Needs its helper: install-steam.sh", "Нужен помощник: install-steam.sh"));
+        bail!("{}", l.t("Needs the Steam helper: the pad-shell installer adds it", "Нужен помощник для Steam: его ставит установщик pad-shell"));
     }
     if id == "steam_guard" && !on {
         // In this order, or the port would stand open for a while.

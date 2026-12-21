@@ -1500,6 +1500,10 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
             all.last().map_or(0.0, |l| l.2.right() - x)
         }
         "mode" => {
+            // The pad's mode, of no pad.
+            if !crate::devices::pad() {
+                return 0.0;
+            }
             let (words, col) = match mode {
                 PadMode::Games => ("Игра", DIM),
                 PadMode::Sticks => ("Стики", Color32::from_rgb(150, 190, 255)),

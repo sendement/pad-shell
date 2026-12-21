@@ -472,7 +472,7 @@ fn gather(k: &mut Known) -> Option<Data> {
         k.pins = pins().unwrap_or_else(|| {
             // The first time: what is used the most.
             let used = apps::counts();
-            let top = apps::top(&k.apps, &used, 5).into_iter().map(|i| k.apps[i].id.clone()).filter(|id| used.contains_key(id)).collect::<Vec<_>>();
+            let top = apps::top(&k.apps, &used, &[], 5).into_iter().map(|i| k.apps[i].id.clone()).filter(|id| used.contains_key(id)).collect::<Vec<_>>();
             save_pins(&top);
             top
         });

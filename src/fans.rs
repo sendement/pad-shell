@@ -305,8 +305,8 @@ pub fn page(l: &Lang) -> Value {
     items.push(json!({ "type": "info", "label": l.t("Now", "Сейчас"), "value": state }));
     match TROUBLE.lock().ok().and_then(|t| t.clone()) {
         Some(t) if t == "old" => items.push(json!({ "type": "text", "text": l.t(
-            "The power service is older than this: install it again (packaging/install-power.sh) for the curves to work.",
-            "Служба питания старее шелла: переустановите её (packaging/install-power.sh), чтобы графики заработали.") })),
+            "The power service is older than the shell: run the pad-shell installer again for the curves to work.",
+            "Служба питания старее шелла: запусти установщик pad-shell ещё раз, чтобы графики заработали.") })),
         Some(t) => items.push(json!({ "type": "text", "text": format!("{}: {t}", l.t("Could not set the curve", "Не удалось задать график")) })),
         None => {}
     }

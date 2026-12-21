@@ -7,6 +7,7 @@ mod bar;
 mod btagent;
 mod cards;
 mod defaults;
+mod devices;
 mod dnd;
 mod night;
 mod pointer;

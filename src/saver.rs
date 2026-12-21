@@ -172,12 +172,22 @@ pub fn page(l: &Lang) -> Value {
         items.push(json!({ "type": "toggle", "id": "saver_tdp", "label": format!("{} {w} {}", l.t("Processor at", "Процессор на"), l.t("W", "Вт")),
             "value": cfg.saver_tdp, "hint": l.t("No boost. Games get slow, the desktop does not", "Без ускорения. Игры станут медленнее, рабочий стол нет") }));
     }
+    // Measured on the Ally: elsewhere only in words.
+    let ally = crate::devices::ally();
     items.push(json!({ "type": "toggle", "id": "saver_light", "label": l.t("Dimmer screen", "Тусклее экран"), "value": cfg.saver_light,
-        "hint": l.t("The whole range is worth about 1.2 W", "Вся шкала яркости стоит около 1,2 Вт") }));
+        "hint": if ally {
+            l.t("The whole range is worth about 1.2 W", "Вся шкала яркости стоит около 1,2 Вт")
+        } else {
+            l.t("The backlight is among the biggest draws", "Подсветка — один из главных потребителей")
+        } }));
     items.push(json!({ "type": "slider", "id": "saver_level", "label": l.t("Not brighter than", "Не ярче"), "value": (cfg.saver_level * 100.0).round(),
         "min": 5, "max": 80, "step": 5, "unit": "%", "disabled": !cfg.saver_light }));
     items.push(json!({ "type": "toggle", "id": "saver_hz", "label": l.t("Screen at 60 Hz", "Экран на 60 Гц"), "value": cfg.saver_hz,
-        "hint": l.t("Matters in games; a still picture gains about 0.1 W", "Важно в играх: на неподвижной картинке всего 0,1 Вт") }));
+        "hint": if ally {
+            l.t("Matters in games; a still picture gains about 0.1 W", "Важно в играх: на неподвижной картинке всего 0,1 Вт")
+        } else {
+            l.t("Matters in games; a still picture gains little", "Важно в играх: на неподвижной картинке выигрыш мал")
+        } }));
     if lights::find().is_some() {
         items.push(json!({ "type": "toggle", "id": "saver_lights", "label": l.t("Stick lights off", "Погасить стики"), "value": cfg.saver_lights }));
     }

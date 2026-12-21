@@ -103,6 +103,9 @@ pub struct Config {
     /// What the left ASUS button (Command Center) does in the PC profile:
     /// "start" (the apps menu) or "none".
     pub pc_center: String,
+    /// The profile at the session's start: "auto" (the PC one if no
+    /// gamepad is there, else as it was), "last" (as it was), "game", "pc".
+    pub start_profile: String,
     /// Where the solid dock and the panel's sheet meet the screen's edges:
     /// "square", "in" (round) or "out" (flared), and how far, points.
     pub bar_corners: String,
@@ -403,6 +406,7 @@ impl Default for Config {
             dash_hides: false,
             dash_apps: false,
             pc_center: "start".into(),
+            start_profile: "auto".into(),
             bar_corners: "square".into(),
             panel_corners: "square".into(),
             edge_round: 16.0,

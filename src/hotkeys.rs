@@ -660,7 +660,7 @@ fn apps_page(l: &Lang) -> Value {
     let all = apps();
     let mut items = vec![json!({ "type": "header", "text": l.t("Used most", "Часто используемые") })];
     let entry = |a: &crate::apps::App| link(&cfg, &format!("app:{}", a.id));
-    items.extend(crate::apps::top(all, &crate::apps::counts(), 6).into_iter().map(|i| entry(&all[i])));
+    items.extend(crate::apps::top(all, &crate::apps::counts(), &[], 6).into_iter().map(|i| entry(&all[i])));
     for (kind, ru) in crate::apps::KINDS {
         let mut of = all.iter().filter(|a| a.kind == kind).peekable();
         if of.peek().is_some() {

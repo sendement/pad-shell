@@ -67,6 +67,9 @@ pub enum Cmd {
     Redraw,
     /// The programs read (and again with their pictures).
     Loaded(Vec<App>),
+    /// The default programs (browser, files, terminal…), by id: they fill
+    /// the pinned tiles before anything is used much.
+    Usual(Vec<String>),
 }
 
 #[derive(Debug)]
@@ -250,6 +253,7 @@ struct Start {
     surf: Option<Surf>,
     shown: Option<Shown>,
     apps: Vec<App>,
+    usual: Vec<String>,
     read_at: Option<Instant>,
     me: channel::Sender<Cmd>,
     to: tokio::sync::mpsc::UnboundedSender<Reply>,
@@ -280,6 +284,7 @@ fn run(rx: channel::Channel<Cmd>, me: channel::Sender<Cmd>, to: tokio::sync::mps
         surf: None,
         shown: None,
         apps: Vec::new(),
+        usual: Vec::new(),
         read_at: None,
         me,
         to,
@@ -327,6 +332,7 @@ impl Start {
                 }
             }
             Cmd::Loaded(a) => self.apps = a,
+            Cmd::Usual(u) => self.usual = u,
         }
     }
 
@@ -338,6 +344,7 @@ impl Start {
             std::thread::spawn(move || {
                 let mut all = apps::all();
                 let _ = me.send(Cmd::Loaded(all.clone()));
+                let _ = me.send(Cmd::Usual(crate::defaults::usual(&all)));
                 apps::pictures(&mut all, 64);
                 let _ = me.send(Cmd::Loaded(all));
             });
@@ -723,10 +730,10 @@ impl Start {
         };
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
         self.pics.turn();
-        let (pics, apps) = (&mut self.pics, &self.apps);
+        let (pics, apps, usual) = (&mut self.pics, &self.apps, &self.usual);
         let mut out = self.ctx.run_ui(raw, |u| {
             let p = u.painter().clone();
-            draw(&p, pics, s, apps, u.max_rect());
+            draw(&p, pics, s, apps, usual, u.max_rect());
         });
         crate::theme::reshape(&mut out.shapes);
         let mut prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
@@ -1257,7 +1264,7 @@ fn user() -> String {
     std::env::var("USER").unwrap_or_default()
 }
 
-fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], screen: Rect) {
+fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], usual: &[String], screen: Rect) {
     let k = match s.closing {
         Some(t) => 1.0 - (t.elapsed().as_secs_f32() / SLIDE).min(1.0),
         None => (s.since.elapsed().as_secs_f32() / SLIDE).min(1.0),
@@ -1289,7 +1296,7 @@ fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], screen: R
     if pen.focus.is_none() && pen.hover.is_none() {
         pen.hover = first_found(s, apps);
     }
-    let top = apps::top(apps, &s.counts, s.top_n);
+    let top = apps::top(apps, &s.counts, usual, s.top_n);
     let m = theme.margin.max(8.0);
     let output = s.output.clone();
     // The menu's place: its back is drawn, and what it sticks to clips it.

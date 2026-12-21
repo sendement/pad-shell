@@ -150,6 +150,8 @@ pub struct Data {
     pub islands: Vec<String>,
     /// Of the solid one, with the screen's edges.
     pub corners: Corners,
+    /// Of the cards and menus its items open.
+    pub card_zoom: f32,
     pub round: f32,
     /// One bubble off the edges by `margin` points, not a strip.
     pub bubble: bool,
@@ -624,6 +626,7 @@ fn gather(devices: Vec<Device>) -> Data {
         sides: [cfg.bar_side(false), cfg.bar_side(true)],
         islands: cfg.bar_islands.clone(),
         corners: Corners::of(&cfg.bar_corners),
+        card_zoom: cfg.card_zoom.clamp(0.5, 2.5),
         round: cfg.edge_round.clamp(0.0, 60.0),
         bubble: cfg.bar_style == "bubble",
         margin: cfg.theme_margin.clamp(0.0, 60.0),
@@ -1910,7 +1913,7 @@ impl Bar {
     fn icon_at(&self, surface: &wl_surface::WlSurface, x: f64) -> Option<(Hit, popup::Place)> {
         let s = self.surfs.iter().find(|s| s.layer.wl_surface() == surface)?;
         let (which, r) = s.hits.iter().find(|h| (h.1.left()..h.1.right()).contains(&(x as f32)))?;
-        Some((*which, popup::Place { output: s.output.clone(), ui: s.ui, x: r.center().x, bottom: s.bottom }))
+        Some((*which, popup::Place { output: s.output.clone(), ui: s.ui * self.data.card_zoom, x: r.center().x, bottom: s.bottom }))
     }
 
     /// A click or a tap on it.

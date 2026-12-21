@@ -31,7 +31,7 @@ pub fn ally() -> bool {
 
 /// Pages and the bar ask many times a second: looked at anew every 2 s.
 fn cached(i: usize, look: impl FnOnce() -> bool) -> bool {
-    static SEEN: Mutex<[Option<(Instant, bool)>; 2]> = Mutex::new([None; 2]);
+    static SEEN: Mutex<[Option<(Instant, bool)>; 3]> = Mutex::new([None; 3]);
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, v)) = seen[i]
         && at.elapsed() < Duration::from_secs(2)
@@ -49,17 +49,64 @@ fn real(prop: &str) -> bool {
 
 fn any(class: &Path, udev: &Path, prop: &str) -> bool {
     let want = format!("E:{prop}=1");
-    std::fs::read_dir(class).into_iter().flatten().flatten().any(|e| {
-        if !e.file_name().to_string_lossy().starts_with("event") {
-            return false;
-        }
-        let real = std::fs::canonicalize(e.path()).unwrap_or_default();
-        if real.to_string_lossy().contains("/devices/virtual/") {
-            return false;
-        }
-        let Ok(dev) = std::fs::read_to_string(e.path().join("dev")) else { return false };
-        std::fs::read_to_string(udev.join(format!("c{}", dev.trim()))).is_ok_and(|t| t.lines().any(|l| l == want))
+    real_devices(class, udev).iter().any(|d| d.props.lines().any(|l| l == want))
+}
+
+/// A real input device: where it is in sysfs, its udev properties.
+struct Dev {
+    path: String,
+    props: String,
+}
+
+fn real_devices(class: &Path, udev: &Path) -> Vec<Dev> {
+    std::fs::read_dir(class)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("event"))
+        .filter_map(|e| {
+            let path = std::fs::canonicalize(e.path()).ok()?.to_string_lossy().into_owned();
+            if path.contains("/devices/virtual/") {
+                return None;
+            }
+            let dev = std::fs::read_to_string(e.path().join("dev")).ok()?;
+            let props = std::fs::read_to_string(udev.join(format!("c{}", dev.trim()))).ok()?;
+            Some(Dev { path, props })
+        })
+        .collect()
+}
+
+/// A keyboard to type on is there: not the keys of a pad (on the same USB
+/// device as one, or the Ally's buttons), not media or power keys (udev
+/// calls a keyboard only what has the letters).
+pub fn keyboard() -> bool {
+    cached(2, || typing(Path::new("/sys/class/input"), Path::new("/run/udev/data")))
+}
+
+fn typing(class: &Path, udev: &Path) -> bool {
+    let all = real_devices(class, udev);
+    let has = |d: &Dev, p: &str| d.props.lines().any(|l| l == format!("E:{p}=1"));
+    let pads: Vec<&str> = all.iter().filter(|d| has(d, "ID_INPUT_JOYSTICK")).filter_map(|d| usb_device(&d.path)).collect();
+    all.iter().filter(|d| has(d, "ID_INPUT_KEYBOARD")).any(|d| {
+        let name = std::fs::read_to_string(Path::new(&d.path).join("device/name")).unwrap_or_default();
+        !name.contains("N-KEY") && !usb_device(&d.path).is_some_and(|u| pads.contains(&u))
     })
+}
+
+/// The USB device (not its interface) a sysfs path is under: ".../usb3/3-7".
+fn usb_device(path: &str) -> Option<&str> {
+    let mut end = None;
+    let mut at = 0;
+    for part in path.split('/') {
+        at += part.len() + 1;
+        let usb = part.split_once('-').is_some_and(|(bus, port)| {
+            bus.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() && port.chars().all(|c| c.is_ascii_digit() || c == '.')
+        });
+        if usb {
+            end = Some(at - 1);
+        }
+    }
+    end.map(|e| &path[..e])
 }
 
 #[cfg(test)]
@@ -89,5 +136,13 @@ mod tests {
         std::fs::write(udev.join("c13:66"), "E:ID_INPUT_JOYSTICK=1\n").unwrap();
         assert!(any(&class, &udev, "ID_INPUT_JOYSTICK"));
         let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn the_usb_device_of_a_path() {
+        let p = "/sys/devices/pci0000:80/0000:80:14.0/usb3/3-7/3-7:1.1/0003:25A7:FA70.0005/input/input12/event12";
+        assert_eq!(usb_device(p), Some("/sys/devices/pci0000:80/0000:80:14.0/usb3/3-7"));
+        assert_eq!(usb_device("/sys/devices/pci0000:00/usb1/1-2/1-2.4/1-2.4:1.0/input/input5/event5"), Some("/sys/devices/pci0000:00/usb1/1-2/1-2.4"));
+        assert_eq!(usb_device("/sys/devices/platform/i8042/serio0/input/input3/event3"), None);
     }
 }

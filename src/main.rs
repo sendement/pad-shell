@@ -1409,6 +1409,10 @@ async fn auto_osk(hypr: &mut hypr::Hypr) -> bool {
     if !cfg.osk_auto {
         return false;
     }
+    if cfg.osk_auto_keys && devices::keyboard() {
+        log::debug!("text field: a real keyboard is there");
+        return false;
+    }
     let class = hypr
         .json("activewindow")
         .await

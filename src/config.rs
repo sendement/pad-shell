@@ -103,6 +103,9 @@ pub struct Config {
     /// What the left ASUS button (Command Center) does in the PC profile:
     /// "start" (the apps menu) or "none".
     pub pc_center: String,
+    /// The size of what the dock bar's items open: cards (the calendar,
+    /// the battery…), the tray's menus and the list of notifications.
+    pub card_zoom: f32,
     /// The profile at the session's start: "auto" (the PC one if no
     /// gamepad is there, else as it was), "last" (as it was), "game", "pc".
     pub start_profile: String,
@@ -351,6 +354,8 @@ pub struct Config {
     pub osk_auto: bool,
     /// Window classes it does not come up over by itself (their own keyboard).
     pub osk_auto_skip: Vec<String>,
+    /// Not by itself while a real keyboard is there (shown when asked).
+    pub osk_auto_keys: bool,
 }
 
 impl Default for Config {
@@ -407,6 +412,7 @@ impl Default for Config {
             dash_apps: false,
             pc_center: "start".into(),
             start_profile: "auto".into(),
+            card_zoom: 1.0,
             bar_corners: "square".into(),
             panel_corners: "square".into(),
             edge_round: 16.0,
@@ -541,6 +547,7 @@ impl Default for Config {
             osk_grid: 3,
             osk_grid_rows: 3,
             osk_auto: true,
+            osk_auto_keys: true,
             osk_auto_skip: ["io.github.sendement.Lenta", "lenta", "io.github.sendement.Polka", "polka"]
                 .map(String::from)
                 .to_vec(),

@@ -486,6 +486,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "osk_grid" => config::set("osk_grid", toml_edit::value(v.as_i64().or(v.as_f64().map(|f| f as i64)).unwrap_or(3))),
         "osk_grid_rows" => config::set("osk_grid_rows", toml_edit::value(v.as_i64().or(v.as_f64().map(|f| f as i64)).unwrap_or(3))),
         "osk_auto" => config::set("osk_auto", toml_edit::value(v.as_bool().unwrap_or(true))),
+        "osk_auto_keys" => config::set("osk_auto_keys", toml_edit::value(v.as_bool().unwrap_or(true))),
         "osk_hints" => config::set("osk_hints", toml_edit::value(v.as_bool().unwrap_or(true))),
         id if id.starts_with("osk_lang_") => {
             let code = &id["osk_lang_".len()..];
@@ -565,7 +566,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
             crate::theme::apply_hypr();
             r
         }
-        "bar_spaces_size" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0)),
+        "bar_spaces_size" | "card_zoom" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0)),
         "start_style" => {
             let r = config::set(id, toml_edit::value(v.as_str().unwrap_or("win11")));
             crate::theme::apply_hypr();
@@ -742,6 +743,16 @@ fn keyboard_page(l: &Lang) -> Value {
             "value": cfg.osk_auto,
             "hint": l.t("When a text field takes the focus; hidden by hand, it waits till you leave the field",
                         "Когда в фокусе текстовое поле; если скрыть вручную, ждёт, пока фокус не уйдёт из поля")
+        }),
+        json!({
+            "type": "toggle", "id": "osk_auto_keys",
+            "label": l.t("Not with a keyboard", "Не при физической клавиатуре"),
+            "value": cfg.osk_auto_keys, "disabled": !cfg.osk_auto,
+            "hint": if crate::devices::keyboard() {
+                l.t("One is connected now. Xbox + Y still shows it", "Сейчас она подключена. Xbox + Y всё равно покажет экранную")
+            } else {
+                l.t("None is connected now. Xbox + Y always shows it", "Сейчас её нет. Xbox + Y показывает экранную всегда")
+            }
         }),
         json!({
             "type": "slider", "id": "osk_width",
@@ -1320,7 +1331,10 @@ fn bar_page(l: &Lang) -> Value {
     }
     items.push(json!({ "type": "link", "page": "bar_over", "label": l.t("Over full-screen apps and games", "Поверх полноэкранных приложений и игр"), "value": shown(&cfg.bar_islands).to_string(),
         "hint": l.t("Islands in place of the bar", "Островки вместо панели") }));
-    items.push(json!({ "type": "header", "text": l.t("Its menus: the tray and notifications", "Меню лотка и список уведомлений") }));
+    items.push(json!({ "type": "header", "text": l.t("Its menus: the tray, notifications and cards", "Меню лотка, уведомления и карточки") }));
+    items.push(json!({ "type": "slider", "id": "card_zoom", "label": l.t("Size", "Размер"),
+        "value": (cfg.card_zoom * 100.0).round(), "min": 50, "max": 250, "step": 10, "unit": "%",
+        "hint": l.t("The calendar, the battery and the other cards too", "Календарь, батарея и другие карточки тоже") }));
     items.extend(shape(l, "list", &cfg.list_shape, &cfg.list_corners, &cfg, l.t("One with the dock bar they come from", "Одно целое с док-панелью, из которой выходят"), cfg.bar));
     json!({ "title": l.t("Dock bar", "Док-панель"), "items": items })
 }

@@ -354,6 +354,9 @@ pub fn command(cfg: &Config, target: &str) -> Option<String> {
     cfg.scripts.iter().find(|s| s.id == id).map(|s| s.cmd.trim().to_owned()).filter(|c| !c.is_empty())
 }
 
+/// Super alone, let go of: the apps menu.
+const START: &str = "SUPER + SUPER_L";
+
 /// The binds as Lua. `me`: our program; `theirs`: the chords of others.
 fn lua(cfg: &Config, me: &str, over: &[String], theirs: &[String]) -> String {
     let mut o = String::from(
@@ -373,9 +376,9 @@ fn lua(cfg: &Config, me: &str, over: &[String], theirs: &[String]) -> String {
         o += &format!("pcall(hl.unbind, {})\n", lua_str(k));
     }
     // Super alone: the apps menu (the shell keeps it to the PC profile).
-    o += &format!("add(\"SUPER + SUPER_L\", \"start\", {}, {{ release = true }})\n", run(&format!("{me} do start")));
+    o += &format!("add({}, \"start\", {}, {{ release = true }})\n", lua_str(START), run(&format!("{me} do start")));
     for (keys, what, n) in desks(cfg) {
-        if theirs.contains(&keys) {
+        if theirs.iter().any(|t| t.eq_ignore_ascii_case(&keys)) {
             continue;
         }
         let d = if what == "desk" { format!("hl.dsp.focus({{ workspace = {n} }})") } else { format!("hl.dsp.window.move({{ workspace = {n}, follow = false }})") };
@@ -405,13 +408,17 @@ pub fn apply() -> anyhow::Result<()> {
     let cfg = Config::load();
     let set = keys(&cfg);
     let had = over();
-    let mut now: Vec<String> = had.iter().filter(|k| set.contains_key(*k)).cloned().collect();
+    // Ours by name as in our list; Super alone (the apps menu) besides.
+    let ours = |k: &str| set.keys().map(String::as_str).chain([START]).find(|s| s.eq_ignore_ascii_case(k)).map(str::to_owned);
+    let mut now: Vec<String> = had.iter().filter_map(|k| ours(k)).collect();
     let reload = now.len() < had.len();
     let me = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "pad-shell".into());
     let theirs: Vec<String> = foreign_now().into_iter().map(|f| f.0).collect();
     for k in &theirs {
-        if set.contains_key(k) && !now.contains(k) {
-            now.push(k.clone());
+        if let Some(o) = ours(k)
+            && !now.contains(&o)
+        {
+            now.push(o);
         }
     }
     if now != had {
@@ -519,7 +526,7 @@ fn taken(cfg: &Config, target: &str, what: &str) -> Option<String> {
     if let Some((_, w, n)) = desks(cfg).into_iter().find(|d| d.0 == c) {
         return Some(if w == "desk" { format!("Стол {n}") } else { format!("Окно на стол {n}") });
     }
-    foreign_now().into_iter().find(|f| f.0 == c).map(|f| format!("{} (из hyprland.lua)", f.1))
+    foreign_now().into_iter().find(|f| f.0.eq_ignore_ascii_case(&c)).map(|f| format!("{} (из hyprland.lua)", f.1))
 }
 
 // ----------------------------------------------------------------- pages

@@ -23,9 +23,9 @@ pub async fn install(h: &mut Hypr) {
         log::warn!("{}: {e}", path.display());
         return;
     }
-    let conf = std::fs::read_to_string(dir.join("hyprland.lua")).unwrap_or_default();
-    if !conf.contains("\"pad-shell\"") {
-        log::warn!("hyprland.lua does not load pad-shell (add: pcall(require, \"pad-shell\")): profiles are lost on Hyprland restart");
+    // Loaded by the config (from whichever of its files): Hyprland knows.
+    if h.eval("if package.loaded[\"pad-shell\"] == nil then error(\"not loaded\") end").await.is_err() {
+        log::warn!("Hyprland's config does not load pad-shell (add: pcall(require, \"pad-shell\")): profiles are lost on Hyprland restart");
     }
     match h.eval(&format!("dofile({})", lua_str(&path.to_string_lossy()))).await {
         Ok(()) => {

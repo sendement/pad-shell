@@ -23,6 +23,7 @@ mod edges;
 mod dash;
 mod edge;
 mod fans;
+mod feed;
 mod finger;
 mod frames;
 mod game;
@@ -753,6 +754,19 @@ async fn main() -> anyhow::Result<()> {
             r = replies.recv() => {
                 let Some(r) = r else { break };
                 log::debug!("switcher: {r:?}");
+                // The others take its place: told once it is gone, and once
+                // more for a slow one.
+                if matches!(r, Reply::CloseApp { .. } | Reply::MoveTo { .. }) {
+                    let ui = ui.clone();
+                    tokio::spawn(async move {
+                        for wait in [150, 600] {
+                            tokio::time::sleep(Duration::from_millis(wait)).await;
+                            if let Ok(now) = actions::switcher_cards(&mut hypr::Hypr::new()).await {
+                                let _ = ui.send(Cmd::Places(now.cards));
+                            }
+                        }
+                    });
+                }
                 match r {
                     Reply::Choose { ws, window, monitor } => {
                         // Switch under the full-screen card with no workspace

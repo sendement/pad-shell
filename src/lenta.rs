@@ -433,6 +433,14 @@ fn windows_page(l: &Lang) -> Value {
                 "hint": l.t("Only while some screen is in the PC profile: games are left as they are", "Только пока какой-то экран в профиле ПК: игры не трогаются") }),
         json!({ "type": "toggle", "id": "anim", "label": l.t("Animations", "Анимации"), "value": cfg.anim,
                 "hint": l.t("Windows and workspaces move and fade; off, everything is at once", "Окна и столы плавно двигаются и появляются; без них всё сразу") }),
+        json!({ "type": "choice", "id": "switcher_live", "label": l.t("Live windows in the app switcher", "Живые окна в переключателе"),
+                "value": cfg.switcher_live.to_string(), "options": [
+                    { "value": "0", "label": l.t("No", "Нет") },
+                    { "value": "30", "label": l.t("30 a second", "30 к/с") },
+                    { "value": "60", "label": l.t("60 a second", "60 к/с") },
+                ],
+                "hint": l.t("Videos go on in the small pictures; takes more of the graphics card and the battery",
+                            "Видео идёт и на миниатюрах; сильнее нагружает видеокарту и батарею") }),
         json!({ "type": "choice", "id": "pc_shot", "label": l.t("Screenshots", "Скриншоты"),
                 "value": if crate::actions::kadr().is_some() { cfg.pc_shot.as_str() } else { "own" },
                 "disabled": crate::actions::kadr().is_none(),
@@ -602,6 +610,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
             r
         }
         "start_top" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(8.0).round() as i64)),
+        "switcher_live" => config::set(id, toml_edit::value(v.as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0))),
         "pc_shot" => config::set(id, toml_edit::value(v.as_str().unwrap_or("kadr"))),
         "mouse_speed_hl" => {
             let r = config::set(id, toml_edit::value((v.as_f64().unwrap_or(0.0).clamp(-100.0, 100.0)).round() / 100.0));

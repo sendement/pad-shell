@@ -874,7 +874,7 @@ pub(super) fn draw(
                     let wr = pt(Rect::from_min_size(r.min + vec2(w.at.0 * f.x, w.at.1 * f.y), vec2(w.size.0 * f.x, w.size.1 * f.y)), z);
                     match s.pics[i].first() {
                         Some(pic) => {
-                            egui::Image::new((pic.tex.id(), pic.tex.size_vec2()))
+                            egui::Image::new((pic.id, pic.px))
                                 .corner_radius(3.0)
                                 .tint(Color32::from_white_alpha((255.0 * a) as u8))
                                 .paint_at(ui, wr);
@@ -1003,7 +1003,7 @@ pub(super) fn draw(
         let fade = Color32::from_white_alpha((255.0 * alpha) as u8);
         match s.pics[i].first() {
             Some(pic) => {
-                egui::Image::new((pic.tex.id(), pic.tex.size_vec2())).corner_radius(round).tint(fade).paint_at(ui, rp);
+                egui::Image::new((pic.id, pic.px)).corner_radius(round).tint(fade).paint_at(ui, rp);
             }
             None => {
                 p.rect_filled(rp, round, Color32::from_rgba_unmultiplied(34, 34, 42, (255.0 * alpha) as u8));

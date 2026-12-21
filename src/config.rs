@@ -266,6 +266,9 @@ pub struct Config {
     pub disk_compress: Option<String>,
     /// Screenshots in the PC profile: "kadr" (when there is one) or "own".
     pub pc_shot: String,
+    /// The app switcher's windows live, so many pictures a second; 0: as
+    /// they were when it opened.
+    pub switcher_live: u32,
     /// What the back paddles do (Ally: KEY_F14 = paddle1, KEY_F15 =
     /// paddle2): "desk" (PC layout on/off), "previous" (the app before),
     /// "menu" (switcher), "home", "keyboard", "screenshot" or "none".
@@ -518,6 +521,7 @@ impl Default for Config {
             zram_algo: None,
             disk_compress: None,
             pc_shot: "kadr".into(),
+            switcher_live: 0,
             paddle1: "desk".into(),
             paddle2: "previous".into(),
             power_button: "sleep".into(),

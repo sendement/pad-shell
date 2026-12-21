@@ -10,6 +10,7 @@
 
 use crate::capture::{Capture, Rgba};
 use crate::chord::Btn;
+use crate::feed::Feed;
 use egui::{Color32, FontId, Rect, Stroke, pos2, vec2};
 use khronos_egl as egl;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
@@ -68,8 +69,18 @@ pub struct Win {
 /// A picture, where it was on the monitor and how big.
 type Placed = (Rgba, (f32, f32), (f32, f32));
 
+/// A window's pictures of the feed's: their key, and which it is of the
+/// card's windows.
+type Fed = (u64, usize);
+/// The first frame waits so long for the windows on screen.
+const WAIT: Duration = Duration::from_millis(120);
+
 struct Pic {
-    tex: egui::TextureHandle,
+    id: egui::TextureId,
+    /// Pixels.
+    px: egui::Vec2,
+    /// Ours; the feed's are its own.
+    own: Option<egui::TextureHandle>,
     at: (f32, f32),
     size: (f32, f32),
 }
@@ -122,6 +133,8 @@ pub enum Cmd {
     Input(Btn, bool),
     /// Like B: back to the app that was on screen.
     Cancel,
+    /// The windows' places now: one was closed or moved, others grew.
+    Places(Vec<Card>),
     /// The daemon switched the workspace under us: go away now.
     Hide,
 }
@@ -196,6 +209,13 @@ struct Shown {
     ui: f32,
     /// Each card's windows; none = not known (yet).
     pics: Vec<Vec<Pic>>,
+    /// Each card's windows in the feed.
+    fed: Vec<Vec<Fed>>,
+    /// Pictures a second while it is up; 0: one of each will do.
+    live: u32,
+    /// Asked for; and the first frame of it is drawn: only then it opens.
+    opened: Instant,
+    drawn: bool,
     current: Option<usize>,
     sel: usize,
     scroll: f32,
@@ -215,6 +235,11 @@ struct Shown {
     /// Pictures still to load: 2 = the app on screen (first frame), 1 = others
     /// (after the first frame is up, so opening is not delayed).
     to_capture: u8,
+    /// Frames, the longest, since when, the last one.
+    pace: (u32, Duration, Instant, Instant),
+    was_opening: bool,
+    /// Cards captured through memory, or in vain.
+    tried: Vec<String>,
     /// Cards' pictures taken on opening.
     first: Vec<(usize, Vec<Placed>)>,
     last: Instant,
@@ -278,6 +303,10 @@ struct Ui {
     painter: Option<egui_glow::Painter>,
     ctx: egui::Context,
     capture: Option<Capture>,
+    /// The windows' pictures on the graphics card; without it, `capture`'s.
+    feed: Option<Feed>,
+    /// Points to pixels, last time.
+    ppp: f32,
     reply: UnboundedSender<Reply>,
     /// The wallpaper, as `wall.rs` last gave it.
     wall: Option<egui::TextureHandle>,
@@ -336,6 +365,7 @@ fn run(
             None
         }
     };
+    let feed = Feed::connect(&gl).map_err(|e| log::info!("switcher: windows through memory: {e:#}")).ok();
     let (icons_tx, icons_rx) = std::sync::mpsc::channel();
     let mut ui = Ui {
         registry: RegistryState::new(&globals),
@@ -354,6 +384,8 @@ fn run(
         painter,
         ctx: crate::osk::fonted(),
         capture,
+        feed,
+        ppp: 1.0,
         reply,
         wall: None,
         layer: None,
@@ -387,8 +419,20 @@ fn run(
     let _ = ok.send(Ok(()));
     loop {
         let busy = ui.shown.is_some();
-        event_loop.dispatch(Some(if busy { Duration::from_millis(4) } else { Duration::from_secs(1) }), &mut ui)?;
+        let wait = match &ui.shown {
+            Some(s) if !s.drawn => Duration::from_millis(1),
+            Some(_) => Duration::from_millis(4),
+            None => Duration::from_secs(1),
+        };
+        event_loop.dispatch(Some(wait), &mut ui)?;
+        if !busy && ui.shown.is_none() {
+            ui.warm();
+        }
         if ui.shown.is_some() {
+            // Not to wait for the overlay's place first.
+            if !ui.configured && ui.current() {
+                ui.feed_step();
+            }
             ui.step(&qh);
             ui.sounds();
             ui.render(&qh);
@@ -411,6 +455,14 @@ impl Ui {
             Cmd::Input(b, down) => self.input(b, down),
             Cmd::Cancel if self.is_grid() => self.grid_cancel(),
             Cmd::Cancel => self.cancel(),
+            Cmd::Places(now) => {
+                let Some(s) = &mut self.shown else { return };
+                for w in s.cards.iter_mut().flat_map(|c| &mut c.windows) {
+                    if let Some(n) = now.iter().flat_map(|c| &c.windows).find(|n| n.stable_id == w.stable_id) {
+                        (w.at, w.size) = (n.at, n.size);
+                    }
+                }
+            }
             Cmd::Hide => {
                 // A card still flying away is closed all the same.
                 self.finish_throw();
@@ -425,7 +477,23 @@ impl Ui {
         }
         let t = Instant::now();
         let mut first = Vec::new();
-        if let (Some(cap), Some(go)) = (self.capture.as_mut(), &o.grid) {
+        // Those on screen before the others.
+        let on_screen = |i: usize, c: &Card| o.grid.as_ref().map_or(i == o.current, |g| c.ws == g.cur);
+        let mut fed: Vec<Vec<Fed>> = o.cards.iter().map(|_| Vec::new()).collect();
+        if let Some(e) = self.feed.as_mut().and_then(|f| f.refresh().err()) {
+            log::warn!("switcher: feed: {e:#}");
+            self.feed = None;
+        }
+        if let Some(feed) = &mut self.feed {
+            for now in [true, false] {
+                for (i, c) in o.cards.iter().enumerate().filter(|(i, c)| on_screen(*i, c) == now) {
+                    fed[i] = c.windows.iter().enumerate().filter_map(|(n, w)| Some((feed.add(&w.stable_id, now)?, n))).collect();
+                }
+            }
+        }
+        if fed.iter().enumerate().any(|(i, f)| on_screen(i, &o.cards[i]) && !f.is_empty()) {
+            log::debug!("switcher: windows asked for in {:?}", t.elapsed());
+        } else if let (Some(cap), Some(go)) = (self.capture.as_mut(), &o.grid) {
             let _ = cap.toplevels();
             for (i, card) in o.cards.iter().enumerate().filter(|(_, c)| c.ws == go.cur) {
                 first.push((i, windows(cap, card, true)));
@@ -443,13 +511,19 @@ impl Ui {
             }
             first = vec![(o.current, one)];
         }
-        log::debug!("switcher: first picture in {:?}", t.elapsed());
+        if !first.is_empty() {
+            log::debug!("switcher: first picture in {:?}", t.elapsed());
+        }
         let n = o.cards.len();
         let current = (o.current < n).then_some(o.current);
         let grid = o.grid.map(|go| grid::Grid::new(&o.cards, go, current));
         self.shown = Some(Shown {
             grid,
             pics: (0..n).map(|_| Vec::new()).collect(),
+            fed,
+            live: crate::config::Config::load().switcher_live.min(240),
+            opened: t,
+            drawn: false,
             sel: o.current.min(n.saturating_sub(1)),
             scroll: o.current as f32,
             current,
@@ -464,6 +538,9 @@ impl Ui {
             lift: None,
             throw_from: 0.0,
             to_capture: 2,
+            tried: Vec::new(),
+            pace: (0, Duration::ZERO, t, t),
+            was_opening: false,
             first,
             last: Instant::now(),
             keys: false,
@@ -495,8 +572,11 @@ impl Ui {
     }
 
     fn hide(&mut self) {
-        if let Some(s) = self.shown.take() {
-            drop(s.pics);
+        self.shown = None;
+        if self.current()
+            && let (Some(f), Some(p)) = (&mut self.feed, &mut self.painter)
+        {
+            f.clear(&self.gl, p);
         }
         if let Some(surf) = self.egl_surface.take() {
             let _ = self.gl.egl.destroy_surface(self.gl.display, surf);
@@ -571,6 +651,7 @@ impl Ui {
         let mut off: Vec<f32> = (0..s.cards.len()).map(|j| s.offset(j)).collect();
         let card = s.cards.remove(i);
         s.pics.remove(i);
+        s.fed.remove(i);
         off.remove(i);
         if let Some(g) = &mut s.grid {
             g.removed(i, &s.cards);
@@ -652,6 +733,10 @@ impl Ui {
 
     /// Time passing: key repeat, finished animations.
     fn step(&mut self, _qh: &QueueHandle<Ui>) {
+        if let Some(s) = self.shown.as_mut().filter(|s| !s.drawn) {
+            s.last = Instant::now();
+            return;
+        }
         if self.is_grid() {
             return self.grid_step();
         }
@@ -828,13 +913,81 @@ impl Ui {
         }
     }
 
+    /// Our GL context, with the overlay's surface or with none.
+    fn current(&self) -> bool {
+        let s = self.egl_surface;
+        self.gl.egl.make_current(self.gl.display, s, s, Some(self.gl.context)).is_ok()
+    }
+
+    /// The windows' new pictures, none waited for.
+    fn feed_step(&mut self) {
+        let (Some(s), Some(feed), Some(painter)) = (&mut self.shown, &mut self.feed, &mut self.painter) else { return };
+        let mut gaps: HashMap<u64, Duration> = HashMap::new();
+        if s.live > 0 && s.drawn && !matches!(s.phase, Phase::Opening(_)) {
+            // A bit less: the screen's own frames are to divide it.
+            let gap = Duration::from_secs_f32(0.9 / s.live as f32);
+            for (i, f) in s.fed.iter().enumerate() {
+                let gap = match &s.grid {
+                    Some(g) if s.cards[i].ws == g.view => gap,
+                    // As small as a stamp in the row of desks.
+                    Some(_) => gap * 2,
+                    None if (i as f32 - s.scroll).abs() < 1.6 => gap,
+                    None => continue,
+                };
+                gaps.extend(f.iter().map(|f| (f.0, gap)));
+            }
+        }
+        if let Err(e) = feed.poll(&self.gl, painter, s.drawn, |k| gaps.get(&k).copied()) {
+            log::warn!("switcher: windows through memory from now on: {e:#}");
+            feed.clear(&self.gl, painter);
+            self.feed = None;
+            for (f, p) in s.fed.iter_mut().zip(&mut s.pics) {
+                f.clear();
+                p.retain(|p| p.own.is_some());
+            }
+            return;
+        }
+        let cur = s.grid.as_ref().map(|g| g.cur);
+        for (i, f) in s.fed.iter().enumerate().filter(|f| !f.1.is_empty()) {
+            // On screen now: all one colour is how it looks (a loading game).
+            let any = cur.map_or(s.current == Some(i), |ws| s.cards[i].ws == ws);
+            let pic = |&(key, n): &Fed| {
+                let Win { at, size, .. } = *s.cards[i].windows.get(n)?;
+                let (id, px, _) = feed.picture(key).filter(|p| p.2 || any)?;
+                Some(Pic { id, px, own: None, at, size })
+            };
+            s.pics[i] = f.iter().filter_map(pic).collect();
+        }
+    }
+
+    /// While there is nothing to do: the wallpaper to the graphics card, not
+    /// on the first frame.
+    fn warm(&mut self) {
+        let Some(img) = crate::wall::behind() else { return };
+        self.wall = img.map(|i| self.ctx.load_texture("wallpaper", i, egui::TextureOptions::LINEAR));
+        let mut raw = egui::RawInput::default();
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(self.ppp);
+        let mut out = self.ctx.run_ui(raw, |_| {});
+        if self.current()
+            && let Some(p) = &mut self.painter
+        {
+            for (id, all) in out.textures_delta.set.drain() {
+                all.iter().for_each(|d| p.set_texture(id, d));
+            }
+            for id in out.textures_delta.free.drain() {
+                p.free_texture(id);
+            }
+        }
+    }
+
+    /// Without the feed: through memory.
     fn load_pictures(&mut self) {
         let Some(s) = &mut self.shown else { return };
         if s.to_capture == 0 {
             return;
         }
-        s.to_capture -= 1;
-        if s.to_capture == 1 {
+        if s.to_capture == 2 {
+            s.to_capture = 1;
             for (c, first) in std::mem::take(&mut s.first) {
                 if c < s.pics.len() {
                     s.pics[c] = first.iter().map(|(img, at, size)| pic(&self.ctx, img, *at, *size)).collect();
@@ -842,17 +995,24 @@ impl Ui {
             }
             return;
         }
+        // After it has opened, not to hold that up; one card a frame.
+        if matches!(s.phase, Phase::Opening(_)) {
+            return;
+        }
+        let next = (0..s.cards.len()).find(|&i| s.pics[i].is_empty() && s.fed[i].is_empty() && !s.tried.contains(&s.cards[i].address));
+        let Some(i) = next else {
+            // Again should the feed give up.
+            if self.feed.is_none() {
+                s.to_capture = 0;
+            }
+            return;
+        };
+        s.tried.push(s.cards[i].address.clone());
         let Some(cap) = self.capture.as_mut() else { return };
         if cap.toplevels().is_err() {
             return;
         }
-        let t = Instant::now();
-        for (i, card) in s.cards.iter().enumerate() {
-            if s.pics[i].is_empty() {
-                s.pics[i] = windows(cap, card, false).iter().map(|(img, at, size)| pic(&self.ctx, img, *at, *size)).collect();
-            }
-        }
-        log::debug!("switcher: window pictures in {:?}", t.elapsed());
+        s.pics[i] = windows(cap, &s.cards[i], false).iter().map(|(img, at, size)| pic(&self.ctx, img, *at, *size)).collect();
     }
 
     fn render(&mut self, qh: &QueueHandle<Ui>) {
@@ -863,6 +1023,24 @@ impl Ui {
         let Some(wl) = self.layer.as_ref().map(|l| l.wl_surface().clone()) else { return };
         if self.gl.egl.make_current(self.gl.display, Some(surf), Some(surf), Some(self.gl.context)).is_err() {
             return;
+        }
+        self.feed_step();
+        if let Some(s) = self.shown.as_mut().filter(|s| !s.drawn) {
+            // The windows on screen shrink into their cards: not without
+            // their pictures.
+            let cur = s.grid.as_ref().map(|g| g.cur);
+            let here = s.fed.iter().enumerate().filter(|(i, _)| cur.map_or(s.current == Some(*i), |ws| s.cards[*i].ws == ws));
+            let ready = self.feed.as_ref().is_none_or(|f| here.flat_map(|h| h.1).all(|w| f.settled(w.0)));
+            if !ready && s.opened.elapsed() < WAIT {
+                return;
+            }
+            log::debug!("switcher: first frame after {:?}{}", s.opened.elapsed(), if ready { "" } else { ", without its windows" });
+            s.drawn = true;
+            s.last = Instant::now();
+            if let Phase::Opening(t) = &mut s.phase {
+                *t = s.last;
+                s.pace = (0, Duration::ZERO, s.last, s.last);
+            }
         }
         self.load_pictures();
         if let Some(img) = crate::wall::behind() {
@@ -878,6 +1056,7 @@ impl Ui {
         // Our zoom: fewer, bigger points on the same pixels.
         let z = s.ui.max(0.1);
         let ppp = self.scale as f32 * z;
+        self.ppp = ppp;
         let mut raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(w as f32 / z, h as f32 / z))),
             max_texture_side: self.painter.as_ref().map(|p| p.max_texture_side()),
@@ -896,6 +1075,19 @@ impl Ui {
         wl.frame(qh, wl.clone());
         self.frame_pending = true;
         let _ = self.gl.egl.swap_buffers(self.gl.display, surf);
+        // How smoothly it went, to the log once a second and as it opens.
+        let Some(s) = &mut self.shown else { return };
+        let (n, worst, since, last) = &mut s.pace;
+        let now = Instant::now();
+        *worst = (*worst).max(now - *last);
+        *last = now;
+        *n += 1;
+        let opening = matches!(s.phase, Phase::Opening(_));
+        if now - *since >= Duration::from_secs(1) || (s.was_opening && !opening) {
+            log::debug!("switcher: {} frames in {:?}, the longest {worst:?}", *n, now - *since);
+            s.pace = (0, Duration::ZERO, now, now);
+        }
+        s.was_opening = opening;
     }
 
     fn resize(&mut self) {
@@ -986,7 +1178,8 @@ fn windows(cap: &mut Capture, card: &Card, blanks: bool) -> Vec<Placed> {
 }
 
 fn pic(ctx: &egui::Context, img: &Rgba, at: (f32, f32), size: (f32, f32)) -> Pic {
-    Pic { tex: texture(ctx, "window", img), at, size }
+    let tex = texture(ctx, "window", img);
+    Pic { id: tex.id(), px: tex.size_vec2(), own: Some(tex), at, size }
 }
 
 fn texture(ctx: &egui::Context, name: &str, img: &Rgba) -> egui::TextureHandle {
@@ -1079,7 +1272,7 @@ fn draw(
         ui.set_clip_rect(clip.intersect(r));
         for w in &s.pics[i] {
             let ir = Rect::from_min_size(whole.min + vec2(w.at.0 * f.x, w.at.1 * f.y), vec2(w.size.0 * f.x, w.size.1 * f.y));
-            egui::Image::new((w.tex.id(), w.tex.size_vec2()))
+            egui::Image::new((w.id, w.px))
                 .corner_radius(if s.pics[i].len() > 1 { round * 0.4 } else { round })
                 .tint(fade)
                 .paint_at(ui, ir);

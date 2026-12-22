@@ -1540,10 +1540,9 @@ fn bar_over_page(l: &Lang) -> Value {
     let cfg = Config::load();
     let mut items = Vec::new();
     items.push(json!({ "type": "text", "text": l.t(
-        "There the bar gives way to islands: the items chosen here, each on its own, not clickable.",
-        "Там вместо панели — островки: выбранные здесь элементы, каждый отдельно, некликабельные.") }));
-    // The tray is for the mouse: nothing to do with it there.
-    for (id, en, ru) in bar::ITEMS.iter().filter(|i| !bar::FOR_MOUSE.contains(&i.0)) {
+        "There the bar gives way to islands: the items chosen here, each on its own, just to look at: touches go to the app under them.",
+        "Там вместо панели — островки: выбранные здесь элементы, каждый отдельно. На них можно только смотреть: нажатия уходят приложению под ними.") }));
+    for (id, en, ru) in bar::ITEMS {
         items.push(json!({ "type": "toggle", "id": format!("bar_island_{id}"), "label": l.t(en, ru),
                            "value": cfg.bar_islands.iter().any(|i| i == id), "disabled": !cfg.bar }));
     }

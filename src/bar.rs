@@ -85,8 +85,7 @@ pub const EDIT_PC: &str = "dock_edit_pc";
 pub const EDIT_GAME: &str = "dock_edit_game";
 pub const EDIT: &str = "dock_edit";
 
-/// Items to click: not on the game profile's dock until put there, never
-/// islands.
+/// Items to click: not on the game profile's dock until put there.
 pub const FOR_MOUSE: [&str; 5] = ["tray", "layout", "start", "spaces", "panel"];
 
 /// What a click on the dock does.
@@ -1536,7 +1535,7 @@ fn islands(d: &Data) -> bool {
 
 /// Is this item one of them?
 fn island(d: &Data, id: &str) -> bool {
-    !FOR_MOUSE.contains(&id) && d.islands.iter().any(|i| i == id)
+    d.islands.iter().any(|i| i == id)
 }
 
 /// A workspace as drawn: its number (-1 the hidden desk), whether it is the

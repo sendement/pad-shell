@@ -18,6 +18,9 @@ pub const VAR: &str = "SDL_GAMECONTROLLER_IGNORE_DEVICES";
 const HUD: &str = "PAD_SHELL_FRAMES";
 const LAYERS: &str = "VK_INSTANCE_LAYERS";
 const NAME: &str = "PAD_SHELL_GAME";
+/// DirectX 8 drawn by DXVK: most Protons leave it to WineD3D, on OpenGL,
+/// where frames are not counted.
+const OLD: &str = "PROTON_DXVK_D3D8";
 
 /// For module.json.
 pub fn hook() -> Value {
@@ -29,12 +32,13 @@ pub fn hook() -> Value {
 struct Choice {
     native: bool,
     hud: bool,
+    old: bool,
 }
 
 impl Choice {
     fn of(game: &Value) -> Choice {
         let env = &game["added"]["env"];
-        Choice { native: env[VAR].is_string(), hud: env[HUD].is_string() }
+        Choice { native: env[VAR].is_string(), hud: env[HUD].is_string(), old: env[OLD].is_string() }
     }
 
     /// Our part of the game's start; null: none.
@@ -47,6 +51,9 @@ impl Choice {
             env.insert(HUD.into(), json!("1"));
             env.insert(LAYERS.into(), json!("VK_LAYER_PAD_SHELL_screen"));
             env.insert(NAME.into(), json!(game["title"].as_str().unwrap_or_default()));
+        }
+        if self.old {
+            env.insert(OLD.into(), json!("1"));
         }
         match run.filter(|_| self.hud) {
             Some(run) => json!({ "env": env, "wrap": [run] }),
@@ -104,6 +111,9 @@ fn view(l: &Lang, now: Choice, game: &Value) -> Value {
             (_, true) => l.t("Works after Steam is restarted", "Заработает после перезапуска Steam"),
             _ => l.t("From the game's next start. In the game: Super + G, looks in the shell's settings", "Со следующего запуска игры. В игре — Super + G, вид — в настройках шелла"),
         }
+    }), json!({
+        "type": "toggle", "id": "old", "label": l.t("DirectX 8 through Vulkan", "DirectX 8 через Vulkan"), "value": now.old,
+        "hint": l.t("For old games, as Morrowind, whose numbers don't show. With Proton; if the picture breaks, turn it off", "Для старых игр вроде Morrowind, если показатели не появляются. Работает с Proton; если картинка испортится — выключи"),
     })];
     if game["source"] != "steam" {
         items.extend(pads(l, now.native));
@@ -149,6 +159,7 @@ fn set_with(l: &Lang, id: &str, v: &Value, game: &Value, run: Option<String>) ->
     match id {
         "pad" => now.native = v.as_str() == Some("native"),
         "hud" => now.hud = v.as_bool() == Some(true),
+        "old" => now.old = v.as_bool() == Some(true),
         _ => return page(l, game),
     }
     let mut a = view(l, now, game);
@@ -172,7 +183,7 @@ mod tests {
         let list = || "0x1/0x2".to_owned();
         let part = |list: &str| json!({ "env": { VAR: list } });
         let own = |added: Value| json!({ "title": "T", "source": "own", "added": added });
-        let value = |p: &Value| p["items"][1]["value"].as_str().map(str::to_owned);
+        let value = |p: &Value| p["items"][2]["value"].as_str().map(str::to_owned);
         // An older lenta: nothing to choose.
         assert_eq!(value(&page_with(&l, &json!({}), list, None)), None);
         let p = page_with(&l, &own(json!({})), list, None);
@@ -189,7 +200,7 @@ mod tests {
         let s = set_with(&l, "hud", &json!(true), &own(json!({})), None);
         let hud = s["launch"].clone();
         assert_eq!((hud["env"][HUD].as_str(), hud["env"][NAME].as_str(), hud["env"].get(VAR)), (Some("1"), Some("T"), None));
-        let both = Choice { native: true, hud: true }.part(&own(json!({})), list, None);
+        let both = Choice { native: true, hud: true, old: false }.part(&own(json!({})), list, None);
         let p = page_with(&l, &own(both.clone()), list, None);
         assert_eq!((value(&p).as_deref(), &p["items"][0]["value"], p.get("launch")), (Some("native"), &json!(true), None));
         assert_eq!(set_with(&l, "pad", &json!("shell"), &own(both), None)["launch"], hud);
@@ -202,6 +213,12 @@ mod tests {
         assert_eq!(set_with(&l, "hud", &json!(false), &own(p["launch"].clone()), run())["launch"], Value::Null);
         // A game of Steam's: only the HUD.
         let p = page_with(&l, &json!({ "title": "T", "source": "steam", "added": {} }), list, None);
-        assert_eq!(p["items"].as_array().map(Vec::len), Some(1));
+        assert_eq!(p["items"].as_array().map(Vec::len), Some(2));
+        // DirectX 8: by itself, and beside the rest.
+        let s = set_with(&l, "old", &json!(true), &own(json!({})), run());
+        assert_eq!(s["launch"], json!({ "env": { OLD: "1" } }));
+        let s = set_with(&l, "hud", &json!(true), &own(s["launch"].clone()), run());
+        assert_eq!((s["launch"]["env"][OLD].as_str(), s["launch"]["env"][HUD].as_str()), (Some("1"), Some("1")));
+        assert!(set_with(&l, "old", &json!(false), &own(json!({ "env": { OLD: "1" } })), run())["launch"].is_null());
     }
 }

@@ -438,7 +438,7 @@ fn windows_page(l: &Lang) -> Value {
         json!({ "type": "slider", "id": "pc_glow_size", "label": l.t("Its size", "Размер ореола"), "disabled": !cfg.pc_glow,
                 "value": cfg.pc_glow_size, "min": 2, "max": 40, "step": 1, "unit": l.t(" px", " пикс") }),
         json!({ "type": "slider", "id": "pc_glow_strength", "label": l.t("Its strength", "Яркость ореола"), "disabled": !cfg.pc_glow,
-                "value": (cfg.pc_glow_strength * 100.0).round(), "min": 10, "max": 100, "step": 5, "unit": "%" }),
+                "value": (cfg.pc_glow_strength * 100.0).round(), "min": 5, "max": 100, "step": 5, "unit": "%" }),
         json!({ "type": "choice", "id": "pc_glow_color", "label": l.t("Its colour", "Цвет ореола"), "disabled": !cfg.pc_glow,
                 "value": cfg.pc_glow_color, "options": [
                     { "value": "accent", "label": l.t("The accent", "Акцент") },
@@ -677,7 +677,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
             r
         }
         "pc_glow_strength" => {
-            let r = config::set(id, toml_edit::value(v.as_f64().unwrap_or(44.0).clamp(10.0, 100.0) / 100.0));
+            let r = config::set(id, toml_edit::value(v.as_f64().unwrap_or(44.0).clamp(5.0, 100.0) / 100.0));
             crate::theme::apply_hypr();
             r
         }

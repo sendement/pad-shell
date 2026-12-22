@@ -269,13 +269,16 @@ fn glow(cfg: &Config, accent: egui::Color32) -> String {
     }
     let c = if cfg.pc_glow_color == "dark" { egui::Color32::BLACK } else { accent };
     let strong = cfg.pc_glow_strength.clamp(0.05, 1.0);
-    let rgba = |a: f32| format!("rgba({:02x}{:02x}{:02x}{:02x})", c.r(), c.g(), c.b(), (a * 255.0).round() as u8);
-    // The others' as before: 0x2c to the focused one's 0x70.
+    // Hyprland mixes in linear light: a tenth of a colour looks like a third
+    // of it, and of black like nothing. What is set is what is to be seen.
+    let seen = |a: f32| if c == egui::Color32::BLACK { 1.0 - (1.0 - a).powf(2.2) } else { a.powf(2.2) };
+    let rgba = |a: f32| format!("rgba({:02x}{:02x}{:02x}{:02x})", c.r(), c.g(), c.b(), (seen(a) * 255.0).round().max(1.0) as u8);
+    // The others': fainter by a third.
     format!(
         "{{ enabled = true, range = {}, render_power = 3, color = \"{}\", color_inactive = \"{}\" }}",
         cfg.pc_glow_size.clamp(1, 60),
         rgba(strong),
-        rgba(strong * 0x2c as f32 / 0x70 as f32)
+        rgba(strong * 0.65)
     )
 }
 
@@ -468,9 +471,9 @@ mod tests {
     fn the_glow() {
         let mut cfg = Config::default();
         let blue = egui::Color32::from_rgb(0x40, 0x80, 0xff);
-        assert_eq!(glow(&cfg, blue), "{ enabled = true, range = 9, render_power = 3, color = \"rgba(4080ff70)\", color_inactive = \"rgba(4080ff2c)\" }");
+        assert_eq!(glow(&cfg, blue), "{ enabled = true, range = 9, render_power = 3, color = \"rgba(4080ff2a)\", color_inactive = \"rgba(4080ff10)\" }");
         cfg.pc_glow_color = "dark".into();
-        assert!(glow(&cfg, blue).contains("rgba(00000070)"));
+        assert!(glow(&cfg, blue).contains("rgba(000000b8)"));
         cfg.pc_glow = false;
         assert_eq!(glow(&cfg, blue), "{ enabled = false }");
     }

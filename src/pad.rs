@@ -355,6 +355,9 @@ struct Source {
     ranges: HashMap<u16, (i32, i32)>,
     /// The USB controller it hangs off (PCI address), should it die.
     usb: Option<String>,
+    /// Its folder in /sys, if it is soldered in: such a one never goes away
+    /// by itself.
+    built_in: Option<PathBuf>,
 }
 
 /// The hidden pad has been reported.
@@ -408,7 +411,8 @@ fn find_source() -> Option<Source> {
         match dev.into_event_stream() {
             Ok(stream) => {
                 let usb = usb_controller(&path);
-                return Some(Source { stream, path, ranges, usb });
+                let built_in = built_in(&path);
+                return Some(Source { stream, path, ranges, usb, built_in });
             }
             Err(e) => log::warn!("{}: {e}", path.display()),
         }
@@ -475,14 +479,35 @@ fn usb_controller(event: &Path) -> Option<String> {
     parts.get(at.checked_sub(1)?).cloned()
 }
 
+/// The USB device under an input device, when its port is a "hardwired" one.
+fn built_in(event: &Path) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(Path::new("/sys/class/input").join(event.file_name()?).join("device")).ok()?;
+    let usb = real.ancestors().find(|d| d.join("idVendor").exists())?;
+    let port = std::fs::read_to_string(usb.join("port/connect_type")).ok()?;
+    (port.trim() == "hardwired").then(|| usb.to_owned())
+}
+
 /// The pad went with its USB controller: after a while still gone and the
 /// controller empty, the root helper starts it again. Once per loss.
-fn revive_later(usb: Option<String>) {
+/// The controller alive and only the built-in pad gone: the ROG Ally's after
+/// a sleep of half a second (cut off before its power was down). Another,
+/// longer sleep brings it back, nothing of ours does: said so.
+fn revive_later(usb: Option<String>, built_in: Option<PathBuf>) {
     let Some(usb) = usb else { return };
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(5));
         let dead = crate::machine::usb_empty(Path::new("/"), &usb) == Some(true);
-        if !dead || !crate::tune::helper() {
+        if !dead {
+            std::thread::sleep(Duration::from_secs(5));
+            if built_in.is_some_and(|d| !d.exists()) {
+                log::warn!("the built-in pad is gone from its USB port");
+                let _ = std::process::Command::new("notify-send")
+                    .args(["-a", "pad-shell", "-i", "input-gaming", "Геймпад не отвечает", "Усыпите устройство на 10–15 секунд и разбудите: обычно он возвращается. Если нет, поможет перезагрузка."])
+                    .status();
+            }
+            return;
+        }
+        if !crate::tune::helper() {
             return;
         }
         log::warn!("the pad's USB controller {usb} died: starting it again");
@@ -798,7 +823,7 @@ async fn run(
                     Err(e) => {
                         let s = src.take().unwrap();
                         log::warn!("pad {} gone: {e}", s.path.display());
-                        revive_later(s.usb.clone());
+                        revive_later(s.usb.clone(), s.built_in.clone());
                         // The real effects went with it; the uploaded data stays.
                         for (_, (_, real)) in effects.iter_mut() {
                             *real = None;

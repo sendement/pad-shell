@@ -89,7 +89,7 @@ impl Agent {
             id: id.clone(),
             kind,
             output: s.output,
-            ui: s.menu,
+            ui: s.ui,
             message,
             who: None,
             command: number,

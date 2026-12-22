@@ -346,19 +346,13 @@ pub async fn finger_setup(h: &mut Hypr) -> Result<crate::finger::Setup> {
     let f = |k: &str| m[k].as_f64().unwrap_or(0.0);
     let scale = f("scale").max(0.1);
     let cfg = crate::config::Config::load();
-    let ui = cfg.ui_scale(
-        (f("width"), f("height")),
-        scale,
-        (f("physicalWidth"), f("physicalHeight")),
-    );
     let (w, h) = (f("width"), f("height"));
     // A rotated monitor lies the other way.
     let (w, h) = if m["transform"].as_i64().unwrap_or(0) % 2 == 1 { (h, w) } else { (w, h) };
     Ok(crate::finger::Setup {
         output: m["name"].as_str().unwrap_or_default().to_owned(),
         screen: ((w / scale) as f32, (h / scale) as f32),
-        ui,
-        menu: crate::screen::read(m).map_or(ui, |m| m.menu(&cfg)),
+        ui: crate::screen::ui(m, &cfg, ""),
     })
 }
 
@@ -542,11 +536,7 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
         if current == usize::MAX {
             current = cards.iter().position(|c| c.ws == cur).unwrap_or(usize::MAX);
         }
-        let ui = crate::config::Config::load().ui_scale(
-            (mon["width"].as_f64().unwrap_or(0.0), mon["height"].as_f64().unwrap_or(0.0)),
-            mscale,
-            (mon["physicalWidth"].as_f64().unwrap_or(0.0), mon["physicalHeight"].as_f64().unwrap_or(0.0)),
-        );
+        let ui = crate::screen::ui(mon, &crate::config::Config::load(), "");
         return Ok(Open { output, screen, cards, current, ui, grid: Some(crate::switcher::GridOpen { cur, taken, mons: desk_mons, on, empty: empty.iter().map(|e| e.0).collect(), tidy }) });
     }
     for w in wss {
@@ -593,10 +583,6 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
             one: true,
         });
     }
-    let ui = crate::config::Config::load().ui_scale(
-        (mon["width"].as_f64().unwrap_or(0.0), mon["height"].as_f64().unwrap_or(0.0)),
-        mscale,
-        (mon["physicalWidth"].as_f64().unwrap_or(0.0), mon["physicalHeight"].as_f64().unwrap_or(0.0)),
-    );
+    let ui = crate::screen::ui(mon, &crate::config::Config::load(), "");
     Ok(Open { output, screen, cards, current, ui, grid: None })
 }

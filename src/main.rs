@@ -185,7 +185,7 @@ async fn main() -> anyhow::Result<()> {
         let (stx, _keep) = mpsc::unbounded_channel();
         if std::env::var_os("PAD_SHELL_DEMO_START").is_some() {
             let st = start::spawn(stx)?;
-            st.send(start::Cmd::Toggle(start::Open { output: s.output.clone(), ui: s.menu }))?;
+            st.send(start::Cmd::Toggle(start::Open { output: s.output.clone(), ui: s.ui }))?;
             tokio::time::sleep(Duration::from_millis(1200)).await;
             f.raise();
         }
@@ -1148,7 +1148,7 @@ async fn main() -> anyhow::Result<()> {
                             _ => None,
                         };
                         let win = a == Action::Settings;
-                        panel_open = panel.send(panel::Cmd::Open(panel::Open { output: s.output, ui: s.menu, left, at, win })).is_ok();
+                        panel_open = panel.send(panel::Cmd::Open(panel::Open { output: s.output, ui: s.ui, left, at, win })).is_ok();
                         if panel_open {
                             // It would lie over the panel, its buttons taken.
                             if osk_open {
@@ -1173,7 +1173,7 @@ async fn main() -> anyhow::Result<()> {
                 }
                 Out::Do(Action::StartMenu) => match actions::finger_setup(&mut hypr).await {
                     Ok(s) => {
-                        let _ = start.send(start::Cmd::Toggle(start::Open { output: s.output, ui: s.menu }));
+                        let _ = start.send(start::Cmd::Toggle(start::Open { output: s.output, ui: s.ui }));
                     }
                     Err(e) => log::warn!("apps menu: {e:#}"),
                 },
@@ -1633,7 +1633,7 @@ async fn panel_demo() -> anyhow::Result<()> {
     let left = config::Config::load().panel_side == "left";
     let (ktx, mut typed) = mpsc::unbounded_channel();
     let keys = osk::spawn(ktx)?;
-    p.send(panel::Cmd::Open(panel::Open { output: s.output.clone(), ui: s.menu, left, at: None, win: false }))?;
+    p.send(panel::Cmd::Open(panel::Open { output: s.output.clone(), ui: s.ui, left, at: None, win: false }))?;
     for step in steps.split(',') {
         // The daemon's part between the panel and the keyboard.
         while let Ok(r) = replies.try_recv() {
@@ -1770,7 +1770,7 @@ async fn lock_demo() -> anyhow::Result<()> {
             id: "lock".into(),
             kind: auth::Kind::Password,
             output: s.output.clone(),
-            ui: s.menu,
+            ui: s.ui,
             message: "Экран заблокирован".into(),
             who: None,
             command: None,
@@ -1907,7 +1907,7 @@ async fn auth_demo() -> anyhow::Result<()> {
         id: "demo".into(),
         kind,
         output: s.output.clone(),
-        ui: s.menu,
+        ui: s.ui,
         message,
         who,
         command,

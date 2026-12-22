@@ -55,7 +55,9 @@ const CARD_WAIT: Duration = Duration::from_millis(400);
 #[derive(Debug, Clone)]
 pub struct Place {
     pub output: String,
+    /// The dock's zoom, and that of what it opens.
     pub ui: f32,
+    pub card: f32,
     /// The middle of the icon, logical px.
     pub x: f32,
     /// The dock is at the bottom.
@@ -542,19 +544,15 @@ fn screen(cfg: &Config) -> Option<(Look, bool)> {
     let all = get("monitors")?;
     let m = all.as_array()?.iter().find(|m| m["focused"] == true)?.clone();
     let f = |k: &str| m[k].as_f64().unwrap_or(0.0);
-    let ui = cfg.ui_scale((f("width"), f("height")), f("scale").max(0.1), (f("physicalWidth"), f("physicalHeight")));
+    let (pos, part) = if crate::profile::current() == "pc" { (&cfg.notes_pc_pos, "notes_pc_size") } else { (&cfg.notes_game_pos, "notes_game_size") };
+    let ui = crate::screen::ui(&m, cfg, part);
     let full = get("activewindow").is_some_and(|w| {
         w["fullscreen"].as_i64() == Some(2) && !crate::actions::is_launcher(w["class"].as_str().unwrap_or_default())
     });
     let scale = f("scale").max(0.1);
     let (w, h) = ((f("width") / scale) as f32, (f("height") / scale) as f32);
     let size = if m["transform"].as_i64().unwrap_or(0) % 2 == 1 { (h, w) } else { (w, h) };
-    let (pos, zoom) = if crate::profile::current() == "pc" {
-        (&cfg.notes_pc_pos, cfg.notes_pc_size)
-    } else {
-        (&cfg.notes_game_pos, cfg.notes_game_size)
-    };
-    let mut look = Look::new(m["name"].as_str()?.to_owned(), pos, zoom, ui, size);
+    let mut look = Look::new(m["name"].as_str()?.to_owned(), pos, cfg.size_of(part), ui, size);
     if let Some(c) = crate::theme::get().notes {
         let around = Around::of(&look.output, vec2(size.0, size.1), look.ui);
         look.stuck = Some(Stuck::new(&around, look.side, look.bottom, look.rows, c, ui, size, scale as f32));
@@ -619,10 +617,11 @@ impl Popup {
             Cmd::Hint { what, at } => {
                 let cfg = crate::config::Config::load();
                 let hint = match at {
-                    Some(at) => Hint { what, since: Instant::now(), output: at.output, ui: at.ui * cfg.card_zoom, dock_ui: at.ui, mid: Some(at.x), bottom: at.bottom },
+                    Some(at) => Hint { what, since: Instant::now(), output: at.output, ui: at.card, dock_ui: at.ui, mid: Some(at.x), bottom: at.bottom },
                     None => {
                         let Some((look, _)) = screen(&cfg) else { return };
-                        Hint { what, since: Instant::now(), output: look.output, ui: look.ui * cfg.card_zoom, dock_ui: look.ui, mid: None, bottom: true }
+                        let ui = crate::screen::named(&look.output).map_or(look.ui, |m| m.ui(&cfg, "card_zoom") * cfg.size_of("card_zoom"));
+                        Hint { what, since: Instant::now(), output: look.output, ui, dock_ui: look.ui, mid: None, bottom: true }
                     }
                 };
                 if self.surfs[2].as_ref().is_none_or(|s| s.output != hint.output) {
@@ -789,6 +788,11 @@ impl Popup {
     /// left and the top.
     fn surface(&mut self, output: &str, name: &str, anchor: Anchor, size: (u32, u32), own: Option<(i32, i32)>, qh: &QueueHandle<Popup>) -> Option<Surf> {
         let out = self.outputs.outputs().find(|o| self.outputs.info(o).and_then(|i| i.name.clone()).as_deref() == Some(output));
+        // A monitor just plugged in, not told of here yet: the glass would
+        // come up on another one. It is made when the monitor is (`new_output`).
+        if out.is_none() && name == "pad-shell-glass" {
+            return None;
+        }
         let surface = self.compositor.create_surface(qh);
         // Nothing to touch till something is drawn.
         if let Ok(r) = Region::new(&self.compositor) {
@@ -1186,9 +1190,8 @@ impl Popup {
     }
 }
 
-/// The dock is small in the PC profile, and so is its list.
 fn list_ui(at: &Place) -> f32 {
-    (at.ui * 0.85).max(0.1)
+    at.card.max(0.1)
 }
 
 fn lines_of(l: &List) -> Vec<Line> {
@@ -1637,7 +1640,9 @@ impl OutputHandler for Popup {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.outputs
     }
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn new_output(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.command(Cmd::Glass, qh);
+    }
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
 }

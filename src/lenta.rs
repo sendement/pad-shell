@@ -330,39 +330,35 @@ async fn monitor(h: &mut Hypr) -> Option<Value> {
         .cloned()
 }
 
-/// What "auto" picks on this monitor, before the user's own size.
-fn auto_zoom(m: &Value) -> f32 {
-    let f = |k: &str| m[k].as_f64().unwrap_or(0.0);
-    Config::default().ui_scale((f("width"), f("height")), f("scale").max(0.1), (f("physicalWidth"), f("physicalHeight")))
+/// The size of a part of the shell (config::SIZED): the screen's, or its own.
+fn sized(l: &Lang, cfg: &Config, part: &str, (min, max): (u32, u32), off: bool) -> [Value; 2] {
+    let same = cfg.as_screen(part);
+    [
+        json!({ "type": "toggle", "id": format!("as_screen:{part}"), "label": l.t("Size as the screen's", "Масштаб как у экрана"), "value": same, "disabled": off,
+                "hint": l.t("Set in \"Screen\", for each its own. Off: a size of its own", "Задаётся в разделе «Экран», для каждого свой. Выключено — отдельный размер") }),
+        json!({ "type": "slider", "id": part, "label": l.t("Own size", "Свой размер"), "disabled": off || same,
+                "value": (cfg.own_size_of(part) * 100.0).round(), "min": min, "max": max, "step": 10, "unit": "%" }),
+    ]
 }
 
-/// The shell's size: at the top of the theme.
+/// The shell's size on this screen: at the top of the theme.
 async fn scale_items(h: &mut Hypr, l: &Lang) -> Vec<Value> {
     let cfg = Config::load();
-    let mon = monitor(h).await;
-    let auto = mon.as_ref().map(auto_zoom);
-    let total = mon.as_ref().map(|m| {
-        let f = |k: &str| m[k].as_f64().unwrap_or(0.0);
-        cfg.ui_scale((f("width"), f("height")), f("scale").max(0.1), (f("physicalWidth"), f("physicalHeight")))
-    });
-    let mut items = vec![
+    let Some(m) = monitor(h).await.as_ref().and_then(crate::screen::read) else { return Vec::new() };
+    vec![
         json!({ "type": "header", "text": l.t("Size", "Размер") }),
         json!({
-            "type": "slider", "id": "ui_zoom",
-            "label": l.t("Shell screens", "Экраны шелла"),
-            "value": (cfg.ui_zoom * 100.0).round(), "min": 70, "max": 200, "step": 5, "unit": "%",
-            "hint": l.t("The dock, notifications, menus of the built-in screen. Menus of another: in \"Screen\"",
-                        "Док, уведомления и меню встроенного экрана. Меню внешнего — в разделе «Экран»")
+            "type": "slider", "id": format!("menu_zoom:{}", m.id),
+            "label": l.t("Shell's size", "Масштаб шелла"),
+            "value": (m.menu_zoom(&cfg) * 100.0).round(), "min": 50, "max": 200, "step": 5, "unit": "%",
+            "hint": l.t("On this screen; the others' are in \"Screen\"", "На этом экране, остальные — в разделе «Экран»")
         }),
-    ];
-    if let (Some(a), Some(t)) = (auto, total) {
-        items.push(json!({
+        json!({
             "type": "info",
             "label": l.t("Scale here", "Масштаб здесь"),
-            "value": format!("{t:.2}× ({}: {a:.2}×)", l.t("for the screen", "под экран")),
-        }));
-    }
-    items
+            "value": format!("{:.2}× ({}: {:.2}×)", m.menu(&cfg), l.t("for the screen", "под экран"), m.menu(&Config::default())),
+        }),
+    ]
 }
 
 fn touch_items(l: &Lang, cfg: &Config) -> [Value; 2] {
@@ -495,9 +491,10 @@ fn gap_of(j: &Value) -> Option<i64> {
 
 async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
     let res: Result<()> = match id {
-        "ui_zoom" => {
-            let z = v.as_f64().unwrap_or(100.0) / 100.0;
-            config::set("ui_zoom", toml_edit::value((z * 100.0).round() / 100.0))
+        id if id.starts_with("as_screen:") => {
+            let part = &id["as_screen:".len()..];
+            let split = if part.starts_with("bar_size") { bar_split() } else { Ok(()) };
+            split.and_then(|()| config::set_as_screen(part, v.as_bool() != Some(false)))
         }
         "gesture_edge" => config::set("gesture_edge", toml_edit::value(v.as_f64().unwrap_or(6.0).round())),
         "gestures" => config::set("gestures", toml_edit::value(v.as_bool().unwrap_or(true))),
@@ -608,7 +605,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
             crate::theme::apply_hypr();
             r
         }
-        "bar_spaces_size" | "card_zoom" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0)),
+        "bar_spaces_size" | "card_zoom" | "panel_size" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0)),
         "start_style" => {
             let r = config::set(id, toml_edit::value(v.as_str().unwrap_or("win11")));
             crate::theme::apply_hypr();
@@ -1039,9 +1036,9 @@ fn screen_page(l: &Lang) -> Value {
             let value = m.chosen(&cfg, pc).map_or("auto".into(), |_| format!("{:.4}", m.wanted(&cfg, pc)));
             own.push(json!({ "type": "choice", "id": format!("{key}:{}", m.id), "label": label, "value": value, "options": options }));
         }
-        own.push(json!({ "type": "slider", "id": format!("menu_zoom:{}", m.id), "label": l.t("Shell menus", "Меню шелла"),
+        own.push(json!({ "type": "slider", "id": format!("menu_zoom:{}", m.id), "label": l.t("Shell's size", "Масштаб шелла"),
             "value": (m.menu_zoom(&cfg) * 100.0).round(), "min": 50, "max": 200, "step": 5, "unit": "%",
-            "hint": l.t("The panel, settings and the apps menu; seen when opened again", "Боковая панель, настройки и меню приложений; видно при новом открытии") }));
+            "hint": l.t("The docks, menus, notifications: all but what has its own size. What is open now, when opened again", "Доки, меню, уведомления — всё, у чего не задан свой размер. Открытое сейчас изменится при новом открытии") }));
         own.push(json!({ "type": "slider", "id": format!("osk_width:{}", m.name), "label": l.t("Screen keyboard", "Экранная клавиатура"),
             "value": (m.osk(&cfg)[0] * 100.0).round(), "min": 30, "max": 100, "step": 5, "unit": "%",
             "hint": l.t("Of the screen's width", "От ширины экрана") }));
@@ -1087,8 +1084,8 @@ fn notes_page(l: &Lang) -> Value {
         { "value": "bottom", "label": l.t("Bottom", "Снизу по центру") },
         { "value": "bottom-right", "label": l.t("Bottom right", "Снизу справа") },
     ] });
-    let size = |id: &str, v: f32| json!({ "type": "slider", "id": id, "label": l.t("Size", "Размер"), "value": (v * 100.0).round(),
-        "min": 50, "max": 160, "step": 10, "unit": "%" });
+    let [game_as, game_size] = sized(l, &cfg, "notes_game_size", (50, 160), false);
+    let [pc_as, pc_size] = sized(l, &cfg, "notes_pc_size", (50, 160), false);
     let which = || json!([
         { "value": "all", "label": l.t("All", "Все") },
         { "value": "important", "label": l.t("Important only", "Только важные") },
@@ -1143,9 +1140,9 @@ fn notes_page(l: &Lang) -> Value {
         { "type": "toggle", "id": "steam_guard", "label": l.t("Guard of port 8080", "Защита порта 8080"), "value": cfg.steam_guard, "hint": guard },
         look, corners, round,
         { "type": "header", "text": l.t("In the game profile", "В игровом профиле") },
-        place("notes_game_pos", &cfg.notes_game_pos), size("notes_game_size", cfg.notes_game_size),
+        place("notes_game_pos", &cfg.notes_game_pos), game_as, game_size,
         { "type": "header", "text": l.t("In the PC profile", "В профиле ПК") },
-        place("notes_pc_pos", &cfg.notes_pc_pos), size("notes_pc_size", cfg.notes_pc_size),
+        place("notes_pc_pos", &cfg.notes_pc_pos), pc_as, pc_size,
         { "type": "button", "id": "sample", "label": l.t("How it looks", "Как это выглядит"), "text": l.t("Show one", "Показать пример"),
           "hint": l.t("In the profile on now; several make a stack", "В текущем профиле; несколько подряд лягут стопкой") },
     ] })
@@ -1307,6 +1304,7 @@ fn panel_look_page(l: &Lang) -> Value {
             { "value": "left", "label": l.t("The left", "Слева") },
         ] }));
     items.extend(dash_offer(l, true));
+    items.extend(sized(l, &cfg, "panel_size", (50, 160), false));
     let like = cfg.panel_like_dock();
     items.push(json!({ "type": "header", "text": l.t("Background", "Фон") }));
     items.push(json!({ "type": "toggle", "id": "panel_as_dock", "label": l.t("As the dock's", "Как у дока"), "value": cfg.panel_as_dock, "disabled": !cfg.bar,
@@ -1344,13 +1342,14 @@ fn shape(l: &Lang, what: &str, now: &str, round: &str, cfg: &Config, hint: &str,
 fn start_page(l: &Lang) -> Value {
     let cfg = Config::load();
     let whole = cfg.start_style == "ubuntu";
+    let [same, size] = sized(l, &cfg, "start_size", (60, 150), false);
     let mut items = vec![
         json!({ "type": "choice", "id": "start_style", "label": l.t("Look", "Оформление"),
                 "value": cfg.start_style,
                 "hint": l.t("The Super key or the dock's button", "Клавиша Super или кнопка в доке"),
                 "options": crate::start::STYLES.iter().map(|(v, n)| json!({ "value": v, "label": n })).collect::<Vec<_>>() }),
-        json!({ "type": "slider", "id": "start_size", "label": l.t("Size", "Размер"), "value": (cfg.start_size * 100.0).round(),
-                "min": 60, "max": 150, "step": 10, "unit": "%" }),
+        same,
+        size,
         json!({ "type": "slider", "id": "start_height", "label": l.t("Height, at most", "Высота, не больше"), "value": (cfg.start_height * 100.0).round(),
                 "disabled": whole, "min": 40, "max": 100, "step": 5, "unit": "%", "hint": l.t("Of the room between the docks", "От места между доками") }),
     ];
@@ -1400,15 +1399,13 @@ fn bar_page(l: &Lang) -> Value {
     let shown = |of: &[String]| bar::ITEMS.iter().filter(|i| of.iter().any(|x| x == i.0)).count();
     for (game, page, en, ru) in [(true, "bar_game", "Game profile", "Игровой профиль"), (false, "bar_pc", "PC profile", "Профиль ПК")] {
         let s = cfg.bar_side(game);
-        items.push(json!({ "type": "link", "page": page, "label": l.t(en, ru), "value": format!("{:.0}% · {}", s.size * 100.0, shown(&s.items)),
+        items.push(json!({ "type": "link", "page": page, "label": l.t(en, ru), "value": if cfg.as_screen(if game { "bar_size" } else { "bar_size_pc" }) { shown(&s.items).to_string() } else { format!("{:.0}% · {}", s.size * 100.0, shown(&s.items)) },
             "hint": l.t("The dock's size there, its items and their places", "Размер дока в нём, элементы и их места") }));
     }
     items.push(json!({ "type": "link", "page": "bar_over", "label": l.t("Over full-screen apps and games", "Поверх полноэкранных приложений и игр"), "value": shown(&cfg.bar_islands).to_string(),
         "hint": l.t("Islands in place of the bar", "Островки вместо панели") }));
     items.push(json!({ "type": "header", "text": l.t("Its menus: the tray, notifications and cards", "Меню лотка, уведомления и карточки") }));
-    items.push(json!({ "type": "slider", "id": "card_zoom", "label": l.t("Size", "Размер"),
-        "value": (cfg.card_zoom * 100.0).round(), "min": 50, "max": 250, "step": 10, "unit": "%",
-        "hint": l.t("The calendar, the battery and the other cards too", "Календарь, батарея и другие карточки тоже") }));
+    items.extend(sized(l, &cfg, "card_zoom", (50, 250), false));
     items.extend(shape(l, "list", &cfg.list_shape, &cfg.list_corners, &cfg, l.t("One with the dock bar they come from", "Одно целое с док-панелью, из которой выходят"), cfg.bar));
     json!({ "title": l.t("Dock bar", "Док-панель"), "items": items })
 }
@@ -1465,6 +1462,7 @@ fn dash_page(l: &Lang) -> Value {
     let pct = |v: f32| (v * 100.0).round();
     let side = cfg.dash_edge();
     let flat = side == "top" || side == "bottom";
+    let [same, size] = sized(l, &cfg, "dash_size", (50, 200), off);
     let mut items = vec![
         json!({ "type": "toggle", "id": "dash_pc", "label": l.t("In the PC profile", "В профиле ПК"), "value": cfg.dash_pc,
                 "hint": l.t("Pinned and running programs along an edge of the screen", "Закреплённые и запущенные приложения у края экрана") }),
@@ -1500,8 +1498,8 @@ fn dash_page(l: &Lang) -> Value {
                     { "value": "center", "label": l.t("Middle", "По центру") },
                     { "value": "right", "label": if flat { l.t("Right", "Справа") } else { l.t("At the bottom", "Снизу") } },
                 ] }),
-        json!({ "type": "slider", "id": "dash_size", "label": l.t("Size", "Размер"), "disabled": off,
-                "value": pct(cfg.dash_size), "min": 50, "max": 200, "step": 10, "unit": "%" }),
+        same,
+        size,
         json!({ "type": "slider", "id": "dash_grow", "label": l.t("Icons grow", "Увеличение иконок"), "disabled": off,
                 "value": pct(cfg.dash_grow), "min": 100, "max": 220, "step": 10, "unit": "%",
                 "hint": l.t("Under the pointer or a finger; 100% is off", "Под курсором или пальцем; 100% — выключено") }),
@@ -1536,9 +1534,10 @@ fn bar_side_page(l: &Lang, game: bool) -> Value {
     let cfg = Config::load();
     let side = cfg.bar_side(game);
     let (size, pad, at) = if game { ("bar_size", "bar_pad", "bar_game_at_") } else { ("bar_size_pc", "bar_pad_pc", "bar_at_") };
+    let [same, own] = sized(l, &cfg, size, (50, 200), !cfg.bar);
     let mut items = vec![
-        json!({ "type": "slider", "id": size, "label": l.t("Size", "Размер"), "disabled": !cfg.bar,
-                "value": (side.size * 100.0).round(), "min": 50, "max": 200, "step": 10, "unit": "%" }),
+        same,
+        own,
         json!({ "type": "slider", "id": pad, "label": l.t("Room above and below", "Отступы сверху и снизу"), "disabled": !cfg.bar,
                 "value": side.pad.round(), "min": 0, "max": 12, "step": 1, "unit": l.t("pt", "пт"),
                 "hint": l.t("Between its items and its edges", "От содержимого до краёв дока") }),

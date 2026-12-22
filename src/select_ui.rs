@@ -216,7 +216,7 @@ fn where_() -> (String, f32, (f32, f32)) {
     let m = v.as_ref().and_then(|v| v.get(0)).cloned().unwrap_or_default();
     let f = |k: &str| m[k].as_f64().unwrap_or(0.0);
     let scale = f("scale").max(0.1);
-    let ui = cfg.ui_scale((f("width"), f("height")), scale, (f("physicalWidth"), f("physicalHeight")));
+    let ui = crate::screen::ui(&m, &cfg, "");
     let screen = ((f("width") / scale) as f32, (f("height") / scale) as f32);
     (m["name"].as_str().unwrap_or_default().to_owned(), ui, screen)
 }

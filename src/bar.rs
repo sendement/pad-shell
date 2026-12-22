@@ -123,6 +123,8 @@ pub struct Space {
 pub struct Mon {
     pub name: String,
     pub ui: f32,
+    /// The zoom of what its items open.
+    pub card: f32,
     /// Pixels to a logical one.
     pub scale: f32,
     /// A full-screen window is in front.
@@ -162,8 +164,6 @@ pub struct Data {
     pub islands: Vec<String>,
     /// Of the solid one, with the screen's edges.
     pub corners: Corners,
-    /// Of the cards and menus its items open.
-    pub card_zoom: f32,
     pub round: f32,
     /// One bubble off the edges by `margin` points, not a strip.
     pub bubble: bool,
@@ -200,6 +200,10 @@ impl Data {
     /// monitor's zoom.
     fn flare(&self) -> f32 {
         if self.corners == Corners::Out && !self.bubble { self.round } else { 0.0 }
+    }
+
+    fn card(&self, output: &str) -> f32 {
+        self.monitors.iter().find(|m| m.name == output).map_or(1.0, |m| m.card)
     }
 
     /// The dock's zoom on the monitor looked at: the menus have their own.
@@ -661,8 +665,10 @@ fn monitors(cfg: &Config) -> (Vec<Mon>, usize) {
                             pic: icons.then(|| crate::cards::wins_on(&told, d.id)).and_then(|w| crate::cards::icon(&w.first()?.class)),
                         })
                         .collect();
+                    let game = crate::profile::of_monitor(m) != "pc";
                     Mon {
-                        ui: cfg.ui_scale((f("width"), f("height")), f("scale").max(0.1), (f("physicalWidth"), f("physicalHeight"))),
+                        ui: crate::screen::ui(m, cfg, if game { "bar_size" } else { "bar_size_pc" }),
+                        card: crate::screen::ui(m, cfg, "card_zoom") * cfg.size_of("card_zoom").clamp(0.5, 2.5),
                         name,
                         scale: f("scale").max(0.1) as f32,
                         fullscreen,
@@ -670,7 +676,7 @@ fn monitors(cfg: &Config) -> (Vec<Mon>, usize) {
                         active: ws.unwrap_or(0),
                         hidden: clients.iter().any(|c| crate::hypr::ws_id(&c["workspace"]).is_some_and(|i| i < 0)),
                         hidden_on: special.is_some(),
-                        game: crate::profile::of_monitor(m) != "pc",
+                        game,
                     }
                 })
                 .collect()
@@ -698,7 +704,6 @@ fn gather(devices: Vec<Device>) -> Data {
         sides: [cfg.bar_side(false), cfg.bar_side(true)],
         islands: cfg.bar_islands.clone(),
         corners: Corners::of(&cfg.bar_corners),
-        card_zoom: cfg.card_zoom.clamp(0.5, 2.5),
         round: cfg.edge_round.clamp(0.0, 60.0),
         bubble: cfg.bar_style == "bubble",
         margin: cfg.theme_margin.clamp(0.0, 60.0),
@@ -1197,7 +1202,7 @@ fn high(d: &Data, ui: f32) -> f32 {
 
 /// The same on the way between the profiles.
 fn tall(big: f32, pad: f32, ui: f32) -> f32 {
-    (17.0 + 9.0 * big + 2.0 * pad) * ui
+    (22.0 + 4.0 * big + 2.0 * pad) * ui
 }
 
 /// Islands lie a little lower than the bar, off the edge.
@@ -1427,7 +1432,7 @@ impl Bar {
                     let mut at = LAYOUT_AT.lock().unwrap_or_else(|e| e.into_inner());
                     match hits.iter().find(|h| h.0 == Hit::Layout) {
                         Some((_, r)) => {
-                            at.insert(s.output.clone(), popup::Place { output: s.output.clone(), ui: s.ui, x: r.center().x, bottom: s.bottom });
+                            at.insert(s.output.clone(), popup::Place { output: s.output.clone(), ui: s.ui, card: self.data.card(&s.output), x: r.center().x, bottom: s.bottom });
                         }
                         None => {
                             at.remove(&s.output);
@@ -1490,7 +1495,7 @@ struct Mark {
 /// The workspaces from `x` (left edge) at mid-height `y`.
 fn marks(d: &Data, lk: Look, x: f32, y: f32) -> Vec<Mark> {
     let Some(m) = d.monitors.get(lk.mon).or(d.monitors.first()) else { return Vec::new() };
-    let fs = (11.0 + 4.0 * lk.big) * lk.ui;
+    let fs = (14.0 + lk.big) * lk.ui;
     let r = fs * 0.28 * d.spaces_size;
     // Digits and icons fill the dock's height sooner than dots do.
     let side = fs * 1.35 * d.spaces_size.min(1.15 + 0.3 * lk.big);
@@ -1599,7 +1604,7 @@ thread_local! {
 /// The tray on the dock: each program that has something to say as its
 /// own icon, then one for all (the quiet ones too).
 fn tray_marks(lk: Look, x: f32, y: f32) -> Vec<(Hit, Rect, Option<tray::Item>)> {
-    let fs = (11.0 + 4.0 * lk.big) * lk.ui;
+    let fs = (14.0 + lk.big) * lk.ui;
     let side = fs * 1.3;
     let all = tray::list();
     let mut out = Vec::new();
@@ -1653,7 +1658,7 @@ const DIM: Color32 = Color32::from_rgb(160, 166, 180);
 
 /// One item drawn from `x` (left edge) at mid-height `y`; its width.
 fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: Look, x: f32, y: f32, measure: bool) -> f32 {
-    let fs = (11.0 + 4.0 * lk.big) * lk.ui;
+    let fs = (14.0 + lk.big) * lk.ui;
     let icon = fs * 1.05;
     let gap = fs * 0.35;
     let font = FontId::proportional(fs);
@@ -2090,7 +2095,10 @@ impl OutputHandler for Bar {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.outputs
     }
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    /// Hyprland may have told of it before it could be drawn on.
+    fn new_output(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.layout(qh);
+    }
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
 }
@@ -2138,7 +2146,7 @@ impl Bar {
     fn icon_at(&self, surface: &wl_surface::WlSurface, x: f64) -> Option<(Hit, popup::Place)> {
         let s = self.surfs.iter().find(|s| s.layer.wl_surface() == surface)?;
         let (which, r) = s.hits.iter().find(|h| (h.1.left()..h.1.right()).contains(&(x as f32)))?;
-        Some((*which, popup::Place { output: s.output.clone(), ui: s.ui * self.data.card_zoom, x: r.center().x, bottom: s.bottom }))
+        Some((*which, popup::Place { output: s.output.clone(), ui: s.ui, card: self.data.card(&s.output), x: r.center().x, bottom: s.bottom }))
     }
 
     /// A click or a tap on it.
@@ -2360,7 +2368,7 @@ mod tests {
     #[test]
     fn the_surface_has_room_for_both() {
         let side = |pad| BarSide { size: 1.2, pad, ..Default::default() };
-        let mut d = Data { game_profile: true, sides: [side(3.0), side(0.0)], round: 20.0, ..Default::default() };
+        let mut d = Data { game_profile: true, sides: [side(0.0), side(0.0)], round: 20.0, ..Default::default() };
         let game = height(&d, 2.0);
         d.game_profile = false;
         assert!(height(&d, 2.0) < game);

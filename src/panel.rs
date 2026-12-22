@@ -256,6 +256,8 @@ fn gap() -> f32 {
 const ROW_H: f32 = 48.0;
 const SMALL_H: f32 = 60.0;
 const LINE_H: f32 = 52.0;
+/// The panel is made a little big for what else there is of the shell.
+const MADE: f32 = 0.85;
 /// The window at most, and its list of sections.
 const WINDOW: Vec2 = Vec2::new(1080.0, 720.0);
 const NAV: f32 = 236.0;
@@ -332,6 +334,8 @@ struct Shown {
     /// The shell's zoom, and the panel's own: less where it would not fit.
     zoom: f32,
     ui: f32,
+    /// How much of the shell's zoom is its own.
+    own: f32,
     left: bool,
     section: usize,
     focus: W,
@@ -884,10 +888,15 @@ impl Panel {
         self.layer = Some(layer);
         self.configured = false;
         self.frame_pending = false;
+        let cfg = crate::config::Config::load();
+        // `o.ui` is the screen's; with a size of its own it has another base.
+        let base = crate::screen::named(&o.output).map_or(o.ui, |m| m.ui(&cfg, "panel_size"));
+        let own = MADE * cfg.size_of("panel_size").clamp(0.5, 2.0) * base / o.ui.max(0.1);
         self.shown = Some(Shown {
             output: o.output.clone(),
-            zoom: o.ui,
-            ui: o.ui.max(0.1),
+            zoom: o.ui * own,
+            ui: (o.ui * own).max(0.1),
+            own,
             left: o.left,
             section: 0,
             focus: W::Wifi,
@@ -2938,11 +2947,22 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown, all: &All, size: (u32, u32), pics: &mu
     // panel's own shape.
     let t = crate::theme::get();
     let full = crate::bar::full_on(&s.output);
+    // The corners as big as the dock's.
+    let corner = t.edge_round / s.own;
     let back = t.panel();
     // All behind it is blurred, the docks as well: drawn again over it, the
     // ones below fading. Else they stay as they are, and only dim.
     let again = crate::theme::backdrop_blur();
     let by = (again && s.closing.is_none()).then_some(s.output.as_str());
+    // The docks are under the dim and the panel over it: one with them, it
+    // takes on the same, or it would be lighter where they meet.
+    let back = if t.as_dock && !again {
+        let lit = 1.0 - BACKDROP_SHEET as f32 / 255.0 * k * (1.0 - m);
+        let c = |v: u8| (v as f32 * lit).round() as u8;
+        Color32::from_rgba_premultiplied(c(back.r()), c(back.g()), c(back.b()), back.a())
+    } else {
+        back
+    };
     crate::bar::cover(by);
     dash::cover(by);
     // Its back, for the blur it shares with the docks.
@@ -2970,7 +2990,7 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown, all: &All, size: (u32, u32), pics: &mu
     } else {
         let r = edge::snap(&p, r);
         // Flares go as soon as it leaves the edges.
-        let k = t.edge_round * (1.0 - m * 4.0).max(0.0);
+        let k = corner * (1.0 - m * 4.0).max(0.0);
         // Flared, and nothing to flow into at that end: round instead.
         let (top, bottom) = crate::bar::joins(&s.output);
         let flared = |joined: bool| t.panel_corners == Corners::Out && joined;
@@ -3000,7 +3020,7 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown, all: &All, size: (u32, u32), pics: &mu
         let (top, bottom) = if above { (mine(top), bottom) } else { (top, mine(bottom)) };
         let (kt, kb) = if above { (j.inner, k) } else { (k, j.inner) };
         let outer = ROUND * t.round * m;
-        let inner = |joined: bool| if t.panel_corners == Corners::Square || flared(joined) { outer } else { t.edge_round * (1.0 - m) + outer };
+        let inner = |joined: bool| if t.panel_corners == Corners::Square || flared(joined) { outer } else { corner * (1.0 - m) + outer };
         let (mut a, mut b) = (inner(top), inner(bottom));
         if let Some(air) = j.air.filter(|_| m == 0.0) {
             let c = if above { &mut a } else { &mut b };

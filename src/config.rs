@@ -36,6 +36,9 @@ pub struct Config {
     /// suits it on another.
     pub menu_zoom: std::collections::BTreeMap<String, f64>,
     pub osk_on: std::collections::BTreeMap<String, [f64; 3]>,
+    /// Parts of the shell with a size of their own (the settings' names:
+    /// SIZED); the rest are as big as the screen's `menu_zoom` says.
+    pub own_size: Vec<String>,
     /// Stick modes (Xbox + R3): "none", "finger", "mouse" or "scroll" for
     /// each stick. Unset: as the older finger_stick says.
     pub stick_right: Option<String>,
@@ -80,6 +83,8 @@ pub struct Config {
     /// The control panel's: the dock's (one surface where they meet), or
     /// its own.
     pub panel_as_dock: bool,
+    /// Its size, when it has its own.
+    pub panel_size: f32,
     pub panel_glass: Option<f32>,
     pub panel_blur: Option<bool>,
     /// The apps dock (dash.rs): in which profiles, "bubble", "solid" (edge to
@@ -406,6 +411,7 @@ impl Default for Config {
             scale_pc: Default::default(),
             ui_zoom: 1.0,
             menu_zoom: Default::default(),
+            own_size: Vec::new(),
             osk_on: Default::default(),
             stick_right: None,
             stick_left: None,
@@ -429,6 +435,7 @@ impl Default for Config {
             bar_pad_pc: 3.0,
             bar_glass: None,
             bar_blur: None,
+            panel_size: 1.0,
             panel_as_dock: true,
             panel_glass: None,
             panel_blur: None,
@@ -524,7 +531,7 @@ impl Default for Config {
             notes_game_pos: "top".into(),
             notes_game_size: 1.0,
             notes_pc_pos: "top-right".into(),
-            notes_pc_size: 0.8,
+            notes_pc_size: 1.0,
             panel_side: "right".into(),
             pad_keys: Default::default(),
             hotkeys: Default::default(),
@@ -701,7 +708,7 @@ impl Config {
     }
 
     pub fn bar_side(&self, game: bool) -> BarSide {
-        let size = if game { self.bar_size } else { self.bar_size_pc.unwrap_or(self.bar_size) };
+        let size = self.size_of(if game { "bar_size" } else { "bar_size_pc" });
         let pad = if game { self.bar_pad } else { self.bar_pad_pc };
         let pc = BarSide {
             size: size.clamp(0.5, 2.0),
@@ -776,18 +783,65 @@ impl Config {
     }
 }
 
-/// Dots per inch one of the shell's points should have: a 7" handheld is
-/// held at ~35 cm, a 24" monitor sits at ~65 cm; between them it slides.
+/// How many of the shell's points an inch of the screen holds. Things are to
+/// look of one size on a monitor and on the laptop beside it: of the same
+/// millimetres, those on the laptop looked a fifth bigger. A handheld is held
+/// closer still, and has little room; a TV is looked at from afar.
 fn target_ppi(diag_in: f64) -> f64 {
-    let t = ((diag_in - 8.0) / (20.0 - 8.0)).clamp(0.0, 1.0);
-    210.0 + (105.0 - 210.0) * t
+    const AT: [(f64, f64); 4] = [(8.0, 210.0), (13.0, 130.0), (16.0, 115.0), (24.0, 96.0)];
+    if diag_in <= AT[0].0 {
+        return AT[0].1;
+    }
+    for w in AT.windows(2) {
+        let ((d0, p0), (d1, p1)) = (w[0], w[1]);
+        if diag_in <= d1 {
+            return p0 + (p1 - p0) * (diag_in - d0) / (d1 - d0);
+        }
+    }
+    let far = if diag_in > 36.0 { crate::screen::per_inch(diag_in) / crate::screen::per_inch(36.0) } else { 1.0 };
+    AT[3].1 * far
 }
 
+/// What must be left of a screen's shorter side, points: the panel's windows
+/// are to fit.
+const ROOM: f64 = 600.0;
+/// The shell is never smaller than this by itself: the text is to be read.
+pub const LEAST: f64 = 0.8;
+
+/// The parts of the shell that may have a size of their own.
+pub const SIZED: &[&str] = &["bar_size", "bar_size_pc", "dash_size", "start_size", "card_zoom", "notes_game_size", "notes_pc_size", "panel_size"];
+
 impl Config {
+    /// This part (SIZED) is as big as the screen's setting says.
+    pub fn as_screen(&self, part: &str) -> bool {
+        !self.own_size.iter().any(|p| p == part)
+    }
+
+    /// The part's own size, in use or not.
+    pub fn own_size_of(&self, part: &str) -> f32 {
+        match part {
+            "bar_size" => self.bar_size,
+            "bar_size_pc" => self.bar_size_pc.unwrap_or(self.bar_size),
+            "dash_size" => self.dash_size,
+            "start_size" => self.start_size,
+            "card_zoom" => self.card_zoom,
+            "notes_game_size" => self.notes_game_size,
+            "notes_pc_size" => self.notes_pc_size,
+            "panel_size" => self.panel_size,
+            _ => 1.0,
+        }
+    }
+
+    /// The part's size on top of the zoom it has on the monitor
+    /// (screen::ui). As the screen: as made.
+    pub fn size_of(&self, part: &str) -> f32 {
+        if self.as_screen(part) { Config::default().own_size_of(part) } else { self.own_size_of(part) }
+    }
+
     /// The shell's own zoom on a monitor of `px` pixels (as Hyprland lays
     /// them out, its scale included) and `mm` millimetres.
     pub fn ui_scale(&self, px: (f64, f64), hypr_scale: f64, mm: (f64, f64)) -> f32 {
-        self.scale_by(self.ui_zoom, 1.0, px, hypr_scale, mm)
+        self.scale_by(self.ui_zoom, LEAST, px, hypr_scale, mm)
     }
 
     /// The same with another size of the user's, `zoom`, and down to `least`.
@@ -800,20 +854,18 @@ impl Config {
         if let Some(f) = fixed {
             return f.clamp(0.5, 4.0) as f32;
         }
-        let (mut pw, mut ph) = mm;
+        let (pw, ph) = mm;
         // Unknown size (projectors, some TVs): as laid out.
         if pw <= 0.0 || ph <= 0.0 || px.0 <= 0.0 {
             return zoom.clamp(0.5, 4.0);
         }
-        // A rotated panel reports its size as mounted.
-        if (px.0 > px.1) != (pw > ph) {
-            std::mem::swap(&mut pw, &mut ph);
-        }
-        let diag = (pw * pw + ph * ph).sqrt() / 25.4;
-        let ppi = px.0 / (pw / 25.4);
+        // Across: whichever way it is turned, and the sides may be rounded.
+        let diag = pw.hypot(ph) / 25.4;
+        let ppi = px.0.hypot(px.1) / diag;
         // Hyprland's own scale already made things this much bigger.
-        let z = ppi / target_ppi(diag) / hypr_scale.max(0.1) * zoom as f64;
-        ((z * 20.0).round() / 20.0).clamp(least, 4.0) as f32
+        let scale = hypr_scale.max(0.1);
+        let z = (ppi / target_ppi(diag) / scale).min(px.0.min(px.1) / scale / ROOM) * zoom as f64;
+        ((z * 100.0).round() / 100.0).clamp(least, 4.0) as f32
     }
 }
 
@@ -834,6 +886,17 @@ pub fn set_menu_zoom(id: &str, zoom: f64) -> anyhow::Result<()> {
     map.insert(id.to_owned(), (zoom * 100.0).round() / 100.0);
     let table: toml_edit::InlineTable = map.iter().map(|(k, v)| (k.as_str(), toml_edit::Value::from(*v))).collect();
     set("menu_zoom", toml_edit::value(table))
+}
+
+/// A part of the shell is as big as the screen's setting says, or has its own size.
+pub fn set_as_screen(part: &str, on: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(SIZED.contains(&part), "no such part: {part}");
+    let mut own = Config::load().own_size;
+    own.retain(|p| p != part);
+    if !on {
+        own.push(part.to_owned());
+    }
+    set("own_size", toml_edit::value(own.iter().map(String::as_str).collect::<toml_edit::Array>()))
 }
 
 /// Where and how wide the keyboard is on a monitor.
@@ -872,16 +935,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sizes_as_the_screen() {
+        let mut c = Config { bar_size: 1.2, bar_size_pc: Some(1.6), ..Config::default() };
+        assert_eq!((c.bar_side(true).size, c.bar_side(false).size), (1.0, 1.0));
+        c.own_size = vec!["bar_size_pc".into()];
+        assert_eq!((c.bar_side(true).size, c.bar_side(false).size), (1.0, 1.6));
+        // Not set apart yet: the game one's.
+        c.bar_size_pc = None;
+        assert_eq!(c.bar_side(false).size, 1.2);
+        c.notes_pc_size = 0.8;
+        assert_eq!(c.size_of("notes_pc_size"), 1.0);
+    }
+
+    #[test]
     fn ui_scale_by_size() {
         let c = Config::default();
         // ROG Ally: 7", 1080p.
-        assert_eq!(c.ui_scale((1920.0, 1080.0), 1.0, (150.0, 90.0)), 1.55);
+        assert_eq!(c.ui_scale((1920.0, 1080.0), 1.0, (150.0, 90.0)), 1.52);
         // The same at Hyprland scale 1.5: little left to do.
-        assert_eq!(c.ui_scale((1920.0, 1080.0), 1.5, (150.0, 90.0)), 1.05);
-        // 24" 1080p desk monitor.
-        assert_eq!(c.ui_scale((1920.0, 1080.0), 1.0, (531.0, 299.0)), 1.0);
-        // 27" 4K.
-        assert_eq!(c.ui_scale((3840.0, 2160.0), 1.0, (597.0, 336.0)), 1.55);
+        assert_eq!(c.ui_scale((1920.0, 1080.0), 1.5, (150.0, 90.0)), 1.02);
+        // Points an inch: one for the monitors, whatever their scale; the
+        // laptop beside them a fifth smaller, at any scale too.
+        let desk = [
+            ((1920.0, 1080.0), 1.0, (531.0, 299.0), 96.0),
+            ((3840.0, 2160.0), 1.0, (597.0, 336.0), 96.0),
+            ((3440.0, 1440.0), 1.0, (797.0, 334.0), 96.0),
+            ((2560.0, 1600.0), 1.6, (340.0, 220.0), 115.3),
+            ((1600.0, 2560.0), 1.3333, (220.0, 340.0), 115.3),
+        ];
+        type Two = (f64, f64);
+        let desk: [(Two, f64, Two, f64); 5] = desk;
+        for (px, scale, mm, want) in desk {
+            let ppi = px.0.hypot(px.1) / (mm.0.hypot(mm.1) / 25.4);
+            let got = ppi / (c.ui_scale(px, scale, mm) as f64 * scale);
+            assert!((got / want - 1.0).abs() < 0.01, "{px:?}: {got}");
+        }
+        // A TV across the room: bigger, but all of a window fits.
+        assert_eq!(c.ui_scale((3840.0, 2160.0), 1.0, (1210.0, 680.0)), 2.98);
         // Unknown size.
         assert_eq!(c.ui_scale((1920.0, 1080.0), 1.0, (0.0, 0.0)), 1.0);
     }

@@ -144,7 +144,7 @@ impl Agent {
             id: cookie.to_owned(),
             kind: Kind::Password,
             output: s.output,
-            ui: s.menu,
+            ui: s.ui,
             message,
             who,
             command,

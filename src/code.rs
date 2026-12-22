@@ -137,7 +137,7 @@ async fn ask(window: &Sender<Cmd>, v: &Value, id: String) -> Result<mpsc::Unboun
             id,
             kind: Kind::Code { new },
             output: s.output,
-            ui: s.menu,
+            ui: s.ui,
             message: if new {
                 "Придумайте код от 6 до 16 нажатий: крестовина, A, B, X, Y, LB, RB, LT и RT. Им можно будет отвечать sudo вместо пароля.".into()
             } else {

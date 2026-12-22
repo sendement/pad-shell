@@ -19,13 +19,14 @@ const ROOM: (f64, f64) = (1280.0, 720.0);
 const LEAST: (f64, f64) = (960.0, 540.0);
 
 /// Logical px an inch should hold on a screen with this diagonal (inches):
-/// by how far away such screens are looked at. As lenta has it.
-fn per_inch(diag: f64) -> f64 {
+/// by how far away such screens are looked at. As lenta has it, but for
+/// laptops: beside a monitor all on them looked a fifth too big.
+pub fn per_inch(diag: f64) -> f64 {
     const AT: [(f64, f64); 10] = [
         (7.0, 190.0),
         (10.0, 160.0),
-        (14.0, 128.0),
-        (16.0, 120.0),
+        (14.0, 150.0),
+        (16.0, 140.0),
         (24.0, 108.0),
         (36.0, 108.0),
         (43.0, 80.0),
@@ -43,6 +44,32 @@ fn per_inch(diag: f64) -> f64 {
         }
     }
     AT[AT.len() - 1].1
+}
+
+/// The screen's size in mm as its EDID has it by the mode; Hyprland's is in
+/// whole centimetres, and some makers round them badly.
+fn exact(name: &str, told: (f64, f64)) -> (f64, f64) {
+    type Known = HashMap<(String, u64, u64), (f64, f64)>;
+    static KNOWN: std::sync::Mutex<Option<Known>> = std::sync::Mutex::new(None);
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (name.to_owned(), told.0 as u64, told.1 as u64);
+    *known.get_or_insert_default().entry(key).or_insert_with(|| {
+        let edid = std::fs::read_dir("/sys/class/drm").ok().and_then(|d| {
+            let of = d.flatten().find(|e| e.file_name().to_string_lossy().split_once('-').is_some_and(|(_, port)| port == name))?;
+            std::fs::read(of.path().join("edid")).ok()
+        });
+        edid.and_then(|e| edid_mm(&e, told)).unwrap_or(told)
+    })
+}
+
+/// The first mode's picture size, if it is about what the monitor says of
+/// itself (some put the shape there, or nothing).
+fn edid_mm(edid: &[u8], told: (f64, f64)) -> Option<(f64, f64)> {
+    let d = edid.get(54..72)?;
+    let of = |low: u8, high: u8| (low as u32 | (high as u32) << 8) as f64;
+    let mm = (of(d[12], d[14] >> 4), of(d[13], d[14] & 15));
+    let near = |a: f64, b: f64| (a - b).abs() <= b * 0.06;
+    (d[0] | d[1] != 0 && near(mm.0, told.0) && near(mm.1, told.1)).then_some(mm)
 }
 
 /// A monitor as Hyprland tells of it.
@@ -86,14 +113,14 @@ impl Mon {
         Some(Mon {
             rates: rates(modes.filter_map(|m| m.strip_prefix(&at)?.trim_end_matches("Hz").parse().ok())),
             title: title(m),
-            name,
             id,
             px: (px.0 > 0 && px.1 > 0).then_some(px)?,
-            mm: (m["physicalWidth"].as_f64().unwrap_or(0.0), m["physicalHeight"].as_f64().unwrap_or(0.0)),
+            mm: exact(&name, (m["physicalWidth"].as_f64().unwrap_or(0.0), m["physicalHeight"].as_f64().unwrap_or(0.0))),
             hz: m["refreshRate"].as_f64().unwrap_or(60.0),
             scale: m["scale"].as_f64().unwrap_or(1.0),
             at: (m["x"].as_f64().unwrap_or(0.0), m["y"].as_f64().unwrap_or(0.0)),
             transform: m["transform"].as_i64().unwrap_or(0),
+            name,
             focused: m["focused"].as_bool() == Some(true),
         })
     }
@@ -112,9 +139,15 @@ impl Mon {
     /// The shell's zoom for its panel, apps menu and windows here.
     pub fn menu(&self, cfg: &Config) -> f32 {
         let zoom = self.menu_zoom(cfg);
-        // What suits the screen is never less than 1; the user may want it.
-        let least = (zoom as f64).clamp(0.5, 1.0);
+        // Never too small by itself; the user may want it.
+        let least = (zoom as f64 * crate::config::LEAST).clamp(0.4, crate::config::LEAST);
         cfg.scale_by(zoom, least, (self.px.0 as f64, self.px.1 as f64), self.scale, self.mm)
+    }
+
+    /// The zoom here of a part of the shell (config::SIZED), before its own
+    /// size; "": of one that has none.
+    pub fn ui(&self, cfg: &Config, part: &str) -> f32 {
+        if cfg.as_screen(part) { self.menu(cfg) } else { cfg.ui_scale((self.px.0 as f64, self.px.1 as f64), self.scale, self.mm) }
     }
 
     /// The keyboard here: its width, middle and gap below, of the screen.
@@ -128,7 +161,7 @@ impl Mon {
     /// As wide as a handheld's whole screen: on a big one a part of it.
     pub fn osk_default(&self) -> [f32; 3] {
         let d = Config::default();
-        let ui = d.scale_by(1.0, 1.0, (self.px.0 as f64, self.px.1 as f64), self.scale, self.mm);
+        let ui = d.scale_by(1.0, crate::config::LEAST, (self.px.0 as f64, self.px.1 as f64), self.scale, self.mm);
         let w = 1100.0 * ui / self.logical().0.max(1.0) as f32;
         [if self.built_in() { d.osk_width } else { w.clamp(0.3, d.osk_width) }, d.osk_x, d.osk_y]
     }
@@ -319,6 +352,11 @@ pub fn named(output: &str) -> Option<Mon> {
 /// As Hyprland reports it.
 pub fn read(m: &Value) -> Option<Mon> {
     Mon::read(m)
+}
+
+/// `Mon::ui` of a monitor as Hyprland reports it.
+pub fn ui(m: &Value, cfg: &Config, part: &str) -> f32 {
+    Mon::read(m).map_or(1.0, |m| m.ui(cfg, part))
 }
 
 pub fn monitors() -> Vec<Mon> {
@@ -574,16 +612,33 @@ mod tests {
     }
 
     #[test]
+    fn size_by_edid() {
+        let mut e = [0u8; 128];
+        // The Xiaomi 34": 81 × 35 cm by its first lines, 797 × 334 mm by the mode.
+        e[54..72].copy_from_slice(&[0x20, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1d, 0x4e, 0x31, 0, 0, 0]);
+        assert_eq!(edid_mm(&e, (810.0, 350.0)), Some((797.0, 334.0)));
+        // Not of this screen; a line of text in place of the mode.
+        assert_eq!(edid_mm(&e, (600.0, 340.0)), None);
+        e[54] = 0;
+        e[55] = 0;
+        assert_eq!(edid_mm(&e, (810.0, 350.0)), None);
+        assert_eq!(edid_mm(&[], (810.0, 350.0)), None);
+    }
+
+    #[test]
     fn menus_and_keyboard_by_monitor() {
         let mut own = mon("eDP-1", (1920, 1080), (150.0, 90.0));
         own.scale = 1.5;
         let big = mon("DP-2", (3440, 1440), (810.0, 350.0));
         // Made bigger for the handheld: the big one stays as suits it.
         let mut cfg = Config { ui_zoom: 1.5, osk_width: 0.87, ..Config::default() };
-        assert_eq!((own.menu(&cfg), big.menu(&cfg)), (1.55, 1.05));
+        assert_eq!((own.menu(&cfg), big.menu(&cfg)), (1.52, 1.12));
         assert_eq!(own.osk(&cfg)[0], 0.87);
         assert!((0.3..0.4).contains(&big.osk(&cfg)[0]));
         cfg.menu_zoom.insert("a".into(), 0.8);
-        assert_eq!(big.menu(&cfg), 0.8);
+        assert_eq!(big.menu(&cfg), 0.89);
+        // One with its own size does not follow the screen's setting.
+        cfg.own_size = vec!["dash_size".into()];
+        assert_eq!((big.ui(&cfg, "bar_size"), big.ui(&cfg, "dash_size"), big.ui(&cfg, "")), (0.89, 1.68, 0.89));
     }
 }

@@ -380,7 +380,7 @@ impl Start {
         self.surf = Some(Surf { layer, viewport, frac, win: None, egl: None, size: (0, 0), scale: 1.0, ready: false, pending: false });
         self.shown = Some(Shown {
             output: o.output.clone(),
-            ui: (o.ui * cfg.start_size.clamp(0.5, 2.0)).max(0.1),
+            ui: (crate::screen::named(&o.output).map_or(o.ui, |m| m.ui(&cfg, "start_size")) * cfg.size_of("start_size").clamp(0.5, 2.0)).max(0.1),
             base: o.ui.max(0.1),
             style: if STYLES.iter().any(|s| s.0 == cfg.start_style) { cfg.start_style } else { "win11".into() },
             height: cfg.start_height.clamp(0.3, 1.0),

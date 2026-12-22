@@ -395,7 +395,7 @@ fn gather(k: &mut Known) -> Option<Data> {
     let cfg = Config::load();
     let (mons, clients, layers) = (ask("monitors")?, ask("clients")?, ask("layers")?);
     let open = windows(&clients);
-    let size = cfg.dash_size.clamp(0.5, 2.0);
+    let size = cfg.size_of("dash_size").clamp(0.5, 2.0);
     let grow = cfg.dash_grow.clamp(1.0, 2.5);
     let mut px = 32.0f64;
     let mons: Vec<Mon> = mons
@@ -404,7 +404,7 @@ fn gather(k: &mut Known) -> Option<Data> {
         .map(|m| {
             let f = |k: &str| m[k].as_f64().unwrap_or(0.0);
             let scale = f("scale").max(0.1);
-            let ui = cfg.ui_scale((f("width"), f("height")), scale, (f("physicalWidth"), f("physicalHeight")));
+            let ui = crate::screen::ui(m, &cfg, "dash_size");
             let on = if crate::profile::of_monitor(m) == "pc" { cfg.dash_pc } else { cfg.dash_game };
             if on {
                 px = px.max((ICON * ui * size * grow) as f64 * scale);

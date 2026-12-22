@@ -142,7 +142,7 @@ async fn answer(s: UnixStream, window: Sender<Cmd>) -> Result<()> {
             id: id.clone(),
             kind: Kind::Password,
             output: place.output,
-            ui: place.menu,
+            ui: place.ui,
             message: "Для обновления системы нужны права администратора".into(),
             who: Some("Обновление".into()),
             command,

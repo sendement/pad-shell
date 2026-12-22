@@ -44,6 +44,43 @@ pub struct Rumble {
     pub long: Duration,
 }
 
+/// What a thumb on a trackpad feels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Feel {
+    /// It moves; the wheel turned by a step.
+    Move,
+    Wheel,
+    /// Another cell, line or way is under it.
+    Step,
+    /// It was pressed, let go of.
+    Press,
+    Release,
+}
+
+/// The controller's thread, for trying a click out.
+static TELL: std::sync::Mutex<Option<Sender<Shake>>> = std::sync::Mutex::new(None);
+
+/// Clicks so under both thumbs, now.
+pub fn try_out(what: Feel, gain: i8) {
+    if let Ok(t) = TELL.lock()
+        && let Some(t) = t.as_ref()
+    {
+        for i in 0..2 {
+            let _ = t.send(Shake::Try(i, what, gain));
+        }
+    }
+}
+
+/// What a pad is told to do.
+#[derive(Debug, Clone, Copy)]
+pub enum Shake {
+    Rumble(Rumble),
+    /// On this trackpad (as `Ev::Touch` counts them), so strong (dB).
+    Feel(usize, Feel, i8),
+    /// The same, whatever was felt before it.
+    Try(usize, Feel, i8),
+}
+
 const VALVE: u32 = 0x28de;
 const USB: u32 = 0x1302;
 const BLE: u32 = 0x1303;
@@ -261,6 +298,15 @@ impl Pad {
         let ([a, b], [c, d]) = (strong.to_le_bytes(), weak.to_le_bytes());
         let _ = self.file.write_all(&[0x80, 0, 0, 0, a, b, 0, c, d, 0]);
     }
+
+    fn feel(&mut self, i: usize, what: Feel, gain: i8) {
+        let _ = self.file.write_all(&click(i, what, gain));
+    }
+}
+
+/// The report for it: the side (0: the left one), which of its own, dB.
+fn click(i: usize, what: Feel, gain: i8) -> [u8; 4] {
+    [0x82, (i == 0) as u8, if what == Feel::Press { 2 } else { 1 }, gain as u8]
 }
 
 /// Vendor, product and the USB interface of a hidraw node.
@@ -292,19 +338,23 @@ pub fn here() -> bool {
     nodes().iter().any(|n| n.1)
 }
 
-pub fn spawn(tx: UnboundedSender<Ev>) -> Sender<Rumble> {
+pub fn spawn(tx: UnboundedSender<Ev>) -> Sender<Shake> {
     let (rtx, rrx) = channel();
+    if let Ok(mut t) = TELL.lock() {
+        *t = Some(rtx.clone());
+    }
     if let Err(e) = std::thread::Builder::new().name("steampad".into()).spawn(move || run(tx, rrx)) {
         log::warn!("steam controller: {e}");
     }
     rtx
 }
 
-fn run(tx: UnboundedSender<Ev>, rumble: Receiver<Rumble>) {
+fn run(tx: UnboundedSender<Ev>, asked: Receiver<Shake>) {
     let mut pads: Vec<Pad> = Vec::new();
     let mut looked: Option<Instant> = None;
     let mut shake: Option<(Rumble, Instant)> = None;
     let mut sent = Instant::now();
+    let mut felt = Instant::now();
     loop {
         if looked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             looked = Some(Instant::now());
@@ -318,7 +368,24 @@ fn run(tx: UnboundedSender<Ev>, rumble: Receiver<Rumble>) {
                 }
             }
         }
-        while let Ok(r) = rumble.try_recv() {
+        while let Ok(r) = asked.try_recv() {
+            let r = match r {
+                Shake::Rumble(r) => r,
+                Shake::Try(i, what, gain) => {
+                    pads.iter_mut().filter(|p| p.last.is_some()).for_each(|p| p.feel(i, what, gain));
+                    continue;
+                }
+                Shake::Feel(i, what, gain) => {
+                    // By Bluetooth some 45 reports a second get through, the
+                    // rest would come later and later.
+                    let apart = match what { Feel::Press => 12, _ if shake.is_some() => 60, _ => 30 };
+                    if IN_HAND.load(Ordering::SeqCst) == STEAM && felt.elapsed() >= Duration::from_millis(apart) {
+                        felt = Instant::now();
+                        pads.iter_mut().filter(|p| p.last.is_some()).for_each(|p| p.feel(i, what, gain));
+                    }
+                    continue;
+                }
+            };
             // The new one now, and not when the old one is due again.
             if IN_HAND.load(Ordering::SeqCst) != STEAM && (r.strong, r.weak) != (0, 0) {
                 continue;
@@ -412,6 +479,12 @@ mod tests {
         r[0] = 0x45;
         assert_eq!(Sense::read(&r).unwrap().stamp, None);
         assert!(Sense::read(&r[..40]).is_none());
+    }
+
+    #[test]
+    fn a_click_under_the_thumb() {
+        assert_eq!(click(1, Feel::Step, -12), [0x82, 0, 1, 0xf4]);
+        assert_eq!(click(0, Feel::Press, 3), [0x82, 1, 2, 3]);
     }
 
     fn key(k: KeyCode, v: i32) -> Ev {

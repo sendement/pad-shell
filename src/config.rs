@@ -374,6 +374,18 @@ pub struct Config {
     /// A trackpad pressed so hard is a finger's touch, % of what makes it
     /// click.
     pub finger_press: f32,
+    /// Clicks of a trackpad under the thumb: "off", "weak", "medium",
+    /// "strong" or "own"; of moving on it too.
+    pub pad_clicks: String,
+    pub pad_clicks_move: bool,
+    /// With "own": how strong each is, 0 (none) to 100, and how much of the
+    /// trackpad's width is between two of moving, %.
+    pub pad_click_move: f32,
+    pub pad_click_wheel: f32,
+    pub pad_click_step: f32,
+    pub pad_click_press: f32,
+    pub pad_click_release: f32,
+    pub pad_click_way: f32,
     /// Swipes from the bottom and top edges.
     pub gestures: bool,
     /// How tall the edges that take swipes are (logical px). They take every
@@ -608,6 +620,14 @@ impl Default for Config {
             finger_curve: 2.0,
             finger_size: 1.0,
             finger_press: 50.0,
+            pad_clicks: "medium".into(),
+            pad_clicks_move: true,
+            pad_click_move: 50.0,
+            pad_click_wheel: 65.0,
+            pad_click_step: 65.0,
+            pad_click_press: 75.0,
+            pad_click_release: 50.0,
+            pad_click_way: 7.0,
             gestures: true,
             gesture_edge: 6.0,
             osk_layouts: vec!["EN".into(), "RU".into()],
@@ -851,6 +871,20 @@ impl BarSide {
     }
 }
 
+/// How strong what a thumb feels is (dB; None: not at all), in `Feel`'s
+/// order, and how far it moves between two clicks (its trackpad is 2 wide).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Clicks {
+    gain: [Option<i8>; 5],
+    pub way: f32,
+}
+
+impl Clicks {
+    pub fn of(&self, what: crate::steampad::Feel) -> Option<i8> {
+        self.gain[what as usize]
+    }
+}
+
 impl Config {
     /// The blur under the dock and under the control panel.
     pub fn blurs(&self) -> (bool, bool) {
@@ -902,6 +936,29 @@ impl Config {
             parts: self.bar_parts_game.unwrap_or(pc.parts),
             aligns: self.bar_align_game.clone().unwrap_or_else(|| pc.aligns.clone()),
             ..pc
+        }
+    }
+
+    /// How strong one's own clicks are, percents: of moving, a wheel's step,
+    /// another cell, a press, letting go.
+    pub fn own_clicks(&self) -> [f32; 5] {
+        [self.pad_click_move, self.pad_click_wheel, self.pad_click_step, self.pad_click_press, self.pad_click_release]
+    }
+
+    /// What is felt under a thumb on a trackpad.
+    pub fn clicks(&self) -> Clicks {
+        let all = |gain: i8| {
+            let moves = Some(gain).filter(|_| self.pad_clicks_move);
+            // Letting go is felt less, or it is like another press.
+            Clicks { gain: [moves, moves, Some(gain), Some(gain), Some(gain - 8)], way: 0.14 }
+        };
+        match self.pad_clicks.as_str() {
+            "off" => Clicks { gain: [None; 5], way: 0.14 },
+            "weak" => all(-12),
+            "strong" => all(4),
+            // From -24 dB, hardly there, to 6, the most it can.
+            "own" => Clicks { gain: self.own_clicks().map(|v| (v >= 1.0).then(|| (v.min(100.0) * 0.3 - 24.0).round() as i8)), way: self.pad_click_way.clamp(2.0, 25.0) / 50.0 },
+            _ => all(-4),
         }
     }
 

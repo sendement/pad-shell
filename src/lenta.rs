@@ -750,6 +750,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "scroll_speed" => config::set("scroll_speed", toml_edit::value(v.as_f64().unwrap_or(15.0).round())),
         "finger_speed" => config::set("finger_speed", toml_edit::value(v.as_f64().unwrap_or(1200.0).round())),
         "finger_curve" => config::set("finger_curve", toml_edit::value((v.as_f64().unwrap_or(20.0)).round() / 10.0)),
+        id if id.starts_with("pad_click") => crate::remap::set_clicks(id, v).unwrap_or(Ok(())),
         "finger_press" => config::set("finger_press", toml_edit::value(v.as_f64().unwrap_or(50.0).round())),
         "finger_size" => config::set("finger_size", toml_edit::value(v.as_f64().unwrap_or(100.0).round() / 100.0)),
         "profile" => {
@@ -1714,7 +1715,7 @@ fn trigger(cfg: &Config) -> &str {
 
 fn finger_set_page(l: &Lang) -> Value {
     let cfg = Config::load();
-    let items = vec![
+    let mut items = vec![
         json!({ "type": "text", "text": l.t(
             "A Steam Controller's trackpads are fingers by themselves, with these settings: slide to move, press on the trackpad to touch. A DualSense's touchpad too, each half a finger. They can be a mouse or a wheel instead, on the desktop too: Gamepad in games. Where Steam rules the pad, they are Steam's.",
             "Трекпады Steam Controller — пальцы сами по себе, с этими же настройками: веди, чтобы двигать, надави на трекпад, чтобы коснуться. Тачпад DualSense тоже: каждая половина — свой палец. Их можно сделать мышью или прокруткой, это действует и на рабочем столе: «Геймпад в играх». Где геймпадом управляет Steam, трекпады остаются ему.") }),
@@ -1738,6 +1739,7 @@ fn finger_set_page(l: &Lang) -> Value {
         }),
         json!({ "type": "link", "page": "finger_look", "label": l.t("Circle look", "Вид кружков"), "value": "" }),
     ];
+    items.extend(crate::remap::clicks_items(l, true));
     json!({ "title": l.t("Finger", "Палец"), "items": items })
 }
 

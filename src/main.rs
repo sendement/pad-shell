@@ -512,6 +512,9 @@ async fn main() -> anyhow::Result<()> {
     let mut bar_mode = bar::PadMode::Games;
 
     loop {
+        // The panel and the apps menu go by a wheel and a mouse as well; a
+        // keyboard, a password and the switcher are for fingers.
+        pad::POINTED.store((panel_open || start_open) && !osk_open && !auth_open && !ui_open && !locked, std::sync::atomic::Ordering::SeqCst);
         let mode = if desk_on {
             bar::PadMode::Desk
         } else if fingers_on {

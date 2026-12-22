@@ -362,12 +362,25 @@ pub async fn pointer_to_front(h: &mut Hypr, output: &str, finger: Option<(f32, f
     let w = h.json("activewindow").await?;
     let two = |v: &serde_json::Value| Some((v[0].as_f64()? as f32, v[1].as_f64()? as f32));
     let (at, size) = (two(&w["at"]).context("no window in front")?, two(&w["size"]).context("no size")?);
+    pointer_into(h, at, size, output, finger).await
+}
+
+/// The same, for the shell's own screen: it covers the monitor in front.
+pub async fn pointer_to_screen(h: &mut Hypr, output: &str, finger: Option<(f32, f32)>) -> Result<()> {
+    let s = finger_setup(h).await?;
+    let at = corner(&h.json("monitors").await?, &s.output).context("no such monitor")?;
+    pointer_into(h, at, s.screen, output, finger).await
+}
+
+fn corner(mons: &serde_json::Value, output: &str) -> Option<(f32, f32)> {
+    let m = mons.as_array()?.iter().find(|m| m["name"].as_str() == Some(output))?;
+    Some((m["x"].as_f64()? as f32, m["y"].as_f64()? as f32))
+}
+
+async fn pointer_into(h: &mut Hypr, at: (f32, f32), size: (f32, f32), output: &str, finger: Option<(f32, f32)>) -> Result<()> {
     let p = h.json("cursorpos").await?;
     let pointer = (p["x"].as_f64().unwrap_or(-1.0) as f32, p["y"].as_f64().unwrap_or(-1.0) as f32);
-    let mons = h.json("monitors").await?;
-    let m = mons.as_array().and_then(|a| a.iter().find(|m| m["name"].as_str() == Some(output)));
-    let corner = m.and_then(|m| Some((m["x"].as_f64()? as f32, m["y"].as_f64()? as f32)));
-    let finger = finger.zip(corner).map(|(f, c)| (f.0 + c.0, f.1 + c.1));
+    let finger = finger.zip(corner(&h.json("monitors").await?, output)).map(|(f, c)| (f.0 + c.0, f.1 + c.1));
     if let Some((x, y)) = crate::finger::scroll_at(at, size, finger, pointer) {
         h.dispatch(&format!("hl.dsp.cursor.move({{ x = {}, y = {} }})", x.round(), y.round())).await?;
         // For the window to learn of it before the wheel turns.

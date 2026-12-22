@@ -11,7 +11,7 @@
 //! those hidden): then it is the game's, and only Guide is ours.
 
 use crate::gyro;
-use crate::steampad::{self, Ev, Rumble, State, Thumb};
+use crate::steampad::{self, Ev, Rumble, Shake, State, Thumb};
 use evdev::{
     AbsoluteAxisCode, Device, EventSummary, EventType, FFEffect, FFEffectData, FFEffectKind, FFReplay, FFTrigger, KeyCode, MiscCode, PropType,
     SynchronizationCode,
@@ -533,7 +533,7 @@ impl Pad {
 }
 
 /// `held`: the shell has the pad.
-pub fn spawn(tx: UnboundedSender<Ev>, held: Arc<AtomicBool>) -> Sender<Rumble> {
+pub fn spawn(tx: UnboundedSender<Ev>, held: Arc<AtomicBool>) -> Sender<Shake> {
     let (rtx, rrx) = channel();
     if let Err(e) = std::thread::Builder::new().name("sonypad".into()).spawn(move || run(tx, held, rrx)) {
         log::warn!("sony pad: {e}");
@@ -541,7 +541,7 @@ pub fn spawn(tx: UnboundedSender<Ev>, held: Arc<AtomicBool>) -> Sender<Rumble> {
     rtx
 }
 
-fn run(tx: UnboundedSender<Ev>, held: Arc<AtomicBool>, rumble: Receiver<Rumble>) {
+fn run(tx: UnboundedSender<Ev>, held: Arc<AtomicBool>, asked: Receiver<Shake>) {
     let mut pads: Vec<Pad> = Vec::new();
     let mut looked: Option<Instant> = None;
     // Which of them was used last: another one lying beside does not turn.
@@ -557,7 +557,9 @@ fn run(tx: UnboundedSender<Ev>, held: Arc<AtomicBool>, rumble: Receiver<Rumble>)
             p.take(!native());
         }
         let mine = steampad::IN_HAND.load(Ordering::SeqCst) == steampad::SONY;
-        while let Ok(r) = rumble.try_recv() {
+        while let Ok(r) = asked.try_recv() {
+            // Its touchpad has nothing to click with.
+            let Shake::Rumble(r) = r else { continue };
             for p in pads.iter_mut().filter(|_| mine || (r.strong, r.weak) == (0, 0)) {
                 p.rumble(r);
             }

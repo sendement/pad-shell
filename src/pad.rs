@@ -621,15 +621,20 @@ impl Out {
 }
 
 /// Scrolling is to begin: the pointer goes where the wheel is to turn.
+/// The shell's own screen that is up goes by the wheel and the mouse too.
+pub static POINTED: AtomicBool = AtomicBool::new(false);
+
 fn aim(fingers: &mut Fingers, h: &Handle) {
     let Some((output, at)) = fingers.aim_wanted() else { return };
-    if h.held.load(Ordering::SeqCst) {
-        // Over the shell's own screen.
+    let own = h.held.load(Ordering::SeqCst);
+    if own && !POINTED.load(Ordering::SeqCst) {
         return fingers.aimed();
     }
     let tx = h.fingers.clone();
     tokio::spawn(async move {
-        if let Err(e) = crate::actions::pointer_to_front(&mut crate::hypr::Hypr::new(), &output, at).await {
+        let mut hypr = crate::hypr::Hypr::new();
+        let done = if own { crate::actions::pointer_to_screen(&mut hypr, &output, at).await } else { crate::actions::pointer_to_front(&mut hypr, &output, at).await };
+        if let Err(e) = done {
             log::debug!("scrolling: {e:#}");
         }
         let _ = tx.send(FingerCmd::Aimed);
@@ -706,9 +711,11 @@ async fn run(
     hide(None);
     let shakers = [steampad::spawn(ext_tx.clone()), crate::sonypad::spawn(ext_tx, h.held.clone())];
     // Each knows whether it is the one in hand.
-    let shake = |r: steampad::Rumble| shakers.iter().for_each(|s| {
+    let tell = |r: steampad::Shake| shakers.iter().for_each(|s| {
         let _ = s.send(r);
     });
+    let shake = |r: steampad::Rumble| tell(steampad::Shake::Rumble(r));
+    let mut thumbs = [false; 2];
     let mut by_ext = false;
     // Where the axes of each are, and what is to be told of them after the
     // other was taken up.
@@ -821,11 +828,25 @@ async fn run(
                     // A program that gets Steam's copy has them from Steam.
                     let held = h.held.load(Ordering::SeqCst);
                     let ours = !lent && fingers_ok(held, ui, guide_down) && (held || !out.buttons.steams());
+                    fingers.pressing(i, at.map(|t| t.2), ours);
                     // It is told of a lifted thumb as well.
                     let rings = out.buttons.touched(i, at.filter(|_| ours && !held).map(|t| (t.0, t.1)));
                     let at = at.filter(|_| !rings);
-                    // Over the shell's own screen it is a finger always.
-                    let pad = if held { Default::default() } else { out.buttons.pad(i) };
+                    let firm = fingers.firm(i, at.is_some() && !thumbs[i]);
+                    thumbs[i] = at.is_some();
+                    out.buttons.notch = fingers.notch();
+                    // Not while the pad is the PC layout's.
+                    let games = !held && desk.is_none();
+                    let (takes, acts) = out.buttons.surface(i, at.filter(|_| ours && games), firm);
+                    if !acts.is_empty() {
+                        used();
+                        virt.ensure();
+                        out.act(virt.dev(), acts);
+                    }
+                    let at = at.filter(|_| !takes);
+                    // Over the shell's own screen it is the common choice,
+                    // where that screen can take it, or a finger.
+                    let pad = if held { out.buttons.over(i, POINTED.load(Ordering::SeqCst)) } else { finger::Pad { quiet: games && out.buttons.pad(i).quiet, ..out.buttons.pad(i) } };
                     if fingers.rubs(i, &pad) {
                         if fingers.rub(i, at.filter(|_| ours), pad) {
                             used();
@@ -843,6 +864,9 @@ async fn run(
                                 }
                             });
                         }
+                    }
+                    for (i, what, gain) in fingers.felt(out.buttons.felt()) {
+                        tell(steampad::Shake::Feel(i, what, gain));
                     }
                 }
                 // Let go of meanwhile: late ones are for nobody.
@@ -988,7 +1012,7 @@ async fn run(
                 Some(FingerCmd::Buttons(map)) => {
                     let acts = out.buttons.set(map);
                     gyro::WANTED.store(out.buttons.gyro(), Ordering::SeqCst);
-                    if out.buttons.ring().is_some() {
+                    if out.buttons.rings() {
                         fingers.ring_ready();
                     }
                     out.act(virt.dev(), acts);

@@ -227,7 +227,7 @@ pub(super) fn answer(l: &Lang, page: &str, id: &str, store: &Store) -> Option<Va
 fn lines(l: &Say, layout: &Layout) -> Vec<Value> {
     let info = |label: String, value: String| json!({ "type": "info", "label": label, "value": value });
     let mut all: Vec<Value> = BUTTONS.iter().filter_map(|b| Some(info(l.place(b.0), does(l, layout, b.0, b.1)?))).collect();
-    all.extend(PADS.iter().rev().filter_map(|id| layout.pads.get(*id).map(|r| info(pad_name(l, id).to_owned(), l.t(r.of().2, r.of().3).to_owned()))));
+    all.extend(PADS.iter().rev().filter_map(|id| layout.pads.get(*id).filter(|r| !r.plain()).map(|r| info(pad_name(l, id).to_owned(), r.words(l)))));
     if layout.gyro.when() != When::Never {
         all.push(info(l.t("Aiming by turning the pad", "Прицел поворотом геймпада").to_owned(), layout.gyro.words(l)));
     }

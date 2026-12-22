@@ -27,6 +27,7 @@ use evdev::{
     RelativeAxisCode, UinputAbsSetup,
 };
 use crate::radial;
+use crate::steampad::Feel;
 use smithay_client_toolkit::reexports::calloop::channel;
 use std::time::{Duration, Instant};
 use std::time::SystemTime;
@@ -40,6 +41,9 @@ const DEADZONE: f32 = 0.12;
 /// is never quite still, and shifts as it presses.
 const STILL: f32 = 0.006;
 const PRESSED: f32 = 0.08;
+/// Clicks of a moving thumb are no closer than this, seconds: a controller
+/// takes no more by Bluetooth, and with some left out they would be ragged.
+const APART: f32 = 0.036;
 /// A circle nobody moves goes away.
 const IDLE: Duration = Duration::from_secs(2);
 
@@ -191,11 +195,28 @@ struct Thumb {
     when: Instant,
     /// Of the half a second, smoothed.
     pace: f32,
+    /// Since the last click it felt.
+    way: f32,
 }
 
 impl Thumb {
     fn new(at: (f32, f32)) -> Thumb {
-        Thumb { at, from: at, slack: STILL, when: Instant::now(), pace: 0.0 }
+        Thumb { at, from: at, slack: STILL, when: Instant::now(), pace: 0.0, way: 0.0 }
+    }
+
+    /// Has it gone far enough to feel it?
+    fn notch(&mut self, way: f32) -> bool {
+        let far = self.way >= way.max(self.pace * APART);
+        if far {
+            self.way = 0.0;
+        }
+        far
+    }
+
+    /// The same for a wheel, `step`: how far its step is, `now`: one just was.
+    /// A click a step; too fast for that, evenly without regard to them.
+    fn turned(&mut self, step: f32, now: bool) -> bool {
+        if self.pace * APART > step { self.notch(step) } else { now && self.notch(0.0) }
     }
 
     /// It is at `at` after `dt` seconds: how far the circle goes, of what
@@ -203,6 +224,7 @@ impl Thumb {
     fn go(&mut self, at: (f32, f32), dt: f32, curve: f32) -> (f32, f32) {
         let way = (at.0 - self.at.0).hypot(at.1 - self.at.1);
         self.at = at;
+        self.way += way;
         self.pace += (way / dt - self.pace) * 0.3;
         let (dx, dy) = (at.0 - self.from.0, at.1 - self.from.1);
         let d = dx.hypot(dy);
@@ -225,19 +247,23 @@ pub struct Pad {
     pub sens: f32,
     /// Scrolling the other way: as a wheel, not as paper under the thumb.
     pub turned: bool,
+    /// Its press is not a click: something else is made of it.
+    pub quiet: bool,
 }
 
 impl Default for Pad {
     fn default() -> Pad {
-        Pad { mode: Mode::Finger, sens: 1.0, turned: false }
+        Pad { mode: Mode::Finger, sens: 1.0, turned: false, quiet: false }
     }
 }
 
 /// The pointer's way for half of a trackpad, and the wheel's steps.
 const RUB: f32 = 800.0;
 const STEPS: f32 = 8.0;
-/// So far it is not clear which way one scrolls.
+/// So far it is not clear which way one scrolls; if it seems aside, so far:
+/// a thumb coming down slips a little that way.
 const UNSURE: f32 = 0.04;
+const ASIDE: f32 = 0.15;
 
 /// A thumb on a trackpad that is the mouse or a wheel.
 #[derive(Clone, Copy)]
@@ -246,8 +272,10 @@ struct Rub {
     pad: Pad,
     down: bool,
     came: (f32, f32),
-    /// Scrolling goes one way till the thumb leaves: aside or not.
+    /// Scrolling goes one way at a time: aside or not.
     aside: Option<bool>,
+    /// How far it went lately, aside and up or down.
+    lately: (f32, f32),
     /// Parts of a pixel or a wheel step not sent yet.
     rest: (f32, f32),
     steps: (f32, f32),
@@ -255,7 +283,7 @@ struct Rub {
 
 impl Rub {
     fn new(at: (f32, f32), pad: Pad) -> Rub {
-        Rub { t: Thumb::new(at), pad, down: false, came: at, aside: None, rest: (0.0, 0.0), steps: (0.0, 0.0) }
+        Rub { t: Thumb::new(at), pad, down: false, came: at, aside: None, lately: (0.0, 0.0), rest: (0.0, 0.0), steps: (0.0, 0.0) }
     }
 
     fn button(&self) -> KeyCode {
@@ -270,12 +298,22 @@ impl Rub {
             (x.trunc(), y.trunc())
         };
         if self.pad.mode == Mode::Scroll {
-            if self.aside.is_none() {
+            let was = self.t.at;
+            let Some(aside) = self.aside else {
                 let (dx, dy) = ((at.0 - self.came.0).abs(), (at.1 - self.came.1).abs());
-                if dx.hypot(dy) < UNSURE {
+                let far = dx.hypot(dy);
+                if far < UNSURE || dx > dy && far < ASIDE {
                     return Vec::new();
                 }
-                self.aside = Some(dx > dy);
+                self.aside = Some(dx > dy * 1.5);
+                return self.go(at, dt, curve);
+            };
+            // It turned: so does the scrolling. Aside is seldom meant.
+            let keep = 1.0 - dt / 0.08;
+            self.lately = (self.lately.0 * keep + (at.0 - was.0).abs(), self.lately.1 * keep + (at.1 - was.1).abs());
+            let (x, y) = self.lately;
+            if x + y > ASIDE && if aside { y > x } else { x > y * 2.5 } {
+                self.aside = Some(!aside);
             }
             // Evenly: what is under the thumb goes with it.
             let (gx, gy) = self.t.go(at, dt, 1.0);
@@ -311,6 +349,27 @@ fn wheel(x: f32, y: f32, rest: &mut (f32, f32)) -> Vec<InputEvent> {
     ev
 }
 
+/// A press that was broken off, not by the thumb (the shell took the pad):
+/// till it is let go of it is not a new one, or whatever it opened gets a
+/// press too and closes.
+#[derive(Clone, Copy, Default)]
+struct Press {
+    down: bool,
+    spent: bool,
+}
+
+impl Press {
+    /// How hard the thumb presses (None: it is gone), whoever it is for.
+    fn see(&mut self, press: Option<f32>, firm: f32, ours: bool) {
+        self.down = press.is_some_and(|p| p >= firm * if self.down { 0.6 } else { 1.0 });
+        self.spent = self.down && (self.spent || !ours);
+    }
+
+    fn cut(&mut self) {
+        self.spent = self.down;
+    }
+}
+
 pub struct Fingers {
     setup: Option<Setup>,
     f: [F; FINGERS],
@@ -339,6 +398,10 @@ pub struct Fingers {
     rubs: [Option<Rub>; FINGERS],
     /// Pressed so hard (1: till the trackpad clicks) it is a touch.
     press: f32,
+    pressed: [Press; FINGERS],
+    /// What the thumbs are to feel, and how.
+    feel: Vec<(usize, Feel)>,
+    clicks: crate::config::Clicks,
     pads_only: bool,
     idle: Option<Instant>,
     were: Option<(String, [(f32, f32); FINGERS])>,
@@ -433,6 +496,9 @@ impl Fingers {
             thumbs: [None; FINGERS],
             rubs: [None; FINGERS],
             press: 0.5,
+            pressed: Default::default(),
+            feel: Vec::new(),
+            clicks: Config::load().clicks(),
             pads_only: false,
             idle: None,
             were: None,
@@ -519,9 +585,13 @@ impl Fingers {
         let dt = t.when.elapsed().as_secs_f32().clamp(0.002, 0.05);
         t.when = Instant::now();
         let (gx, gy) = t.go(at, dt, self.curve);
+        let notch = t.notch(self.clicks.way);
         self.thumbs[i] = Some(t);
         if !self.f[i].by_pad {
             return false;
+        }
+        if notch {
+            self.feel.push((i, Feel::Move));
         }
         // The thumb points at a menu's items, the finger stays.
         if self.f[i].menu.is_some() {
@@ -536,7 +606,7 @@ impl Fingers {
             self.place(i, nx, ny);
         }
         // With some give: a drag does not break off.
-        self.thumb_press(i, press >= self.press * if self.f[i].down { 0.6 } else { 1.0 });
+        self.thumb_press(i, !self.pressed[i].spent && press >= self.press * if self.f[i].down { 0.6 } else { 1.0 });
         false
     }
 
@@ -548,7 +618,35 @@ impl Fingers {
         if let Some(t) = &mut self.thumbs[i] {
             (t.from, t.slack) = (t.at, if down { PRESSED } else { STILL });
         }
+        self.feel.push((i, if down { Feel::Press } else { Feel::Release }));
         if down { self.touch_down(i) } else { self.lift(i) }
+    }
+
+    /// The thumb on trackpad `i` presses so hard; it may be not for us.
+    pub fn pressing(&mut self, i: usize, press: Option<f32>, ours: bool) {
+        self.pressed[i].see(press, self.press, ours);
+    }
+
+    /// How hard a trackpad is to be pressed; `came`: a thumb just did, the
+    /// settings may be others by now.
+    pub fn firm(&mut self, i: usize, came: bool) -> f32 {
+        if came {
+            let cfg = Config::load();
+            self.press = (cfg.finger_press / 100.0).clamp(0.1, 1.0);
+            self.clicks = cfg.clicks();
+        }
+        if self.pressed[i].spent { f32::INFINITY } else { self.press }
+    }
+
+    /// What the thumbs are to feel, with `more` of the mapped ones: a
+    /// trackpad, what, how strong (dB).
+    pub fn felt(&mut self, more: Vec<(usize, Feel)>) -> Vec<(usize, Feel, i8)> {
+        let all = std::mem::take(&mut self.feel);
+        all.into_iter().chain(more).filter_map(|(i, f)| Some((i, f, self.clicks.of(f)?))).collect()
+    }
+
+    pub fn notch(&self) -> f32 {
+        self.clicks.way
     }
 
     /// Is the thumb on trackpad `i`, or the one coming to it, a mouse or a
@@ -561,7 +659,7 @@ impl Fingers {
     pub fn rub(&mut self, i: usize, at: Option<(f32, f32, f32)>, pad: Pad) -> bool {
         let Some((x, y, press)) = at else {
             if let Some(r) = self.rubs[i].take() {
-                if r.down {
+                if r.down && !r.pad.quiet {
                     self.click(r.button(), false);
                 }
                 if r.pad.mode == Mode::Scroll {
@@ -571,9 +669,7 @@ impl Fingers {
             return false;
         };
         let Some(mut r) = self.rubs[i] else {
-            let cfg = Config::load();
-            self.curve = cfg.finger_curve.clamp(0.5, 4.0);
-            self.press = (cfg.finger_press / 100.0).clamp(0.1, 1.0);
+            self.curve = Config::load().finger_curve.clamp(0.5, 4.0);
             if pad.mode == Mode::Scroll {
                 self.aim = Aim::Wanted;
             }
@@ -589,13 +685,22 @@ impl Fingers {
         let ev = r.go((x, y), dt, self.curve);
         if !ev.is_empty() {
             let _ = self.mouse.emit(&ev);
+            // A wheel is felt by its steps.
+            let step = |e: &InputEvent| e.event_type() == EventType::RELATIVE && [RelativeAxisCode::REL_WHEEL.0, RelativeAxisCode::REL_HWHEEL.0].contains(&e.code());
+            let notch = if r.pad.mode == Mode::Scroll { r.t.turned(1.0 / (STEPS * r.pad.sens.max(0.01)), ev.iter().any(step)) } else { r.t.notch(self.clicks.way) };
+            if notch {
+                self.feel.push((i, if r.pad.mode == Mode::Scroll { Feel::Wheel } else { Feel::Move }));
+            }
         }
-        let down = press >= self.press * if r.down { 0.6 } else { 1.0 };
+        let down = !self.pressed[i].spent && press >= self.press * if r.down { 0.6 } else { 1.0 };
         if down != r.down {
             r.down = down;
             // The thumb shifts as it presses: the pointer stays.
             (r.t.from, r.t.slack) = (r.t.at, if down { PRESSED } else { STILL });
-            self.click(r.button(), down);
+            if !r.pad.quiet {
+                self.click(r.button(), down);
+                self.feel.push((i, if down { Feel::Press } else { Feel::Release }));
+            }
         }
         self.rubs[i] = Some(r);
         false
@@ -604,6 +709,7 @@ impl Fingers {
     /// The trackpads are not ours now.
     pub fn thumbs_off(&mut self) {
         for i in 0..FINGERS {
+            self.pressed[i].cut();
             self.rub(i, None, Pad::default());
             self.thumb(i, None);
         }
@@ -1037,6 +1143,7 @@ impl Fingers {
     pub fn lift_all(&mut self) {
         for i in 0..FINGERS {
             if self.f[i].down {
+                self.pressed[i].cut();
                 self.lift(i);
             }
             if std::mem::take(&mut self.f[i].trig) {
@@ -1110,6 +1217,82 @@ impl Fingers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thumb_that_slips_aside_still_scrolls() {
+        // As a real one came down, a report each 7.5 ms.
+        const CAME: [(f32, f32); 40] = [(-0.163, 0.535), (-0.151, 0.540), (-0.133, 0.551), (-0.122, 0.552), (-0.110, 0.546), (-0.107, 0.548), (-0.095, 0.535), (-0.091, 0.529), (-0.083, 0.508), (-0.071, 0.459), (-0.047, 0.383), (-0.018, 0.288), (0.014, 0.184), (0.029, 0.139), (0.055, 0.058), (0.075, -0.009), (0.093, -0.055), (0.104, -0.093), (0.117, -0.130), (0.127, -0.167), (0.137, -0.210), (0.143, -0.236), (0.152, -0.289), (0.159, -0.350), (0.165, -0.416), (0.161, -0.485), (0.159, -0.542), (0.151, -0.585), (0.143, -0.619), (0.139, -0.629), (0.127, -0.656), (0.116, -0.677), (0.104, -0.694), (0.092, -0.712), (0.079, -0.728), (0.073, -0.731), (0.060, -0.750), (0.049, -0.761), (0.035, -0.781), (0.024, -0.796)];
+        let turned = |way: &[(f32, f32)]| {
+            let mut r = Rub::new(way[0], Pad { mode: Mode::Scroll, ..Default::default() });
+            let mut sum = (0, 0);
+            for e in way[1..].iter().flat_map(|&at| r.go(at, 0.0075, 1.0)) {
+                if e.code() == RelativeAxisCode::REL_WHEEL_HI_RES.0 {
+                    sum.1 += e.value().abs();
+                } else if e.code() == RelativeAxisCode::REL_HWHEEL_HI_RES.0 {
+                    sum.0 += e.value().abs();
+                }
+            }
+            sum
+        };
+        let (x, y) = turned(&CAME);
+        assert!(y > 400 && x < 60, "{x} {y}");
+        // Aside when it is meant, and back again without letting go.
+        let aside: Vec<_> = (0..60).map(|n| (n as f32 * 0.02 - 0.6, n as f32 * 0.004)).collect();
+        let (x, y) = turned(&aside);
+        assert!(x > 900 && y == 0, "{x} {y}");
+        let more: Vec<_> = aside.iter().copied().chain((0..60).map(|n| (0.6, 0.24 + n as f32 * 0.012))).collect();
+        assert!(turned(&more).1 > 400);
+    }
+
+    #[test]
+    fn clicks_of_a_fast_wheel_are_even() {
+        // Half a trackpad in so many seconds, a report each 7.5 ms.
+        let clicks = |half: f32| {
+            let mut r = Rub::new((0.0, -1.0), Pad { mode: Mode::Scroll, ..Default::default() });
+            let (mut at, mut out) = (-1.0, Vec::new());
+            for n in 0.. {
+                at += 0.0075 / half;
+                if at > 1.0 {
+                    break;
+                }
+                let ev = r.go((0.0, at), 0.0075, 1.0);
+                if r.t.turned(1.0 / STEPS, ev.iter().any(|e| e.code() == RelativeAxisCode::REL_WHEEL.0)) {
+                    out.push(n);
+                }
+            }
+            out.windows(2).map(|w| w[1] - w[0]).collect::<Vec<i32>>()
+        };
+        for half in [0.1, 0.15, 0.2, 0.25] {
+            let gaps = clicks(half);
+            assert!(gaps.len() > 2 && gaps[1..].iter().all(|g| (5..=6).contains(g)), "{half}: {gaps:?}");
+        }
+        // Slowly: one for each step.
+        let gaps = clicks(1.0);
+        assert!(gaps.len() >= 13 && gaps.iter().all(|g| (16..=18).contains(g)), "{gaps:?}");
+    }
+
+    #[test]
+    fn a_press_broken_off_is_not_another() {
+        let mut p = Press::default();
+        p.see(Some(0.9), 0.8, true);
+        assert!(p.down && !p.spent);
+        // The shell takes the pad for what was pressed, and gives it back.
+        p.cut();
+        p.see(Some(1.0), 0.8, false);
+        p.see(Some(1.1), 0.8, true);
+        p.see(Some(0.6), 0.8, true);
+        assert!(p.spent);
+        p.see(Some(0.4), 0.8, true);
+        p.see(Some(0.9), 0.8, true);
+        assert!(p.down && !p.spent);
+        // Nothing to break off.
+        let mut p = Press::default();
+        p.cut();
+        p.see(Some(0.9), 0.8, true);
+        assert!(!p.spent);
+        p.see(None, 0.8, true);
+        assert!(!p.down);
+    }
 
     #[test]
     fn a_trackpad_as_mouse_and_wheel() {

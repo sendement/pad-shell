@@ -1832,7 +1832,12 @@ impl Panel {
         let far = |t: &(String, f32, f32, bool)| if down { t.1 - s.scroll_to > h } else { t.1 + t.2 < s.scroll_to };
         match next.filter(|t| !far(t)) {
             Some(t) => {
-                let grid = |k: &str| lines.iter().any(|l| matches!(l.kind, Kind::Pictures { .. }) && l.has(k));
+                let grid = |k: &str| lines.iter().any(|l| match l.kind {
+                    Kind::Pictures { .. } => l.has(k),
+                    // From elsewhere: to the one chosen.
+                    Kind::Tiles { .. } => l.has(k) && l.has(key),
+                    _ => false,
+                });
                 let to = if grid(&t.0) {
                     // The same place in the next row; from elsewhere, its first.
                     let row: Vec<&str> = s.tops.iter().filter(|x| x.1 == t.1).map(|x| x.0.as_str()).collect();
@@ -1851,6 +1856,14 @@ impl Panel {
                 s.scroll_to = to.clamp(0.0, (all - h).max(0.0));
             }
         }
+    }
+
+    /// Is it the first of the tiles or pictures beside each other?
+    fn starts_row(&self, key: &str) -> bool {
+        self.shown.as_ref().is_some_and(|s| {
+            let y = s.tops.iter().find(|t| t.0 == key).map(|t| t.1);
+            s.tops.iter().find(|t| Some(t.1) == y).is_some_and(|t| t.0 == key)
+        })
     }
 
     /// Left and right on a line.
@@ -1873,25 +1886,22 @@ impl Panel {
                 }
             }
             Kind::Tiles { ref options, .. } => {
-                let i = l.tile(key).and_then(|v| options.iter().position(|o| o.0 == v)).unwrap_or(0) as i64 + sign as i64;
-                match usize::try_from(i).ok().and_then(|i| options.get(i)) {
-                    Some(o) => {
-                        if let Some(s) = &mut self.shown {
-                            s.focus = W::Line(format!("{}={}", l.key, o.0));
-                        }
+                let at = l.tile(key).and_then(|v| options.iter().position(|o| o.0 == v)).unwrap_or(0) as i64;
+                if sign < 0.0 && self.starts_row(key) {
+                    if !again {
+                        self.leave_page();
                     }
-                    None if i < 0 && !again => self.leave_page(),
-                    None => {}
+                } else if let Some(o) = options.get((at + sign as i64).max(0) as usize)
+                    && let Some(s) = &mut self.shown
+                {
+                    s.focus = W::Line(format!("{}={}", l.key, o.0));
+                    s.chase = true;
                 }
             }
             // Along the row and on to the next; left of a row is the way out.
             Kind::Pictures { ref options, .. } => {
                 let at = l.tile(key).and_then(|v| options.iter().position(|o| o.path == v)).unwrap_or(0);
-                let first = self.shown.as_ref().is_some_and(|s| {
-                    let y = s.tops.iter().find(|t| t.0 == key).map(|t| t.1);
-                    s.tops.iter().find(|t| Some(t.1) == y).is_some_and(|t| t.0 == key)
-                });
-                if sign < 0.0 && first {
+                if sign < 0.0 && self.starts_row(key) {
                     if !again {
                         self.leave_page();
                     }
@@ -3652,6 +3662,7 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
             Some(Kind::Tiles { .. }) => "◀ ▶ выбор    A включить    B к разделам",
             Some(Kind::Board { .. }) if s.catch.is_some() => "Нажмите кнопку на геймпаде: она найдётся на картинке",
             Some(Kind::Board { look: Drawn::Keys, .. }) => "A назначить    B к разделам",
+            Some(Kind::Board { look: Drawn::Grid(..), .. }) => "A выбрать действие    B к разделам",
             Some(Kind::Board { spots, .. }) if spots.iter().any(|s| !s.page.is_empty()) => "A настроить    X найти нажатием    B к разделам",
             Some(Kind::Board { .. }) => "A назначить    X найти нажатием    B к разделам",
             Some(Kind::Screens { .. }) => "◀ ▶ экран    ▼ его настройки    B к разделам",
@@ -4150,11 +4161,15 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
         if let Kind::Tiles { value, options } = &l.kind {
             let h = 78.0;
             let gap = 8.0;
-            let one = ((w - gap * (options.len() as f32 - 1.0)) / options.len().max(1) as f32).min(170.0);
+            let wide = |n: usize| (w - gap * (n as f32 - 1.0)) / n.max(1) as f32;
+            // Too narrow to read: in rows.
+            let cols = if wide(options.len()) >= 76.0 { options.len().max(1) } else { (((w + gap) / (100.0 + gap)) as usize).clamp(1, options.len()) };
+            let one = wide(cols).min(170.0);
             for (i, (v, name, note)) in options.iter().enumerate() {
-                let r = Rect::from_min_size(pos2(view.left() + i as f32 * (one + gap), top), vec2(one, h));
+                let row = (i / cols) as f32 * (h + gap);
+                let r = Rect::from_min_size(pos2(view.left() + (i % cols) as f32 * (one + gap), top + row), vec2(one, h));
                 let key = format!("{}={v}", l.key);
-                s.tops.push((key.clone(), y, h, l.live()));
+                s.tops.push((key.clone(), y + row, h, l.live()));
                 if !r.intersects(view) {
                     continue;
                 }
@@ -4168,7 +4183,7 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
                     d.hit(r, W::Line(key), 14.0);
                 }
             }
-            y += h + LINE_GAP + 2.0;
+            y += options.len().div_ceil(cols) as f32 * (h + gap) - gap + LINE_GAP + 2.0;
             continue;
         }
         if let Kind::Pictures { value, options } = &l.kind {
@@ -4905,7 +4920,32 @@ fn profile_icon(p: &Painter, c: Pos2, s: f32, col: Color32, id: &str) {
                 p.add(egui::Shape::line(vec![b + vec2(-0.16 * d, -0.13) * s, b, b + vec2(-0.16 * d, 0.13) * s], pen(s, col)));
             }
         }
-        "none" => {
+        "stickl" | "stickr" => {
+            let d = if id == "stickl" { -1.0 } else { 1.0 };
+            p.circle_stroke(c, s * 0.44, pen(s, col));
+            p.circle_filled(c + vec2(d * s * 0.13, 0.0), s * 0.2, col);
+        }
+        "ring" => {
+            for i in 0..8 {
+                p.circle_filled(c + Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4) * s * 0.4, s * 0.085, col);
+            }
+        }
+        "grid" => {
+            for d in [vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(-1.0, 1.0), vec2(1.0, 1.0)] {
+                p.rect_stroke(Rect::from_center_size(c + d * s * 0.23, Vec2::splat(s * 0.34)), 2.0, pen(s, col), StrokeKind::Middle);
+            }
+        }
+        "weak" | "medium" | "strong" => {
+            p.circle_filled(c, s * 0.11, col);
+            let n = ["weak", "medium", "strong"].iter().position(|x| *x == id).unwrap_or(0);
+            for r in [0.24, 0.38, 0.52].iter().take(n + 1) {
+                for from in [-0.7, std::f32::consts::PI - 0.7] {
+                    arc(p, c, s * r, from, from + 1.4, pen(s, col));
+                }
+            }
+        }
+        "own" => sliders_icon(p, c, s, col),
+        "none" | "off" => {
             p.circle_stroke(c, s * 0.4, pen(s, col));
             p.line_segment([c + vec2(-s, s) * 0.28, c + vec2(s, -s) * 0.28], pen(s, col));
         }

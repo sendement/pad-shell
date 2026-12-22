@@ -30,6 +30,8 @@ impl Style {
 pub enum Look {
     Pad(Style),
     Keys,
+    /// A trackpad in so many columns and rows.
+    Grid(usize, usize),
 }
 
 impl Look {
@@ -38,6 +40,7 @@ impl Look {
         match self {
             Look::Pad(_) => vec2(800.0, 300.0),
             Look::Keys => vec2(768.0, 194.0),
+            Look::Grid(..) => vec2(480.0, 300.0),
         }
     }
 }
@@ -260,10 +263,24 @@ fn keys() -> Vec<Place> {
     out
 }
 
+/// The trackpad, and the names of its cells, line by line.
+const PAD: Rect = Rect { min: pos2(20.0, 10.0), max: pos2(460.0, 290.0) };
+const CELLS: [&str; 12] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"];
+
+fn grid(cols: usize, rows: usize) -> Vec<Place> {
+    let size = PAD.size() / vec2(cols as f32, rows as f32);
+    let one = |(n, id): (usize, &&'static str)| {
+        let at = Rect::from_min_size(PAD.min + size * vec2((n % cols) as f32, (n / cols) as f32), size).shrink(3.0);
+        Place { id, cap: "", at, round: 10.0, slant: 0.0, tag: (at.center(), Align2::CENTER_CENTER, at.width() - 10.0) }
+    };
+    CELLS.iter().take(cols * rows).enumerate().map(one).collect()
+}
+
 pub fn places(look: Look) -> Vec<Place> {
     match look {
         Look::Pad(s) => pad(s),
         Look::Keys => keys(),
+        Look::Grid(cols, rows) => grid(cols, rows),
     }
 }
 
@@ -380,6 +397,9 @@ impl Picture<'_> {
         match self.look {
             Look::Pad(s) => self.pad_body(p, c, s),
             Look::Keys => self.mouse_body(p),
+            Look::Grid(..) => {
+                p.rect(self.rect(PAD.expand(8.0)), 22.0 * self.k, BODY, Stroke::new(1.5 * self.k, EDGE), StrokeKind::Inside);
+            }
         }
         for place in places(self.look) {
             let spot = self.spots.iter().find(|s| bare(&s.id) == place.id && !place.id.is_empty());
@@ -419,7 +439,7 @@ impl Picture<'_> {
             }
         }
         // Over the rest, or a neighbour would cover them.
-        if let Look::Pad(_) = self.look {
+        if let Look::Pad(_) | Look::Grid(..) = self.look {
             for place in places(self.look) {
                 if let Some(s) = self.spots.iter().find(|s| bare(&s.id) == place.id && !s.now.is_empty()) {
                     self.tag(p, &place, &s.now, c);
@@ -484,6 +504,11 @@ impl Picture<'_> {
                     self.words(p, m - vec2(place.slant * 0.25, up) * k, Align2::CENTER_CENTER, place.cap, 13.0, fg, place.at.width());
                 }
             }
+            (Look::Grid(..), _) => {
+                if self.spots.iter().any(|s| s.id == place.id && s.now.is_empty()) {
+                    self.words(p, m, Align2::CENTER_CENTER, "+", 18.0, fg.gamma_multiply(0.5), place.at.width());
+                }
+            }
             (Look::Keys, _) => {
                 let size = if place.cap.chars().count() > 1 { 10.5 } else { 13.0 };
                 self.words(p, m, Align2::CENTER_CENTER, place.cap, size, fg, place.at.width() - 4.0);
@@ -500,7 +525,8 @@ impl Picture<'_> {
             let one = place.at.height() < 30.0;
             let text = if one { format!("{}  {now}", place.cap) } else { now.to_owned() };
             let at = if one { place.at.center() } else { at };
-            self.words(p, self.pos(at), align, &text, 11.0, Color32::WHITE, width);
+            let size = if let Look::Grid(..) = self.look { 16.0 } else { 11.0 };
+            self.words(p, self.pos(at), align, &text, size, Color32::WHITE, width);
             return;
         }
         let i = p.add(Shape::Noop);
@@ -622,7 +648,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    const LOOKS: [Look; 4] = [Look::Pad(Style::Xbox), Look::Pad(Style::Ps), Look::Pad(Style::Steam), Look::Keys];
+    const LOOKS: [Look; 7] = [Look::Grid(2, 1), Look::Grid(2, 3), Look::Grid(4, 3), Look::Pad(Style::Xbox), Look::Pad(Style::Ps), Look::Pad(Style::Steam), Look::Keys];
 
     fn live(look: Look) -> Vec<(String, Rect)> {
         places(look).into_iter().filter(|p| !p.id.is_empty()).map(|p| (p.id.to_owned(), p.at)).collect()

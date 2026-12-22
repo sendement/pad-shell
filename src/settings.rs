@@ -310,7 +310,11 @@ pub fn lines(page: &Value, set: &[(String, Value)], open: Option<&str>) -> Vec<L
                 options: i["options"].as_array().into_iter().flatten().map(|o| Shot { path: s(&o["value"]), name: s(&o["label"]), note: s(&o["note"]) }).collect(),
             },
             "board" => Kind::Board {
-                look: if i["look"] == "keys" { Look::Keys } else { Look::Pad(crate::dummy::Style::named(i["style"].as_str().unwrap_or_default())) },
+                look: match i["look"].as_str() {
+                    Some("keys") => Look::Keys,
+                    Some("grid") => Look::Grid(f("cols", 1.0).max(1.0) as usize, f("rows", 1.0).max(1.0) as usize),
+                    _ => Look::Pad(crate::dummy::Style::named(i["style"].as_str().unwrap_or_default())),
+                },
                 value: s(v),
                 with: i["with"].as_array().into_iter().flatten().map(s).collect(),
                 spots: i["options"]

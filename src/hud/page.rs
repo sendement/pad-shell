@@ -44,13 +44,20 @@ impl Whose {
 
     fn save(&self, values: impl IntoIterator<Item = (String, toml_edit::Item)>) -> anyhow::Result<()> {
         match &self.game {
-            Some(g) => config::set_hud_of(g, values),
+            // Its name too, if it is better known now.
+            Some(g) => {
+                let name = super::recent().filter(|h| h.exe == *g).map(|h| ("title".to_owned(), toml_edit::value(h.title)));
+                config::set_hud_of(g, values.into_iter().chain(name))
+            }
             None => config::set_all(values),
         }
     }
 }
 
-fn title_of(cfg: &Config, exe: &str) -> String {
+fn title_of(cfg: &Config, exe: &str, here: Option<&Here>) -> String {
+    if let Some(h) = here.filter(|h| h.exe == exe) {
+        return h.title.clone();
+    }
     let title = cfg.hud_games.get(exe).and_then(|t| t.get("title")?.as_str()).filter(|t| !t.is_empty());
     title.unwrap_or(exe.trim_end_matches(".exe")).to_owned()
 }
@@ -94,7 +101,7 @@ fn table(place: &std::collections::HashMap<String, [usize; 2]>) -> toml_edit::It
 
 pub fn page(l: &Lang, page: &str) -> Value {
     let cfg = Config::load();
-    let w = whose(page, &cfg, super::here);
+    let w = whose(page, &cfg, super::recent);
     match w.item {
         Some(id) => item_page(l, &w.cfg(&cfg), id),
         None => main_page(l, &cfg, &w),
@@ -102,22 +109,24 @@ pub fn page(l: &Lang, page: &str) -> Value {
 }
 
 /// Whose settings these are, and the way to those of others.
-fn games(l: &Lang, all: &Config, w: &Whose) -> Vec<Value> {
+fn games(l: &Lang, all: &Config, w: &Whose, here: Option<&Here>) -> Vec<Value> {
     let mut items = Vec::new();
-    let here = super::here();
     match &w.game {
         Some(g) => {
-            items.push(json!({ "type": "toggle", "id": "own", "label": format!("{} {}", l.t("Own settings for", "Свои настройки для"), title_of(all, g)), "value": true,
+            items.push(json!({ "type": "toggle", "id": "own", "label": format!("{} {}", l.t("Own settings for", "Свои настройки для"), title_of(all, g, here)), "value": true,
                                "hint": l.t("Off: as for all games", "Выключить — будет как у всех игр") }));
+            if let Some(h) = here.filter(|h| h.exe != *g) {
+                items.push(json!({ "type": "link", "page": "hud", "label": h.title, "value": l.t("running now", "запущена сейчас") }));
+            }
             items.push(json!({ "type": "link", "page": "hud@*", "label": l.t("For all the other games", "Для всех остальных игр") }));
         }
         None => {
-            if let Some(h) = here.as_ref().filter(|h| !all.hud_games.contains_key(&h.exe)) {
+            if let Some(h) = here.filter(|h| !all.hud_games.contains_key(&h.exe)) {
                 items.push(json!({ "type": "toggle", "id": "own", "label": format!("{} {}", l.t("Own settings for", "Свои настройки для"), h.title), "value": false,
                                    "hint": l.t("What is below is for all games", "То, что ниже, — для всех игр") }));
             }
             for g in all.hud_games.keys() {
-                items.push(json!({ "type": "link", "page": format!("hud@{g}"), "label": title_of(all, g), "value": l.t("its own", "свои настройки") }));
+                items.push(json!({ "type": "link", "page": format!("hud@{g}"), "label": title_of(all, g, here), "value": l.t("its own", "свои настройки") }));
             }
         }
     }
@@ -136,7 +145,8 @@ fn main_page(l: &Lang, all: &Config, w: &Whose) -> Value {
                 "hint": l.t("Changes show at once: over the game, or as an example. Also Super + G, and a tile in the control panel while a game runs", "Изменения видны сразу: поверх игры или на примере. Ещё есть Super + G и плитка в панели управления, пока идёт игра") }),
         json!({ "type": "text", "text": l.t("For games on Vulkan (DXVK and Proton too). Turned on for a game on its page in Lenta: the \"Shell\" tab.", "Для игр на Vulkan, в том числе через DXVK и Proton. Для каждой игры включается на её странице в Lenta, вкладка «Шелл».") }),
     ];
-    items.extend(games(l, all, w));
+    let here = super::recent();
+    items.extend(games(l, all, w, here.as_ref()));
     items.extend([
         json!({ "type": "header", "text": l.t("Ready layouts", "Готовые компоновки") }),
         json!({ "type": "choice", "look": "tiles", "id": "ready", "disabled": off,
@@ -185,7 +195,7 @@ fn main_page(l: &Lang, all: &Config, w: &Whose) -> Value {
         items.extend(hidden);
     }
     let title = l.t("Over games", "Поверх игр");
-    json!({ "title": w.game.as_ref().map_or(title.to_owned(), |g| format!("{title}: {}", title_of(all, g))), "items": items })
+    json!({ "title": w.game.as_ref().map_or(title.to_owned(), |g| format!("{title}: {}", title_of(all, g, here.as_ref()))), "items": items })
 }
 
 fn place_words(l: &Lang, columns: usize, col: usize, span: usize) -> String {
@@ -241,14 +251,14 @@ fn number(v: &Value) -> usize {
 pub fn set(l: &Lang, page: &str, id: &str, v: &Value) -> Value {
     let part = |v: &Value| ((v.as_f64().unwrap_or(100.0)).round() / 100.0).clamp(0.0, 2.5);
     let all = Config::load();
-    let w = whose(page, &all, super::here);
+    let w = whose(page, &all, super::recent);
     let cfg = w.cfg(&all);
     let item = w.item.unwrap_or_default();
     let save = |v: toml_edit::Item| w.save([(id.to_owned(), v)]);
     let r = match id {
         "own" => match (&w.game, v.as_bool()) {
             (Some(g), Some(false)) => config::own_hud(g, "", false),
-            (None, Some(true)) => super::here().map_or(Ok(()), |h| config::own_hud(&h.exe, &h.title, true)),
+            (None, Some(true)) => super::recent().map_or(Ok(()), |h| config::own_hud(&h.exe, &h.title, true)),
             _ => Ok(()),
         },
         "hud" => save(toml_edit::value(v.as_bool().unwrap_or(false))),
@@ -290,7 +300,7 @@ pub fn set(l: &Lang, page: &str, id: &str, v: &Value) -> Value {
 
 pub fn press(l: &Lang, page: &str, id: &str) -> Value {
     let all = Config::load();
-    let w = whose(page, &all, super::here);
+    let w = whose(page, &all, super::recent);
     let r = match (id, w.item) {
         ("as_shell", _) => w.save(["hud_glass", "hud_round", "hud_color"].map(|k| (k.to_owned(), toml_edit::Item::None))),
         ("earlier" | "later", Some(item)) => {

@@ -299,12 +299,17 @@ fn steps(times: &VecDeque<u64>, now: u64, span: u64, n: usize) -> Vec<Option<f32
 
 /// Which of the processes `pids` is the game on a screen now, and the
 /// screen. A window's own process first; then one the game was started by,
-/// as gamescope's, if the game has no window of its own.
+/// as gamescope's, if the game has no window of its own. With no `monitors`
+/// (null) one need not be on a screen: the last looked at.
 fn on_screen(clients: &Value, monitors: &Value, pids: &[u32], parent: &dyn Fn(u32) -> Option<u32>) -> Option<(u32, String)> {
     let mut windows: Vec<&Value> = clients.as_array()?.iter().filter(|w| w["mapped"].as_bool() != Some(false)).collect();
     windows.sort_by_key(|w| w["focusHistoryID"].as_i64().filter(|n| *n >= 0).unwrap_or(i64::MAX));
     let pid = |w: &Value| w["pid"].as_u64().and_then(|p| u32::try_from(p).ok()).filter(|p| *p > 1);
     let shown = |w: &Value| {
+        // Wherever it is.
+        if monitors.is_null() {
+            return Some(String::new());
+        }
         let (m, ws) = (w["monitor"].as_i64()?, w["workspace"]["id"].as_i64()?);
         let m = monitors.as_array()?.iter().find(|x| x["id"].as_i64() == Some(m))?;
         let special = m["specialWorkspace"]["id"].as_i64().unwrap_or(0);
@@ -340,15 +345,30 @@ pub struct Here {
 
 /// On or off, any process may ask.
 pub fn here() -> Option<Here> {
+    find(false)
+}
+
+/// The same, or, with none on a screen, the last one looked at: settings may
+/// be open in a window over it, or on another workspace.
+pub fn recent() -> Option<Here> {
+    find(true)
+}
+
+fn find(anywhere: bool) -> Option<Here> {
     let games: Vec<Game> = pids().into_iter().filter_map(Game::open).collect();
     if games.is_empty() {
         return None;
     }
     let pids: Vec<u32> = games.iter().map(|g| g.pid).collect();
-    let (pid, _) = on_screen(&ask("j/clients")?, &ask("j/monitors")?, &pids, &parent)?;
+    let clients = ask("j/clients")?;
+    let on = on_screen(&clients, &ask("j/monitors")?, &pids, &parent);
+    let (pid, _) = on.or_else(|| anywhere.then(|| on_screen(&clients, &Value::Null, &pids, &parent)).flatten())?;
     let g = games.iter().find(|g| g.pid == pid)?;
-    let (exe, title) = (g.exe(), g.own.words(128..192));
-    let title = if title.is_empty() { exe.trim_end_matches(".exe").to_owned() } else { title };
+    let exe = g.exe();
+    // As its launcher calls it; else as its window does.
+    let window = || clients.as_array()?.iter().find(|w| w["pid"] == pid)?["title"].as_str().map(|t| t.trim().to_owned());
+    let title = Some(g.own.words(128..192)).filter(|t| !t.is_empty()).or_else(|| window().filter(|t| !t.is_empty()));
+    let title = title.unwrap_or_else(|| exe.trim_end_matches(".exe").to_owned());
     (!exe.is_empty()).then_some(Here { exe, title })
 }
 
@@ -991,6 +1011,8 @@ mod tests {
         assert_eq!(find(json!([w(10, 0, 2, 0)]), &[10], &none), Some((10, "eDP-1".into())));
         // On a workspace not looked at.
         assert_eq!(find(json!([w(10, 0, 3, 0)]), &[10], &none), None);
+        // Unless it need not be: the last looked at.
+        assert_eq!(on_screen(&json!([w(10, 0, 3, 2), w(11, 0, 4, 1), w(12, 0, 2, 0)]), &Value::Null, &[10, 11], &none).map(|f| f.0), Some(11));
         // Two games: the one looked at last.
         assert_eq!(find(json!([w(10, 0, 2, 1), w(11, 1, 5, 0)]), &[10, 11], &none), Some((11, "DP-1".into())));
         // In gamescope (7), started through a script (8).

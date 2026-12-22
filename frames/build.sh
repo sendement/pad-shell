@@ -34,3 +34,16 @@ layer libpad_shell_frames PAD_SHELL_frames "" ',
     "enable_environment": { "PAD_SHELL_FRAMES": "1" },
     "disable_environment": { "DISABLE_PAD_SHELL_FRAMES": "1" }'
 layer libpad_shell_screen PAD_SHELL_screen -DOUT ""
+
+# What a game is started through: a generator told of by
+# VK_ADD_IMPLICIT_LAYER_PATH (HaqEngine, lsfg-vk in lenta) would be found
+# before ours, and its frames taken for the game's own.
+mkdir -p "$to/first"
+cp "$to/PAD_SHELL_frames.json" "$to/first/"
+cat > "$to/run.new" <<J
+#!/bin/sh
+export VK_ADD_IMPLICIT_LAYER_PATH="$to/first\${VK_ADD_IMPLICIT_LAYER_PATH:+:\$VK_ADD_IMPLICIT_LAYER_PATH}"
+exec "\$@"
+J
+chmod +x "$to/run.new"
+mv "$to/run.new" "$to/run"

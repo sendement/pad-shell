@@ -352,10 +352,20 @@ pub fn here() -> Option<Here> {
     (!exe.is_empty()).then_some(Here { exe, title })
 }
 
+fn home(var: &str, or: &str) -> PathBuf {
+    std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(or))
+}
+
 /// Are the layers there (frames/install.sh)?
 pub fn ready() -> bool {
-    let home = |var: &str, or: &str| std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(or));
     home("XDG_CONFIG_HOME", ".config").join("vulkan/implicit_layer.d/pad_shell_frames.json").exists() && home("XDG_DATA_HOME", ".local/share").join("vulkan/explicit_layer.d/pad_shell_screen.json").exists()
+}
+
+/// What a game is to be started through, for our layer to stand above any
+/// generator's (frames/build.sh); None: not there, and the game starts bare.
+pub fn runner() -> Option<String> {
+    let run = home("XDG_DATA_HOME", ".local/share").join("pad-shell/frames/run");
+    run.is_file().then(|| run.to_string_lossy().into_owned())
 }
 
 fn pids() -> Vec<u32> {

@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds the layer and tells the Vulkan loader of it, for this user.
 # The one next to the game is found first (the loader looks in ~/.config
-# before ~/.local/share, where frame generators are); the one next to the
+# before ~/.local/share, where frame generators are; for those it is told of
+# otherwise, games are started through `run`, see build.sh); the one next to the
 # driver is asked for by name, VK_INSTANCE_LAYERS: such come last.
 set -e
 cd "$(dirname "$0")"

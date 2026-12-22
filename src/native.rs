@@ -38,7 +38,7 @@ impl Choice {
     }
 
     /// Our part of the game's start; null: none.
-    fn part(self, game: &Value, list: impl Fn() -> String) -> Value {
+    fn part(self, game: &Value, list: impl Fn() -> String, run: Option<String>) -> Value {
         let mut env = serde_json::Map::new();
         if self.native {
             env.insert(VAR.into(), json!(list()));
@@ -48,7 +48,11 @@ impl Choice {
             env.insert(LAYERS.into(), json!("VK_LAYER_PAD_SHELL_screen"));
             env.insert(NAME.into(), json!(game["title"].as_str().unwrap_or_default()));
         }
-        if env.is_empty() { Value::Null } else { json!({ "env": env }) }
+        match run.filter(|_| self.hud) {
+            Some(run) => json!({ "env": env, "wrap": [run] }),
+            None if env.is_empty() => Value::Null,
+            None => json!({ "env": env }),
+        }
     }
 }
 
@@ -70,10 +74,10 @@ fn hidden_now() -> String {
 }
 
 pub fn page(l: &Lang, game: &Value) -> Value {
-    page_with(l, game, || without_sony(&hidden_now()))
+    page_with(l, game, || without_sony(&hidden_now()), crate::hud::runner())
 }
 
-fn page_with(l: &Lang, game: &Value, list: impl Fn() -> String) -> Value {
+fn page_with(l: &Lang, game: &Value, list: impl Fn() -> String, run: Option<String>) -> Value {
     // An older lenta would take the choice and do nothing with it.
     if !game["added"].is_object() {
         return json!({ "title": l.t("Shell", "Шелл"), "items": [{ "type": "text", "text": l.t(
@@ -83,8 +87,9 @@ fn page_with(l: &Lang, game: &Value, list: impl Fn() -> String) -> Value {
     let mut a = view(l, now, game);
     // The shell hides other pads since then, or the game has another name:
     // our part is brought up to date.
-    let part = now.part(game, list);
-    if !part.is_null() && part["env"] != game["added"]["env"] {
+    let part = now.part(game, list, run);
+    let wrap = |p: &Value| p["wrap"].as_array().cloned().unwrap_or_default();
+    if !part.is_null() && (part["env"] != game["added"]["env"] || wrap(&part) != wrap(&game["added"])) {
         a["launch"] = part;
     }
     a
@@ -133,6 +138,10 @@ fn pads(l: &Lang, native: bool) -> Vec<Value> {
 }
 
 pub fn set(l: &Lang, id: &str, v: &Value, game: &Value) -> Value {
+    set_with(l, id, v, game, crate::hud::runner())
+}
+
+fn set_with(l: &Lang, id: &str, v: &Value, game: &Value, run: Option<String>) -> Value {
     if !game["added"].is_object() {
         return page(l, game);
     }
@@ -143,7 +152,7 @@ pub fn set(l: &Lang, id: &str, v: &Value, game: &Value) -> Value {
         _ => return page(l, game),
     }
     let mut a = view(l, now, game);
-    a["launch"] = now.part(game, || without_sony(&hidden_now()));
+    a["launch"] = now.part(game, || without_sony(&hidden_now()), run);
     a
 }
 
@@ -165,27 +174,34 @@ mod tests {
         let own = |added: Value| json!({ "title": "T", "source": "own", "added": added });
         let value = |p: &Value| p["items"][1]["value"].as_str().map(str::to_owned);
         // An older lenta: nothing to choose.
-        assert_eq!(value(&page_with(&l, &json!({}), list)), None);
-        let p = page_with(&l, &own(json!({})), list);
+        assert_eq!(value(&page_with(&l, &json!({}), list, None)), None);
+        let p = page_with(&l, &own(json!({})), list, None);
         assert_eq!((value(&p).as_deref(), p.get("launch")), (Some("shell"), None));
         // As it is now: said once, not over and over.
-        let p = page_with(&l, &own(part("0x1/0x2")), list);
+        let p = page_with(&l, &own(part("0x1/0x2")), list, None);
         assert_eq!((value(&p).as_deref(), p.get("launch")), (Some("native"), None));
-        let p = page_with(&l, &own(part("0x1/0x3")), list);
+        let p = page_with(&l, &own(part("0x1/0x3")), list, None);
         assert_eq!(p["launch"], part("0x1/0x2"));
         // Back to the shell: our part goes.
-        let s = set(&l, "pad", &json!("shell"), &own(part("0x1/0x2")));
+        let s = set_with(&l, "pad", &json!("shell"), &own(part("0x1/0x2")), None);
         assert!(s["launch"].is_null() && s.get("launch").is_some());
         // The HUD beside it: neither takes the other away.
-        let s = set(&l, "hud", &json!(true), &own(json!({})));
+        let s = set_with(&l, "hud", &json!(true), &own(json!({})), None);
         let hud = s["launch"].clone();
         assert_eq!((hud["env"][HUD].as_str(), hud["env"][NAME].as_str(), hud["env"].get(VAR)), (Some("1"), Some("T"), None));
-        let both = Choice { native: true, hud: true }.part(&own(json!({})), list);
-        let p = page_with(&l, &own(both.clone()), list);
+        let both = Choice { native: true, hud: true }.part(&own(json!({})), list, None);
+        let p = page_with(&l, &own(both.clone()), list, None);
         assert_eq!((value(&p).as_deref(), &p["items"][0]["value"], p.get("launch")), (Some("native"), &json!(true), None));
-        assert_eq!(set(&l, "pad", &json!("shell"), &own(both))["launch"], hud);
+        assert_eq!(set_with(&l, "pad", &json!("shell"), &own(both), None)["launch"], hud);
+        // One ticked before games were started through ours: brought up to date, once.
+        let run = || Some("/f/run".to_owned());
+        let p = page_with(&l, &own(hud.clone()), list, run());
+        assert_eq!((&p["launch"]["env"], &p["launch"]["wrap"]), (&hud["env"], &json!(["/f/run"])));
+        assert_eq!(page_with(&l, &own(p["launch"].clone()), list, run()).get("launch"), None);
+        // Not without the HUD.
+        assert_eq!(set_with(&l, "hud", &json!(false), &own(p["launch"].clone()), run())["launch"], Value::Null);
         // A game of Steam's: only the HUD.
-        let p = page_with(&l, &json!({ "title": "T", "source": "steam", "added": {} }), list);
+        let p = page_with(&l, &json!({ "title": "T", "source": "steam", "added": {} }), list, None);
         assert_eq!(p["items"].as_array().map(Vec::len), Some(1));
     }
 }

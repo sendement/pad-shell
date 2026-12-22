@@ -241,16 +241,31 @@ impl Pad {
         if self.last.is_none() || self.kept.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
             return;
         }
+        // Its keys, once: Menu stays Esc without that (by Bluetooth), with
+        // the mode below off and all.
+        if self.kept.is_none() {
+            self.unkey();
+        }
         self.kept = Some(Instant::now());
         // The "lizard mode".
         self.set(9, 0);
     }
 
+    /// Its buttons are no keys (clear digital mappings).
+    fn unkey(&self) {
+        self.tell(&[0x81, 0]);
+    }
+
     /// Report 1: set settings (0x87), 3 bytes: which, to what.
     fn set(&self, what: u8, to: u16) {
-        let mut b = [0u8; 64];
         let [lo, hi] = to.to_le_bytes();
-        b[..6].copy_from_slice(&[1, 0x87, 3, what, lo, hi]);
+        self.tell(&[0x87, 3, what, lo, hi]);
+    }
+
+    fn tell(&self, what: &[u8]) {
+        let mut b = [0u8; 64];
+        b[0] = 1;
+        b[1..=what.len()].copy_from_slice(what);
         const HIDIOCSFEATURE_64: libc::c_ulong = 0xC040_4806;
         // SAFETY: the kernel reads 64 bytes of a buffer that has as many.
         if unsafe { libc::ioctl(self.file.as_raw_fd(), HIDIOCSFEATURE_64, b.as_mut_ptr()) } < 0 {
@@ -307,6 +322,11 @@ impl Pad {
 /// The report for it: the side (0: the left one), which of its own, dB.
 fn click(i: usize, what: Feel, gain: i8) -> [u8; 4] {
     [0x82, (i == 0) as u8, if what == Feel::Press { 2 } else { 1 }, gain as u8]
+}
+
+/// Is it a key it presses as a keyboard?
+fn typed(r: &[u8]) -> bool {
+    r.first() == Some(&0x41) && r[1..].iter().any(|b| *b != 0)
 }
 
 /// Vendor, product and the USB interface of a hidraw node.
@@ -422,6 +442,10 @@ fn run(tx: UnboundedSender<Ev>, asked: Receiver<Shake>) {
                         if let Some((x, y, dt)) = p.turned(&b[..n], aims).filter(|_| aims) {
                             let _ = tx.send(Ev::Turn(x, y, dt));
                         }
+                        if typed(&b[..n]) {
+                            log::info!("steam controller: a key of its own, cleared");
+                            p.unkey();
+                        }
                         let Some(now) = State::read(&b[..n]) else { continue };
                         if p.last.is_none() {
                             log::info!("steam controller: {}", p.path.display());
@@ -466,6 +490,14 @@ mod tests {
         0x42, 0x58, 0, 0, 0, 0x10, 0, 0, 0, 0, 0xf5, 0xfd, 0xa9, 0xff, 0x9d, 0x01, 0x73, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x2d, 0x72, 0x11, 0, 0xd3, 0xfe, 0x53, 0x0d, 0x18, 0x40, 0x74, 0,
         0x45, 0, 0x19, 0xff, 0xd1, 0x77, 0x53, 0x19, 0xa1, 0xfc, 0xf1, 0xda,
     ];
+
+    #[test]
+    fn keys_of_its_own() {
+        // Menu as Esc, let go, and a report of the pad's.
+        assert!(typed(&[0x41, 0, 0, 0x29, 0, 0, 0, 0, 0]));
+        assert!(!typed(&[0x41, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!typed(&REST_REPORT) && !typed(&[]));
+    }
 
     #[test]
     fn its_sensors() {

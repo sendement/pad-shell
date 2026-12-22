@@ -293,6 +293,9 @@ pub struct Config {
     pub zram_size: Option<u32>,
     pub zram_algo: Option<String>,
     pub disk_compress: Option<String>,
+    /// USB disks checked (fsck) and mounted by the system as they are
+    /// plugged in, where it has that (src/storage.rs).
+    pub usb_check: bool,
     /// Screenshots in the PC profile: "kadr" (when there is one) or "own".
     pub pc_shot: String,
     /// The app switcher's windows live, so many pictures a second; 0: as
@@ -585,6 +588,7 @@ impl Default for Config {
             zram_size: None,
             zram_algo: None,
             disk_compress: None,
+            usb_check: false,
             pc_shot: "kadr".into(),
             switcher_live: 0,
             switcher_blur: 0.0,

@@ -1,5 +1,6 @@
 //! "Memory and disk": how much compressed memory (zram) there is, and how
-//! hard btrfs compresses. Chosen here, put in force by a root program of its
+//! hard btrfs compresses, and whether USB disks are checked as they are
+//! plugged in (the handhelds' package does it: hours on a big one). Chosen here, put in force by a root program of its
 //! own (`system/`) that pkexec asks the password for: all of it at once, by
 //! the button.
 
@@ -14,6 +15,9 @@ const PROGRAM: &str = "/usr/local/lib/pad-shell/pad-shell-system";
 const CONF: &str = "/etc/systemd/zram-generator.conf.d/90-pad-shell.conf";
 const UNIT: &str = "/etc/systemd/system/pad-shell-compress.service";
 const GENERATOR: &str = "/usr/lib/systemd/system-generators/zram-generator";
+const PLUGGED: &str = "/usr/lib/udev/rules.d/99-holo-automount.rules";
+const PLUGGED_OURS: &str = "/etc/udev/rules.d/99-holo-automount.rules";
+const OURS: &str = "# Written by pad-shell";
 const SIZES: [u32; 4] = [50, 100, 150, 200];
 const DISK: [&str; 6] = ["no", "lzo", "zstd:1", "zstd:3", "zstd:6", "zstd:10"];
 
@@ -77,12 +81,24 @@ struct State {
     /// In force now, or from the next start on.
     zram: Option<Zram>,
     disk: Option<(&'static str, String)>,
+    /// USB disks are checked; `None`: nothing here does, or the user has a
+    /// rule of their own for it.
+    usb: Option<bool>,
+}
+
+fn usb_checked(here: bool, instead: Option<&str>) -> Option<bool> {
+    match instead {
+        _ if !here => None,
+        None => Some(true),
+        Some(t) => t.starts_with(OURS).then_some(false),
+    }
 }
 
 fn state() -> State {
     let live = live();
     let here = Path::new(GENERATOR).exists();
-    State { zram: here.then(|| asked(&read(CONF)).unwrap_or_else(|| live.clone())), live, disk: btrfs(&read("/proc/self/mountinfo")) }
+    State { zram: here.then(|| asked(&read(CONF)).unwrap_or_else(|| live.clone())), live, disk: btrfs(&read("/proc/self/mountinfo")),
+        usb: usb_checked(Path::new(PLUGGED).exists(), std::fs::read_to_string(PLUGGED_OURS).ok().as_deref()) }
 }
 
 /// What is chosen on the page, and what to ask of the root program for it.
@@ -100,6 +116,9 @@ fn wanted(cfg: &Config, s: &State) -> (Option<Zram>, Option<String>, Vec<String>
         && *w != is.1
     {
         args.push(format!("compress={w}"));
+    }
+    if s.usb.is_some_and(|is| is != cfg.usb_check) {
+        args.push(format!("usbcheck={}", if cfg.usb_check { "on" } else { "off" }));
     }
     (zram, disk, args)
 }
@@ -169,6 +188,19 @@ pub fn page(l: &Lang) -> Value {
             "Holds for what is written from now on; files already there stay as they are. Games, video and pictures are packed already and hardly get smaller.",
             "Действует на то, что запишется дальше; уже лежащие файлы остаются как есть. Игры, видео и картинки и так сжаты, на них выигрыш небольшой.") }));
     }
+    if let Some(is) = s.usb {
+        items.push(json!({ "type": "header", "text": l.t("USB disks", "USB-диски") }));
+        items.push(json!({ "type": "toggle", "id": "usb_check", "label": l.t("Check and mount when plugged in", "Проверять и открывать при подключении"), "value": cfg.usb_check,
+            "hint": l.t("The system checks the whole file system first: long on a big hard disk. Off: open the disk from the file manager. SD cards are not touched by this",
+                "Система сначала проверяет файловую систему: на большом жёстком диске это долго. Если выключено, диск открывается из файлового менеджера. SD-карт это не касается") }));
+        if is != cfg.usb_check {
+            items.push(json!({ "type": "text", "text": if is {
+                l.t("The check is still on in the system: press Apply below.", "Сейчас в системе проверка ещё включена: нажмите «Применить» ниже.")
+            } else {
+                l.t("The check is still off in the system: press Apply below.", "Сейчас в системе проверка ещё выключена: нажмите «Применить» ниже.")
+            } }));
+        }
+    }
     let here = Path::new(PROGRAM).exists();
     items.push(json!({ "type": "header", "text": "" }));
     items.push(json!({ "type": "button", "id": "apply", "label": l.t("Put it in force", "Применить выбранное"), "text": l.t("Apply", "Применить"), "disabled": args.is_empty() || !here,
@@ -177,7 +209,7 @@ pub fn page(l: &Lang) -> Value {
             _ if args.is_empty() => l.t("Nothing is changed", "Изменений нет"),
             _ => l.t("Asks for the password", "Спросит пароль"),
         } }));
-    if here && (Path::new(CONF).exists() || Path::new(UNIT).exists()) {
+    if here && (Path::new(CONF).exists() || Path::new(UNIT).exists() || s.usb == Some(false)) {
         items.push(json!({ "type": "button", "id": "reset", "label": l.t("As the system had it", "Вернуть, как было в системе"), "text": l.t("Reset", "Вернуть"), "danger": true }));
     }
     json!({ "title": l.t("Memory and disk", "Память и диск"), "items": items })
@@ -191,10 +223,12 @@ fn space(at: &str) -> Option<(u64, u64)> {
 }
 
 pub fn set(l: &Lang, id: &str, v: &Value) -> Value {
+    let on = v.as_bool();
     let v = v.as_str().unwrap_or_default();
     let done = match id {
         "zram_size" => v.parse::<i64>().map_err(anyhow::Error::from).and_then(|n| config::set(id, toml_edit::value(n))),
         "zram_algo" | "disk_compress" => config::set(id, toml_edit::value(v)),
+        "usb_check" if on.is_some() => config::set(id, toml_edit::value(on == Some(true))),
         _ => return json!({}),
     };
     match done {
@@ -234,6 +268,10 @@ pub async fn run(what: &str) -> Result<()> {
                 for k in ["zram_size", "zram_algo", "disk_compress"] {
                     config::set(k, toml_edit::Item::None)?;
                 }
+                // As the system had it: checked.
+                if state().usb.is_some() {
+                    config::set("usb_check", toml_edit::value(true))?;
+                }
             }
             if said == "later" { "Память и диск: сжатая память изменится после перезагрузки".to_owned() } else { "Память и диск: готово".to_owned() }
         }
@@ -268,7 +306,7 @@ mod tests {
 
     #[test]
     fn only_what_changed_is_asked() {
-        let s = State { live: (100, "zstd".into()), zram: Some((100, "zstd".into())), disk: Some(("/", "zstd:1".into())) };
+        let s = State { live: (100, "zstd".into()), zram: Some((100, "zstd".into())), disk: Some(("/", "zstd:1".into())), usb: None };
         let mut cfg = Config::default();
         assert!(wanted(&cfg, &s).2.is_empty());
         cfg.zram_algo = Some("lz4".into());
@@ -279,5 +317,16 @@ mod tests {
         // Off already: the algorithm says nothing.
         let s = State { zram: Some((0, "zstd".into())), disk: None, ..s };
         assert!(wanted(&cfg, &s).2.is_empty());
+        // Off unless asked for, where the system has it.
+        assert_eq!(wanted(&cfg, &State { usb: Some(true), ..s }).2, ["usbcheck=off"]);
+    }
+
+    #[test]
+    fn who_checks_usb_disks() {
+        assert_eq!(usb_checked(false, None), None);
+        assert_eq!(usb_checked(true, None), Some(true));
+        assert_eq!(usb_checked(true, Some("# Written by pad-shell (x)\n")), Some(false));
+        // Masked by the user's own: theirs.
+        assert_eq!(usb_checked(true, Some("")), None);
     }
 }

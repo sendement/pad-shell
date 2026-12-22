@@ -404,7 +404,7 @@ fn find_source() -> Option<Source> {
             log::warn!("the ASUS buttons pretend to be the Xbox one (qam_mode): packaging/71-pad-shell-ally.rules is not installed");
         }
         let id = dev.input_id();
-        hide(id.vendor(), id.product());
+        hide(Some((id.vendor(), id.product())));
         match dev.into_event_stream() {
             Ok(stream) => {
                 let usb = usb_controller(&path);
@@ -421,26 +421,18 @@ fn find_source() -> Option<Source> {
 /// Steam makes of our pad, each press twice. SDL (Wine's pads too) reads
 /// this; Steam gives its games a list of its own, and lets its copies in
 /// (SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD goes before the list).
-fn hide(vendor: u16, product: u16) {
+/// `own`: the built-in one, once it is found; those that are connected are
+/// read by the shell on any machine, and hidden from the start.
+fn hide(own: Option<(u16, u16)>) {
     const VAR: &str = crate::native::VAR;
-    static DONE: AtomicBool = AtomicBool::new(false);
-    if DONE.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    // The Steam Controller, its Bluetooth and its pucks too: read here.
-    let mut pads = vec![format!("0x{vendor:04x}/0x{product:04x}")];
-    pads.extend(["11ff", "1302", "1303", "1304", "1305"].map(|p| format!("0x28de/0x{p}")));
-    pads.extend(crate::sonypad::PRODUCTS.map(|p| format!("0x054c/0x{p:04x}")));
+    static TOLD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let pads = hidden_pads(own);
     std::thread::spawn(move || {
-        // What the user has there stays.
-        let mut list = std::env::var(VAR).unwrap_or_default();
-        for pad in &pads {
-            if !list.split(',').any(|d| d.trim().eq_ignore_ascii_case(pad)) {
-                if !list.is_empty() {
-                    list.push(',');
-                }
-                list.push_str(pad);
-            }
+        let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+        // What the user has there stays, and what was told before.
+        let list = with_pads(told.clone().or_else(|| std::env::var(VAR).ok()).unwrap_or_default(), &pads);
+        if told.as_ref() == Some(&list) {
+            return;
         }
         let lua = format!("eval hl.env(\"{VAR}\", {})", crate::hypr::lua_str(&list));
         match crate::hypr::request_blocking(&lua) {
@@ -450,7 +442,29 @@ fn hide(vendor: u16, product: u16) {
         }
         // For what systemd and D-Bus start.
         let _ = std::process::Command::new("systemctl").args(["--user", "set-environment", &format!("{VAR}={list}")]).status();
+        *told = Some(list);
     });
+}
+
+/// SDL's names of the pads the shell reads itself: the built-in one, the
+/// Steam Controller with its Bluetooth and pucks, Sony's, and Steam's copies.
+fn hidden_pads(own: Option<(u16, u16)>) -> Vec<String> {
+    let mut pads: Vec<String> = own.iter().map(|(v, p)| format!("0x{v:04x}/0x{p:04x}")).collect();
+    pads.extend(["11ff", "1302", "1303", "1304", "1305"].map(|p| format!("0x28de/0x{p}")));
+    pads.extend(crate::sonypad::PRODUCTS.map(|p| format!("0x054c/0x{p:04x}")));
+    pads
+}
+
+fn with_pads(mut list: String, pads: &[String]) -> String {
+    for pad in pads {
+        if !list.split(',').any(|d| d.trim().eq_ignore_ascii_case(pad)) {
+            if !list.is_empty() {
+                list.push(',');
+            }
+            list.push_str(pad);
+        }
+    }
+    list
 }
 
 /// The PCI address of the USB controller under an input device.
@@ -689,6 +703,7 @@ async fn run(
     // A pad beside the built-in one; which of them was used last.
     let (ext_tx, mut ext_rx) = mpsc::unbounded_channel();
     crate::iio::spawn(ext_tx.clone());
+    hide(None);
     let shakers = [steampad::spawn(ext_tx.clone()), crate::sonypad::spawn(ext_tx, h.held.clone())];
     // Each knows whether it is the one in hand.
     let shake = |r: steampad::Rumble| shakers.iter().for_each(|s| {
@@ -1299,6 +1314,15 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pads_hidden_with_and_without_a_built_in_one() {
+        let bare = with_pads(String::new(), &hidden_pads(None));
+        assert!(bare.starts_with("0x28de/0x11ff,0x28de/0x1302,0x28de/0x1303,") && bare.contains("0x054c/0x0ce6"), "{bare}");
+        // Found later: added; what the user has there stays, nothing twice.
+        let more = with_pads(format!("0x1/0x2,{bare}"), &hidden_pads(Some((0x0b05, 0x1b4c))));
+        assert_eq!(more, format!("0x1/0x2,{bare},0x0b05/0x1b4c"));
+    }
 
     #[test]
     fn a_held_stick_keeps_its_way_near_a_diagonal() {

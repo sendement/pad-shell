@@ -469,6 +469,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut hypr = hypr::Hypr::new();
     lock::allow_restore(&mut hypr).await;
+    lock::touch_on(&mut hypr).await;
     tokio::task::spawn_blocking(theme::begin);
     lock::guard();
     // Gone down locked: locked again before anything shows.
@@ -605,6 +606,9 @@ async fn main() -> anyhow::Result<()> {
                 continue;
             }
             Some(sl) = sleep_rx.recv() => {
+                if matches!(sl, lock::Sleep::Going(_)) {
+                    lock::touch_off(&mut hypr).await;
+                }
                 match sl {
                     lock::Sleep::Going(done) if lock::on() && !locked => {
                         locked = true;
@@ -642,6 +646,7 @@ async fn main() -> anyhow::Result<()> {
                             idle_dark = false;
                             screen_on(&mut hypr).await;
                         }
+                        lock::touch_back();
                     }
                 }
                 continue;

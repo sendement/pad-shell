@@ -72,6 +72,57 @@ pub async fn allow_restore(h: &mut crate::hypr::Hypr) {
 
 // ---------------------------------------------------------------- sleep
 
+/// Going to sleep and back, counted: a wake overtaken by the next sleep
+/// leaves the touchscreen off.
+static NAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The touchscreen off for the sleep. Waking, Hyprland takes the screen down
+/// and up again, and a finger moving on it meanwhile brings Hyprland down
+/// (0.57.2, `onTouchMove`: the lock's monitor is not there). Turned off by
+/// the user's own config: not ours to turn on, so it is told apart.
+const TOUCH_OFF: &str = "if hl.get_config('input.touchdevice.enabled') ~= false then \
+     pad_shell_touch_off = true; hl.config({ input = { touchdevice = { enabled = false } } }) end";
+const TOUCH_ON: &str = "if pad_shell_touch_off then \
+     pad_shell_touch_off = nil; hl.config({ input = { touchdevice = { enabled = true } } }) end";
+
+pub async fn touch_off(h: &mut crate::hypr::Hypr) {
+    NAPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Err(e) = h.eval(TOUCH_OFF).await {
+        log::warn!("touchscreen off: {e:#}");
+    }
+}
+
+/// On again (also at the start: a shell gone down asleep left it off).
+pub async fn touch_on(h: &mut crate::hypr::Hypr) {
+    if let Err(e) = h.eval(TOUCH_ON).await {
+        log::warn!("touchscreen on: {e:#}");
+    }
+}
+
+/// Awake: on again once a screen has been lit for a second.
+pub fn touch_back() {
+    let nap = NAPS.load(std::sync::atomic::Ordering::SeqCst);
+    tokio::spawn(async move {
+        let mut h = crate::hypr::Hypr::new();
+        let began = std::time::Instant::now();
+        let mut lit = 0;
+        // Never longer than this, whatever the screens say.
+        while lit < 5 && began.elapsed() < Duration::from_secs(8) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let on = h.json("monitors").await.is_ok_and(|m| any_lit(&m));
+            lit = if on { lit + 1 } else { 0 };
+        }
+        if NAPS.load(std::sync::atomic::Ordering::SeqCst) == nap {
+            touch_on(&mut h).await;
+            log::info!("touchscreen on, {:.1?} after waking", began.elapsed());
+        }
+    });
+}
+
+fn any_lit(monitors: &serde_json::Value) -> bool {
+    monitors.as_array().is_some_and(|a| a.iter().any(|m| m["dpmsStatus"] == true))
+}
+
 #[derive(Debug)]
 pub enum Sleep {
     /// The machine is going to sleep: lock, then say so (logind waits).

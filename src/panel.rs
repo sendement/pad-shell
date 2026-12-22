@@ -504,6 +504,8 @@ struct Panel {
     shown: Option<Shown>,
     pages: Pages,
     parts: Vec<Part>,
+    /// A section asked for before they were read.
+    meant: Option<String>,
     /// Pages as last read.
     read: HashMap<String, Value>,
     /// Every line of every page, to search.
@@ -613,6 +615,7 @@ fn run(
         shown: None,
         pages,
         parts: ordered(Vec::new()),
+        meant: None,
         mods: Modifiers::default(),
         minute: 0,
         pics: Textures::default(),
@@ -988,6 +991,7 @@ impl Panel {
 
     /// Slide away, then say so (and what to do after).
     fn close(&mut self, then: Option<Action>) {
+        self.meant = None;
         self.uncatch();
         if let Some(s) = &mut self.shown
             && s.closing.is_none()
@@ -1222,6 +1226,8 @@ impl Panel {
         }
         if let Some(i) = self.parts.iter().position(|p| p.page == page) {
             self.section(SECTIONS + i);
+        } else if self.parts.iter().all(|p| p.group.is_empty()) {
+            self.meant = Some(page.to_owned());
         }
     }
 
@@ -1458,6 +1464,11 @@ impl Panel {
                 match what {
                     "before" => today::turn(-1),
                     "after" => today::turn(1),
+                    "hours" | "days" => {
+                        crate::weather::turn(what == "days");
+                        media::tell();
+                    }
+                    "set" => self.go(crate::weather::PAGE),
                     _ => media::act(&of, what),
                 }
             }
@@ -1933,6 +1944,7 @@ impl Panel {
                 }
             }
             Kind::Month(_) => self.press(W::Bit(if sign > 0.0 { "after" } else { "before" }, String::new())),
+            Kind::Weather(_) => self.press(W::Bit(if sign > 0.0 { "days" } else { "hours" }, String::new())),
             // Right unfolds, left folds.
             Kind::Note { open, .. } | Kind::Item { menu: true, open, .. } | Kind::Act { more: Some(open), .. }
                 if !again && open == (sign < 0.0) => self.turn_line(key),
@@ -2060,6 +2072,7 @@ impl Panel {
             Kind::Toggle(v) => self.set_line(key, json!(!v)),
             Kind::Player(p) => self.press(W::Bit("play", p.bus)),
             Kind::Month(_) => today::turn(0),
+            Kind::Weather(_) => self.press(W::Bit("set", String::new())),
             Kind::Curve { .. } => {
                 s.grab = !s.grab;
                 self.snd = Some(if s.grab { Sound::Activate } else { Sound::Out });
@@ -2411,6 +2424,12 @@ impl Panel {
         let here = self.page().as_deref() == Some(page.as_str());
         if value["nav"].is_array() {
             self.parts = ordered(settings::parts(&value["nav"]));
+            // Unless one went elsewhere meanwhile.
+            if let Some(page) = self.meant.take()
+                && self.shown.as_ref().is_some_and(|s| s.section < SECTIONS)
+            {
+                self.go(&page);
+            }
         }
         if let Some(all) = value["find"].as_array() {
             let s = |v: &Value| v.as_str().unwrap_or_default().to_owned();
@@ -3333,6 +3352,7 @@ fn side(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
             Some(Kind::Player(_)) if s.keys => "A пауза    ◀ ▶ трек    B закрыть",
             Some(Kind::Player(_)) => "A пауза    ◀ ▶ трек    X Y ∓10 с    B закрыть",
             Some(Kind::Month(_)) => "◀ ▶ месяц    A сегодня    Menu в окно    B закрыть",
+            Some(Kind::Weather(_)) => "◀ ▶ часы, неделя    A город    B закрыть",
             None if s.stack.is_empty() => "Menu в окно    B закрыть",
             Some(Kind::Button { .. } | Kind::Link { .. }) => "A выбрать    Menu в окно    B закрыть",
             _ if !s.stack.is_empty() => "A выбрать    ◀ ▶ изменить    B назад",
@@ -3341,7 +3361,11 @@ fn side(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
     };
     foot(&p, s, c, words);
     let body = Rect::from_min_max(pos2(c.left(), c.top() + 38.0), pos2(c.right(), c.bottom() - 40.0));
-    if s.section == 0 {
+    if let Some(e) = s.edit.as_ref().filter(|e| e.id != FIND) {
+        // Alone: the page would show through.
+        d.hits.clear();
+        field(d, e, body, s.keys);
+    } else if s.section == 0 {
         quick_section(d, s, all.levels, all.net, body);
     } else {
         // Room for the bar of the page's length.
@@ -3675,6 +3699,7 @@ fn big(d: &mut Draw, s: &mut Shown, all: &All, r: Rect) {
             Some(Kind::Player(_)) if s.keys => "A пауза    ◀ ▶ трек    B к разделам",
             Some(Kind::Player(_)) => "A пауза    ◀ ▶ трек    X Y ∓10 с    B к разделам",
             Some(Kind::Month(_)) => "◀ ▶ месяц    A сегодня    B к разделам",
+            Some(Kind::Weather(_)) => "◀ ▶ часы, неделя    A город    B к разделам",
             Some(Kind::Curve { .. }) if s.grab => "◀ ▶ температура    вверх, вниз: скорость    A или B отпустить",
             Some(Kind::Curve { .. }) => "◀ ▶ точка    A взять её    B к разделам",
             Some(_) => "A открыть    B назад",
@@ -3885,6 +3910,7 @@ fn widget(d: &mut Draw, l: &Line, at: Pos2, w: f32, view: Rect) -> f32 {
         Kind::Player(p) if p.len > 0 => 182.0,
         Kind::Player(_) => 158.0,
         Kind::Month(_) => 362.0,
+        Kind::Weather(_) => crate::weather::high((w / 400.0).max(1.0)) + 16.0,
         _ => 72.0,
     };
     let r = Rect::from_min_size(at, vec2(w, h));
@@ -3975,6 +4001,11 @@ fn widget(d: &mut Draw, l: &Line, at: Pos2, w: f32, view: Rect) -> f32 {
                 }
                 let col = if now { Color32::WHITE } else if i % 7 > 4 { Color32::from_rgb(240, 160, 150) } else { FG };
                 line(&p, c, Align2::CENTER_CENTER, &day.to_string(), 14.0, col, one);
+            }
+        }
+        Kind::Weather(v) => {
+            for (b, what) in crate::weather::draw(&p, r.shrink2(vec2(4.0, 8.0)), v, (w / 400.0).max(1.0), ACCENT, None) {
+                d.hit(b.intersect(view), W::Bit(what, String::new()), 10.0);
             }
         }
         Kind::Graph { value, points } => {
@@ -4277,7 +4308,7 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
             y += 9.0 + LINE_GAP;
             continue;
         }
-        if let Kind::Player(_) | Kind::Month(_) | Kind::Graph { .. } = &l.kind {
+        if let Kind::Player(_) | Kind::Month(_) | Kind::Weather(_) | Kind::Graph { .. } = &l.kind {
             let h = widget(d, l, pos2(view.left(), top), w, view);
             s.tops.push((l.key.clone(), y, h, l.live()));
             y += h + LINE_GAP;
@@ -4442,7 +4473,7 @@ fn page_section(d: &mut Draw, s: &mut Shown, lines: &[Line], view: Rect) {
                 line(&d.p, pos2(right, mid), Align2::RIGHT_CENTER, t, 13.0, if on { FOCUS } else { dim }, w - share - 30.0);
             }
             // Drawn above.
-            Kind::Header | Kind::Text | Kind::Tiles { .. } | Kind::Pictures { .. } | Kind::Screens { .. } | Kind::Board { .. } | Kind::Note { .. } | Kind::Item { .. } | Kind::Act { .. } | Kind::Rule | Kind::Curve { .. } | Kind::Player(_) | Kind::Month(_) | Kind::Desk(_) | Kind::Graph { .. } | Kind::Log(_) => {}
+            Kind::Header | Kind::Text | Kind::Tiles { .. } | Kind::Pictures { .. } | Kind::Screens { .. } | Kind::Board { .. } | Kind::Note { .. } | Kind::Item { .. } | Kind::Act { .. } | Kind::Rule | Kind::Curve { .. } | Kind::Player(_) | Kind::Month(_) | Kind::Weather(_) | Kind::Desk(_) | Kind::Graph { .. } | Kind::Log(_) => {}
         }
         if l.live() {
             d.hit(r, W::Line(l.key.clone()), 12.0);

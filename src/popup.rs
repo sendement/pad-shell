@@ -179,6 +179,8 @@ const PEEK: f32 = 9.0;
 const CARD: Vec2 = Vec2::new(400.0, 78.0);
 const CARD_GAP: f32 = 8.0;
 const LIST_W: f32 = 340.0;
+/// The weather beside the month.
+const WEATHER_W: f32 = 320.0;
 /// The clock's month: where its first row of days is, and the rows' step.
 const MONTH_TOP: f32 = 142.0;
 const MONTH_ROW: f32 = 28.0;
@@ -1563,6 +1565,7 @@ fn list(p: &Painter, pics: &mut Textures, l: &mut List, lines: &[Line], size: Ve
     };
     const PAD: f32 = 6.0;
     let inner = LIST_W - PAD * 2.0;
+    let wide = LIST_W + if lines.iter().any(|l| matches!(l.kind, Kind::Weather(_))) { WEATHER_W } else { 0.0 };
     // Laid out first: how tall it is says where it goes.
     let mut rows = Vec::new();
     let mut all = 0.0;
@@ -1588,22 +1591,30 @@ fn list(p: &Painter, pics: &mut Textures, l: &mut List, lines: &[Line], size: Ve
             Kind::Text => words + 18.0,
             Kind::Graph { .. } => 66.0,
             Kind::Month(ref m) => MONTH_TOP + ((m.skip + m.days).div_ceil(7)) as f32 * MONTH_ROW + 8.0,
+            Kind::Weather(_) => crate::weather::high(1.0),
             Kind::Desk(ref m) => desk_high(m, inner) + 12.0,
             _ => 32.0,
         };
+        // Beside the one above, not under it.
+        if let Kind::Weather(_) = line.kind {
+            let above = rows.last().map_or(0.0, |r: &(_, _, _, _, f32, f32)| r.5);
+            rows.push((line, title, body, words, all - above, h));
+            all += (h - above).max(0.0);
+            continue;
+        }
         rows.push((line, title, body, words, all, h));
         all += h;
     }
     let h = (all + PAD * 2.0).min(size.y - 16.0);
     let mid = l.at.x / list_ui(&l.at);
-    let x = (mid - LIST_W / 2.0).clamp(8.0, (size.x - LIST_W - 8.0).max(8.0));
+    let x = (mid - wide / 2.0).clamp(8.0, (size.x - wide - 8.0).max(8.0));
     let y = if l.at.bottom { size.y - h - 6.0 } else { 6.0 };
     let seat = l.stuck.map(|c| {
         let t = crate::theme::get();
         let z = list_ui(&l.at);
-        Around::of(&l.at.output, size * z, z).seat(vec2(LIST_W, h), At::Mid(mid), l.at.bottom, c, t.edge_round * l.at.ui / z, t.margin.max(8.0))
+        Around::of(&l.at.output, size * z, z).seat(vec2(wide, h), At::Mid(mid), l.at.bottom, c, t.edge_round * l.at.ui / z, t.margin.max(8.0))
     });
-    let r = seat.map_or(Rect::from_min_size(pos2(x, y), vec2(LIST_W, h)), |s| s.rect);
+    let r = seat.map_or(Rect::from_min_size(pos2(x, y), vec2(wide, h)), |s| s.rect);
     let h = r.height();
     l.rect = r;
     l.all = all + PAD * 2.0;
@@ -1639,6 +1650,13 @@ fn list(p: &Painter, pics: &mut Textures, l: &mut List, lines: &[Line], size: Ve
     for (line, title, body, words, y, h) in rows {
         let q = Rect::from_min_size(pos2(r.left() + PAD, r.top() + PAD + y - l.scroll), vec2(inner, h));
         if !q.intersects(view) {
+            continue;
+        }
+        if let Kind::Weather(v) = &line.kind {
+            let q = Rect::from_min_size(pos2(r.left() + LIST_W, q.top()), vec2(WEATHER_W - PAD, h));
+            p.vline(q.left() - PAD / 2.0, q.top() + 10.0..=q.top() + h - 10.0, Stroke::new(1.0, Color32::from_white_alpha(22)));
+            let hits = crate::weather::draw(&p, q, v, 1.0, ACCENT, l.hover.filter(|h| view.contains(*h)));
+            l.hits.extend(hits.into_iter().map(|(r, what)| (r.intersect(view), format!("wx:{what}"))));
             continue;
         }
         if let Kind::Desk(m) = &line.kind {

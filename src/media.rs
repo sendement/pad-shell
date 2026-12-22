@@ -91,7 +91,7 @@ pub fn hear(f: impl Fn() + Send + 'static) {
     *lock(&EAR) = Some(Box::new(f));
 }
 
-fn tell() {
+pub fn tell() {
     if let Some(f) = &*lock(&EAR) {
         f();
     }

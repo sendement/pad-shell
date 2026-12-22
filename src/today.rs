@@ -77,7 +77,9 @@ pub fn page() -> Vec<Line> {
         libc::localtime_r(&t, &mut tm);
         tm
     };
-    vec![Line { key: "month".into(), label: String::new(), hint: String::new(), off: false, kind: Kind::Month(month(&tm, OFF.load(Ordering::Relaxed))) }]
+    let month = Line { key: "month".into(), label: String::new(), hint: String::new(), off: false, kind: Kind::Month(month(&tm, OFF.load(Ordering::Relaxed))) };
+    let none = || Line { key: "weather".into(), label: "Погода".into(), hint: String::new(), off: false, kind: Kind::Link { page: crate::weather::PAGE.into(), value: "выбрать город".into() } };
+    vec![month, crate::weather::line().unwrap_or_else(none)]
 }
 
 #[cfg(test)]

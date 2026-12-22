@@ -35,7 +35,14 @@ pub fn lines(c: Card) -> Vec<Line> {
         return l.clone();
     }
     let l = match c {
-        Card::Clock => crate::today::page().into_iter().map(|l| Line { off: true, ..l }).collect(),
+        // Pressed in places of their own, not all over.
+        Card::Clock => crate::today::page()
+            .into_iter()
+            .map(|l| match l.kind {
+                Kind::Link { .. } => line("wx:set", "", Kind::Button { text: "Погода: выбрать город".into(), danger: false }),
+                _ => Line { off: true, ..l },
+            })
+            .collect(),
         Card::Battery => battery(),
         Card::Desk(ws) => desk(ws),
         Card::Tdp => tdp(),
@@ -280,6 +287,14 @@ fn desk(ws: i64) -> Vec<Line> {
 pub fn go(key: &str) -> Option<bool> {
     if let Some(i) = key.strip_prefix("k:").and_then(|i| i.parse().ok()) {
         crate::bar::set_layout(i);
+        return Some(false);
+    }
+    if let Some(what) = key.strip_prefix("wx:") {
+        if what == "set" {
+            crate::actions::ask(crate::chord::Action::Panel(crate::weather::PAGE));
+            return Some(true);
+        }
+        crate::weather::turn(what == "days");
         return Some(false);
     }
     if let Some(ws) = key.strip_prefix("d:").and_then(|i| i.parse().ok()) {

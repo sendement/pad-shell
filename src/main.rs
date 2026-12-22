@@ -92,6 +92,7 @@ mod tune;
 mod updates;
 mod updating;
 mod wall;
+mod weather;
 
 use chord::{Action, Btn, Chords, Out};
 use plumber::{Mode, Plumber};

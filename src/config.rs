@@ -131,6 +131,11 @@ pub struct Config {
     pub clock_12: bool,
     pub clock_secs: bool,
     pub clock_date: String,
+    /// The weather's city: its name, where it is (none: no weather); the week
+    /// or the hours.
+    pub weather_city: String,
+    pub weather_at: Option<[f64; 2]>,
+    pub weather_week: bool,
     pub bar_items: Vec<String>,
     /// The game profile's own (`bar_items` is the PC one's); None: the same
     /// but for those made for the mouse. With their places and order.
@@ -523,6 +528,9 @@ impl Default for Config {
             clock_12: false,
             clock_secs: false,
             clock_date: "none".into(),
+            weather_city: String::new(),
+            weather_at: None,
+            weather_week: false,
             bar_items: ["start", "spaces", "mode", "clock", "tray", "layout", "update", "notes", "devices", "tdp", "battery", "panel"].map(String::from).to_vec(),
             bar_islands: ["clock", "battery"].map(String::from).to_vec(),
             notes_toast: "all".into(),

@@ -3,11 +3,19 @@
 //! The frames are counted in the game by a Vulkan layer (frames/frames.c),
 //! which only writes their times to a file in memory; all else is here: a
 //! small picture above the game that takes no touches. With it off, or no
-//! game running, the thread sleeps.
+//! game running, the thread sleeps. How it looks is in hud/look.rs, its
+//! settings in hud/page.rs; changed with no game about, an example shows
+//! for a while.
+
+mod look;
+mod page;
+
+pub use page::{ours, page, press, set};
 
 use crate::config::Config;
 use crate::switcher::{Gl, init_egl};
-use egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, Vec2, pos2, vec2};
+use egui::{Pos2, Rect, Vec2, vec2};
+use look::{GRAPH_STEPS, Look, SPAN, Shown, draw};
 use khronos_egl as egl;
 use serde_json::Value;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
@@ -214,126 +222,6 @@ fn parent(pid: u32) -> Option<u32> {
     stat.get(stat.rfind(')')? + 2..)?.split(' ').nth(1)?.parse().ok().filter(|p| *p > 1)
 }
 
-// ------------------------------------------------------------------- the look
-
-const FG: Color32 = Color32::from_rgb(236, 239, 245);
-const DIM: Color32 = Color32::from_rgb(160, 168, 184);
-/// The accent for words; the theme's own is painted for it.
-const NAME: Color32 = Color32::from_rgb(140, 175, 245);
-const WARM: Color32 = Color32::from_rgb(255, 200, 110);
-const HOT: Color32 = Color32::from_rgb(255, 120, 105);
-
-/// How far back the graph goes.
-const SPAN: u64 = 3_000_000_000;
-const GRAPH: (f32, f32) = (110.0, 18.0);
-const HIGH: f32 = 26.0;
-
-/// What is shown, but for the graph; read twice a second.
-#[derive(Debug, Clone, PartialEq, Default)]
-struct Shown {
-    rate: Rate,
-    gpu: Option<f32>,
-    gpu_temp: Option<f32>,
-    gpu_watts: Option<f32>,
-    cpu: Option<f32>,
-    cpu_temp: Option<f32>,
-}
-
-enum Part {
-    /// Words, the widest they get (so that nothing jumps about), colour.
-    Text(String, &'static str, Color32),
-    Graph,
-}
-
-fn heat(t: f32) -> Color32 {
-    match t {
-        t if t >= 92.0 => HOT,
-        t if t >= 82.0 => WARM,
-        _ => DIM,
-    }
-}
-
-/// The islands, left to right.
-fn islands(s: &Shown) -> Vec<Vec<Part>> {
-    let num = |v: Option<f32>| v.map_or("–".to_owned(), |v| format!("{v:.0}"));
-    let text = |t: String, w, c| Part::Text(t, w, c);
-    let mut out = vec![
-        vec![
-            text(num(s.rate.fps), "000", FG),
-            text("FPS".into(), "", NAME),
-            Part::Graph,
-            text(s.rate.fps.map_or("–".into(), |f| format!("{:.1}", 1000.0 / f)), "00.0", FG),
-            text("мс".into(), "", DIM),
-        ],
-        vec![text("1%".into(), "", NAME), text(num(s.rate.low), "000", FG)],
-    ];
-    let mut load = |name: &str, busy: Option<f32>, temp: Option<f32>, watts: Option<f32>| {
-        let Some(busy) = busy else { return };
-        let mut one = vec![text(name.into(), "", NAME), text(format!("{busy:.0}%"), "100%", FG)];
-        one.extend(temp.map(|t| text(format!("{t:.0}°"), "00°", heat(t))));
-        one.extend(watts.map(|w| text(format!("{w:.0} Вт"), "000 Вт", DIM)));
-        out.push(one);
-    };
-    load("GPU", s.gpu, s.gpu_temp, s.gpu_watts);
-    load("CPU", s.cpu, s.cpu_temp, None);
-    out
-}
-
-/// Draws it from the top left, and says how much room it takes; without a
-/// graph it only says so. In points before the zoom `z`.
-fn draw(p: &egui::Painter, s: &Shown, graph: Option<&[Option<f32>]>, z: f32) -> Vec2 {
-    let font = FontId::proportional(14.0 * z);
-    let wide = |t: &str| p.layout_no_wrap(t.to_owned(), font.clone(), FG).size().x;
-    let (gap, pad, between, y) = (6.0 * z, 12.0 * z, 6.0 * z, HIGH * z / 2.0);
-    let back = crate::theme::get().dock();
-    let mut x = 0.0;
-    for island in islands(s) {
-        let widths: Vec<f32> = island
-            .iter()
-            .map(|p| match p {
-                Part::Text(t, most, _) => wide(t).max(wide(most)),
-                Part::Graph => GRAPH.0 * z,
-            })
-            .collect();
-        let w = widths.iter().sum::<f32>() + gap * (widths.len() - 1) as f32 + pad * 2.0;
-        if let Some(graph) = graph {
-            crate::bar::pill(p, Rect::from_min_size(pos2(x, 0.0), vec2(w, HIGH * z)), back);
-            let mut at = x + pad;
-            for (part, w) in island.iter().zip(&widths) {
-                match part {
-                    // A number to the right of its room, by what it is of.
-                    Part::Text(t, _, c) => {
-                        p.text(pos2(at + w, y), Align2::RIGHT_CENTER, t, font.clone(), *c);
-                    }
-                    Part::Graph => curve(p, Rect::from_center_size(pos2(at + w / 2.0, y), vec2(*w, GRAPH.1 * z)), graph, z),
-                }
-                at += w + gap;
-            }
-        }
-        x += w + between;
-    }
-    vec2(x - between, HIGH * z)
-}
-
-/// The frames' times: flat is smooth. From nothing to twice the usual one,
-/// so that a spike stands out at any rate.
-fn curve(p: &egui::Painter, r: Rect, graph: &[Option<f32>], z: f32) {
-    let mut known: Vec<f32> = graph.iter().flatten().copied().collect();
-    if known.is_empty() {
-        return;
-    }
-    let mid = known.len() / 2;
-    let usual = *known.select_nth_unstable_by(mid, f32::total_cmp).1;
-    let top = (usual * 2.0).max(4.0);
-    let at = |i: usize, v: f32| pos2(egui::remap(i as f32, 0.0..=(graph.len() - 1).max(1) as f32, r.x_range()), r.bottom() - (v / top).min(1.0) * r.height());
-    for line in graph.iter().enumerate().collect::<Vec<_>>().split(|(_, v)| v.is_none()) {
-        let pts: Vec<Pos2> = line.iter().filter_map(|(i, v)| Some(at(*i, (**v)?))).collect();
-        if pts.len() > 1 {
-            p.add(egui::Shape::line(pts, Stroke::new(1.4 * z, NAME)));
-        }
-    }
-}
-
 // ------------------------------------------------------------------ the thread
 
 enum Cmd {
@@ -358,12 +246,21 @@ pub fn spawn() {
     });
 }
 
+/// Where a surface is: its edges, how far from them, sideways and up or down.
+type At = (Anchor, i32, i32);
+
+fn put(l: &LayerSurface, (anchor, x, y): At) {
+    l.set_anchor(anchor);
+    // One not anchored to is not looked at.
+    l.set_margin(y, x, y, x);
+}
+
 struct Surf {
     layer: LayerSurface,
     output: String,
     /// Its size and place, logical px, as asked for.
     want: (u32, u32),
-    at: (i32, i32),
+    at: At,
     size: (u32, u32),
     /// The shell's zoom there.
     ui: f32,
@@ -404,6 +301,14 @@ struct Hud {
     letters: egui::TexturesDelta,
     surf: Option<Surf>,
     on: bool,
+    look: Look,
+    /// The settings are new: show them now.
+    again: bool,
+    /// And over what else is open.
+    raise: bool,
+    known: bool,
+    /// Till when the example shows.
+    sample: Option<Instant>,
     games: Vec<Game>,
     /// The one shown, by its process.
     game: Option<u32>,
@@ -415,6 +320,7 @@ struct Hud {
 const GRAPH_EVERY: Duration = Duration::from_millis(100);
 const NUMBERS_EVERY: Duration = Duration::from_millis(500);
 const WINDOWS_EVERY: Duration = Duration::from_secs(1);
+const SAMPLE: Duration = Duration::from_secs(8);
 
 fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
     let conn = Connection::connect_to_env()?;
@@ -434,6 +340,11 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
         letters: Default::default(),
         surf: None,
         on: false,
+        look: Look::of(&Config::default()),
+        again: false,
+        raise: false,
+        known: false,
+        sample: None,
         games: Vec::new(),
         game: None,
         shown: Shown::default(),
@@ -455,20 +366,25 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
     let mut drawn = Instant::now();
     loop {
         // Asleep unless it is on and a game runs.
-        let wait = match (h.games.is_empty(), h.surf.is_some()) {
+        let idle = h.games.is_empty() && h.sample.is_none();
+        let wait = match (idle, h.surf.is_some()) {
             (true, _) => None,
             (_, true) => Some(GRAPH_EVERY.saturating_sub(drawn.elapsed()).max(Duration::from_millis(5))),
             _ => Some(WINDOWS_EVERY),
         };
         events.dispatch(wait, &mut h)?;
-        if h.games.is_empty() {
+        h.sample.take_if(|t| *t <= Instant::now());
+        if std::mem::take(&mut h.again) {
+            (numbers, windows) = (None, None);
+        }
+        if h.games.is_empty() && h.sample.is_none() {
             (numbers, windows) = (None, None);
             h.place(None, &qh);
         } else if due(windows, WINDOWS_EVERY) {
             windows = Some(Instant::now());
             h.games.retain(Game::alive);
-            let at = h.find();
-            if at.as_ref().map(|a| a.0) != h.game {
+            let at = h.find().map(|(pid, m)| (Some(pid), m)).or_else(|| h.example());
+            if at.as_ref().is_none_or(|a| a.0 != h.game) {
                 numbers = None;
             }
             h.place(at, &qh);
@@ -493,7 +409,13 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
 impl Hud {
     /// Is it on, and which games are there?
     fn look(&mut self) {
-        self.on = Config::load().hud;
+        let cfg = Config::load();
+        let (look, first) = (Look::of(&cfg), !self.known);
+        // Written, but nothing here is new: another's setting, or a game.
+        if first || look != self.look || cfg.hud != self.on {
+            self.sample = (cfg.hud && !first).then(|| Instant::now() + SAMPLE);
+            (self.look, self.on, self.known, self.again, self.raise) = (look, cfg.hud, true, true, true);
+        }
         if !self.on {
             self.games.clear();
             return;
@@ -516,17 +438,28 @@ impl Hud {
         on_screen(&ask("j/clients")?, &ask("j/monitors")?, &pids, &parent)
     }
 
+    /// The example's place, while it is to show: the monitor looked at.
+    fn example(&self) -> Option<(Option<u32>, String)> {
+        self.sample?;
+        Some((None, crate::screen::monitors().into_iter().find(|m| m.focused)?.name))
+    }
+
     fn count(&mut self) {
-        let Some(g) = self.playing() else { return };
+        let Some(g) = self.playing() else {
+            self.shown = Shown::sample();
+            return;
+        };
         let (rate, vendor) = (rate(&g.times, mono()), g.vendor);
         let now = crate::load::now();
-        let mut s = Shown { rate, cpu: now.map(|n| n.cpu), cpu_temp: now.and_then(|n| n.cpu_temp), ..Default::default() };
+        let mut s = Shown { rate, cpu: now.map(|n| n.cpu), cpu_temp: now.and_then(|n| n.cpu_temp), ram: now.map(|n| n.ram.0), ..Default::default() };
+        s.battery = crate::bar::now().and_then(|(d, _)| d.battery);
         if vendor == NVIDIA {
             if let Some(n) = crate::nvml::now() {
-                (s.gpu, s.gpu_temp, s.gpu_watts) = (n.gpu, n.temp, n.watts);
+                (s.gpu, s.gpu_temp, s.gpu_watts, s.vram) = (n.gpu, n.temp, n.watts, n.vram);
             }
         } else if let Some(n) = now {
             (s.gpu, s.gpu_temp, s.gpu_watts) = (n.gpu, n.gpu_temp, n.watts.map(|w| w as f32));
+            s.vram = (n.vram.1 > 0).then_some(n.vram.0);
         }
         self.shown = s;
     }
@@ -534,29 +467,39 @@ impl Hud {
     /// How big it is now, logical px.
     fn room(&mut self, ui: f32) -> (u32, u32) {
         let mut size = Vec2::ZERO;
-        let mut out = self.ctx.run_ui(egui::RawInput::default(), |u| size = draw(u.painter(), &self.shown, None, ui));
+        let mut out = self.ctx.run_ui(egui::RawInput::default(), |u| size = draw(u.painter(), &self.look, &self.shown, None, ui));
         // New letters it met: the next drawing takes them to the card.
         self.letters.append(std::mem::take(&mut out.textures_delta));
         (size.x.ceil() as u32, size.y.ceil() as u32)
     }
 
-    /// Over this game on this monitor, or nowhere.
-    fn place(&mut self, at: Option<(u32, String)>, qh: &QueueHandle<Hud>) {
-        let vendor = at.as_ref().and_then(|a| self.games.iter().find(|g| g.pid == a.0)).map(|g| g.vendor);
-        crate::load::hud(at.is_some());
+    /// Over this game (or as an example) on this monitor, or nowhere.
+    fn place(&mut self, at: Option<(Option<u32>, String)>, qh: &QueueHandle<Hud>) {
+        let game = at.as_ref().and_then(|a| a.0);
+        let vendor = self.games.iter().find(|g| Some(g.pid) == game).map(|g| g.vendor);
+        crate::load::hud(game.is_some());
         crate::nvml::want(vendor == Some(NVIDIA));
-        self.game = at.as_ref().map(|a| a.0);
+        self.game = game;
         let Some((_, output)) = at else { return self.drop_surf() };
         let cfg = Config::load();
         let ui = crate::screen::named(&output).map_or(1.0, |m| m.ui(&cfg, "card_zoom") * cfg.size_of("card_zoom"));
+        let ui = ui * self.look.size;
         // Clear of the dock, or of its islands.
-        let dock = crate::bar::edges(&output).0.0;
+        let (top, bottom) = crate::bar::edges(&output).0;
         let off = (10.0 * ui).round() as i32;
-        let place = (off, off + dock.ceil() as i32);
+        let (anchor, low) = self.look.anchor();
+        // Beside the control panel, where what is set in it can be seen.
+        let left = anchor.contains(Anchor::LEFT);
+        let panel = if left || anchor.contains(Anchor::RIGHT) { crate::panel::takes(&output, left).ceil() as i32 } else { 0 };
+        let place = (anchor, off + panel, off + if low { bottom } else { top }.ceil() as i32);
+        // Made anew it is over the panel's shade.
+        if crate::panel::where_open().is_some() && (std::mem::take(&mut self.raise) || self.surf.as_ref().is_some_and(|s| panel > 0 && s.at != place)) {
+            self.drop_surf();
+        }
         if let Some(s) = self.surf.as_mut().filter(|s| s.output == output) {
             if s.at != place {
                 s.at = place;
-                s.layer.set_margin(place.1, 0, 0, place.0);
+                put(&s.layer, place);
                 s.layer.commit();
             }
             s.ui = ui;
@@ -571,10 +514,9 @@ impl Hud {
             surface.set_input_region(Some(r.wl_region()));
         }
         let layer = self.layer_shell.create_layer_surface(qh, surface.clone(), Layer::Overlay, Some("pad-shell-hud".to_owned()), out.as_ref());
-        layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+        put(&layer, place);
         layer.set_size(want.0, want.1);
         layer.set_exclusive_zone(-1);
-        layer.set_margin(place.1, 0, 0, place.0);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         let frac = self.fractional.as_ref().map(|f| f.get_fractional_scale(&surface, qh, ()));
         let viewport = self.viewporter.as_ref().filter(|_| frac.is_some()).map(|v| v.get_viewport(&surface, qh, ()));
@@ -616,7 +558,10 @@ impl Hud {
         }
         self.dirty = false;
         let (px, ppp) = (s.px(), s.scale as f32);
-        let graph = self.games.iter().find(|g| Some(g.pid) == self.game).map(|g| steps(&g.times, mono(), SPAN, GRAPH.0 as usize)).unwrap_or_default();
+        let graph = match self.games.iter().find(|g| Some(g.pid) == self.game) {
+            Some(g) => steps(&g.times, mono(), SPAN, GRAPH_STEPS),
+            None => look::sample_graph(mono()),
+        };
         let mut raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(s.size.0 as f32, s.size.1 as f32))),
             max_texture_side: self.painter.as_ref().map(|p| p.max_texture_side()),
@@ -624,10 +569,9 @@ impl Hud {
         };
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
         let mut out = self.ctx.run_ui(raw, |ui| {
-            draw(ui.painter(), &self.shown, Some(&graph), s.ui);
+            draw(ui.painter(), &self.look, &self.shown, Some(&graph), s.ui);
         });
-        let mut prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
-        crate::theme::recolor(&mut prims);
+        let prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
         if let Some(p) = &mut self.painter {
             egui_glow::painter::clear(&self.gl.gl, px, [0.0; 4]);
             self.letters.append(std::mem::take(&mut out.textures_delta));

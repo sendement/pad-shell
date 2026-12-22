@@ -969,6 +969,7 @@ impl Panel {
             found_at: 0,
         });
         WHERE.store(1, std::sync::atomic::Ordering::Relaxed);
+        *SIDE.lock().unwrap_or_else(|e| e.into_inner()) = Some((o.output.clone(), o.left, (WIDTH + margin() * 2.0) * o.ui));
         // One just came: to it.
         if let Some(page) = o.at.or(notes::fresh().then_some(notes::PAGE)) {
             self.go(page);
@@ -4063,6 +4064,15 @@ fn field(d: &mut Draw, e: &Edit, body: Rect, keys: bool) {
 
 /// 0: put away, 1: at the side, 2: a window.
 static WHERE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The monitor it opened on, whether at the left, how wide it is (logical px).
+static SIDE: std::sync::Mutex<Option<(String, bool, f32)>> = std::sync::Mutex::new(None);
+
+/// How much of this side of the monitor it takes now, logical px.
+pub fn takes(output: &str, left: bool) -> f32 {
+    let side = SIDE.lock().unwrap_or_else(|e| e.into_inner());
+    side.as_ref().filter(|s| where_open() == Some(false) && s.0 == output && s.1 == left).map_or(0.0, |s| s.2)
+}
 
 /// Is it open, and as a window?
 pub fn where_open() -> Option<bool> {

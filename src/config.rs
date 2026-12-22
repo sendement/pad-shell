@@ -200,6 +200,23 @@ pub struct Config {
     pub level_card: bool,
     /// Frames a second and the load over a running game (src/hud.rs).
     pub hud: bool,
+    /// Its look: "islands", "card" or "bare"; the edge or corner it is at,
+    /// as "top_left" or "bottom"; its size, times the shell's.
+    pub hud_look: String,
+    pub hud_corner: String,
+    pub hud_size: f32,
+    /// How much its background covers, how round it is, its accent (one of
+    /// theme::ACCENTS); None, "": as the shell's.
+    pub hud_glass: Option<f32>,
+    pub hud_round: Option<f32>,
+    pub hud_color: String,
+    /// So many columns; 0: all in one row.
+    pub hud_columns: usize,
+    /// What it shows, in this order (hud::look::ITEMS), and of those with a
+    /// place of their own the column (0: wherever there is room) and how
+    /// many of them it takes.
+    pub hud_items: Vec<String>,
+    pub hud_place: std::collections::HashMap<String, [usize; 2]>,
     /// The workspaces' dots on the dock, times the built-in size.
     pub bar_spaces_size: f32,
     /// How they look: one of `desks::STYLES`.
@@ -537,6 +554,15 @@ impl Default for Config {
             bar_zone_right: "volume".into(),
             level_card: true,
             hud: false,
+            hud_look: "islands".into(),
+            hud_corner: "top_left".into(),
+            hud_size: 1.0,
+            hud_glass: None,
+            hud_round: None,
+            hud_color: String::new(),
+            hud_columns: 0,
+            hud_items: ["fps", "graph", "ms", "low", "gpu", "cpu"].map(String::from).to_vec(),
+            hud_place: std::collections::HashMap::new(),
             bar_spaces_size: 1.0,
             bar_spaces_style: "dots".into(),
             desks_tidy: true,
@@ -692,6 +718,11 @@ pub fn path() -> PathBuf {
 /// Change one setting in config.toml, keeping the rest (and comments).
 pub fn set(key: &str, value: toml_edit::Item) -> anyhow::Result<()> {
     set_all([(key.to_owned(), value)])
+}
+
+/// Back to as built in.
+pub fn unset(keys: &[&str]) -> anyhow::Result<()> {
+    set_all(keys.iter().map(|k| (k.to_string(), toml_edit::Item::None)))
 }
 
 /// Several at once: nobody reads some of them without the rest.

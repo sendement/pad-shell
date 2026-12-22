@@ -12,6 +12,8 @@ pub struct Now {
     pub gpu: Option<f32>,
     pub temp: Option<f32>,
     pub watts: Option<f32>,
+    /// Bytes used.
+    pub vram: Option<u64>,
 }
 
 static WANT: AtomicBool = AtomicBool::new(false);
@@ -64,6 +66,7 @@ struct Lib {
     load: unsafe extern "C" fn(Device, *mut [c_uint; 2]) -> c_int,
     temp: unsafe extern "C" fn(Device, c_int, *mut c_uint) -> c_int,
     power: unsafe extern "C" fn(Device, *mut c_uint) -> c_int,
+    memory: unsafe extern "C" fn(Device, *mut [u64; 3]) -> c_int,
 }
 
 impl Lib {
@@ -93,6 +96,7 @@ impl Lib {
                 load: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Device, *mut [c_uint; 2]) -> c_int>(find(c"nvmlDeviceGetUtilizationRates")?),
                 temp: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Device, c_int, *mut c_uint) -> c_int>(find(c"nvmlDeviceGetTemperature")?),
                 power: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Device, *mut c_uint) -> c_int>(find(c"nvmlDeviceGetPowerUsage")?),
+                memory: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Device, *mut [u64; 3]) -> c_int>(find(c"nvmlDeviceGetMemoryInfo")?),
             };
             if init() != 0 {
                 return None;
@@ -115,12 +119,14 @@ impl Lib {
     }
 
     fn look(&self) -> Now {
-        let (mut load, mut temp, mut power) = ([0; 2], 0, 0);
+        let (mut load, mut temp, mut power, mut memory) = ([0; 2], 0, 0, [0; 3]);
         unsafe {
             Now {
                 gpu: ((self.load)(self.card, &mut load) == 0).then_some(load[0] as f32),
                 temp: ((self.temp)(self.card, 0, &mut temp) == 0).then_some(temp as f32),
                 watts: ((self.power)(self.card, &mut power) == 0).then_some(power as f32 / 1000.0),
+                // All, free, used.
+                vram: ((self.memory)(self.card, &mut memory) == 0).then_some(memory[2]),
             }
         }
     }

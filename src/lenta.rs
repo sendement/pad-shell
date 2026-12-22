@@ -103,6 +103,8 @@ pub async fn serve() -> Result<()> {
             }
         }
         "press" if page == "notes_set" && id == "sample" => notes_sample(&l),
+        "set" if crate::hud::ours(page) => crate::hud::set(&l, page, id, &req["value"]),
+        "press" if crate::hud::ours(page) => crate::hud::press(&l, page, id),
         "set" if page == "notes_set" && matches!(id, "notes_steam" | "steam_guard") => {
             match crate::steamnotes::set(&l, id, req["value"].as_bool().unwrap_or(false)) {
                 Ok(()) => notes_page(&l),
@@ -186,6 +188,7 @@ async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
             crate::fans::PAGE => crate::fans::page(l),
             crate::lights::PAGE => crate::lights::page(l),
             crate::sfx::PAGE => crate::sfx::page(l),
+            p if crate::hud::ours(p) => crate::hud::page(l, p),
             "keyboard" => keyboard_page(l),
             "input" => input_page(l),
             crate::storage::PAGE => crate::storage::page(l),
@@ -309,6 +312,8 @@ fn nav(l: &Lang) -> Value {
         Some(json!({ "page": crate::dash::PAGE, "label": l.t("Apps dock", "Док приложений"), "icon": "sliders", "group": look })),
         Some(json!({ "page": "start", "label": l.t("Apps menu", "Меню приложений"), "icon": "sliders", "group": look })),
         Some(json!({ "page": "panel_look", "label": l.t("Control panel", "Панель управления"), "icon": "sliders", "group": look })),
+        Some(json!({ "page": "hud", "label": l.t("Over games", "Поверх игр"), "icon": "sliders", "group": look,
+                     "value": if Config::load().hud { l.t("on", "вкл") } else { "" } })),
         Some(json!({ "page": "notes_set", "label": l.t("Notifications", "Уведомления"), "icon": "about", "group": look })),
         Some(json!({ "page": "sound", "label": l.t("Sounds", "Звуки"), "icon": "settings", "group": look })),
         Some(json!({ "page": "windows", "label": l.t("Windows", "Окна"), "icon": "sliders", "group": system })),

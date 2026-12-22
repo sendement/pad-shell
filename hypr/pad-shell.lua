@@ -16,7 +16,8 @@ local P = padshell
 -- it (kept running: started with pad-shell, again after it closes).
 -- Keep in step with LAUNCHERS in src/actions.rs.
 P.launcher = { "io.github.sendement.Lenta", "lenta" }
-P.launcher_cmd = "flatpak run io.github.sendement.Lenta"
+-- The Flatpak where there is one, else the system's package.
+P.launcher_cmd = "if flatpak info io.github.sendement.Lenta >/dev/null 2>&1; then exec flatpak run io.github.sendement.Lenta; else exec lenta; fi"
 -- The PC look, given back when leaving the game profile: taken from the
 -- config as hyprland.lua set it (on a reload by pad-shell the old one stays).
 local function current_look()

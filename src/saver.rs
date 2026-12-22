@@ -33,6 +33,31 @@ pub fn on() -> bool {
     matches!(state().as_str(), "on" | "auto")
 }
 
+/// Ours is on, or the machine's own profile is the thrifty one (a laptop's
+/// key, the desktop's power menu).
+pub fn sparing() -> bool {
+    on() || std::fs::read_to_string("/sys/firmware/acpi/platform_profile").is_ok_and(|p| thrifty(p.trim()))
+}
+
+fn thrifty(profile: &str) -> bool {
+    matches!(profile, "low-power" | "quiet" | "cool")
+}
+
+/// The blur follows (`theme::apply_hypr`). The machine's profile has no
+/// event all drivers send: looked at now and then.
+fn follow_blur() {
+    let mut was = None;
+    loop {
+        let now = sparing() && Config::load().saver_blur;
+        if was.is_some_and(|w| w != now) {
+            log::info!("saver: {} blur", if now { "the light" } else { "the full" });
+            crate::theme::apply_hypr();
+        }
+        was = Some(now);
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
 fn write(f: PathBuf, text: &str) -> std::io::Result<()> {
     if let Some(d) = f.parent() {
         std::fs::create_dir_all(d)?;
@@ -143,7 +168,7 @@ pub fn spawn() {
             log::warn!("saver: watching the settings: {e}");
         }
     };
-    for (name, f) in [("saver-files", Box::new(files) as Box<dyn FnOnce() + Send>), ("saver", Box::new(move || follow(&rx)))] {
+    for (name, f) in [("saver-files", Box::new(files) as Box<dyn FnOnce() + Send>), ("saver", Box::new(move || follow(&rx))), ("saver-blur", Box::new(follow_blur))] {
         if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(f) {
             log::warn!("{name}: {e}");
         }
@@ -188,6 +213,9 @@ pub fn page(l: &Lang) -> Value {
         } else {
             l.t("Matters in games; a still picture gains little", "Важно в играх: на неподвижной картинке выигрыш мал")
         } }));
+    items.push(json!({ "type": "toggle", "id": "saver_blur", "label": l.t("Lighter blur", "Лёгкое размытие"), "value": cfg.saver_blur,
+        "hint": l.t("Behind the panels the wallpaper, not the windows: smoother motion. In the machine's own power saving as well",
+                    "За панелями размыты обои, а не окна: анимации плавнее. Работает и в режиме экономии самого ноутбука") }));
     if lights::find().is_some() {
         items.push(json!({ "type": "toggle", "id": "saver_lights", "label": l.t("Stick lights off", "Погасить стики"), "value": cfg.saver_lights }));
     }
@@ -201,6 +229,12 @@ pub fn nav_value(l: &Lang) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_machines_own_thrift() {
+        assert!(thrifty("low-power") && thrifty("quiet"));
+        assert!(!thrifty("balanced") && !thrifty("performance") && !thrifty("custom"));
+    }
 
     #[test]
     fn comes_by_itself() {

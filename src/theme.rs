@@ -314,6 +314,9 @@ pub fn apply_hypr() {
     blurs_known(&cfg);
     let shared = PANEL_GLASS.load(std::sync::atomic::Ordering::Relaxed);
     let keys = cfg.osk_blurred();
+    // Blurring what moves under them is the dearest part of a frame; the
+    // wallpaper alone Hyprland keeps blurred.
+    let light = cfg.saver_blur && crate::saver::sparing();
     let (bar, bar_over) = (bar && !glass, bar);
     let rounding = (WINDOW_ROUND * t.round).round() as i64;
     // The focused window's frame in the accent (frames show in the PC
@@ -344,23 +347,23 @@ pub fn apply_hypr() {
     let lua = format!(
         "if {full} then PS_OVER = true end; \
          if PS_BLUR then PS_BLUR:set_enabled(false) end; \
-         PS_BLUR = hl.layer_rule({{ name = \"pad-shell-blur\", match = {{ namespace = \"pad-shell-({own})\" }}, blur = true, ignore_alpha = {own_alpha} }}); \
+         PS_BLUR = hl.layer_rule({{ name = \"pad-shell-blur\", match = {{ namespace = \"pad-shell-({own})\" }}, blur = true, xray = {light}, ignore_alpha = {own_alpha} }}); \
          PS_BLUR:set_enabled({blur}); \
          if PS_BLUR_KEYS then PS_BLUR_KEYS:set_enabled(false) end; \
-         PS_BLUR_KEYS = hl.layer_rule({{ name = \"pad-shell-blur-keys\", match = {{ namespace = \"pad-shell-keyboard\" }}, blur = true, ignore_alpha = 0.2 }}); \
+         PS_BLUR_KEYS = hl.layer_rule({{ name = \"pad-shell-blur-keys\", match = {{ namespace = \"pad-shell-keyboard\" }}, blur = true, xray = {light}, ignore_alpha = 0.2 }}); \
          PS_BLUR_KEYS:set_enabled({keys}); \
          if PS_BLUR_BAR then PS_BLUR_BAR:set_enabled(false) end; \
          PS_BLUR_BAR = hl.layer_rule({{ name = \"pad-shell-blur-bar\", match = {{ namespace = \"pad-shell-({docks})\" }}, blur = true, xray = true, ignore_alpha = {dock_alpha} }}); \
          PS_BLUR_BAR:set_enabled({bar}); \
          if PS_GLASS then PS_GLASS:set_enabled(false) end; \
-         PS_GLASS = hl.layer_rule({{ name = \"pad-shell-glass\", match = {{ namespace = \"pad-shell-glass\" }}, blur = true, xray = false, ignore_alpha = 0.008, order = 100, no_anim = true }}); \
+         PS_GLASS = hl.layer_rule({{ name = \"pad-shell-glass\", match = {{ namespace = \"pad-shell-glass\" }}, blur = true, xray = {light}, ignore_alpha = 0.008, order = 100, no_anim = true }}); \
          PS_GLASS:set_enabled({glass}); \
          if not PS_STILL then PS_STILL = hl.layer_rule({{ name = \"pad-shell-still\", match = {{ namespace = \"pad-shell-(shade|switcher)\" }}, no_anim = true }}) end; \
          if PS_BLUR_OVER then PS_BLUR_OVER:set_enabled(false) end; \
          PS_BLUR_OVER = hl.layer_rule({{ name = \"pad-shell-blur-over\", match = {{ namespace = \"pad-shell-({docks})\" }}, blur = true, xray = false, ignore_alpha = {dock_alpha} }}); \
          PS_BLUR_OVER:set_enabled({bar_over} and PS_OVER == true); \
          if PS_BLUR_PANEL then PS_BLUR_PANEL:set_enabled(false) end; \
-         PS_BLUR_PANEL = hl.layer_rule({{ name = \"pad-shell-blur-panel\", match = {{ namespace = \"pad-shell-panel\" }}, blur = true, ignore_alpha = {panel_alpha} }}); \
+         PS_BLUR_PANEL = hl.layer_rule({{ name = \"pad-shell-blur-panel\", match = {{ namespace = \"pad-shell-panel\" }}, blur = true, xray = {light}, ignore_alpha = {panel_alpha} }}); \
          PS_BLUR_PANEL:set_enabled({panel_any} and (not {shared} or PS_OVER == true)); \
          hl.config({{ general = {{ col = {{ active_border = \"{border}\" }} }} }}); \
          if padshell then padshell.pc_close_launcher = {close}; padshell.layout_per_window = {layouts} end; \

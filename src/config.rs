@@ -343,6 +343,8 @@ pub struct Config {
     pub saver_light: bool,
     pub saver_level: f32,
     pub saver_hz: bool,
+    /// The blur then: only of the wallpaper, not of the windows.
+    pub saver_blur: bool,
     pub saver_lights: bool,
     /// The shell's sounds: on, whose ("": as in lenta, "steam", or a pack's
     /// name), how loud (0..1), and those of the on-screen keyboard and of
@@ -585,6 +587,7 @@ impl Default for Config {
             saver_light: true,
             saver_level: 0.25,
             saver_hz: true,
+            saver_blur: true,
             saver_lights: true,
             sounds: true,
             sound_pack: String::new(),

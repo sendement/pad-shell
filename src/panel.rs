@@ -445,7 +445,19 @@ struct Look {
     focus: W,
 }
 
+/// The frames of one motion.
+struct Pace {
+    moving: bool,
+    since: Instant,
+    last: Instant,
+    frames: u32,
+    worst: Duration,
+    /// Spent on them by us, not the compositor.
+    ours: Duration,
+}
+
 struct Panel {
+    pace: Pace,
     look: Option<Look>,
     /// What to sound this time round; something was pressed, or moved, by
     /// hand.
@@ -592,6 +604,7 @@ fn run(
         scale: 1.0,
         configured: false,
         frame_pending: false,
+        pace: Pace { moving: false, since: Instant::now(), last: Instant::now(), frames: 0, worst: Duration::ZERO, ours: Duration::ZERO },
         look: None,
         snd: None,
         pressed: false,
@@ -2499,8 +2512,23 @@ impl Panel {
         }
     }
 
+    /// One motion ended or began: how the last one went, to the log.
+    fn paced(&mut self) {
+        let moving = self.shown.as_ref().is_some_and(Shown::moving);
+        let p = &mut self.pace;
+        if p.moving == moving {
+            return;
+        }
+        if p.frames > 1 {
+            log::debug!("panel: {} frames in {:?}, the longest {:?}, {:?} of each ours", p.frames, p.last - p.since, p.worst, p.ours / p.frames);
+        }
+        let now = Instant::now();
+        *p = Pace { moving, since: now, last: now, frames: 0, worst: Duration::ZERO, ours: Duration::ZERO };
+    }
+
     /// Time passing.
     fn step(&mut self) {
+        self.paced();
         let Some(s) = &mut self.shown else { return };
         let now = Instant::now();
         let dt = now.duration_since(s.last).as_secs_f32().min(0.05);
@@ -2749,6 +2777,7 @@ impl Panel {
             return;
         }
         self.dirty = false;
+        let from = Instant::now();
         let page = page_of(s, &self.parts).filter(|_| s.closing.is_none());
         notes::watch(page.as_deref() == Some(notes::PAGE));
         media::watch(page.as_deref() == Some(media::PAGE));
@@ -2791,6 +2820,15 @@ impl Panel {
         wl.frame(qh, wl.clone());
         self.frame_pending = true;
         let _ = self.gl.egl.swap_buffers(self.gl.display, surf);
+        // How smoothly a motion went, to the log at its end.
+        let now = Instant::now();
+        let p = &mut self.pace;
+        if p.moving {
+            p.frames += 1;
+            p.worst = p.worst.max(now - p.last);
+            p.ours += now - from;
+        }
+        p.last = now;
     }
 
     fn resize(&mut self) {

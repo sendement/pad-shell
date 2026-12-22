@@ -571,7 +571,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         id if id.starts_with("fan_") => crate::fans::set(id, v, l),
         "saver_below" => config::set(id, toml_edit::value(v.as_i64().unwrap_or(0))),
         "saver_level" | "lights_level" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(25.0).round() / 100.0)),
-        "saver_tdp" | "saver_light" | "saver_hz" | "saver_lights" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))),
+        "saver_tdp" | "saver_light" | "saver_hz" | "saver_blur" | "saver_lights" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))),
         "lights" | "lights_color" | "vrr" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())),
         "night" | "night_auto" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(false))),
         "night_from" | "night_to" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(0.0).round().clamp(0.0, 23.0) as i64)),

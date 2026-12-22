@@ -1444,13 +1444,16 @@ fn steam_goes_now() -> bool {
     tail().is_ok_and(|b| steam_goes(&String::from_utf8_lossy(&b)))
 }
 
-/// The map that holds now. Only games have one, and what was given its own.
+/// The map that holds now. Only games have one, and what was given its own;
+/// the common one's trackpads hold everywhere: they are no part of a game's
+/// pad, and one made a wheel is to scroll the desktop's windows too.
 fn now(store: &Store, front: Option<&Front>) -> Rules {
-    let Some(f) = front else { return Rules::default() };
+    let common = || Rules { pads: store.all.rules().pads, ..Rules::default() };
+    let Some(f) = front else { return common() };
     let layout = match store.apps.get(&f.class) {
         Some(a) => &a.layout,
         None if f.game => &store.all,
-        None => return Rules::default(),
+        None => return common(),
     };
     let mut rules = layout.rules();
     match layout.who.as_str() {
@@ -1654,7 +1657,7 @@ fn page_of(l: &Say, page: &str, store: &Store, front: Option<Front>) -> Value {
         items.push(json!({ "type": "toggle", "id": "pin", "label": format!("{} {}", l.t("Own layout for", "Своя раскладка для"), f.name), "value": on,
             "hint": if on { l.t("Changes below are only for it", "Изменения ниже — только для неё") }
                     else if f.game { l.t("Now the common one holds", "Сейчас действует общая") }
-                    else { l.t("Not a game: the pad goes to it as it is", "Это не игра: геймпад идёт без замен") } }));
+                    else { l.t("Not a game: of the common one only the trackpads hold", "Это не игра: из общей действуют только трекпады") } }));
     }
     let who = if layout.who.is_empty() { "auto" } else { &layout.who };
     let steam = front.as_ref().is_some_and(|f| f.steam);
@@ -2669,11 +2672,12 @@ mod tests {
             let f = Front { class: "g".into(), name: "G".into(), game: true, steam: false, sony };
             assert_eq!(page_of(&l, page, &s, Some(f)).to_string().contains(native_note(&l)), sony, "{page}");
         }
-        // Where Steam rules, and in what is not a game, they are fingers.
+        // Where Steam rules they are fingers; on the desktop as in games.
         s.all.pads.insert("padr".into(), Rub { mode: "mouse".into(), ..Default::default() });
         let f = |game, steam| Front { class: "g".into(), name: "G".into(), game, steam, sony: false };
         let mode = |s: &Store, f: Front| now(s, Some(&f)).pads[0].mode;
-        assert_eq!((mode(&s, f(true, false)), mode(&s, f(true, true)), mode(&s, f(false, false))), (Use::Mouse, Use::Finger, Use::Finger));
+        assert_eq!((mode(&s, f(true, false)), mode(&s, f(true, true)), mode(&s, f(false, false))), (Use::Mouse, Use::Finger, Use::Mouse));
+        assert_eq!(now(&s, None).pads[0].mode, Use::Mouse);
     }
 
     #[test]

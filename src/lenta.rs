@@ -1716,8 +1716,8 @@ fn finger_set_page(l: &Lang) -> Value {
     let cfg = Config::load();
     let items = vec![
         json!({ "type": "text", "text": l.t(
-            "A Steam Controller's trackpads are fingers by themselves, with these settings: slide to move, press on the trackpad to touch. A DualSense's touchpad too, each half a finger. For games they can be a mouse or a wheel: Gamepad in games. Where Steam rules the pad, they are Steam's.",
-            "Трекпады Steam Controller — пальцы сами по себе, с этими же настройками: веди, чтобы двигать, надави на трекпад, чтобы коснуться. Тачпад DualSense тоже: каждая половина — свой палец. Для игр их можно сделать мышью или прокруткой: «Геймпад в играх». Где геймпадом управляет Steam, трекпады остаются ему.") }),
+            "A Steam Controller's trackpads are fingers by themselves, with these settings: slide to move, press on the trackpad to touch. A DualSense's touchpad too, each half a finger. They can be a mouse or a wheel instead, on the desktop too: Gamepad in games. Where Steam rules the pad, they are Steam's.",
+            "Трекпады Steam Controller — пальцы сами по себе, с этими же настройками: веди, чтобы двигать, надави на трекпад, чтобы коснуться. Тачпад DualSense тоже: каждая половина — свой палец. Их можно сделать мышью или прокруткой, это действует и на рабочем столе: «Геймпад в играх». Где геймпадом управляет Steam, трекпады остаются ему.") }),
         json!({
             "type": "slider", "id": "finger_speed",
             "label": l.t("Speed", "Скорость"),

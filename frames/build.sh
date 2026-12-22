@@ -1,28 +1,36 @@
 #!/bin/sh
-# The layer and its note for the Vulkan loader: build.sh <folder>
+# The layer, twice (see frames.c), and its notes for the Vulkan loader:
+# build.sh <folder>. Where the notes go is in install.sh.
 set -e
 cd "$(dirname "$0")"
 to=${1:?folder}
 mkdir -p "$to"
-cc -std=c11 -O2 -Wall -Wextra -Werror -shared -fPIC -fvisibility=hidden -Wl,-z,defs \
-	-o "$to/libpad_shell_frames.so.new" frames.c -lpthread
-# A game may be running with the old one.
-mv "$to/libpad_shell_frames.so.new" "$to/libpad_shell_frames.so"
-cat > "$to/pad_shell_frames.json" <<J
+to=$(realpath "$to")
+
+# file, layer's name, flags for cc, more of the note
+layer() {
+	${CC:-cc} -std=c11 -O2 -Wall -Wextra -Werror -shared -fPIC -fvisibility=hidden -Wl,-z,defs \
+		$3 -o "$to/$1.so.new" frames.c -lpthread
+	# A game may be running with the old one.
+	mv "$to/$1.so.new" "$to/$1.so"
+	cat > "$to/$2.json" <<J
 {
   "file_format_version": "1.2.0",
   "layer": {
-    "name": "VK_LAYER_PAD_SHELL_frames",
+    "name": "VK_LAYER_$2",
     "type": "GLOBAL",
-    "library_path": "$(realpath "$to")/libpad_shell_frames.so",
+    "library_path": "$to/$1.so",
     "api_version": "1.4.0",
-    "implementation_version": "1",
+    "implementation_version": "2",
     "description": "Frame times for pad-shell's HUD",
     "functions": {
       "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
-    },
-    "enable_environment": { "PAD_SHELL_FRAMES": "1" },
-    "disable_environment": { "DISABLE_PAD_SHELL_FRAMES": "1" }
+    }$4
   }
 }
 J
+}
+layer libpad_shell_frames PAD_SHELL_frames "" ',
+    "enable_environment": { "PAD_SHELL_FRAMES": "1" },
+    "disable_environment": { "DISABLE_PAD_SHELL_FRAMES": "1" }'
+layer libpad_shell_screen PAD_SHELL_screen -DOUT ""

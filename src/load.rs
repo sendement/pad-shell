@@ -162,7 +162,7 @@ fn memory(info: &str) -> (u64, u64) {
 }
 
 /// Bytes in and out, of what has a wire or an antenna.
-fn traffic(dev: &str) -> (u64, u64) {
+pub fn traffic(dev: &str) -> (u64, u64) {
     let mut sum = (0, 0);
     for l in dev.lines().skip(2) {
         let Some((name, rest)) = l.split_once(':') else { continue };

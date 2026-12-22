@@ -64,6 +64,8 @@ pub struct Flips {
     pub gestures: bool,
     /// Frame generation in the running game: on, how many for one.
     pub frames: Option<(bool, u32)>,
+    /// The numbers over the running game; None: no such game.
+    pub hud: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +77,7 @@ pub enum Flip {
     Keyboard,
     Gestures,
     Frames,
+    Hud,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -290,6 +293,7 @@ fn flips() -> Flips {
         keyboard: cfg.osk_auto,
         gestures: cfg.gestures,
         frames: crate::frames::now(),
+        hud: crate::hud::here().map(|h| crate::hud::on(&cfg, Some(&h))),
     }
 }
 
@@ -301,6 +305,7 @@ fn flip(f: Flip, on: bool) -> Result<(), String> {
         Flip::Keyboard => config::set("osk_auto", toml_edit::value(on)),
         Flip::Gestures => config::set("gestures", toml_edit::value(on)),
         Flip::Frames => return crate::frames::run(on),
+        Flip::Hud => crate::hud::flip(Some(on)),
         Flip::Vrr => config::set("vrr", toml_edit::value(if on { "full" } else { "off" })),
         Flip::Hz if saver && cfg.saver_hz => return Err("Частоту сейчас держит экономия".into()),
         Flip::Hz => {

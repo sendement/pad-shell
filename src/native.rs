@@ -1,4 +1,5 @@
-//! The tab on a game's page in lenta: who has the pad there. Either the
+//! The tab on a game's page in lenta: the HUD over it (src/hud.rs), and who
+//! has the pad there. Either the
 //! shell (games see an Xbox pad, its layouts work), or the game sees a
 //! Sony pad itself: adaptive triggers, its fine vibration, its touchpad.
 //!
@@ -12,9 +13,43 @@ use serde_json::{Value, json};
 pub const PAGE: &str = "game";
 pub const VAR: &str = "SDL_GAMECONTROLLER_IGNORE_DEVICES";
 
-/// For module.json. Steam's games have Steam Input for that.
+/// The HUD's layers: the one near the game, the one near the driver, and what
+/// the HUD is to call the game.
+const HUD: &str = "PAD_SHELL_FRAMES";
+const LAYERS: &str = "VK_INSTANCE_LAYERS";
+const NAME: &str = "PAD_SHELL_GAME";
+
+/// For module.json.
 pub fn hook() -> Value {
-    json!({ "label": { "en": "Gamepad", "ru": "Геймпад" }, "sources": ["own"] })
+    json!({ "label": { "en": "Shell", "ru": "Шелл" }, "sources": ["own", "steam"] })
+}
+
+/// What is chosen for a game. Steam's have Steam Input: no pads there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Choice {
+    native: bool,
+    hud: bool,
+}
+
+impl Choice {
+    fn of(game: &Value) -> Choice {
+        let env = &game["added"]["env"];
+        Choice { native: env[VAR].is_string(), hud: env[HUD].is_string() }
+    }
+
+    /// Our part of the game's start; null: none.
+    fn part(self, game: &Value, list: impl Fn() -> String) -> Value {
+        let mut env = serde_json::Map::new();
+        if self.native {
+            env.insert(VAR.into(), json!(list()));
+        }
+        if self.hud {
+            env.insert(HUD.into(), json!("1"));
+            env.insert(LAYERS.into(), json!("VK_LAYER_PAD_SHELL_screen"));
+            env.insert(NAME.into(), json!(game["title"].as_str().unwrap_or_default()));
+        }
+        if env.is_empty() { Value::Null } else { json!({ "env": env }) }
+    }
 }
 
 /// The list without Sony's pads.
@@ -34,10 +69,6 @@ fn hidden_now() -> String {
         .unwrap_or_default()
 }
 
-fn part(list: &str) -> Value {
-    json!({ "env": { VAR: list } })
-}
-
 pub fn page(l: &Lang, game: &Value) -> Value {
     page_with(l, game, || without_sony(&hidden_now()))
 }
@@ -45,22 +76,37 @@ pub fn page(l: &Lang, game: &Value) -> Value {
 fn page_with(l: &Lang, game: &Value, list: impl Fn() -> String) -> Value {
     // An older lenta would take the choice and do nothing with it.
     if !game["added"].is_object() {
-        return json!({ "title": l.t("Gamepad", "Геймпад"), "items": [{ "type": "text", "text": l.t(
+        return json!({ "title": l.t("Shell", "Шелл"), "items": [{ "type": "text", "text": l.t(
             "This needs a newer lenta.", "Для этого нужна более новая Lenta.") }] });
     }
-    let was = game["added"]["env"][VAR].as_str();
-    let mut a = view(l, was.is_some());
-    // The shell hides other pads since then: the list is brought up to date.
-    if let Some(was) = was {
-        let now = list();
-        if was != now {
-            a["launch"] = part(&now);
-        }
+    let now = Choice::of(game);
+    let mut a = view(l, now, game);
+    // The shell hides other pads since then, or the game has another name:
+    // our part is brought up to date.
+    let part = now.part(game, list);
+    if !part.is_null() && part["env"] != game["added"]["env"] {
+        a["launch"] = part;
     }
     a
 }
 
-fn view(l: &Lang, native: bool) -> Value {
+fn view(l: &Lang, now: Choice, game: &Value) -> Value {
+    let ready = crate::hud::ready();
+    let mut items = vec![json!({
+        "type": "toggle", "id": "hud", "label": l.t("Numbers over the game", "Показатели поверх игры"), "value": now.hud, "disabled": !ready && !now.hud,
+        "hint": match (ready, game["launch"] == "pending") {
+            (false, _) => l.t("The Vulkan layer that counts frames is not installed here", "Здесь не установлен слой Vulkan, который считает кадры"),
+            (_, true) => l.t("Works after Steam is restarted", "Заработает после перезапуска Steam"),
+            _ => l.t("From the game's next start. In the game: Super + G, looks in the shell's settings", "Со следующего запуска игры. В игре — Super + G, вид — в настройках шелла"),
+        }
+    })];
+    if game["source"] != "steam" {
+        items.extend(pads(l, now.native));
+    }
+    json!({ "title": l.t("Shell", "Шелл"), "items": items })
+}
+
+fn pads(l: &Lang, native: bool) -> Vec<Value> {
     let about = if native {
         l.t(
             "The game sees a DualSense or DualShock 4 itself: adaptive triggers, fine vibration and PlayStation icons, if it has them. The shell's layouts don't work on that pad, only the PS button stays the shell's. Other pads are as before.",
@@ -72,8 +118,8 @@ fn view(l: &Lang, native: bool) -> Value {
             "Игра видит пад Xbox, какой бы ни был в руках. Работают раскладки шелла, пальцы и настройки стиков.",
         )
     };
-    json!({ "title": l.t("Gamepad", "Геймпад"), "items": [
-        {
+    vec![
+        json!({
             "type": "choice", "id": "pad", "label": l.t("DualSense in this game", "DualSense в этой игре"),
             "value": if native { "native" } else { "shell" },
             "options": [
@@ -81,18 +127,23 @@ fn view(l: &Lang, native: bool) -> Value {
                 { "value": "native", "label": l.t("The real one", "Настоящий") },
             ],
             "hint": l.t("From the game's next start", "Со следующего запуска игры")
-        },
-        { "type": "text", "text": about },
-    ]})
+        }),
+        json!({ "type": "text", "text": about }),
+    ]
 }
 
 pub fn set(l: &Lang, id: &str, v: &Value, game: &Value) -> Value {
-    if id != "pad" || !game["added"].is_object() {
+    if !game["added"].is_object() {
         return page(l, game);
     }
-    let native = v.as_str() == Some("native");
-    let mut a = view(l, native);
-    a["launch"] = if native { part(&without_sony(&hidden_now())) } else { Value::Null };
+    let mut now = Choice::of(game);
+    match id {
+        "pad" => now.native = v.as_str() == Some("native"),
+        "hud" => now.hud = v.as_bool() == Some(true),
+        _ => return page(l, game),
+    }
+    let mut a = view(l, now, game);
+    a["launch"] = now.part(game, || without_sony(&hidden_now()));
     a
 }
 
@@ -110,18 +161,31 @@ mod tests {
     fn a_games_tab() {
         let l = Lang(false);
         let list = || "0x1/0x2".to_owned();
-        let value = |p: &Value| p["items"][0]["value"].as_str().map(str::to_owned);
+        let part = |list: &str| json!({ "env": { VAR: list } });
+        let own = |added: Value| json!({ "title": "T", "source": "own", "added": added });
+        let value = |p: &Value| p["items"][1]["value"].as_str().map(str::to_owned);
         // An older lenta: nothing to choose.
         assert_eq!(value(&page_with(&l, &json!({}), list)), None);
-        let p = page_with(&l, &json!({ "added": {} }), list);
+        let p = page_with(&l, &own(json!({})), list);
         assert_eq!((value(&p).as_deref(), p.get("launch")), (Some("shell"), None));
         // As it is now: said once, not over and over.
-        let p = page_with(&l, &json!({ "added": part("0x1/0x2") }), list);
+        let p = page_with(&l, &own(part("0x1/0x2")), list);
         assert_eq!((value(&p).as_deref(), p.get("launch")), (Some("native"), None));
-        let p = page_with(&l, &json!({ "added": part("0x1/0x3") }), list);
+        let p = page_with(&l, &own(part("0x1/0x3")), list);
         assert_eq!(p["launch"], part("0x1/0x2"));
         // Back to the shell: our part goes.
-        let s = set(&l, "pad", &json!("shell"), &json!({ "added": part("0x1/0x2") }));
+        let s = set(&l, "pad", &json!("shell"), &own(part("0x1/0x2")));
         assert!(s["launch"].is_null() && s.get("launch").is_some());
+        // The HUD beside it: neither takes the other away.
+        let s = set(&l, "hud", &json!(true), &own(json!({})));
+        let hud = s["launch"].clone();
+        assert_eq!((hud["env"][HUD].as_str(), hud["env"][NAME].as_str(), hud["env"].get(VAR)), (Some("1"), Some("T"), None));
+        let both = Choice { native: true, hud: true }.part(&own(json!({})), list);
+        let p = page_with(&l, &own(both.clone()), list);
+        assert_eq!((value(&p).as_deref(), &p["items"][0]["value"], p.get("launch")), (Some("native"), &json!(true), None));
+        assert_eq!(set(&l, "pad", &json!("shell"), &own(both))["launch"], hud);
+        // A game of Steam's: only the HUD.
+        let p = page_with(&l, &json!({ "title": "T", "source": "steam", "added": {} }), list);
+        assert_eq!(p["items"].as_array().map(Vec::len), Some(1));
     }
 }

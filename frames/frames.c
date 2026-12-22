@@ -4,7 +4,13 @@
  * The times go to /dev/shm/pad-shell-frames-<uid>/<pid>, a ring written by
  * the game and read by the shell; it gets its name when it is ready. The file is locked while the game lives:
  * one that can be locked is left over from a dead one. Whatever goes wrong
- * here, the game goes on without it. */
+ * here, the game goes on without it.
+ *
+ * It is built twice. The one next to the game sees the frames the game
+ * shows; the one next to the driver (OUT) those that come to the screen,
+ * the made up ones of a frame generator between them too. A generator
+ * inside the game (DLSS) is seen by the game's own marks for the driver:
+ * one for each frame it really drew. */
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -30,13 +36,23 @@
 /* The same in src/hud.rs. */
 struct shared {
 	uint32_t magic, version, pid, width, height, mode, ring, api;
-	_Atomic uint64_t count;
+	_Atomic uint64_t count, marks;
 	uint32_t vendor, gpu; /* PCI: the card the game draws on */
-	uint8_t spare[16];
-	char name[64];
-	uint64_t at[RING]; /* CLOCK_MONOTONIC, ns */
+	uint32_t engine_version, spare;
+	char name[64];  /* the program */
+	char title[64]; /* the game, as its launcher calls it */
+	char engine[32];
+	uint8_t more[32];
+	uint64_t at[RING];     /* a frame shown: CLOCK_MONOTONIC, ns */
+	uint64_t marked[RING]; /* a frame drawn, by the game's marks */
 };
-_Static_assert(sizeof(struct shared) == 128 + 8 * RING, "layout");
+_Static_assert(sizeof(struct shared) == 256 + 16 * RING, "layout");
+
+#ifdef OUT
+#define SUFFIX ".out"
+#else
+#define SUFFIX ""
+#endif
 
 /* What the loader gives handles of one instance or device in common. */
 #define KEY(h) (*(void **)(h))
@@ -47,7 +63,8 @@ struct instance {
 	VkInstance handle;
 	PFN_vkGetInstanceProcAddr gipa;
 	PFN_vkDestroyInstance destroy;
-	uint32_t api;
+	uint32_t api, engine_version;
+	char engine[32];
 };
 
 struct device {
@@ -57,7 +74,9 @@ struct device {
 	PFN_vkCreateSwapchainKHR create_swapchain;
 	PFN_vkDestroySwapchainKHR destroy_swapchain;
 	PFN_vkQueuePresentKHR present;
-	uint32_t api, vendor, gpu;
+	PFN_vkSetLatencyMarkerNV mark;
+	uint32_t api, vendor, gpu, engine_version;
+	char engine[32];
 	/* The biggest one: a launcher's or a video's small window isn't the game. */
 	VkSwapchainKHR main;
 	uint64_t area;
@@ -69,6 +88,9 @@ static struct device devices[MOST];
 static struct shared *out;
 static int out_fd = -1;
 static char out_path[96];
+/* The mark that is counted: the first of its kind the game made. */
+static int marker = -1;
+static uint64_t marked_id;
 
 static struct instance *instance_of(void *key) {
 	for (int i = 0; i < MOST; i++)
@@ -82,6 +104,18 @@ static struct device *device_of(void *key) {
 	return NULL;
 }
 
+static void copy(char *to, size_t n, const char *from) {
+	size_t i = 0;
+	for (; from && from[i] && i < n - 1; i++) to[i] = from[i];
+	to[i] = 0;
+}
+
+static uint64_t now(void) {
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
 /* The program's name: a Windows one's from the command line Wine keeps. */
 static void name_of(char *to, size_t n) {
 	char buf[1024];
@@ -93,9 +127,7 @@ static void name_of(char *to, size_t n) {
 	const char *base = buf;
 	for (const char *p = buf; *p; p++)
 		if (*p == '/' || *p == '\\') base = p + 1;
-	size_t i = 0;
-	for (; base[i] && i < n - 1; i++) to[i] = base[i];
-	to[i] = 0;
+	copy(to, n, base);
 }
 
 /* With the lock held. */
@@ -103,7 +135,7 @@ static void open_out(void) {
 	if (out) return;
 	char dir[64], begun[104];
 	snprintf(dir, sizeof dir, "/dev/shm/pad-shell-frames-%u", getuid());
-	snprintf(out_path, sizeof out_path, "%s/%d", dir, (int)getpid());
+	snprintf(out_path, sizeof out_path, "%s/%d" SUFFIX, dir, (int)getpid());
 	snprintf(begun, sizeof begun, "%s.new", out_path);
 	struct stat st;
 	mkdir(dir, 0700);
@@ -121,10 +153,11 @@ static void open_out(void) {
 		return;
 	}
 	struct shared *s = m;
-	s->version = 1;
+	s->version = 2;
 	s->pid = (uint32_t)getpid();
 	s->ring = RING;
 	name_of(s->name, sizeof s->name);
+	copy(s->title, sizeof s->title, getenv("PAD_SHELL_GAME"));
 	atomic_thread_fence(memory_order_release);
 	s->magic = MAGIC;
 	if (rename(begun, out_path)) {
@@ -165,9 +198,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo 
 	if (r != VK_SUCCESS) return r;
 	pthread_mutex_lock(&lock);
 	struct instance *i = instance_of(NULL);
-	if (i)
-		*i = (struct instance){KEY(*to), *to, gipa, (PFN_vkDestroyInstance)gipa(*to, "vkDestroyInstance"),
-			info->pApplicationInfo ? info->pApplicationInfo->apiVersion : 0};
+	if (i) {
+		const VkApplicationInfo *app = info->pApplicationInfo;
+		*i = (struct instance){.key = KEY(*to), .handle = *to, .gipa = gipa,
+			.destroy = (PFN_vkDestroyInstance)gipa(*to, "vkDestroyInstance"),
+			.api = app ? app->apiVersion : 0, .engine_version = app ? app->engineVersion : 0};
+		copy(i->engine, sizeof i->engine, app ? app->pEngineName : NULL);
+	}
 	pthread_mutex_unlock(&lock);
 	if (!i) {
 		/* No room to pass its calls on by. */
@@ -197,7 +234,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice p, const VkD
 	pthread_mutex_lock(&lock);
 	struct instance *i = instance_of(KEY(p));
 	VkInstance inst = i ? i->handle : VK_NULL_HANDLE;
-	uint32_t api = i ? i->api : 0;
+	struct instance made = i ? *i : (struct instance){0};
 	pthread_mutex_unlock(&lock);
 	VkPhysicalDeviceProperties about = {0};
 	PFN_vkGetPhysicalDeviceProperties ask = (PFN_vkGetPhysicalDeviceProperties)gipa(inst, "vkGetPhysicalDeviceProperties");
@@ -210,9 +247,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice p, const VkD
 #define GET(n) (PFN_vk##n) gdpa(*to, "vk" #n)
 	pthread_mutex_lock(&lock);
 	struct device *d = device_of(NULL);
-	if (d)
-		*d = (struct device){KEY(*to), gdpa, GET(DestroyDevice), GET(CreateSwapchainKHR), GET(DestroySwapchainKHR),
-			GET(QueuePresentKHR), api, about.vendorID, about.deviceID, VK_NULL_HANDLE, 0};
+	if (d) {
+		*d = (struct device){.key = KEY(*to), .gdpa = gdpa, .destroy = GET(DestroyDevice),
+			.create_swapchain = GET(CreateSwapchainKHR), .destroy_swapchain = GET(DestroySwapchainKHR),
+			.present = GET(QueuePresentKHR), .mark = GET(SetLatencyMarkerNV), .api = made.api,
+			.vendor = about.vendorID, .gpu = about.deviceID, .engine_version = made.engine_version};
+		memcpy(d->engine, made.engine, sizeof d->engine);
+	}
 	pthread_mutex_unlock(&lock);
 	if (!d) {
 		(GET(DestroyDevice))(*to, a);
@@ -258,6 +299,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice h, const VkSwa
 			out->api = d->api;
 			out->vendor = d->vendor;
 			out->gpu = d->gpu;
+			out->engine_version = d->engine_version;
+			memcpy(out->engine, d->engine, sizeof out->engine);
 		}
 	}
 	pthread_mutex_unlock(&lock);
@@ -277,8 +320,7 @@ static VKAPI_ATTR void VKAPI_CALL DestroySwapchainKHR(VkDevice h, VkSwapchainKHR
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue q, const VkPresentInfoKHR *info) {
-	struct timespec t;
-	clock_gettime(CLOCK_MONOTONIC, &t);
+	uint64_t t = now();
 	pthread_mutex_lock(&lock);
 	struct device *d = device_of(KEY(q));
 	PFN_vkQueuePresentKHR next = d ? d->present : NULL;
@@ -288,12 +330,34 @@ static VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue q, const VkPresent
 			if (!d->main) d->main = info->pSwapchains[i];
 			if (info->pSwapchains[i] != d->main) continue;
 			uint64_t n = atomic_load_explicit(&out->count, memory_order_relaxed);
-			out->at[n % RING] = (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+			out->at[n % RING] = t;
 			atomic_store_explicit(&out->count, n + 1, memory_order_release);
 			break;
 		}
 	pthread_mutex_unlock(&lock);
 	return next ? next(q, info) : VK_ERROR_DEVICE_LOST;
+}
+
+static VKAPI_ATTR void VKAPI_CALL SetLatencyMarkerNV(VkDevice h, VkSwapchainKHR s, const VkSetLatencyMarkerInfoNV *info) {
+	uint64_t t = now();
+	pthread_mutex_lock(&lock);
+	struct device *d = device_of(KEY(h));
+	PFN_vkSetLatencyMarkerNV next = d ? d->mark : NULL;
+	/* Of what a frame is made of one thing is enough: not every game marks
+	 * them all. Those "out of band" are the generator's. */
+	int m = (int)info->marker;
+	if (m == VK_LATENCY_MARKER_SIMULATION_START_NV || m == VK_LATENCY_MARKER_RENDERSUBMIT_START_NV || m == VK_LATENCY_MARKER_PRESENT_START_NV) {
+		if (marker < 0) marker = m;
+		/* One frame may be marked twice. */
+		if (out && m == marker && (!info->presentID || info->presentID != marked_id)) {
+			marked_id = info->presentID;
+			uint64_t n = atomic_load_explicit(&out->marks, memory_order_relaxed);
+			out->marked[n % RING] = t;
+			atomic_store_explicit(&out->marks, n + 1, memory_order_release);
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	if (next) next(h, s, info);
 }
 
 /* ----------------------------------------------------------- the loader's way in */
@@ -310,6 +374,7 @@ static PFN_vkVoidFunction device_hook(const char *name) {
 	HOOK(CreateSwapchainKHR);
 	HOOK(DestroySwapchainKHR);
 	HOOK(QueuePresentKHR);
+	HOOK(SetLatencyMarkerNV);
 	return NULL;
 }
 

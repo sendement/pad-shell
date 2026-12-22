@@ -3,7 +3,7 @@
 use serde::Deserialize;
 use std::path::PathBuf;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// The wallpaper, also behind the app switcher. Unset: none is drawn;
@@ -217,6 +217,9 @@ pub struct Config {
     /// many of them it takes.
     pub hud_items: Vec<String>,
     pub hud_place: std::collections::HashMap<String, [usize; 2]>,
+    /// Games with a HUD of their own, by their program: the same keys (hud,
+    /// hud_look…), and "title".
+    pub hud_games: std::collections::BTreeMap<String, toml::Table>,
     /// The workspaces' dots on the dock, times the built-in size.
     pub bar_spaces_size: f32,
     /// How they look: one of `desks::STYLES`.
@@ -563,6 +566,7 @@ impl Default for Config {
             hud_columns: 0,
             hud_items: ["fps", "graph", "ms", "low", "gpu", "cpu"].map(String::from).to_vec(),
             hud_place: std::collections::HashMap::new(),
+            hud_games: Default::default(),
             bar_spaces_size: 1.0,
             bar_spaces_style: "dots".into(),
             desks_tidy: true,
@@ -720,19 +724,56 @@ pub fn set(key: &str, value: toml_edit::Item) -> anyhow::Result<()> {
     set_all([(key.to_owned(), value)])
 }
 
-/// Back to as built in.
-pub fn unset(keys: &[&str]) -> anyhow::Result<()> {
-    set_all(keys.iter().map(|k| (k.to_string(), toml_edit::Item::None)))
-}
-
 /// Several at once: nobody reads some of them without the rest.
 pub fn set_all(values: impl IntoIterator<Item = (String, toml_edit::Item)>) -> anyhow::Result<()> {
+    change(|doc| {
+        for (key, value) in values {
+            doc[&key] = value;
+        }
+    })
+}
+
+/// The same for a game's own HUD (hud_games).
+pub fn set_hud_of(exe: &str, values: impl IntoIterator<Item = (String, toml_edit::Item)>) -> anyhow::Result<()> {
+    change(|doc| {
+        if let Some(t) = doc["hud_games"][exe].as_table_like_mut() {
+            for (key, value) in values {
+                t.insert(&key, value);
+            }
+        }
+    })
+}
+
+/// A game gets a HUD of its own, for a start like the common one; or loses it.
+pub fn own_hud(exe: &str, title: &str, on: bool) -> anyhow::Result<()> {
+    change(|doc| own_hud_in(doc, exe, title, on))
+}
+
+pub fn own_hud_in(doc: &mut toml_edit::DocumentMut, exe: &str, title: &str, on: bool) {
+    let mut own = toml_edit::Table::new();
+    own.insert("title", toml_edit::value(title));
+    for (k, v) in doc.iter().filter(|(k, _)| *k == "hud" || (k.starts_with("hud_") && *k != "hud_games")) {
+        own.insert(k, v.clone());
+    }
+    let games = doc.entry("hud_games").or_insert_with(|| {
+        let mut t = toml_edit::Table::new();
+        t.set_implicit(true);
+        toml_edit::Item::Table(t)
+    });
+    if let Some(g) = games.as_table_like_mut() {
+        if on {
+            g.insert(exe, toml_edit::Item::Table(own));
+        } else {
+            g.remove(exe);
+        }
+    }
+}
+
+fn change(f: impl FnOnce(&mut toml_edit::DocumentMut)) -> anyhow::Result<()> {
     let path = path();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let mut doc: toml_edit::DocumentMut = text.parse()?;
-    for (key, value) in values {
-        doc[&key] = value;
-    }
+    f(&mut doc);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -1046,6 +1087,25 @@ impl Config {
                 log::warn!("{}: {e}", path.display());
                 Config::default()
             }
+        }
+    }
+
+    /// With the HUD of this game, if it has its own.
+    pub fn hud_of(&self, exe: &str) -> Config {
+        let own = self.hud_games.get(exe).and_then(|t| t.clone().try_into::<Config>().map_err(|e| log::warn!("hud of {exe}: {e}")).ok());
+        let Some(o) = own else { return self.clone() };
+        Config {
+            hud: o.hud,
+            hud_look: o.hud_look,
+            hud_corner: o.hud_corner,
+            hud_size: o.hud_size,
+            hud_glass: o.hud_glass,
+            hud_round: o.hud_round,
+            hud_color: o.hud_color,
+            hud_columns: o.hud_columns,
+            hud_items: o.hud_items,
+            hud_place: o.hud_place,
+            ..self.clone()
         }
     }
 

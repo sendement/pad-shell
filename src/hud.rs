@@ -9,6 +9,7 @@
 
 mod look;
 mod page;
+mod sense;
 
 pub use page::{ours, page, press, set};
 
@@ -26,7 +27,7 @@ use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::{Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure};
 use smithay_client_toolkit::{delegate_compositor, delegate_layer, delegate_output, delegate_registry, registry_handlers};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
@@ -42,9 +43,10 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 
 /// The layout of `struct shared` in frames/frames.c.
 const MAGIC: u32 = 0x4648_5350;
-const HEAD: usize = 128;
+const VERSION: u32 = 2;
+const HEAD: usize = 256;
 const RING: usize = 1024;
-const SIZE: usize = HEAD + 8 * RING;
+const SIZE: usize = HEAD + 16 * RING;
 
 const NVIDIA: u32 = 0x10de;
 
@@ -61,61 +63,22 @@ fn mono() -> u64 {
     t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
 
-struct Game {
-    file: File,
-    pid: u32,
-    /// PCI vendor of the card it draws on.
-    vendor: u32,
+/// Moments the layer writes down one after another.
+#[derive(Default)]
+struct Track {
     count: u64,
-    /// When each of the last frames was shown, ns.
+    /// When each of the last was, ns.
     times: VecDeque<u64>,
 }
 
-impl Game {
-    fn open(path: &std::path::Path, pid: u32) -> Option<Game> {
-        let file = File::options().read(true).custom_flags(libc::O_NOFOLLOW).open(path).ok()?;
-        let m = file.metadata().ok()?;
-        if !m.is_file() || m.uid() != unsafe { libc::getuid() } || m.len() != SIZE as u64 {
-            return None;
-        }
-        // The game holds it while it lives.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
-            let _ = std::fs::remove_file(path);
-            return None;
-        }
-        let mut g = Game { file, pid, vendor: 0, count: 0, times: VecDeque::new() };
-        let head = g.head()?;
-        (word(&head, 0) == MAGIC && word(&head, 1) == 1).then_some(())?;
-        g.vendor = word(&head, 10);
-        Some(g)
-    }
-
-    fn head(&self) -> Option<[u8; HEAD]> {
-        let mut b = [0; HEAD];
-        self.file.read_exact_at(&mut b, 0).ok()?;
-        Some(b)
-    }
-
-    fn alive(&self) -> bool {
-        let free = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0;
-        if free {
-            unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
-        }
-        !free
-    }
-
-    /// The frames since the last time.
-    fn read(&mut self) {
-        let mut all = [0; SIZE];
-        if self.file.read_exact_at(&mut all, 0).is_err() {
-            return;
-        }
+impl Track {
+    /// Those since the last time: how many there were when `ring` was read
+    /// and when that was done.
+    fn take(&mut self, ring: &[u8], now: u64, after: u64) {
         // What was being written over meanwhile is left out.
-        let Some(after) = self.head().map(|h| count(&h)) else { return };
-        let now = count(&all);
         for i in fresh(self.count, now, after) {
-            let at = HEAD + 8 * (i % RING as u64) as usize;
-            let t = u64::from_ne_bytes(all[at..at + 8].try_into().unwrap_or_default());
+            let at = 8 * (i % RING as u64) as usize;
+            let t = u64::from_ne_bytes(ring[at..at + 8].try_into().unwrap_or_default());
             // From several threads: in order all the same.
             if self.times.back().is_none_or(|l| *l < t) {
                 self.times.push_back(t);
@@ -129,12 +92,146 @@ impl Game {
     }
 }
 
+/// A file of the layer's: the frames that went by it, and the game's marks.
+struct Tap {
+    file: File,
+    head: [u8; HEAD],
+    frames: Track,
+    marks: Track,
+}
+
+impl Tap {
+    fn open(path: &std::path::Path) -> Option<Tap> {
+        let file = File::options().read(true).custom_flags(libc::O_NOFOLLOW).open(path).ok()?;
+        let m = file.metadata().ok()?;
+        if !m.is_file() || m.uid() != unsafe { libc::getuid() } {
+            return None;
+        }
+        // The game holds it while it lives.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+            let _ = std::fs::remove_file(path);
+            return None;
+        }
+        if m.len() != SIZE as u64 {
+            return None;
+        }
+        let mut t = Tap { file, head: [0; HEAD], frames: Track::default(), marks: Track::default() };
+        t.head = t.look()?;
+        (t.word(0) == MAGIC && t.word(1) == VERSION).then_some(t)
+    }
+
+    fn look(&self) -> Option<[u8; HEAD]> {
+        let mut b = [0; HEAD];
+        self.file.read_exact_at(&mut b, 0).ok()?;
+        Some(b)
+    }
+
+    fn word(&self, i: usize) -> u32 {
+        word(&self.head, i)
+    }
+
+    fn words(&self, at: std::ops::Range<usize>) -> String {
+        let b = &self.head[at];
+        String::from_utf8_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())]).trim_end_matches('\u{fffd}').to_owned()
+    }
+
+    fn alive(&self) -> bool {
+        let free = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0;
+        if free {
+            unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
+        !free
+    }
+
+    fn read(&mut self) {
+        let mut all = [0; SIZE];
+        if self.file.read_exact_at(&mut all, 0).is_err() {
+            return;
+        }
+        let Some(after) = self.look() else { return };
+        self.head.copy_from_slice(&all[..HEAD]);
+        let (frames, marks) = all[HEAD..].split_at(8 * RING);
+        self.frames.take(frames, long(&all, 32), long(&after, 32));
+        self.marks.take(marks, long(&all, 40), long(&after, 40));
+    }
+}
+
+struct Game {
+    pid: u32,
+    /// As the game shows its frames.
+    own: Tap,
+    /// As they come to the screen: with those a generator put between.
+    screen: Option<Tap>,
+}
+
+impl Game {
+    fn open(pid: u32) -> Option<Game> {
+        Some(Game { pid, own: Tap::open(&dir().join(pid.to_string()))?, screen: None })
+    }
+
+    fn alive(&self) -> bool {
+        self.own.alive()
+    }
+
+    /// The frames since the last time.
+    fn read(&mut self) {
+        self.own.read();
+        if let Some(s) = &mut self.screen {
+            s.read();
+        }
+    }
+
+    /// What comes to the screen.
+    fn times(&self) -> &VecDeque<u64> {
+        &self.screen.as_ref().filter(|s| !s.frames.times.is_empty()).unwrap_or(&self.own).frames.times
+    }
+
+    fn rate(&self, now: u64) -> Rate {
+        let mut r = rate(self.times(), now);
+        // The game's marks: a generator in the game itself shows more frames
+        // than were drawn. Without them, what the game shows.
+        let drawn = rate_of(&self.own.marks.times, now).or_else(|| rate_of(&self.own.frames.times, now));
+        r.real = real(r.fps, drawn);
+        r
+    }
+
+    /// The card's maker, PCI.
+    fn vendor(&self) -> u32 {
+        self.own.word(12)
+    }
+
+    fn exe(&self) -> String {
+        self.own.words(64..128)
+    }
+}
+
+/// The frames really drawn, if clearly fewer than there are on the screen.
+fn real(shown: Option<f32>, drawn: Option<f32>) -> Option<f32> {
+    drawn.filter(|d| shown.is_some_and(|s| s > d * 1.3))
+}
+
+/// "DXVK 2.7.1", as an engine calls itself and packs its version.
+fn engine(name: &str, version: u32) -> String {
+    let (a, b, c) = (version >> 22 & 0x7f, version >> 12 & 0x3ff, version & 0xfff);
+    let name = match name.to_lowercase() {
+        n if n.contains("dxvk") => "DXVK",
+        n if n.contains("vkd3d") => "VKD3D",
+        n if n.contains("zink") => return "OpenGL (Zink)".into(),
+        _ => return "Vulkan".into(),
+    };
+    match (a, b, c) {
+        (0, 0, 0) => name.into(),
+        (a, b, 0) => format!("{name} {a}.{b}"),
+        (a, b, c) => format!("{name} {a}.{b}.{c}"),
+    }
+}
+
 fn word(b: &[u8], i: usize) -> u32 {
     u32::from_ne_bytes(b[i * 4..i * 4 + 4].try_into().unwrap_or_default())
 }
 
-fn count(b: &[u8]) -> u64 {
-    u64::from_ne_bytes(b[32..40].try_into().unwrap_or_default())
+fn long(b: &[u8], at: usize) -> u64 {
+    u64::from_ne_bytes(b[at..at + 8].try_into().unwrap_or_default())
 }
 
 /// The frames not seen yet and still whole: seen up to `was`, `now` written
@@ -151,24 +248,32 @@ struct Rate {
     fps: Option<f32>,
     /// The mean of the slowest hundredth of the frames, as a rate.
     low: Option<f32>,
+    /// Of the slowest thousandth.
+    rare: Option<f32>,
+    /// Drawn by the game, while a generator adds to them.
+    real: Option<f32>,
 }
 
-fn rate(times: &VecDeque<u64>, now: u64) -> Rate {
+/// Frames in the last second.
+fn rate_of(times: &VecDeque<u64>, now: u64) -> Option<f32> {
     let recent = times.iter().rev().take_while(|t| **t + 1_000_000_000 > now).count();
     // From the frame before them: as many spans as frames.
     let from = times.len().saturating_sub(recent + 1);
-    let fps = match (times.get(from), times.back()) {
+    match (times.get(from), times.back()) {
         (Some(a), Some(b)) if recent > 0 && b > a => Some((times.len() - 1 - from) as f32 * 1e9 / (b - a) as f32),
         _ => None,
-    };
+    }
+}
+
+fn rate(times: &VecDeque<u64>, now: u64) -> Rate {
     let mut spans: Vec<u64> = times.iter().zip(times.iter().skip(1)).map(|(a, b)| b - a).collect();
-    let low = (spans.len() >= 100).then(|| {
-        let n = spans.len() / 100;
+    let mut slowest = |part: usize| (spans.len() >= part).then(|| {
+        let n = spans.len() / part;
         let at = spans.len() - n;
         spans.select_nth_unstable(at);
         1e9 * n as f32 / spans[at..].iter().sum::<u64>() as f32
     });
-    Rate { fps, low }
+    Rate { fps: rate_of(times, now), low: slowest(100), rare: slowest(1000), real: None }
 }
 
 /// The frames' times over the last `span` ns, in `n` steps, ms: the longest
@@ -222,6 +327,87 @@ fn parent(pid: u32) -> Option<u32> {
     stat.get(stat.rfind(')')? + 2..)?.split(' ').nth(1)?.parse().ok().filter(|p| *p > 1)
 }
 
+fn ask(what: &str) -> Option<Value> {
+    serde_json::from_str(&crate::hypr::request_blocking(what).ok()?).ok()
+}
+
+/// The game on a screen now whose frames are counted: its program, by which
+/// it is known, and what to call it.
+pub struct Here {
+    pub exe: String,
+    pub title: String,
+}
+
+/// On or off, any process may ask.
+pub fn here() -> Option<Here> {
+    let games: Vec<Game> = pids().into_iter().filter_map(Game::open).collect();
+    if games.is_empty() {
+        return None;
+    }
+    let pids: Vec<u32> = games.iter().map(|g| g.pid).collect();
+    let (pid, _) = on_screen(&ask("j/clients")?, &ask("j/monitors")?, &pids, &parent)?;
+    let g = games.iter().find(|g| g.pid == pid)?;
+    let (exe, title) = (g.exe(), g.own.words(128..192));
+    let title = if title.is_empty() { exe.trim_end_matches(".exe").to_owned() } else { title };
+    (!exe.is_empty()).then_some(Here { exe, title })
+}
+
+/// Are the layers there (frames/install.sh)?
+pub fn ready() -> bool {
+    let home = |var: &str, or: &str| std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(or));
+    home("XDG_CONFIG_HOME", ".config").join("vulkan/implicit_layer.d/pad_shell_frames.json").exists() && home("XDG_DATA_HOME", ".local/share").join("vulkan/explicit_layer.d/pad_shell_screen.json").exists()
+}
+
+fn pids() -> Vec<u32> {
+    std::fs::read_dir(dir()).into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()
+}
+
+/// Is it on where one looks now?
+pub fn on(cfg: &Config, here: Option<&Here>) -> bool {
+    here.map_or(cfg.hud, |h| cfg.hud_of(&h.exe).hud)
+}
+
+/// There or away: of the game on the screen if it has its own, else of all.
+/// `to`: None turns it over.
+pub fn flip(to: Option<bool>) -> anyhow::Result<()> {
+    let (cfg, here) = (Config::load(), here());
+    let to = [("hud".to_owned(), toml_edit::value(to.unwrap_or(!on(&cfg, here.as_ref()))))];
+    match here.filter(|h| cfg.hud_games.contains_key(&h.exe)) {
+        Some(h) => crate::config::set_hud_of(&h.exe, to),
+        None => crate::config::set_all(to),
+    }
+}
+
+/// The settings: is it on, how it looks; for all, and for those with their own.
+#[derive(Debug, Clone, PartialEq)]
+struct Plan {
+    all: (bool, Look),
+    games: BTreeMap<String, (bool, Look)>,
+}
+
+impl Plan {
+    fn of(cfg: &Config) -> Plan {
+        let one = |c: &Config| (c.hud, Look::of(c));
+        Plan { all: one(cfg), games: cfg.hud_games.keys().map(|k| (k.clone(), one(&cfg.hud_of(k)))).collect() }
+    }
+
+    fn at(&self, exe: &str) -> &(bool, Look) {
+        self.games.get(exe).unwrap_or(&self.all)
+    }
+
+    fn any(&self) -> bool {
+        self.all.0 || self.games.values().any(|g| g.0)
+    }
+
+    /// The one that is not as it was, to be shown as an example.
+    fn news(&self, was: &Plan) -> &(bool, Look) {
+        if self.all != was.all {
+            return &self.all;
+        }
+        self.games.iter().find(|(k, v)| was.at(k) != *v).map_or(&self.all, |g| g.1)
+    }
+}
+
 // ------------------------------------------------------------------ the thread
 
 enum Cmd {
@@ -230,6 +416,7 @@ enum Cmd {
 }
 
 pub fn spawn() {
+    sense::spawn();
     let (tx, rx) = channel::channel::<Cmd>();
     // As the layer makes it: for the user alone.
     let _ = std::fs::DirBuilder::new().mode(0o700).create(dir());
@@ -264,6 +451,7 @@ struct Surf {
     size: (u32, u32),
     /// The shell's zoom there.
     ui: f32,
+    hz: Option<u32>,
     scale: f64,
     viewport: Option<wp_viewport::WpViewport>,
     frac: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
@@ -300,8 +488,10 @@ struct Hud {
     ctx: egui::Context,
     letters: egui::TexturesDelta,
     surf: Option<Surf>,
-    on: bool,
+    plan: Plan,
+    /// The one in use now, and the example's.
     look: Look,
+    sample_look: Look,
     /// The settings are new: show them now.
     again: bool,
     /// And over what else is open.
@@ -339,8 +529,9 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
         ctx: crate::osk::fonted(),
         letters: Default::default(),
         surf: None,
-        on: false,
+        plan: Plan::of(&Config::default()),
         look: Look::of(&Config::default()),
+        sample_look: Look::of(&Config::default()),
         again: false,
         raise: false,
         known: false,
@@ -410,21 +601,33 @@ impl Hud {
     /// Is it on, and which games are there?
     fn look(&mut self) {
         let cfg = Config::load();
-        let (look, first) = (Look::of(&cfg), !self.known);
+        let (plan, first) = (Plan::of(&cfg), !self.known);
         // Written, but nothing here is new: another's setting, or a game.
-        if first || look != self.look || cfg.hud != self.on {
-            self.sample = (cfg.hud && !first).then(|| Instant::now() + SAMPLE);
-            (self.look, self.on, self.known, self.again, self.raise) = (look, cfg.hud, true, true, true);
+        if first || plan != self.plan {
+            let (on, look) = plan.news(&self.plan);
+            self.sample = (*on && !first).then(|| Instant::now() + SAMPLE);
+            self.sample_look = look.clone();
+            (self.plan, self.known, self.again, self.raise) = (plan, true, true, true);
         }
-        if !self.on {
+        if !self.plan.any() {
             self.games.clear();
             return;
         }
-        for e in std::fs::read_dir(dir()).into_iter().flatten().flatten() {
-            let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        for pid in pids() {
             if !self.games.iter().any(|g| g.pid == pid) {
-                self.games.extend(Game::open(&e.path(), pid));
+                self.games.extend(Game::open(pid));
             }
+        }
+        // Left over from games that were killed: looked at, they go.
+        for e in std::fs::read_dir(dir()).into_iter().flatten().flatten() {
+            let of = e.file_name().to_str().and_then(|n| n.strip_suffix(".out")?.parse::<u32>().ok());
+            if of.is_some_and(|p| !self.games.iter().any(|g| g.pid == p)) {
+                Tap::open(&e.path());
+            }
+        }
+        // The other end may come later than the first.
+        for g in self.games.iter_mut().filter(|g| g.screen.is_none()) {
+            g.screen = Tap::open(&dir().join(format!("{}.out", g.pid)));
         }
     }
 
@@ -432,10 +635,12 @@ impl Hud {
         self.games.iter_mut().find(|g| Some(g.pid) == self.game)
     }
 
+    /// The game on a screen, if the HUD is on for it.
     fn find(&self) -> Option<(u32, String)> {
-        let ask = |what: &str| -> Option<Value> { serde_json::from_str(&crate::hypr::request_blocking(what).ok()?).ok() };
         let pids: Vec<u32> = self.games.iter().map(|g| g.pid).collect();
-        on_screen(&ask("j/clients")?, &ask("j/monitors")?, &pids, &parent)
+        let at = on_screen(&ask("j/clients")?, &ask("j/monitors")?, &pids, &parent)?;
+        let g = self.games.iter().find(|g| g.pid == at.0)?;
+        self.plan.at(&g.exe()).0.then_some(at)
     }
 
     /// The example's place, while it is to show: the monitor looked at.
@@ -445,17 +650,28 @@ impl Hud {
     }
 
     fn count(&mut self) {
+        let hz = self.surf.as_ref().and_then(|s| s.hz);
         let Some(g) = self.playing() else {
             self.shown = Shown::sample();
             return;
         };
-        let (rate, vendor) = (rate(&g.times, mono()), g.vendor);
+        let (rate, vendor) = (g.rate(mono()), g.vendor());
         let now = crate::load::now();
         let mut s = Shown { rate, cpu: now.map(|n| n.cpu), cpu_temp: now.and_then(|n| n.cpu_temp), ram: now.map(|n| n.ram.0), ..Default::default() };
+        // The picture that comes to the screen is the same, but its mode is
+        // the generator's.
+        let last = g.screen.as_ref().unwrap_or(&g.own);
+        s.picture = Some((g.own.word(3), g.own.word(4))).filter(|p| p.0 > 0);
+        (s.mode, s.hz) = (Some(last.word(5)), hz);
+        s.engine = engine(&g.own.words(192..224), g.own.word(14));
+        s.sensed = sense::now();
+        s.gpu_clock = (s.sensed.gpu_clock, s.sensed.gpu_memory_clock);
         s.battery = crate::bar::now().and_then(|(d, _)| d.battery);
         if vendor == NVIDIA {
+            s.gpu_clock = (None, None);
             if let Some(n) = crate::nvml::now() {
                 (s.gpu, s.gpu_temp, s.gpu_watts, s.vram) = (n.gpu, n.temp, n.watts, n.vram);
+                (s.gpu_clock, s.held) = ((n.clock, n.memory_clock), n.held);
             }
         } else if let Some(n) = now {
             (s.gpu, s.gpu_temp, s.gpu_watts) = (n.gpu, n.gpu_temp, n.watts.map(|w| w as f32));
@@ -476,13 +692,18 @@ impl Hud {
     /// Over this game (or as an example) on this monitor, or nowhere.
     fn place(&mut self, at: Option<(Option<u32>, String)>, qh: &QueueHandle<Hud>) {
         let game = at.as_ref().and_then(|a| a.0);
-        let vendor = self.games.iter().find(|g| Some(g.pid) == game).map(|g| g.vendor);
+        let playing = self.games.iter().find(|g| Some(g.pid) == game);
+        let vendor = playing.map(Game::vendor);
+        self.look = playing.map_or(&self.sample_look, |g| &self.plan.at(&g.exe()).1).clone();
+        sense::want(game.map(|pid| sense::Want { items: self.look.spots.iter().map(|s| s.id).collect(), pid }));
         crate::load::hud(game.is_some());
         crate::nvml::want(vendor == Some(NVIDIA));
         self.game = game;
         let Some((_, output)) = at else { return self.drop_surf() };
         let cfg = Config::load();
-        let ui = crate::screen::named(&output).map_or(1.0, |m| m.ui(&cfg, "card_zoom") * cfg.size_of("card_zoom"));
+        let monitor = crate::screen::named(&output);
+        let hz = monitor.as_ref().map(|m| m.hz.round() as u32);
+        let ui = monitor.map_or(1.0, |m| m.ui(&cfg, "card_zoom") * cfg.size_of("card_zoom"));
         let ui = ui * self.look.size;
         // Clear of the dock, or of its islands.
         let (top, bottom) = crate::bar::edges(&output).0;
@@ -502,7 +723,7 @@ impl Hud {
                 put(&s.layer, place);
                 s.layer.commit();
             }
-            s.ui = ui;
+            (s.ui, s.hz) = (ui, hz);
             return;
         }
         self.drop_surf();
@@ -521,7 +742,7 @@ impl Hud {
         let frac = self.fractional.as_ref().map(|f| f.get_fractional_scale(&surface, qh, ()));
         let viewport = self.viewporter.as_ref().filter(|_| frac.is_some()).map(|v| v.get_viewport(&surface, qh, ()));
         layer.commit();
-        self.surf = Some(Surf { layer, output, want, at: place, size: (0, 0), ui, scale: 1.0, viewport, frac, win: None, egl: None, pending: false });
+        self.surf = Some(Surf { layer, output, want, at: place, size: (0, 0), ui, hz, scale: 1.0, viewport, frac, win: None, egl: None, pending: false });
     }
 
     /// As big as what is in it.
@@ -559,7 +780,7 @@ impl Hud {
         self.dirty = false;
         let (px, ppp) = (s.px(), s.scale as f32);
         let graph = match self.games.iter().find(|g| Some(g.pid) == self.game) {
-            Some(g) => steps(&g.times, mono(), SPAN, GRAPH_STEPS),
+            Some(g) => steps(g.times(), mono(), SPAN, GRAPH_STEPS),
             None => look::sample_graph(mono()),
         };
         let mut raw = egui::RawInput {
@@ -696,6 +917,42 @@ mod tests {
         assert_eq!(rate(&even, now + 3_000_000_000).fps, None);
         assert_eq!(rate(&VecDeque::new(), 1), Rate::default());
         assert_eq!(rate(&VecDeque::from([5]), 6).fps, None);
+    }
+
+    #[test]
+    fn before_and_after_a_generator() {
+        assert_eq!(real(Some(118.0), Some(59.0)), Some(59.0));
+        // None at work, or nothing known.
+        assert_eq!(real(Some(60.0), Some(59.0)), None);
+        assert_eq!(real(None, Some(59.0)), None);
+        assert_eq!(real(Some(60.0), None), None);
+        assert_eq!(engine("DXVK", 2 << 22 | 7 << 12 | 1), "DXVK 2.7.1");
+        assert_eq!(engine("vkd3d", 3 << 22), "VKD3D 3.0");
+        assert_eq!(engine("vkcube", 0), "Vulkan");
+    }
+
+    #[test]
+    fn a_games_own() {
+        let mut doc: toml_edit::DocumentMut = "hud = true\nhud_look = \"card\"\nhud_glass = 0.5\nclock_12 = true\n".parse().unwrap();
+        crate::config::own_hud_in(&mut doc, "b1 x.exe", "Wukong", true);
+        let of = |d: &toml_edit::DocumentMut| toml::from_str::<Config>(&d.to_string()).unwrap();
+        // For a start as the common one.
+        let was = Plan::of(&of(&doc));
+        assert_eq!(was.at("b1 x.exe"), &was.all);
+        assert_eq!(of(&doc).hud_games["b1 x.exe"]["title"].as_str(), Some("Wukong"));
+        // Then each on its own.
+        doc["hud"] = toml_edit::value(false);
+        doc["hud_games"]["b1 x.exe"]["hud_look"] = toml_edit::value("bare");
+        let p = Plan::of(&of(&doc));
+        assert!(p.any() && !p.at("other").0 && p.at("b1 x.exe").0);
+        assert_eq!(p.at("b1 x.exe").1.back, look::Back::Bare);
+        assert_eq!(p.news(&was), &p.all);
+        let mut only = p.clone();
+        only.all = was.all.clone();
+        assert_eq!(only.news(&was), only.at("b1 x.exe"));
+        // Not to be had again: nothing of it is left.
+        crate::config::own_hud_in(&mut doc, "b1 x.exe", "", false);
+        assert!(of(&doc).hud_games.is_empty() && !of(&doc).hud);
     }
 
     #[test]

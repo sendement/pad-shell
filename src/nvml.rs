@@ -14,6 +14,11 @@ pub struct Now {
     pub watts: Option<f32>,
     /// Bytes used.
     pub vram: Option<u64>,
+    /// MHz: the core, the memory.
+    pub clock: Option<u32>,
+    pub memory_clock: Option<u32>,
+    /// What keeps the core from going faster: bits of nvml.h.
+    pub held: Option<u64>,
 }
 
 static WANT: AtomicBool = AtomicBool::new(false);
@@ -67,6 +72,8 @@ struct Lib {
     temp: unsafe extern "C" fn(Device, c_int, *mut c_uint) -> c_int,
     power: unsafe extern "C" fn(Device, *mut c_uint) -> c_int,
     memory: unsafe extern "C" fn(Device, *mut [u64; 3]) -> c_int,
+    clock: Option<unsafe extern "C" fn(Device, c_int, *mut c_uint) -> c_int>,
+    held: Option<unsafe extern "C" fn(Device, *mut u64) -> c_int>,
 }
 
 impl Lib {
@@ -97,6 +104,11 @@ impl Lib {
                 temp: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Device, c_int, *mut c_uint) -> c_int>(find(c"nvmlDeviceGetTemperature")?),
                 power: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Device, *mut c_uint) -> c_int>(find(c"nvmlDeviceGetPowerUsage")?),
                 memory: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Device, *mut [u64; 3]) -> c_int>(find(c"nvmlDeviceGetMemoryInfo")?),
+                clock: find(c"nvmlDeviceGetClockInfo").map(|f| std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Device, c_int, *mut c_uint) -> c_int>(f)),
+                // Its older name still works, but is on its way out.
+                held: find(c"nvmlDeviceGetCurrentClocksEventReasons")
+                    .or_else(|| find(c"nvmlDeviceGetCurrentClocksThrottleReasons"))
+                    .map(|f| std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Device, *mut u64) -> c_int>(f)),
             };
             if init() != 0 {
                 return None;
@@ -119,7 +131,11 @@ impl Lib {
     }
 
     fn look(&self) -> Now {
-        let (mut load, mut temp, mut power, mut memory) = ([0; 2], 0, 0, [0; 3]);
+        let (mut load, mut temp, mut power, mut memory, mut held) = ([0; 2], 0, 0, [0; 3], 0);
+        let clock = |of: c_int| {
+            let mut v = 0;
+            self.clock.filter(|f| unsafe { f(self.card, of, &mut v) } == 0).map(|_| v)
+        };
         unsafe {
             Now {
                 gpu: ((self.load)(self.card, &mut load) == 0).then_some(load[0] as f32),
@@ -127,6 +143,9 @@ impl Lib {
                 watts: ((self.power)(self.card, &mut power) == 0).then_some(power as f32 / 1000.0),
                 // All, free, used.
                 vram: ((self.memory)(self.card, &mut memory) == 0).then_some(memory[2]),
+                clock: clock(0),
+                memory_clock: clock(2),
+                held: self.held.filter(|f| f(self.card, &mut held) == 0).map(|_| held),
             }
         }
     }

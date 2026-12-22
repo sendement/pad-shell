@@ -80,7 +80,7 @@ const ACTS: &[(&str, &str, &str, &str, Action)] = &[
 ];
 
 /// The chords a keyboard has from the start; those of hyprland.lua give way.
-const KEYS_SET: [(&str, &str); 39] = [
+const KEYS_SET: [(&str, &str); 40] = [
     ("SUPER + Tab", "switcher"),
     ("SUPER + SPACE", "layout"),
     ("SUPER + A", "panel"),
@@ -120,6 +120,7 @@ const KEYS_SET: [(&str, &str); 39] = [
     ("SUPER + W", "browser"),
     ("SUPER + S", "hidden"),
     ("SUPER + ALT + S", "hide"),
+    ("SUPER + G", "hud"),
 ];
 
 /// Terminals looked for, in this order.

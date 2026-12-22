@@ -746,6 +746,7 @@ fn settings_of(w: &W) -> Option<(&'static str, Option<&'static str>)> {
         W::Flip(Flip::Saver) => (crate::saver::PAGE, None),
         W::Flip(Flip::Keyboard) => ("keyboard", None),
         W::Flip(Flip::Frames) => ("power", Some(crate::frames::PAGE)),
+        W::Flip(Flip::Hud) => ("hud", None),
         W::Jump(page) => (page, None),
         _ => return None,
     })
@@ -1524,6 +1525,7 @@ impl Panel {
                 *on = !*on;
                 *on
             }
+            Flip::Hud => *flips.hud.insert(!flips.hud.unwrap_or_default()),
         };
         self.ours_flip = Some(Instant::now());
         self.snd = Some(toggled(on));
@@ -4687,15 +4689,23 @@ fn small_tiles(levels: &Levels) -> (Vec<Small>, Vec<Small>) {
     if pad {
         second.push(t(W::Jump(crate::remap::PAGE), "Геймпад", false, crate::bar::pad_icon));
     }
-    // In a game with frame generation its switch takes the hotkeys' place:
-    // they are for programs.
-    match f.frames {
-        Some((on, n)) => second.push(t(W::Flip(Flip::Frames), &format!("Кадры {n}×"), on, frames_icon)),
-        None => second.push(t(W::Jump(crate::hotkeys::PAGE), "Клавиши", false, |p, c, s, col| part_icon(p, c, s, col, crate::hotkeys::PAGE))),
+    // In a game its switches take the hotkeys' place: they are for programs.
+    if let Some((on, n)) = f.frames {
+        second.push(t(W::Flip(Flip::Frames), &format!("Кадры {n}×"), on, frames_icon));
+    }
+    if let Some(on) = f.hud {
+        second.push(t(W::Flip(Flip::Hud), "Показатели", on, hud_icon));
+    }
+    if f.frames.is_none() && f.hud.is_none() {
+        second.push(t(W::Jump(crate::hotkeys::PAGE), "Клавиши", false, |p, c, s, col| part_icon(p, c, s, col, crate::hotkeys::PAGE)));
     }
     second.push(t(W::Flip(Flip::Keyboard), "Клавиатура", f.keyboard, |p, c, s, col| part_icon(p, c, s, col, "keyboard")));
     if touch {
         second.push(t(W::Flip(Flip::Gestures), "Жесты", f.gestures, |p, c, s, col| part_icon(p, c, s, col, "touch")));
+    }
+    // One line of them: with all there are the keyboard's is the least needed.
+    if second.len() > 4 {
+        second.retain(|s| s.what != W::Flip(Flip::Keyboard));
     }
     (first, second)
 }
@@ -5048,6 +5058,13 @@ fn frames_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
         let r = Rect::from_center_size(c + vec2(at * s, at * s * 0.8), vec2(s * 0.56, s * 0.46));
         p.rect_stroke(r, s * 0.1, pen(s, col.gamma_multiply(k)), StrokeKind::Middle);
     }
+}
+
+/// A screen with a line of frame times in its corner.
+fn hud_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    p.rect_stroke(Rect::from_center_size(c, vec2(s * 1.05, s * 0.8)), s * 0.14, pen(s, col), StrokeKind::Middle);
+    let line = [(-0.34, 0.08), (-0.16, 0.08), (-0.04, -0.18), (0.08, 0.16), (0.18, 0.02), (0.34, 0.02)];
+    p.add(egui::Shape::line(line.iter().map(|(x, y)| c + vec2(x * s, y * s)).collect(), pen(s, col)));
 }
 
 /// Steps of different widths.

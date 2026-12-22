@@ -1,21 +1,71 @@
 //! The HUD's settings: page "hud", and "hud:<item>" for each thing in it.
+//! "hud@<program>" is that of a game with its own, "hud@*" that of all the
+//! others; without one it is the running game's, if it has its own.
 
+use super::Here;
 use super::look::{ITEMS, Look, MOST};
 use crate::config::{self, Config};
 use crate::lenta::Lang;
 use serde_json::{Value, json};
 
 pub fn ours(page: &str) -> bool {
-    page == "hud" || page.starts_with("hud:")
+    page == "hud" || page.starts_with("hud:") || page.starts_with("hud@")
+}
+
+/// Whose settings a page is about.
+struct Whose {
+    /// A game with its own: its program.
+    game: Option<String>,
+    item: Option<&'static str>,
+}
+
+fn whose(page: &str, cfg: &Config, here: impl Fn() -> Option<Here>) -> Whose {
+    let rest = page.strip_prefix("hud").unwrap_or_default();
+    // A program's name may have a colon in it.
+    let (of, item) = match rest.rsplit_once(':').and_then(|(a, i)| Some((a, ITEMS.iter().find(|x| x.0 == i)?.0))) {
+        Some((a, i)) => (a, Some(i)),
+        None => (rest, None),
+    };
+    let game = match of.strip_prefix('@') {
+        Some(g) => Some(g.to_owned()),
+        None => here().map(|h| h.exe),
+    };
+    Whose { game: game.filter(|g| cfg.hud_games.contains_key(g)), item }
+}
+
+impl Whose {
+    fn page(&self) -> String {
+        format!("hud@{}", self.game.as_deref().unwrap_or("*"))
+    }
+
+    fn cfg(&self, cfg: &Config) -> Config {
+        self.game.as_ref().map_or_else(|| cfg.clone(), |g| cfg.hud_of(g))
+    }
+
+    fn save(&self, values: impl IntoIterator<Item = (String, toml_edit::Item)>) -> anyhow::Result<()> {
+        match &self.game {
+            Some(g) => config::set_hud_of(g, values),
+            None => config::set_all(values),
+        }
+    }
+}
+
+fn title_of(cfg: &Config, exe: &str) -> String {
+    let title = cfg.hud_games.get(exe).and_then(|t| t.get("title")?.as_str()).filter(|t| !t.is_empty());
+    title.unwrap_or(exe.trim_end_matches(".exe")).to_owned()
 }
 
 /// Ready layouts: id, words, a word under them; background, columns, what
 /// is there with its column and width.
 type Ready = (&'static str, (&'static str, &'static str), (&'static str, &'static str), &'static str, usize, &'static [(&'static str, usize, usize)]);
-const READY: [Ready; 4] = [
+const READY: [Ready; 5] = [
     ("islands", ("Islands", "Островки"), ("in one row", "в строку"), "islands", 0, &[("fps", 0, 1), ("graph", 0, 1), ("ms", 0, 1), ("low", 0, 1), ("gpu", 0, 1), ("cpu", 0, 1)]),
     ("line", ("Line", "Строка"), ("all together", "плашка"), "card", 0, &[("fps", 0, 1), ("graph", 0, 1), ("low", 0, 1), ("gpu", 0, 1), ("cpu", 0, 1), ("ram", 0, 1)]),
     ("card", ("Card", "Карточка"), ("two columns", "две колонки"), "card", 2, &[("fps", 0, 1), ("low", 0, 1), ("graph", 0, 2), ("gpu", 0, 2), ("cpu", 0, 2), ("vram", 0, 1), ("ram", 0, 1)]),
+    ("all", ("In detail", "Подробно"), ("clocks, cores", "частоты и ядра"), "card", 2, &[
+        ("fps", 0, 1), ("real", 0, 1), ("low", 0, 1), ("rare", 0, 1), ("graph", 0, 2), ("gpu", 0, 2), ("gpu_clock", 0, 2), ("vram", 0, 1), ("held", 0, 1),
+        ("cpu", 0, 2), ("cpu_clock", 0, 2), ("cores", 0, 2), ("ram", 0, 1), ("game", 0, 1), ("engine", 0, 1), ("res", 0, 1),
+    ]),
     ("fps", ("FPS only", "Только FPS"), ("the least", "минимум"), "islands", 0, &[("fps", 0, 1)]),
 ];
 
@@ -43,20 +93,51 @@ fn table(place: &std::collections::HashMap<String, [usize; 2]>) -> toml_edit::It
 }
 
 pub fn page(l: &Lang, page: &str) -> Value {
-    match page.strip_prefix("hud:") {
-        Some(id) => item_page(l, id),
-        None => main_page(l),
+    let cfg = Config::load();
+    let w = whose(page, &cfg, super::here);
+    match w.item {
+        Some(id) => item_page(l, &w.cfg(&cfg), id),
+        None => main_page(l, &cfg, &w),
     }
 }
 
-fn main_page(l: &Lang) -> Value {
-    let cfg = Config::load();
+/// Whose settings these are, and the way to those of others.
+fn games(l: &Lang, all: &Config, w: &Whose) -> Vec<Value> {
+    let mut items = Vec::new();
+    let here = super::here();
+    match &w.game {
+        Some(g) => {
+            items.push(json!({ "type": "toggle", "id": "own", "label": format!("{} {}", l.t("Own settings for", "Свои настройки для"), title_of(all, g)), "value": true,
+                               "hint": l.t("Off: as for all games", "Выключить — будет как у всех игр") }));
+            items.push(json!({ "type": "link", "page": "hud@*", "label": l.t("For all the other games", "Для всех остальных игр") }));
+        }
+        None => {
+            if let Some(h) = here.as_ref().filter(|h| !all.hud_games.contains_key(&h.exe)) {
+                items.push(json!({ "type": "toggle", "id": "own", "label": format!("{} {}", l.t("Own settings for", "Свои настройки для"), h.title), "value": false,
+                                   "hint": l.t("What is below is for all games", "То, что ниже, — для всех игр") }));
+            }
+            for g in all.hud_games.keys() {
+                items.push(json!({ "type": "link", "page": format!("hud@{g}"), "label": title_of(all, g), "value": l.t("its own", "свои настройки") }));
+            }
+        }
+    }
+    if !items.is_empty() {
+        items.insert(0, json!({ "type": "header", "text": l.t("Games", "Игры") }));
+    }
+    items
+}
+
+fn main_page(l: &Lang, all: &Config, w: &Whose) -> Value {
+    let cfg = w.cfg(all);
     let look = Look::of(&cfg);
     let off = !cfg.hud;
     let mut items = vec![
         json!({ "type": "toggle", "id": "hud", "label": l.t("Numbers over games", "Показатели поверх игр"), "value": cfg.hud,
-                "hint": l.t("Changes show at once: over the game, or as an example. Also a hotkey: \"Frame rate over the game\"", "Изменения видны сразу: поверх игры или на примере. Есть и горячая клавиша: «Кадры в секунду поверх игры»") }),
-        json!({ "type": "text", "text": l.t("So far for games on Vulkan (DXVK and Proton too) started with PAD_SHELL_FRAMES=1 in their environment.", "Пока — для игр на Vulkan (в том числе через DXVK и Proton), у которых в переменных окружения стоит PAD_SHELL_FRAMES=1.") }),
+                "hint": l.t("Changes show at once: over the game, or as an example. Also Super + G, and a tile in the control panel while a game runs", "Изменения видны сразу: поверх игры или на примере. Ещё есть Super + G и плитка в панели управления, пока идёт игра") }),
+        json!({ "type": "text", "text": l.t("For games on Vulkan (DXVK and Proton too). Turned on for a game on its page in Lenta: the \"Shell\" tab.", "Для игр на Vulkan, в том числе через DXVK и Proton. Для каждой игры включается на её странице в Lenta, вкладка «Шелл».") }),
+    ];
+    items.extend(games(l, all, w));
+    items.extend([
         json!({ "type": "header", "text": l.t("Ready layouts", "Готовые компоновки") }),
         json!({ "type": "choice", "look": "tiles", "id": "ready", "disabled": off,
                 "value": READY.iter().find(|r| like(&cfg, r)).map_or("", |r| r.0),
@@ -89,10 +170,10 @@ fn main_page(l: &Lang) -> Value {
         json!({ "type": "choice", "id": "hud_columns", "label": l.t("Columns", "Колонки"), "value": look.columns, "disabled": off,
                 "options": (0..=MOST).map(|n| json!({ "value": n, "label": if n == 0 { l.t("All in one row", "Всё в одну строку").to_owned() } else { n.to_string() } })).collect::<Vec<_>>() }),
         json!({ "type": "header", "text": l.t("Shown, in this order", "Показывать, в этом порядке") }),
-    ];
+    ]);
     let name = |id: &str| ITEMS.iter().find(|i| i.0 == id).map_or("", |i| l.t(i.1, i.2));
     for (n, s) in look.spots.iter().enumerate() {
-        items.push(json!({ "type": "link", "page": format!("hud:{}", s.id), "label": format!("{}. {}", n + 1, name(s.id)), "value": place_words(l, look.columns, s.col, s.span), "disabled": off }));
+        items.push(json!({ "type": "link", "page": format!("{}:{}", w.page(), s.id), "label": format!("{}. {}", n + 1, name(s.id)), "value": place_words(l, look.columns, s.col, s.span), "disabled": off }));
     }
     let hidden: Vec<Value> = ITEMS
         .iter()
@@ -103,7 +184,8 @@ fn main_page(l: &Lang) -> Value {
         items.push(json!({ "type": "header", "text": l.t("Not shown", "Не показываются") }));
         items.extend(hidden);
     }
-    json!({ "title": l.t("Over games", "Поверх игр"), "items": items })
+    let title = l.t("Over games", "Поверх игр");
+    json!({ "title": w.game.as_ref().map_or(title.to_owned(), |g| format!("{title}: {}", title_of(all, g))), "items": items })
 }
 
 fn place_words(l: &Lang, columns: usize, col: usize, span: usize) -> String {
@@ -121,10 +203,9 @@ fn place_words(l: &Lang, columns: usize, col: usize, span: usize) -> String {
     if col.is_empty() && span > 1 { format!("{} {span}", l.t("columns wide:", "ширина:")) } else { col }
 }
 
-fn item_page(l: &Lang, id: &str) -> Value {
-    let cfg = Config::load();
-    let look = Look::of(&cfg);
-    let Some(what) = ITEMS.iter().find(|i| i.0 == id) else { return main_page(l) };
+fn item_page(l: &Lang, cfg: &Config, id: &str) -> Value {
+    let look = Look::of(cfg);
+    let what = ITEMS.iter().find(|i| i.0 == id).unwrap_or(&ITEMS[0]);
     let at = look.spots.iter().position(|s| s.id == id);
     let mut items = vec![json!({ "type": "toggle", "id": format!("show:{id}"), "label": l.t("Show", "Показывать"), "value": at.is_some() })];
     if let Some(n) = at {
@@ -159,17 +240,25 @@ fn number(v: &Value) -> usize {
 
 pub fn set(l: &Lang, page: &str, id: &str, v: &Value) -> Value {
     let part = |v: &Value| ((v.as_f64().unwrap_or(100.0)).round() / 100.0).clamp(0.0, 2.5);
-    let cfg = Config::load();
-    let item = page.strip_prefix("hud:").unwrap_or_default();
+    let all = Config::load();
+    let w = whose(page, &all, super::here);
+    let cfg = w.cfg(&all);
+    let item = w.item.unwrap_or_default();
+    let save = |v: toml_edit::Item| w.save([(id.to_owned(), v)]);
     let r = match id {
-        "hud" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(false))),
-        "hud_look" | "hud_corner" | "hud_color" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())),
-        "hud_size" | "hud_glass" | "hud_round" => config::set(id, toml_edit::value(part(v))),
-        "hud_columns" => config::set(id, toml_edit::value(number(v).min(MOST) as i64)),
+        "own" => match (&w.game, v.as_bool()) {
+            (Some(g), Some(false)) => config::own_hud(g, "", false),
+            (None, Some(true)) => super::here().map_or(Ok(()), |h| config::own_hud(&h.exe, &h.title, true)),
+            _ => Ok(()),
+        },
+        "hud" => save(toml_edit::value(v.as_bool().unwrap_or(false))),
+        "hud_look" | "hud_corner" | "hud_color" => save(toml_edit::value(v.as_str().unwrap_or_default())),
+        "hud_size" | "hud_glass" | "hud_round" => save(toml_edit::value(part(v))),
+        "hud_columns" => save(toml_edit::value(number(v).min(MOST) as i64)),
         "ready" => match READY.iter().find(|r| Some(r.0) == v.as_str()) {
             Some(r) => {
                 let (items, place) = ready(r);
-                config::set_all([
+                w.save([
                     ("hud_look".to_owned(), toml_edit::value(r.3)),
                     ("hud_columns".to_owned(), toml_edit::value(r.4 as i64)),
                     ("hud_items".to_owned(), list(&items)),
@@ -182,7 +271,7 @@ pub fn set(l: &Lang, page: &str, id: &str, v: &Value) -> Value {
             let mut place = cfg.hud_place.clone();
             let p = place.entry(item.to_owned()).or_insert([0, 1]);
             p[(id == "span") as usize] = number(v).min(MOST);
-            config::set("hud_place", table(&place))
+            w.save([("hud_place".to_owned(), table(&place))])
         }
         id => match id.strip_prefix("show:").filter(|i| ITEMS.iter().any(|x| x.0 == *i)) {
             Some(i) => {
@@ -191,7 +280,7 @@ pub fn set(l: &Lang, page: &str, id: &str, v: &Value) -> Value {
                 if v.as_bool() == Some(true) {
                     items.push(i.to_owned());
                 }
-                config::set("hud_items", list(&items))
+                w.save([("hud_items".to_owned(), list(&items))])
             }
             None => Ok(()),
         },
@@ -200,12 +289,14 @@ pub fn set(l: &Lang, page: &str, id: &str, v: &Value) -> Value {
 }
 
 pub fn press(l: &Lang, page: &str, id: &str) -> Value {
-    let r = match (id, page.strip_prefix("hud:")) {
-        ("as_shell", _) => config::unset(&["hud_glass", "hud_round", "hud_color"]),
+    let all = Config::load();
+    let w = whose(page, &all, super::here);
+    let r = match (id, w.item) {
+        ("as_shell", _) => w.save(["hud_glass", "hud_round", "hud_color"].map(|k| (k.to_owned(), toml_edit::Item::None))),
         ("earlier" | "later", Some(item)) => {
             // Those there are: of unknown ones nothing is kept.
-            let ids: Vec<String> = Look::of(&Config::load()).spots.iter().map(|s| s.id.to_owned()).collect();
-            config::set("hud_items", list(&moved(ids, item, id == "later")))
+            let ids: Vec<String> = Look::of(&w.cfg(&all)).spots.iter().map(|s| s.id.to_owned()).collect();
+            w.save([("hud_items".to_owned(), list(&moved(ids, item, id == "later")))])
         }
         _ => Ok(()),
     };
@@ -226,6 +317,26 @@ fn moved(mut items: Vec<String>, id: &str, later: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whose_page() {
+        let mut cfg = Config::default();
+        cfg.hud_games.insert("a:b.exe".into(), Default::default());
+        let here = |e: &'static str| move || Some(Here { exe: e.into(), title: "T".into() });
+        let of = |page: &str, e| {
+            let w = whose(page, &cfg, here(e));
+            (w.game.clone(), w.item, w.page())
+        };
+        let own = Some("a:b.exe".to_owned());
+        assert_eq!(of("hud", "a:b.exe"), (own.clone(), None, "hud@a:b.exe".into()));
+        assert_eq!(of("hud", "other"), (None, None, "hud@*".into()));
+        assert_eq!(of("hud:fps", "a:b.exe"), (own.clone(), Some("fps"), "hud@a:b.exe".into()));
+        assert_eq!(of("hud@a:b.exe:fps", "other"), (own.clone(), Some("fps"), "hud@a:b.exe".into()));
+        assert_eq!(of("hud@a:b.exe", "other"), (own, None, "hud@a:b.exe".into()));
+        // All the others', though this one runs; and one no longer there.
+        assert_eq!(of("hud@*:cores", "a:b.exe"), (None, Some("cores"), "hud@*".into()));
+        assert_eq!(of("hud@gone", "a:b.exe"), (None, None, "hud@*".into()));
+    }
 
     #[test]
     fn order() {

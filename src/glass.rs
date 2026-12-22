@@ -143,6 +143,11 @@ pub fn outputs() -> Vec<String> {
 /// and then.
 static AT: Mutex<Option<(Instant, HashMap<(String, String), Pos2>)>> = Mutex::new(None);
 
+/// A layer has another size or place now: looked up again at once.
+pub fn moved() {
+    *AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 fn place(ns: &str, output: &str) -> Option<Pos2> {
     let mut at = AT.lock().unwrap_or_else(|e| e.into_inner());
     if at.as_ref().is_none_or(|a| a.0.elapsed() > Duration::from_secs(2) || !a.1.contains_key(&(ns.to_owned(), output.to_owned()))) {

@@ -295,6 +295,33 @@ pub(crate) struct Gl {
     pub gl: Arc<glow::Context>,
 }
 
+impl Gl {
+    /// Shown; with `only`, no more than that changed since the last time
+    /// (pixels from the bottom left): the compositor does the rest, and its
+    /// blur, not again.
+    pub fn swap(&self, surf: egl::Surface, only: Option<[i32; 4]>) {
+        type With = extern "system" fn(*const std::ffi::c_void, *const std::ffi::c_void, *const i32, i32) -> u32;
+        static WITH: std::sync::OnceLock<Option<With>> = std::sync::OnceLock::new();
+        let with = WITH.get_or_init(|| {
+            let ext = self.egl.query_string(Some(self.display), egl::EXTENSIONS).ok()?.to_string_lossy().into_owned();
+            let name = ["KHR", "EXT"].into_iter().find(|e| ext.split(' ').any(|x| x == format!("EGL_{e}_swap_buffers_with_damage")))?;
+            let f = self.egl.get_proc_address(&format!("eglSwapBuffersWithDamage{name}"))?;
+            Some(unsafe { std::mem::transmute::<extern "system" fn(), With>(f) })
+        });
+        if let (Some(f), Some(r)) = (with, only)
+            && f(self.display.as_ptr(), surf.as_ptr(), r.as_ptr(), 1) != 0
+        {
+            return;
+        }
+        let _ = self.egl.swap_buffers(self.display, surf);
+    }
+
+    /// The context without a surface: to free what is in it.
+    pub fn bare(&self) -> bool {
+        self.egl.make_current(self.display, None, None, Some(self.context)).is_ok()
+    }
+}
+
 struct Ui {
     registry: RegistryState,
     outputs: OutputState,

@@ -3,6 +3,7 @@
 //! tray, the notifications). Both take touches and clicks only where they
 //! are drawn, never the keyboard, so a game under them is left alone.
 
+use crate::thumbs::{self, Mode, Thumbs};
 use crate::config::Config;
 use crate::icons::{Pic, Textures};
 use crate::notes::{self, Heard, Note};
@@ -372,6 +373,8 @@ struct List {
     rect: Rect,
     all: f32,
     hits: Vec<(Rect, String)>,
+    /// The workspace drawn on it.
+    map: Option<Rect>,
     hover: Option<Pos2>,
 }
 
@@ -442,6 +445,39 @@ struct Popup {
     /// A card to show once the mouse has stayed on its item.
     waiting: Option<(Which, Place, Instant)>,
     hint: Option<Hint>,
+    /// The windows of the workspace on the card out, and new ones came:
+    /// nothing else on it changed.
+    thumbs: Thumbs,
+    fed: bool,
+    wall: Option<Wall>,
+}
+
+/// The wallpaper of a monitor, small, for the workspaces drawn.
+struct Wall {
+    of: std::sync::Arc<crate::wall::Backdrop>,
+    tex: egui::TextureHandle,
+}
+
+/// So wide at most.
+const WALL: usize = 660;
+
+fn small_wall(b: &crate::wall::Backdrop) -> egui::ColorImage {
+    let k = b.w.div_ceil(WALL).max(1);
+    let (w, h) = ((b.w / k).max(1), (b.h / k).max(1));
+    let mut px = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = [0u32; 3];
+            for yy in y * k..(y + 1) * k {
+                for c in b.rgb[(yy * b.w + x * k) * 3..(yy * b.w + (x + 1) * k) * 3].chunks_exact(3) {
+                    sum = [sum[0] + c[0] as u32, sum[1] + c[1] as u32, sum[2] + c[2] as u32];
+                }
+            }
+            let [r, g, b] = sum.map(|c| (c / (k * k) as u32) as u8);
+            px.push(Color32::from_rgb(r, g, b));
+        }
+    }
+    egui::ColorImage::new([w, h], px)
 }
 
 fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
@@ -482,6 +518,9 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
         last: Instant::now(),
         waiting: None,
         hint: None,
+        thumbs: Thumbs::default(),
+        fed: false,
+        wall: None,
     };
     let mut event_loop = EventLoop::<Popup>::try_new()?;
     WaylandSource::new(conn.clone(), queue).insert(event_loop.handle()).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -498,6 +537,8 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
     loop {
         let wait = if p.moving() {
             Some(Duration::from_millis(4))
+        } else if p.thumbs.any() {
+            Some(p.thumbs.wait().min(Duration::from_millis(50)))
         } else if !p.toasts.is_empty() || p.list.is_some() || p.waiting.is_some() || p.hint.is_some() {
             Some(Duration::from_millis(50))
         } else {
@@ -523,6 +564,7 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
             }
         }
         p.step();
+        p.feed();
         p.render(&qh);
         let _ = conn.flush();
     }
@@ -696,6 +738,7 @@ impl Popup {
             rect: Rect::NOTHING,
             all: 0.0,
             hits: Vec::new(),
+            map: None,
             hover: None,
             at: at.clone(),
         });
@@ -1134,34 +1177,84 @@ impl Popup {
 
     // --------------------------------------------------------- drawing
 
+    /// The pictures of the workspace's windows, while its card is out.
+    fn feed(&mut self) {
+        let map = match &self.list {
+            Some(l) if matches!(l.which, Which::Card(crate::cards::Card::Desk(_))) => {
+                lines_of(l).into_iter().find_map(|l| if let Kind::Desk(m) = l.kind { Some(m) } else { None })
+            }
+            _ => None,
+        };
+        let Some(m) = map else {
+            if self.thumbs.any()
+                && self.gl.bare()
+                && let Some(p) = &mut self.brushes[1].painter
+            {
+                self.thumbs.clear(&self.gl, p);
+            }
+            return;
+        };
+        let Some(surf) = self.surfs[1].as_ref().filter(|s| s.ready).and_then(|s| s.egl) else { return };
+        if self.gl.egl.make_current(self.gl.display, Some(surf), Some(surf), Some(self.gl.context)).is_err() {
+            return;
+        }
+        let Some(p) = &mut self.brushes[1].painter else { return };
+        let mode = Mode::of(&crate::config::Config::load().desk_thumbs);
+        let ids: Vec<&str> = m.wins.iter().map(|w| w.id.as_str()).collect();
+        self.thumbs.show(&self.gl, p, mode, &ids);
+        self.fed |= self.thumbs.step(&self.gl, p);
+        if let Some(b) = crate::wall::backdrop(&m.output)
+            && self.wall.as_ref().is_none_or(|w| !std::sync::Arc::ptr_eq(&w.of, &b))
+        {
+            let tex = self.brushes[1].ctx.load_texture("desk", small_wall(&b), egui::TextureOptions::LINEAR);
+            self.wall = Some(Wall { of: b, tex });
+            self.dirty = true;
+        }
+    }
+
+    fn list_frame(&mut self, only: bool, qh: &QueueHandle<Popup>) {
+        let (Some(s), Some(l)) = (&mut self.surfs[1], &mut self.list) else { return };
+        let ui = list_ui(&l.at);
+        let size = vec2(s.size.0 as f32, s.size.1 as f32) / ui;
+        let lines = lines_of(l);
+        let output = l.at.output.clone();
+        let changed = if only { thumbs::damage(l.map.into_iter(), s.scale as f32 * ui, (s.size.1 as f64 * s.scale).round() as u32) } else { None };
+        let desk = Desk { thumbs: &self.thumbs, wall: self.wall.as_ref().map(|w| w.tex.id()) };
+        let ((), backs) = crate::glass::record(|| {
+            paint(&self.gl, &mut self.brushes[1], s, ui, qh, Some(("pad-shell-list", &output)), changed, |p, pics| list(p, pics, l, &lines, size, &desk))
+        });
+        crate::glass::put("list", &output, ui, backs);
+    }
+
     fn render(&mut self, qh: &QueueHandle<Popup>) {
+        // Only the windows' pictures: only they are drawn anew.
+        if self.fed && !self.dirty {
+            if self.surfs[1].as_ref().is_some_and(|s| s.ready && !s.pending) {
+                self.fed = false;
+                self.list_frame(true, qh);
+            }
+            return;
+        }
         if !self.dirty || self.surfs.iter().flatten().any(|s| !s.ready || s.pending) {
             return;
         }
-        self.dirty = false;
+        (self.dirty, self.fed) = (false, false);
         if self.surfs[0].is_some() {
             let folded = self.folded();
             let (toasts, press, look) = (&self.toasts, &self.press, &self.look);
             let surf = self.surfs[0].as_mut().expect("there");
-            let ((), backs) = crate::glass::record(|| paint(&self.gl, &mut self.brushes[0], surf, look.ui, qh, None, |p, pics| cards(p, pics, look, toasts, press, folded)));
+            let ((), backs) = crate::glass::record(|| paint(&self.gl, &mut self.brushes[0], surf, look.ui, qh, None, None, |p, pics| cards(p, pics, look, toasts, press, folded)));
             crate::glass::put("note", &surf.output, look.ui, backs);
         }
-        if let (Some(s), Some(l)) = (&mut self.surfs[1], &mut self.list) {
-            let ui = list_ui(&l.at);
-            let size = vec2(s.size.0 as f32, s.size.1 as f32) / ui;
-            let lines = lines_of(l);
-            let output = l.at.output.clone();
-            let ((), backs) = crate::glass::record(|| paint(&self.gl, &mut self.brushes[1], s, ui, qh, Some(("pad-shell-list", &output)), |p, pics| list(p, pics, l, &lines, size)));
-            crate::glass::put("list", &output, ui, backs);
-        }
+        self.list_frame(false, qh);
         if let (Some(s), Some(h)) = (&mut self.surfs[2], &self.hint) {
             let size = vec2(s.size.0 as f32, s.size.1 as f32) / h.ui;
-            let ((), backs) = crate::glass::record(|| paint(&self.gl, &mut self.brushes[2], s, h.ui, qh, None, |p, _| hint(p, h, size)));
+            let ((), backs) = crate::glass::record(|| paint(&self.gl, &mut self.brushes[2], s, h.ui, qh, None, None, |p, _| hint(p, h, size)));
             crate::glass::put("hint", &s.output, h.ui, backs);
         }
         for s in self.surfs[3..].iter_mut().flatten() {
             let shapes = crate::glass::shapes(&s.output);
-            paint(&self.gl, &mut self.brushes[3], s, 1.0, qh, None, |p, _| {
+            paint(&self.gl, &mut self.brushes[3], s, 1.0, qh, None, None, |p, _| {
                 for c in shapes {
                     p.with_clip_rect(c.clip_rect).add(c.shape);
                 }
@@ -1206,6 +1299,7 @@ fn lines_of(l: &List) -> Vec<Line> {
     all
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint(
     gl: &Gl,
     b: &mut Brush,
@@ -1213,6 +1307,8 @@ fn paint(
     ui: f32,
     qh: &QueueHandle<Popup>,
     peek: Option<(&'static str, &str)>,
+    // No more than this changed (`Gl::swap`).
+    only: Option<[i32; 4]>,
     f: impl FnOnce(&Painter, &mut Textures),
 ) {
     let Some(surf) = s.egl else { return };
@@ -1249,7 +1345,7 @@ fn paint(
     let wl = s.layer.wl_surface().clone();
     wl.frame(qh, wl.clone());
     s.pending = true;
-    let _ = gl.egl.swap_buffers(gl.display, surf);
+    gl.swap(surf, only);
 }
 
 fn cut(p: &Painter, text: &str, size: f32, c: Color32, width: f32, rows: usize) -> std::sync::Arc<egui::Galley> {
@@ -1368,13 +1464,62 @@ fn cards(p: &Painter, pics: &mut Textures, look: &Look, toasts: &[Toast], press:
     }
 }
 
+/// A workspace small: its wallpaper, its windows in their places.
+#[allow(clippy::too_many_arguments)]
+fn desk_map(p: &Painter, pics: &mut Textures, r: Rect, m: &crate::cards::Map, desk: &Desk, hover: Option<Pos2>, hits: &mut Vec<(Rect, String)>, view: Rect) {
+    match desk.wall {
+        Some(id) => thumbs::paint(p, r, 8.0, id),
+        None => _ = p.rect_filled(r, 8.0, BOX),
+    }
+    let inside = p.with_clip_rect(p.clip_rect().intersect(r));
+    let place = |w: &crate::cards::Spot| {
+        let [x, y, wide, high] = w.at;
+        Rect::from_min_size(r.min + vec2(x, y) * r.size(), vec2(wide, high) * r.size())
+    };
+    let over = hover.and_then(|h| m.wins.iter().rposition(|w| place(w).intersect(r).contains(h)));
+    for (i, w) in m.wins.iter().enumerate() {
+        let at = place(w);
+        // All over the monitor: the corners are the picture's.
+        let round = if at.width() > r.width() * 0.995 && at.height() > r.height() * 0.995 { 8.0 } else { 3.0 };
+        match desk.thumbs.picture(&w.id) {
+            Some((id, _)) => thumbs::paint(&inside, at, round, id),
+            None => {
+                inside.rect_filled(at, round, Color32::from_rgba_unmultiplied(38, 42, 54, 220));
+                if let Some(pic) = w.pic.as_ref().filter(|_| desk.thumbs.hopeless(&w.id)) {
+                    let s = (at.width().min(at.height()) * 0.4).min(32.0);
+                    pics.paint(&inside, pic, Rect::from_center_size(at.center(), vec2(s, s)));
+                }
+            }
+        }
+        let on = over == Some(i);
+        let c = if on { BLUE } else { Color32::from_white_alpha(28) };
+        inside.rect_stroke(at.intersect(r), round, Stroke::new(if on { 2.0 } else { 1.0 }, c), StrokeKind::Inside);
+    }
+    p.rect_stroke(r, 8.0, Stroke::new(1.0, Color32::from_white_alpha(28)), StrokeKind::Inside);
+    // The topmost first.
+    hits.extend(m.wins.iter().rev().map(|w| (place(w).intersect(r).intersect(view), format!("w:{}", w.address))));
+    hits.push((r.intersect(view), format!("d:{}", m.ws)));
+}
+
 fn chevron(p: &Painter, c: Pos2, open: bool) {
     let k = if open { -1.0 } else { 1.0 };
     p.add(egui::Shape::line(vec![c + vec2(-4.5, -2.2 * k), c + vec2(0.0, 2.2 * k), c + vec2(4.5, -2.2 * k)], Stroke::new(1.6, DIM)));
 }
 
 /// The list under (or over) the dock.
-fn list(p: &Painter, pics: &mut Textures, l: &mut List, lines: &[Line], size: Vec2) {
+/// What a workspace is drawn with.
+struct Desk<'a> {
+    thumbs: &'a Thumbs,
+    wall: Option<egui::TextureId>,
+}
+
+/// How high it is, points: as its monitor is, one on its side no higher than
+/// this.
+fn desk_high(m: &crate::cards::Map, inner: f32) -> f32 {
+    ((inner - 16.0) / m.wide).min(260.0)
+}
+
+fn list(p: &Painter, pics: &mut Textures, l: &mut List, lines: &[Line], size: Vec2, desk: &Desk) {
     let k = match l.closing {
         Some(c) => 1.0 - ease(c.elapsed().as_secs_f32() / (SLIDE * 0.7)),
         None => ease(l.since.elapsed().as_secs_f32() / SLIDE),
@@ -1406,6 +1551,7 @@ fn list(p: &Painter, pics: &mut Textures, l: &mut List, lines: &[Line], size: Ve
             Kind::Text => words + 18.0,
             Kind::Graph { .. } => 66.0,
             Kind::Month(ref m) => MONTH_TOP + ((m.skip + m.days).div_ceil(7)) as f32 * MONTH_ROW + 8.0,
+            Kind::Desk(ref m) => desk_high(m, inner) + 12.0,
             _ => 32.0,
         };
         rows.push((line, title, body, words, all, h));
@@ -1426,6 +1572,7 @@ fn list(p: &Painter, pics: &mut Textures, l: &mut List, lines: &[Line], size: Ve
     l.all = all + PAD * 2.0;
     l.scroll = l.scroll.clamp(0.0, (l.all - h).max(0.0));
     l.hits.clear();
+    l.map = None;
     let mut p = p.clone();
     let slid = r.translate(vec2(0.0, (1.0 - k) * if l.at.bottom { 12.0 } else { -12.0 }));
     let (r, seen) = match &seat {
@@ -1455,6 +1602,14 @@ fn list(p: &Painter, pics: &mut Textures, l: &mut List, lines: &[Line], size: Ve
     for (line, title, body, words, y, h) in rows {
         let q = Rect::from_min_size(pos2(r.left() + PAD, r.top() + PAD + y - l.scroll), vec2(inner, h));
         if !q.intersects(view) {
+            continue;
+        }
+        if let Kind::Desk(m) = &line.kind {
+            let high = desk_high(m, inner);
+            let r = Rect::from_center_size(pos2(q.center().x, q.top() + 4.0 + high / 2.0), vec2(high * m.wide, high));
+            let lit = l.hover.filter(|h| view.contains(*h));
+            desk_map(&p, pics, r, m, desk, lit, &mut l.hits, view);
+            l.map = Some(r);
             continue;
         }
         let lit = line.live() && l.hover.is_some_and(|h| q.contains(h) && view.contains(h));

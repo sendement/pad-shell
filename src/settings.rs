@@ -171,6 +171,8 @@ pub enum Kind {
     /// What plays; a month; how something went lately (0..1, the newest last).
     Player(Box<crate::media::Player>),
     Month(crate::today::Month),
+    /// A workspace with its windows in their places.
+    Desk(crate::cards::Map),
     Graph { value: String, points: Vec<f32> },
     /// What a program said in its terminal.
     Log(Vec<String>),

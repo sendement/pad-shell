@@ -411,6 +411,8 @@ fn windows_page(l: &Lang) -> Value {
                 "options": crate::desks::STYLES.iter().map(|(id, en, ru)| json!({ "value": id, "label": l.t(en, ru) })).collect::<Vec<_>>() }),
         json!({ "type": "slider", "id": "bar_spaces_size", "label": l.t("Their size on the dock", "Размер на доке"),
                 "value": (cfg.bar_spaces_size * 100.0).round(), "min": 50, "max": 200, "step": 10, "unit": "%" }),
+        thumbs(l, "desk_thumbs", &cfg.desk_thumbs, false, ("A workspace's thumbnail", "Миниатюра стола"),
+               l.t("Under the pointer on the dock: what is open there; a click goes there", "При наведении на стол на доке: что на нём открыто. Нажатие ведёт туда")),
         json!({ "type": "header", "text": l.t("Windows of the PC profile", "Окна в профиле ПК") }),
         json!({ "type": "toggle", "id": "pc_close_launcher",
                 "label": l.t("Close the launcher", "Закрывать лаунчер"), "value": cfg.pc_close_launcher,
@@ -600,7 +602,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "clock_date" => config::set(id, toml_edit::value(v.as_str().unwrap_or("none"))),
         "bar_size" | "bar_size_pc" => bar_split().and_then(|()| config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0))),
         "dash_pc" | "dash_game" | "dash_hides" | "dash_apps" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(false))),
-        "dash_style" | "dash_corners" | "dash_align" | "pc_center" | "start_profile" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())),
+        "dash_thumbs" | "desk_thumbs" | "dash_style" | "dash_corners" | "dash_align" | "pc_center" | "start_profile" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())),
         "dash_size" | "dash_grow" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(100.0) / 100.0)),
         "bar_pad" | "bar_pad_pc" | "edge_round" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(0.0))),
         "bar_corners" | "panel_corners" => config::set(id, toml_edit::value(v.as_str().unwrap_or("square"))),
@@ -1418,6 +1420,12 @@ fn dash_offer(l: &Lang, panel: bool) -> Vec<Value> {
 }
 
 /// The dock of programs on a side of the screen.
+/// Pictures of windows in one of the places that have them.
+fn thumbs(l: &Lang, id: &str, now: &str, off: bool, name: (&str, &str), hint: &str) -> Value {
+    json!({ "type": "choice", "id": id, "label": l.t(name.0, name.1), "value": now, "disabled": off, "hint": hint,
+            "options": crate::thumbs::MODES.iter().map(|(id, en, ru)| json!({ "value": id, "label": l.t(en, ru) })).collect::<Vec<_>>() })
+}
+
 fn dash_page(l: &Lang) -> Value {
     let cfg = Config::load();
     let off = !cfg.dash_pc && !cfg.dash_game;
@@ -1468,6 +1476,8 @@ fn dash_page(l: &Lang) -> Value {
         json!({ "type": "toggle", "id": "dash_hides", "label": l.t("Hide while there are windows", "Прятать, когда есть окна"), "value": cfg.dash_hides, "disabled": off,
                 "hint": l.t("The pointer or a tap at the screen's edge brings it back", "Вернётся, если подвести курсор к краю или коснуться его") }),
         json!({ "type": "toggle", "id": "dash_apps", "label": l.t("Apps menu button", "Кнопка меню приложений"), "value": cfg.dash_apps, "disabled": off }),
+        thumbs(l, "dash_thumbs", &cfg.dash_thumbs, off, ("Windows' thumbnails", "Миниатюры окон"),
+               l.t("Under the pointer: a click goes to the window, the cross closes it", "При наведении на иконку. Нажатие ведёт к окну, крестик его закрывает")),
         json!({ "type": "text", "text": l.t(
             "The right button or a long touch on an icon: its windows, pin, close. Pinned ones can be dragged about. The background is the dock bar's.",
             "Правая кнопка или долгое касание по иконке: её окна, закрепить, закрыть. Закреплённые можно перетаскивать. Фон — как у док-панели.") }),

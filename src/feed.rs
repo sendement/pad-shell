@@ -173,6 +173,8 @@ struct Slot {
     asked: Option<Instant>,
     /// Nothing but one colour so far; not known.
     blank: Option<bool>,
+    /// How many pictures it had.
+    serial: u32,
     dead: bool,
 }
 
@@ -223,7 +225,7 @@ impl Feed {
         self.st.of.insert(key, Sess::default());
         let source = self.by_window.create_source(&h, &qh, ());
         let sess = self.copy.create_session(&source, cm::Options::empty(), &qh, key);
-        self.slots.push(Slot { key, first, source, sess, bufs: [None, None], front: None, frame: None, asked: None, blank: None, dead: false });
+        self.slots.push(Slot { key, first, source, sess, bufs: [None, None], front: None, frame: None, asked: None, blank: None, serial: 0, dead: false });
         Some(key)
     }
 
@@ -257,6 +259,7 @@ impl Feed {
             {
                 f.destroy();
                 s.front = Some(n);
+                s.serial += 1;
                 if s.blank != Some(false) {
                     s.blank = s.bufs[n].as_ref().map(|b| blank(&gl.gl, b));
                 }
@@ -318,6 +321,11 @@ impl Feed {
         let s = self.slots.iter().find(|s| s.key == key)?;
         let b = s.bufs[s.front?].as_ref()?;
         Some((b.id, egui::vec2(b.size.0 as f32, b.size.1 as f32), s.blank == Some(false)))
+    }
+
+    /// How many it had: another number, another picture.
+    pub fn serial(&self, key: u64) -> u32 {
+        self.slots.iter().find(|s| s.key == key).map_or(0, |s| s.serial)
     }
 
     /// Nothing more to wait for: it has one, or never will.

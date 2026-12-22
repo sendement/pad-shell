@@ -83,6 +83,7 @@ mod stick;
 mod steampad;
 mod storage;
 mod switcher;
+mod thumbs;
 mod tune;
 mod updates;
 mod updating;

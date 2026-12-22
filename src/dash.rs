@@ -7,6 +7,7 @@
 //! Two threads as in the dock bar: one gathers (Hyprland's windows, the
 //! .desktop files, the settings), one draws.
 
+use crate::thumbs::{self, Mode, Thumbs};
 use crate::apps::{self, App};
 use crate::bar::Flow;
 use crate::config::Config;
@@ -81,6 +82,9 @@ struct Win {
     ws: i64,
     /// Hyprland's order of use: 0 is in focus.
     used: i64,
+    /// For its picture, and its proportions.
+    id: String,
+    size: (f32, f32),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -206,6 +210,7 @@ struct Data {
     margin: f32,
     corners: Corners,
     round: f32,
+    thumbs: Mode,
 }
 
 impl Data {
@@ -231,6 +236,12 @@ impl Data {
             Side::Bottom => (self.joined(true), true, true),
             _ => (true, self.joined(false), self.joined(true)),
         }
+    }
+
+    /// Where the thumbnails begin: over the grown icons.
+    fn above(&self, ui: f32) -> f32 {
+        let u = ui * self.size;
+        (self.off() + THICK.max(PAD + ICON * self.grow)) * u + 8.0 * ui
     }
 
     /// How far the surface goes off the edge: the grown icon, its name
@@ -304,6 +315,8 @@ fn windows(clients: &serde_json::Value) -> Vec<Win> {
             class: s(c, "class"),
             ws: crate::hypr::ws_id(&c["workspace"]).unwrap_or(0),
             used: c["focusHistoryID"].as_i64().unwrap_or(i64::MAX),
+            id: crate::cards::stable(c),
+            size: (c["size"][0].as_f64().unwrap_or(0.0) as f32, c["size"][1].as_f64().unwrap_or(0.0) as f32),
         })
         .collect()
 }
@@ -457,6 +470,7 @@ fn gather(k: &mut Known) -> Option<Data> {
         margin: cfg.theme_margin.clamp(0.0, 60.0),
         corners: Corners::of(if cfg.dash_corners == "bar" { &cfg.bar_corners } else { &cfg.dash_corners }),
         round: cfg.edge_round.clamp(0.0, 60.0),
+        thumbs: Mode::of(&cfg.dash_thumbs),
         ..Data::default()
     };
     // Nowhere to be: nothing more to find out.
@@ -849,6 +863,80 @@ struct Menu {
     hover: Option<usize>,
 }
 
+/// Its windows' pictures over an icon.
+struct Peek {
+    key: String,
+    wins: Vec<Win>,
+    since: Instant,
+    closing: Option<Instant>,
+    /// The pointer is on neither it nor its icon since then.
+    left: Option<Instant>,
+    /// As drawn: all of it with the way there from the dock, each window's
+    /// cell, its picture, its cross.
+    body: Rect,
+    cells: Vec<Rect>,
+    pics: Vec<Rect>,
+    cross: Vec<Rect>,
+    hover: Option<Pos2>,
+}
+
+/// The first one waits so long under the pointer, the next ones less; they
+/// stay so long without it.
+const PEEKS: Duration = Duration::from_millis(400);
+const NEXT: Duration = Duration::from_millis(110);
+const STAYS: Duration = Duration::from_millis(300);
+const PEEK_FADE: f32 = 0.14;
+/// A picture's height and its widths, the words over it, the space around;
+/// points.
+const SHOT: f32 = 116.0;
+const SHOT_W: egui::Rangef = egui::Rangef { min: 96.0, max: 210.0 };
+const WORDS: f32 = 26.0;
+const AROUND: f32 = 8.0;
+/// No more windows than this.
+const PEEKED: usize = 12;
+
+impl Peek {
+    fn new(key: &str, wins: &[Win], since: Instant) -> Peek {
+        let wins = wins[..wins.len().min(PEEKED)].to_vec();
+        Peek { key: key.into(), wins, since, closing: None, left: None, body: Rect::NOTHING, cells: Vec::new(), pics: Vec::new(), cross: Vec::new(), hover: None }
+    }
+
+    fn shut(&mut self) {
+        self.closing.get_or_insert_with(Instant::now);
+    }
+
+    fn fading(&self) -> bool {
+        self.closing.is_some() || self.since.elapsed().as_secs_f32() < PEEK_FADE + 0.05
+    }
+}
+
+/// The windows' cells along a dock, points: each one's place in the sheet,
+/// and the sheet's size. In a row, or in a column at the sides; all of them
+/// smaller when there are too many for `room`.
+fn cells(sizes: &[(f32, f32)], flat: bool, room: f32) -> (Vec<Rect>, egui::Vec2) {
+    let n = sizes.len().max(1) as f32;
+    let wide = |s: &(f32, f32)| SHOT_W.clamp(SHOT * if s.1 > 0.0 { s.0 / s.1 } else { 1.6 });
+    let between = AROUND * (n - 1.0) + AROUND * 2.0;
+    let mut out = Vec::new();
+    let mut at = AROUND;
+    if flat {
+        let k = ((room - between) / sizes.iter().map(wide).sum::<f32>().max(1.0)).clamp(0.2, 1.0);
+        for s in sizes {
+            out.push(Rect::from_min_size(pos2(at, AROUND), vec2(wide(s) * k, WORDS + SHOT * k)));
+            at += wide(s) * k + AROUND;
+        }
+        (out, vec2(at, WORDS + SHOT * k + AROUND * 2.0))
+    } else {
+        let k = ((room - between - WORDS * n) / (SHOT * n)).clamp(0.2, 1.0);
+        let w = sizes.iter().map(wide).fold(SHOT_W.min, f32::max) * k.max(0.5);
+        for _ in sizes {
+            out.push(Rect::from_min_size(pos2(AROUND, at), vec2(w, WORDS + SHOT * k)));
+            at += WORDS + SHOT * k + AROUND;
+        }
+        (out, vec2(w + AROUND * 2.0, at))
+    }
+}
+
 struct Press {
     key: String,
     x: f32,
@@ -908,6 +996,13 @@ struct Surf {
     region: Vec<[i32; 4]>,
     menu: Option<Menu>,
     press: Option<Press>,
+    peek: Option<Peek>,
+    /// The icon whose windows are to show, since when; one clicked shows
+    /// none till the pointer was elsewhere.
+    want: Option<(String, Instant)>,
+    quiet: Option<String>,
+    /// Only their pictures are new.
+    fed: bool,
 }
 
 impl Surf {
@@ -949,7 +1044,7 @@ impl Surf {
     }
 
     fn moving(&self) -> bool {
-        self.hot.moving() || self.show.moving() || self.bare.moving() || self.menu.as_ref().is_some_and(|m| m.since.elapsed().as_secs_f32() < 0.2)
+        self.hot.moving() || self.show.moving() || self.bare.moving() || self.menu.as_ref().is_some_and(|m| m.since.elapsed().as_secs_f32() < 0.2) || self.peek.as_ref().is_some_and(Peek::fading)
     }
 
     fn hit(&self, at: Pos2) -> Option<String> {
@@ -980,6 +1075,7 @@ struct Dash {
     live: Vec<Live>,
     was_moving: bool,
     wheeled: f64,
+    thumbs: Thumbs,
 }
 
 pub fn spawn() -> anyhow::Result<()> {
@@ -1028,6 +1124,7 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
         live: Vec::new(),
         was_moving: false,
         wheeled: 0.0,
+        thumbs: Thumbs::default(),
     };
     let mut event_loop = EventLoop::<Dash>::try_new()?;
     WaylandSource::new(conn.clone(), queue).insert(event_loop.handle()).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1116,13 +1213,19 @@ impl Dash {
         if self.was_moving || self.live.iter().any(Live::moving) || self.surfs.iter().any(Surf::moving) {
             return Some(Duration::from_millis(4));
         }
+        if self.thumbs.any() {
+            return Some(self.thumbs.wait().min(Duration::from_millis(40)));
+        }
+        if self.surfs.iter().any(|s| s.want.is_some() || s.peek.is_some()) {
+            return Some(Duration::from_millis(20));
+        }
         // A long touch, a dock about to hide.
         let soon = self.surfs.iter().any(|s| s.press.as_ref().is_some_and(|p| p.touch && !p.spent) || s.till.is_some() || self.leaving(s));
         soon.then(|| Duration::from_millis(40))
     }
 
     fn wanted(&self, s: &Surf) -> bool {
-        !self.data.hides || s.empty || s.on || s.on_edge || s.till.is_some() || s.menu.is_some() || s.press.is_some()
+        !self.data.hides || s.empty || s.on || s.on_edge || s.till.is_some() || s.menu.is_some() || s.press.is_some() || s.peek.is_some()
     }
 
     fn leaving(&self, s: &Surf) -> bool {
@@ -1155,7 +1258,17 @@ impl Dash {
                         None => s.menu = None,
                     }
                 }
-                let tall = if s.menu.is_some() { s.tall.max(tall) } else { tall };
+                // Another window of its, or one less.
+                if let Some(k) = s.peek.as_mut().filter(|k| k.closing.is_none()) {
+                    let l = self.live.iter().find(|l| !l.gone && l.item.key == k.key);
+                    let wins = l.map_or(&[][..], |l| &l.item.windows[..l.item.windows.len().min(PEEKED)]);
+                    if wins.is_empty() || self.data.thumbs == Mode::Off {
+                        k.shut();
+                    } else {
+                        k.wins = wins.to_vec();
+                    }
+                }
+                let tall = if s.menu.is_some() || s.peek.is_some() { s.tall.max(tall) } else { tall };
                 if (s.strip, s.dots, s.tall) != (m.strip, m.scale, tall) {
                     (s.strip, s.dots, s.tall) = (m.strip, m.scale, tall);
                     s.margins();
@@ -1219,6 +1332,10 @@ impl Dash {
                 region: Vec::new(),
                 menu: None,
                 press: None,
+                peek: None,
+                want: None,
+                quiet: None,
+                fed: false,
             };
             s.margins();
             s.layer.commit();
@@ -1288,7 +1405,9 @@ impl Dash {
                 }
                 self.open_menu(i, &key);
             }
+            self.peek_step(i);
         }
+        self.feed();
         let moving = self.live.iter().any(Live::moving) || self.surfs.iter().any(Surf::moving);
         // One frame more, for where it all came to.
         if moving || self.was_moving {
@@ -1297,6 +1416,155 @@ impl Dash {
             }
         }
         self.was_moving = moving;
+    }
+
+    /// The thumbnails come and go.
+    fn peek_step(&mut self, i: usize) {
+        let s = &mut self.surfs[i];
+        if s.menu.is_some() || s.press.as_ref().is_some_and(|p| p.drags) {
+            s.want = None;
+        }
+        let shown = s.peek.as_ref().filter(|k| k.closing.is_none()).map(|k| k.key.clone());
+        if let Some((key, t)) = &s.want
+            && t.elapsed() >= if shown.is_some() { NEXT } else { PEEKS }
+        {
+            let key = key.clone();
+            s.want = None;
+            if shown.as_ref() != Some(&key) {
+                self.open_peek(i, &key, shown.is_some());
+            }
+        }
+        let s = &mut self.surfs[i];
+        let Some(k) = &mut s.peek else { return };
+        if k.left.is_some_and(|t| t.elapsed() >= STAYS) {
+            k.shut();
+        }
+        if k.closing.is_some_and(|t| t.elapsed().as_secs_f32() >= PEEK_FADE) {
+            self.drop_peek(i);
+        }
+    }
+
+    /// `on`: others were out, they only change.
+    fn open_peek(&mut self, i: usize, key: &str, on: bool) {
+        let Some(l) = self.find(key).filter(|_| self.data.thumbs != Mode::Off) else { return };
+        let wins = &self.live[l].item.windows;
+        if wins.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let peek = Peek::new(key, wins, if on { now - Duration::from_secs(1) } else { now });
+        for j in 0..self.surfs.len() {
+            if j != i && self.surfs[j].peek.is_some() {
+                self.drop_peek(j);
+            }
+        }
+        let s = &mut self.surfs[i];
+        // Room for any of them: no new size from icon to icon.
+        let most = if s.side.flat() { WORDS + SHOT } else { SHOT_W.max };
+        let tall = edge::fit((self.data.above(s.ui) + (most + AROUND * 2.0 + 12.0) * s.ui).ceil() as u32, s.dots, true).max(s.tall);
+        s.peek = Some(peek);
+        s.dirty = true;
+        if tall != s.tall {
+            s.tall = tall;
+            s.reach(tall);
+            s.layer.commit();
+        }
+    }
+
+    fn drop_peek(&mut self, i: usize) {
+        let tall = self.data.room(self.surfs[i].ui, self.surfs[i].dots);
+        let s = &mut self.surfs[i];
+        if s.peek.take().is_none() {
+            return;
+        }
+        (s.dirty, s.left) = (true, Instant::now());
+        if s.menu.is_none() && s.tall != tall {
+            s.tall = tall;
+            s.reach(tall);
+            s.layer.commit();
+        }
+    }
+
+    /// Where the pointer is, for the thumbnails; it is on them: true.
+    fn peeked(&mut self, i: usize, at: Option<Pos2>) -> bool {
+        let over = at.and_then(|at| self.surfs[i].hit(at));
+        let has = over.as_ref().and_then(|k| self.find(k)).is_some_and(|l| !self.live[l].item.windows.is_empty());
+        let s = &mut self.surfs[i];
+        let on = s.peek.as_ref().is_some_and(|k| k.closing.is_none() && at.is_some_and(|at| k.body.contains(at)));
+        if let Some(k) = &mut s.peek {
+            if (k.hover.is_some() || on) && k.hover != at {
+                s.dirty = true;
+            }
+            k.hover = at.filter(|_| on);
+            if on || over.as_ref() == Some(&k.key) {
+                k.left = None;
+            } else {
+                k.left.get_or_insert_with(Instant::now);
+            }
+        }
+        if on {
+            s.want = None;
+            return true;
+        }
+        if s.quiet != over {
+            s.quiet = None;
+        }
+        match over.filter(|k| has && self.data.thumbs != Mode::Off && s.quiet.as_ref() != Some(k)) {
+            Some(k) => {
+                if s.want.as_ref().is_none_or(|w| w.0 != k) {
+                    s.want = Some((k, Instant::now()));
+                }
+            }
+            None => s.want = None,
+        }
+        false
+    }
+
+    /// A press on the thumbnails: to the window, or it is closed. False: not
+    /// on them.
+    fn peek_press(&mut self, i: usize, at: Pos2, middle: bool) -> bool {
+        let s = &mut self.surfs[i];
+        let Some(k) = s.peek.as_mut().filter(|k| k.closing.is_none() && k.body.contains(at)) else { return false };
+        s.dirty = true;
+        let on = |all: &[Rect]| all.iter().position(|r| r.contains(at));
+        if let Some(w) = on(&k.cells).and_then(|n| k.wins.get(n)) {
+            if middle || on(&k.cross).is_some() {
+                close(std::slice::from_ref(w));
+            } else {
+                crate::sfx::play(crate::sfx::Sound::Tab);
+                go_to(w);
+                k.shut();
+            }
+        }
+        true
+    }
+
+    /// The pictures of the windows that are out.
+    fn feed(&mut self) {
+        let Some(painter) = &mut self.painter else { return };
+        let Some(s) = self.surfs.iter_mut().find(|s| s.peek.is_some()) else {
+            if self.thumbs.any() && self.gl.bare() {
+                self.thumbs.clear(&self.gl, painter);
+            }
+            return;
+        };
+        let (Some(k), Some(surf)) = (&s.peek, s.egl) else { return };
+        if self.gl.egl.make_current(self.gl.display, Some(surf), Some(surf), Some(self.gl.context)).is_err() {
+            return;
+        }
+        let ids: Vec<&str> = k.wins.iter().map(|w| w.id.as_str()).collect();
+        self.thumbs.show(&self.gl, painter, self.data.thumbs, &ids);
+        s.fed |= self.thumbs.step(&self.gl, painter);
+        // Hyprland tells of no resize: the pictures' own proportions, once
+        // they are there.
+        for w in s.peek.iter_mut().flat_map(|k| &mut k.wins) {
+            if let Some((_, px)) = self.thumbs.picture(&w.id)
+                && (w.size.0 * px.y - w.size.1 * px.x).abs() > px.x * px.y * 0.02 * (w.size.1 / px.y).max(0.01)
+            {
+                w.size = (px.x, px.y);
+                s.dirty = true;
+            }
+        }
     }
 
     fn find(&self, key: &str) -> Option<usize> {
@@ -1336,6 +1604,7 @@ impl Dash {
         let Some(i) = self.find(key).filter(|_| key != APPS) else { return };
         let rows = rows(&self.live[i].item);
         let s = &mut self.surfs[s];
+        (s.peek, s.want) = (None, None);
         s.menu = Some(Menu { key: key.to_owned(), rows, since: Instant::now(), at: Vec::new(), body: Rect::NOTHING, hover: None });
         s.hot.go(0.0);
         s.dirty = true;
@@ -1442,6 +1711,10 @@ impl Dash {
             }
             return;
         }
+        if self.peek_press(s, at, false) {
+            return;
+        }
+        let f = &mut self.surfs[s];
         let x = f.map().along(at);
         f.at = x;
         f.press = f.hit(at).map(|key| Press { key, x, since: Instant::now(), touch, drags: false, spent: false });
@@ -1494,13 +1767,18 @@ impl Dash {
             let all = self.pins();
             std::thread::spawn(move || save_pins(&all));
         } else if !p.spent {
+            let f = &mut self.surfs[s];
+            (f.want, f.quiet) = (None, Some(p.key.clone()));
+            if let Some(k) = &mut f.peek {
+                k.shut();
+            }
             self.click(s, &p.key);
         }
     }
 
     fn render(&mut self, qh: &QueueHandle<Dash>) {
         for s in &mut self.surfs {
-            if !s.dirty || !s.ready || s.pending {
+            if !(s.dirty || s.fed) || !s.ready || s.pending {
                 continue;
             }
             let Some(surf) = s.egl else { continue };
@@ -1515,10 +1793,10 @@ impl Dash {
             };
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
             self.pics.turn();
-            let (data, live, pics) = (&self.data, &self.live, &mut self.pics);
+            let (data, live, pics, shots) = (&self.data, &self.live, &mut self.pics, &self.thumbs);
             let mut region = Vec::new();
             let (mut out, backs) =
-                crate::glass::record(|| self.ctx.run_ui(raw, |u| region = draw(&faded(u.painter(), s.bare.now()), data, live, s, pics, vec2(w as f32, h as f32))));
+                crate::glass::record(|| self.ctx.run_ui(raw, |u| region = draw(&faded(u.painter(), s.bare.now()), data, live, s, pics, shots, vec2(w as f32, h as f32))));
             crate::glass::put("dash", &s.output, 1.0, backs);
             crate::theme::reshape(&mut out.shapes);
             crate::emoji::dress(&self.ctx, &mut out);
@@ -1528,7 +1806,9 @@ impl Dash {
                 egui_glow::painter::clear(&self.gl.gl, [pw, ph], [0.0; 4]);
                 p.paint_and_update_textures([pw, ph], ppp, &prims, &mut out.textures_delta);
             }
-            s.dirty = false;
+            // The windows' pictures alone: the rest is as it was.
+            let only = if s.dirty { None } else { s.peek.as_ref().and_then(|k| thumbs::damage(k.pics.iter().copied(), ppp, ph)) };
+            (s.dirty, s.fed) = (false, false);
             let wl = s.layer.wl_surface().clone();
             if s.region != region
                 && let Ok(r) = Region::new(&self.compositor)
@@ -1542,7 +1822,7 @@ impl Dash {
             }
             wl.frame(qh, wl.clone());
             s.pending = true;
-            let _ = self.gl.egl.swap_buffers(self.gl.display, surf);
+            self.gl.swap(surf, only);
         }
     }
 }
@@ -1654,11 +1934,11 @@ fn end(corners: Corners, round: f32, thick: f32, x: f32, out: f32, width: f32, j
 }
 
 /// All of it; what of the surface takes the pointer.
-fn draw(p: &egui::Painter, d: &Data, live: &[Live], s: &mut Surf, pics: &mut Textures, size: egui::Vec2) -> Vec<[i32; 4]> {
+fn draw(p: &egui::Painter, d: &Data, live: &[Live], s: &mut Surf, pics: &mut Textures, shots: &Thumbs, size: egui::Vec2) -> Vec<[i32; 4]> {
     let u = s.ui * d.size;
     let show = s.show.now();
     let sheet = crate::stick::on_dock(&s.output).map(|(r, stands)| Sheet { left: r.min, right: r.max, stands });
-    let v = View { ui: s.ui, show, hot: s.hot.now(), names: s.hot.to > 0.0 && s.menu.is_none(), at: s.at, press: s.press.as_ref(), sheet };
+    let v = View { ui: s.ui, show, hot: s.hot.now(), names: s.hot.to > 0.0 && s.menu.is_none() && s.peek.is_none(), at: s.at, press: s.press.as_ref(), sheet };
     let map = s.map();
     let (body, hits) = paint(p, d, live, &v, pics, map.area);
     s.hits = hits;
@@ -1674,6 +1954,15 @@ fn draw(p: &egui::Painter, d: &Data, live: &[Live], s: &mut Surf, pics: &mut Tex
         region.push(int(body));
         if s.hot.to > 0.0 {
             region.extend(s.hits.iter().map(|h| int(h.1)));
+        }
+        if let Some(k) = &mut s.peek
+            && let Some(l) = live.iter().find(|l| l.item.key == k.key)
+        {
+            let at = s.hits.iter().find(|h| h.0 == k.key).map_or(map.len() / 2.0, |h| map.along(h.1.center()));
+            peek(p, k, l, d, s.ui, &map, at, pics, shots, &t);
+            if k.closing.is_none() {
+                region.push(int(k.body));
+            }
         }
     }
     if d.hides && !live.is_empty() {
@@ -1838,6 +2127,73 @@ fn paint(p: &egui::Painter, d: &Data, live: &[Live], s: &View, pics: &mut Textur
     (body, hits)
 }
 
+/// The windows of an icon at `along`, as pictures over it.
+#[allow(clippy::too_many_arguments)]
+fn peek(p: &egui::Painter, k: &mut Peek, l: &Live, d: &Data, ui: f32, map: &Map, along: f32, pics: &mut Textures, shots: &Thumbs, t: &crate::theme::Theme) {
+    let grown = |t: Instant| (t.elapsed().as_secs_f32() / PEEK_FADE).min(1.0);
+    let q = k.closing.map_or_else(|| grown(k.since), |c| 1.0 - grown(c));
+    let q = 1.0 - (1.0 - q) * (1.0 - q);
+    let sizes: Vec<(f32, f32)> = k.wins.iter().map(|w| w.size).collect();
+    let flat = map.side.flat();
+    let (at, size) = cells(&sizes, flat, map.len() / ui - 16.0);
+    let size = size * ui;
+    let (wide, deep) = if flat { (size.x, size.y) } else { (size.y, size.x) };
+    let low = d.above(ui);
+    let from = (along - wide / 2.0).clamp(8.0, (map.len() - wide - 8.0).max(8.0));
+    let slid = (1.0 - q) * -8.0 * ui;
+    let r = map.rect(from, from + wide, low + slid, low + slid + deep);
+    // With the way up from the dock: the pointer does not fall between.
+    k.body = map.rect(from, from + wide, (d.off() + THICK) * ui * d.size, low + deep);
+    let mut p = p.clone();
+    p.multiply_opacity(q);
+    crate::glass::filled(&p, r, 14.0 * ui, t.back(18, 20, 27, 246));
+    p.rect_stroke(r, 14.0 * ui, Stroke::new(1.0, Color32::from_white_alpha(28)), StrokeKind::Inside);
+    (k.cells, k.pics, k.cross) = (Vec::new(), Vec::new(), Vec::new());
+    for (w, at) in k.wins.iter().zip(at) {
+        let cell = Rect::from_min_size(r.min + at.min.to_vec2() * ui, at.size() * ui);
+        let on = k.hover.is_some_and(|h| cell.contains(h));
+        if on {
+            p.rect_filled(cell.expand(3.0 * ui), 10.0 * ui, Color32::from_white_alpha(20));
+        }
+        let mid = cell.top() + (WORDS / 2.0 - 1.0) * ui;
+        let cross = Rect::from_center_size(pos2(cell.right() - 10.0 * ui, mid), vec2(20.0, 20.0) * ui);
+        let mut left = cell.left() + 4.0 * ui;
+        if w.used == 0 {
+            p.circle_filled(pos2(left + 2.5 * ui, mid), 2.5 * ui, LIGHT);
+            left += 10.0 * ui;
+        }
+        let words = if w.title.is_empty() { l.item.name.clone() } else { w.title.clone() };
+        let mut job = egui::text::LayoutJob::single_section(words, egui::TextFormat::simple(FontId::proportional(12.0 * ui), FG));
+        let room = if on { cross.left() } else { cell.right() } - left - 4.0 * ui;
+        job.wrap = egui::text::TextWrapping { max_width: room.max(1.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+        let g = p.layout_job(job);
+        p.galley(pos2(left, mid - g.size().y / 2.0), g, FG);
+        if on {
+            let hot = k.hover.is_some_and(|h| cross.contains(h));
+            if hot {
+                p.circle_filled(cross.center(), 9.0 * ui, Color32::from_rgb(200, 70, 60));
+            }
+            let (c, s) = (cross.center(), 3.5 * ui);
+            for v in [vec2(s, s), vec2(s, -s)] {
+                p.line_segment([c - v, c + v], Stroke::new(1.5 * ui, if hot { Color32::WHITE } else { DIM }));
+            }
+        }
+        let shot = Rect::from_min_max(pos2(cell.left(), cell.top() + WORDS * ui), cell.max);
+        match shots.picture(&w.id) {
+            Some((id, px)) => thumbs::paint(&p, thumbs::within(shot, px), 6.0 * ui, id),
+            None => {
+                p.rect_filled(shot, 6.0 * ui, Color32::from_white_alpha(12));
+                if let Some(pic) = l.item.pic.as_ref().filter(|_| shots.hopeless(&w.id)) {
+                    pics.paint(&p, pic, Rect::from_center_size(shot.center(), vec2(36.0, 36.0) * ui));
+                }
+            }
+        }
+        k.cells.push(cell);
+        k.pics.push(shot);
+        k.cross.push(cross);
+    }
+}
+
 /// Beyond the dock from `foot`.
 fn menu(p: &egui::Painter, m: &mut Menu, ui: f32, side: Side, foot: Pos2, size: egui::Vec2, t: &crate::theme::Theme) {
     let k = (m.since.elapsed().as_secs_f32() / 0.14).min(1.0);
@@ -1949,7 +2305,12 @@ impl LayerShellHandler for Dash {
             return;
         }
         let Some(s) = self.surfs.iter_mut().find(|s| &s.layer == layer) else { return };
-        s.size = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
+        let size = (cfg.new_size.0.max(1), cfg.new_size.1.max(1));
+        if s.size != size {
+            // Its top went elsewhere: the glass under it too.
+            crate::glass::moved();
+        }
+        s.size = size;
         if s.win.is_none() {
             let (w, h) = s.px();
             let Ok(win) = wayland_egl::WlEglSurface::new(layer.wl_surface().id(), w as i32, h as i32) else { return };
@@ -2036,12 +2397,17 @@ impl Dash {
             match e.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.surfs[i].on = true;
+                    // On the thumbnails the icons stay as they are.
+                    if self.surfs[i].menu.is_none() && self.surfs[i].press.is_none() && self.peeked(i, Some(at)) {
+                        continue;
+                    }
                     self.moved(i, at);
                     if self.surfs[i].menu.is_none() {
                         self.surfs[i].hot.go(1.0);
                     }
                 }
                 PointerEventKind::Leave { .. } => {
+                    self.peeked(i, None);
                     let s = &mut self.surfs[i];
                     (s.on, s.left) = (false, Instant::now());
                     if !s.on_edge {
@@ -2059,6 +2425,9 @@ impl Dash {
                     }
                 }
                 PointerEventKind::Press { button: MIDDLE, .. } => {
+                    if self.peek_press(i, at, true) {
+                        continue;
+                    }
                     if let Some(k) = self.surfs[i].hit(at).filter(|_| self.surfs[i].menu.is_none()) {
                         self.start(&k);
                     }
@@ -2157,7 +2526,7 @@ mod tests {
     use super::*;
 
     fn win(address: &str, class: &str, used: i64) -> Win {
-        Win { address: address.into(), title: String::new(), class: class.into(), ws: 1, used }
+        Win { address: address.into(), title: String::new(), class: class.into(), ws: 1, used, id: address.into(), size: (1600.0, 900.0) }
     }
 
     fn item(key: &str) -> Item {
@@ -2224,6 +2593,21 @@ mod tests {
         let (x0, fit) = start(&d, 40.0, 1.0, 600.0);
         assert!(fit < 0.5 && x0 >= ENDS);
         assert!((x0 * 2.0 + 40.0 * (ICON + GAP) * fit - 600.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn thumbnails_fit_along_the_dock() {
+        let wide = (1600.0, 900.0);
+        let (all, size) = cells(&[wide, (900.0, 1600.0)], true, 1200.0);
+        assert_eq!(all[0].height(), WORDS + SHOT);
+        assert!(all[1].left() >= all[0].right() && all[1].width() < all[0].width());
+        assert_eq!(size.x, all[1].right() + AROUND);
+        // Too many: smaller, within what there is.
+        for flat in [true, false] {
+            let (all, size) = cells(&[wide; 8], flat, 900.0);
+            assert_eq!(all.len(), 8);
+            assert!((if flat { size.x } else { size.y }) <= 900.5, "{size:?}");
+        }
     }
 
     #[test]

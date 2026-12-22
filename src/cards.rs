@@ -192,10 +192,71 @@ pub fn wins_on(clients: &serde_json::Value, ws: i64) -> Vec<Win> {
     out
 }
 
+/// A workspace as it looks: its monitor, that one's width to its height, and
+/// the windows, the topmost last.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Map {
+    pub ws: i64,
+    pub output: String,
+    pub wide: f32,
+    pub wins: Vec<Spot>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Spot {
+    pub address: String,
+    /// Its stable id, for its picture.
+    pub id: String,
+    /// Left, top, width, height, of the monitor's.
+    pub at: [f32; 4],
+    pub pic: Option<Pic>,
+}
+
+/// `spaces`, `mons`, `clients`: as Hyprland tells of them.
+pub fn map(spaces: &serde_json::Value, mons: &serde_json::Value, clients: &serde_json::Value, ws: i64) -> Option<Map> {
+    let mons = mons.as_array()?;
+    let on = spaces.as_array().into_iter().flatten().find(|s| s["id"].as_i64() == Some(ws)).and_then(|s| s["monitor"].as_str());
+    let m = mons.iter().find(|m| on.is_some_and(|o| m["name"] == o)).or_else(|| mons.iter().find(|m| m["focused"] == true)).or(mons.first())?;
+    let f = |k: &str| m[k].as_f64().unwrap_or(0.0) as f32;
+    let scale = f("scale").max(0.1);
+    let (w, h) = (f("width") / scale, f("height") / scale);
+    let (w, h) = if m["transform"].as_i64().unwrap_or(0) % 2 == 1 { (h, w) } else { (w, h) };
+    if w < 1.0 || h < 1.0 {
+        return None;
+    }
+    let mut wins: Vec<&serde_json::Value> =
+        clients.as_array().into_iter().flatten().filter(|c| c["workspace"]["id"].as_i64() == Some(ws) && c["mapped"].as_bool() != Some(false)).collect();
+    // Full-screen over floating over tiled; of each, the last in focus.
+    wins.sort_by_key(|c| (c["fullscreen"].as_i64().unwrap_or(0) > 0, c["floating"] == true, std::cmp::Reverse(c["focusHistoryID"].as_i64().unwrap_or(i64::MAX))));
+    let wins = wins
+        .into_iter()
+        .map(|c| {
+            let n = |k: &str, i: usize| c[k][i].as_f64().unwrap_or(0.0) as f32;
+            Spot {
+                address: c["address"].as_str().unwrap_or_default().to_owned(),
+                id: stable(c),
+                at: [(n("at", 0) - f("x")) / w, (n("at", 1) - f("y")) / h, n("size", 0) / w, n("size", 1) / h],
+                pic: c["class"].as_str().and_then(icon),
+            }
+        })
+        .collect();
+    Some(Map { ws, output: m["name"].as_str().unwrap_or_default().to_owned(), wide: w / h, wins })
+}
+
+/// A window's stable id, as the captures know it.
+pub fn stable(c: &serde_json::Value) -> String {
+    c["stableId"].as_str().map(str::to_owned).unwrap_or_else(|| c["stableId"].to_string())
+}
+
 fn desk(ws: i64) -> Vec<Line> {
-    let clients = crate::hypr::request_blocking("j/clients").ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let ask = |what: &str| crate::hypr::request_blocking(what).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).unwrap_or_default();
+    let clients = ask("j/clients");
     let wins = wins_on(&clients, ws);
     let mut out = vec![line("head", &format!("Рабочий стол {ws}"), Kind::Header)];
+    let thumbs = crate::thumbs::Mode::of(&crate::config::Config::load().desk_thumbs) != crate::thumbs::Mode::Off;
+    if thumbs && let Some(m) = map(&ask("j/workspaces"), &ask("j/monitors"), &clients, ws) {
+        out.push(line("map", "", Kind::Desk(m)));
+    }
     if wins.is_empty() {
         out.push(line("empty", "Пусто", Kind::Text));
     }
@@ -213,12 +274,17 @@ fn desk(ws: i64) -> Vec<Line> {
     out
 }
 
-/// A line of a card was clicked: to a window ("w:"), to a layout ("k:").
+/// A line of a card was clicked: to a window ("w:"), to a layout ("k:"), to
+/// a workspace ("d:").
 /// None: not a card's; else whether the card is done with.
 pub fn go(key: &str) -> Option<bool> {
     if let Some(i) = key.strip_prefix("k:").and_then(|i| i.parse().ok()) {
         crate::bar::set_layout(i);
         return Some(false);
+    }
+    if let Some(ws) = key.strip_prefix("d:").and_then(|i| i.parse().ok()) {
+        crate::actions::ask(crate::chord::Action::WsGo(ws));
+        return Some(true);
     }
     let address = key.strip_prefix("w:")?;
     let lua = format!("hl.dsp.focus({{ window = {} }})", crate::hypr::lua_str(&format!("address:{address}")));
@@ -423,6 +489,24 @@ mod tests {
         assert!(l.iter().any(|l| l.label == "Левый стик" && l.kind == Kind::Info("прокрутка · LB средний, LT быстрее".into())));
         assert_eq!(layout_name("ru"), "Русская");
         assert_eq!(layout_name("de(neo)"), "DE(NEO)");
+    }
+
+    #[test]
+    fn a_workspace_drawn() {
+        let mons = serde_json::json!([
+            {"name": "A", "x": 0, "y": 0, "width": 1000, "height": 500, "scale": 1.0, "transform": 0, "focused": true},
+            {"name": "B", "x": 1000, "y": 0, "width": 2000, "height": 1000, "scale": 2.0, "transform": 0, "focused": false},
+        ]);
+        let spaces = serde_json::json!([{"id": 2, "monitor": "B"}]);
+        let c = serde_json::json!([
+            {"address": "0x1", "stableId": "s1", "workspace": {"id": 2}, "floating": true, "focusHistoryID": 5, "at": [1250, 125], "size": [500, 250]},
+            {"address": "0x2", "stableId": "s2", "workspace": {"id": 2}, "floating": false, "focusHistoryID": 0, "at": [1000, 0], "size": [1000, 500]},
+        ]);
+        let m = map(&spaces, &mons, &c, 2).unwrap();
+        assert_eq!((m.output.as_str(), m.wide), ("B", 2.0));
+        assert_eq!(m.wins.iter().map(|w| (w.id.as_str(), w.at)).collect::<Vec<_>>(), [("s2", [0.0, 0.0, 1.0, 1.0]), ("s1", [0.25, 0.25, 0.5, 0.5])]);
+        // Empty and not there yet: the monitor in focus.
+        assert_eq!(map(&spaces, &mons, &c, 7).map(|m| (m.output, m.wins.len())), Some(("A".into(), 0)));
     }
 
     #[test]

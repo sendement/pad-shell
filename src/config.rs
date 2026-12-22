@@ -105,6 +105,10 @@ pub struct Config {
     pub dash_grow: f32,
     pub dash_hides: bool,
     pub dash_apps: bool,
+    /// Pictures of windows over its icons, and of a workspace over its mark
+    /// on the dock bar: "off", "still" or "live" (`thumbs::MODES`).
+    pub dash_thumbs: String,
+    pub desk_thumbs: String,
     /// What the left ASUS button (Command Center) does in the PC profile:
     /// "start" (the apps menu) or "none".
     pub pc_center: String,
@@ -458,6 +462,8 @@ impl Default for Config {
             dash_grow: 1.5,
             dash_hides: false,
             dash_apps: false,
+            dash_thumbs: "live".into(),
+            desk_thumbs: "live".into(),
             pc_center: "start".into(),
             start_profile: "auto".into(),
             card_zoom: 1.0,

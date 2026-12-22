@@ -12,6 +12,7 @@
 
 use crate::bar::{self, PadMode};
 use crate::dash::{self, Foot, Side};
+use crate::dockedit::{self, Editor};
 use crate::edge::{self, Corners};
 use crate::chord::{Action, Btn};
 use crate::icons::{Pic, Textures};
@@ -232,11 +233,11 @@ const REPEAT: Duration = Duration::from_millis(70);
 const OURS: Duration = Duration::from_millis(1500);
 const OURS_NET: Duration = Duration::from_secs(5);
 /// Touch id the mouse plays.
-const MOUSE: i32 = i32::MIN;
-const TAP: f32 = 12.0;
+pub const MOUSE: i32 = i32::MIN;
+pub const TAP: f32 = 12.0;
 /// The second click of two, at most so long after the first.
 const DOUBLE: Duration = Duration::from_millis(400);
-const ROUND: f32 = 22.0;
+pub const ROUND: f32 = 22.0;
 /// The names of the sections drawn here.
 const OWN: [&str; SECTIONS] = ["Быстрое"];
 
@@ -284,8 +285,8 @@ fn group_starts(parts: &[Part], j: usize) -> bool {
 }
 const LINE_GAP: f32 = 6.0;
 
-const FG: Color32 = Color32::from_rgb(232, 234, 240);
-const DIM: Color32 = Color32::from_rgb(160, 166, 180);
+pub const FG: Color32 = Color32::from_rgb(232, 234, 240);
+pub const DIM: Color32 = Color32::from_rgb(160, 166, 180);
 /// Rows and tiles: a little see-through too when the panels are.
 fn boxed() -> Color32 {
     let t = crate::theme::get();
@@ -302,8 +303,8 @@ fn boxed() -> Color32 {
 /// this (theme::apply_hypr).
 pub const BACKDROP_SHEET: u8 = 70;
 pub const BACKDROP_MOST: u8 = 100;
-const ACCENT: Color32 = Color32::from_rgb(70, 120, 220);
-const FOCUS: Color32 = Color32::from_rgb(150, 190, 255);
+pub const ACCENT: Color32 = Color32::from_rgb(70, 120, 220);
+pub const FOCUS: Color32 = Color32::from_rgb(150, 190, 255);
 const BAD: Color32 = Color32::from_rgb(255, 120, 110);
 
 fn ease(t: f32) -> f32 {
@@ -351,6 +352,8 @@ struct Shown {
     view: Option<(Rect, f32)>,
     held: Option<(Btn, Instant)>,
     touch: Option<Touch>,
+    /// The dock's items are being placed, instead of the panel.
+    editor: Option<Editor>,
     /// The card the mouse clicked last, when and where: a second click
     /// there opens it (the card may have moved from under it meanwhile).
     clicked: Option<(String, Instant, Pos2)>,
@@ -644,6 +647,7 @@ impl Shown {
             || (self.nav - self.nav_to).abs() > 0.5
             || self.busy.is_some()
             || self.win_since.elapsed().as_secs_f32() < MORPH + 0.05
+            || self.editor.as_ref().is_some_and(Editor::moving)
     }
 
     /// How much of a window it is: 0 the sheet, 1 the window.
@@ -692,28 +696,28 @@ impl Shown {
             }
             return;
         };
-        let score = |r: &Rect| {
-            let d = r.center() - from.center();
-            let (along, side, overlap) = match b {
-                Btn::Up => (-d.y, d.x.abs(), r.right() > from.left() && r.left() < from.right()),
-                Btn::Down => (d.y, d.x.abs(), r.right() > from.left() && r.left() < from.right()),
-                Btn::Left => (-d.x, d.y.abs(), r.bottom() > from.top() && r.top() < from.bottom()),
-                _ => (d.x, d.y.abs(), r.bottom() > from.top() && r.top() < from.bottom()),
-            };
-            // Sideways only within the line: no jumping to other rows.
-            let ok = along > 4.0 && (overlap || matches!(b, Btn::Up | Btn::Down));
-            ok.then_some(along + side * if overlap { 0.05 } else { 2.0 })
-        };
-        let best = self
-            .hits
-            .iter()
-            .filter(|h| reachable(&h.1, win))
-            .filter_map(|h| score(&h.0).map(|s| (s, h)))
-            .min_by(|a, b| a.0.total_cmp(&b.0));
-        if let Some((_, h)) = best {
-            self.focus = h.1.clone();
+        if let Some(w) = toward(&self.hits, from, b, |w| reachable(w, win)) {
+            self.focus = w.clone();
         }
     }
+}
+
+/// The nearest of these that way from `from`, those in line with it first.
+pub fn toward<T>(hits: &[(Rect, T)], from: Rect, b: Btn, ok: impl Fn(&T) -> bool) -> Option<&T> {
+    let score = |r: &Rect| {
+        let d = r.center() - from.center();
+        let (along, side, overlap) = match b {
+            Btn::Up => (-d.y, d.x.abs(), r.right() > from.left() && r.left() < from.right()),
+            Btn::Down => (d.y, d.x.abs(), r.right() > from.left() && r.left() < from.right()),
+            Btn::Left => (-d.x, d.y.abs(), r.bottom() > from.top() && r.top() < from.bottom()),
+            _ => (d.x, d.y.abs(), r.bottom() > from.top() && r.top() < from.bottom()),
+        };
+        // Sideways only within the line: no jumping to other rows.
+        let ok = along > 4.0 && (overlap || matches!(b, Btn::Up | Btn::Down));
+        ok.then_some(along + side * if overlap { 0.05 } else { 2.0 })
+    };
+    let best = hits.iter().filter(|h| ok(&h.1)).filter_map(|h| score(&h.0).map(|s| (s, h))).min_by(|a, b| a.0.total_cmp(&b.0));
+    best.map(|(_, h)| &h.1)
 }
 
 /// Where what a tile does is set up: the section, a page of it.
@@ -763,6 +767,9 @@ impl Panel {
             Cmd::At(page) => self.go(page),
             Cmd::Again(page) => {
                 let Some(s) = &self.shown else { return };
+                if s.editor.is_some() && page == bar::EDIT {
+                    return self.edited(dockedit::Did::Close);
+                }
                 let here = if page.is_empty() { s.win } else { s.stack.is_empty() && page_of(s, &self.parts).as_deref() == Some(page) };
                 match page {
                     _ if here => self.close(None),
@@ -908,6 +915,7 @@ impl Panel {
             view: None,
             held: None,
             touch: None,
+            editor: None,
             scroll: 0.0,
             scroll_to: 0.0,
             nav: 0.0,
@@ -1012,10 +1020,55 @@ impl Panel {
         let _ = self.reply.send(Reply::Closed(then));
     }
 
+    /// The dock's items to be placed: "page" is one of `bar::EDIT…`.
+    fn edit_dock(&mut self, page: &str, alone: bool) {
+        let game = match page {
+            bar::EDIT_GAME => true,
+            bar::EDIT_PC => false,
+            _ => bar::state().1,
+        };
+        if let Some(s) = &mut self.shown {
+            s.held = None;
+            s.touch = None;
+            s.editor = Some(Editor::new(game, alone, s.pad));
+        }
+    }
+
+    /// What came of something done while placing them.
+    fn edited(&mut self, did: dockedit::Did) {
+        self.dirty = true;
+        match did {
+            dockedit::Did::Nothing => {}
+            dockedit::Did::Sound(x) => self.snd = Some(x),
+            dockedit::Did::Close => {
+                let Some(s) = &mut self.shown else { return };
+                s.held = None;
+                // By itself it goes with the panel, else back to the page.
+                if s.editor.as_ref().is_some_and(|e| e.alone) {
+                    self.close(None);
+                } else {
+                    s.editor = None;
+                    self.snd = Some(Sound::Out);
+                    self.ask_page();
+                }
+            }
+        }
+    }
+
     fn input(&mut self, b: Btn, down: bool) {
         let Some(s) = &mut self.shown else { return };
         if s.closing.is_some() {
             return;
+        }
+        if let Some(e) = &mut s.editor {
+            s.pad = true;
+            if !down {
+                s.held.take_if(|h| h.0 == b);
+                return;
+            }
+            s.held = matches!(b, Btn::Up | Btn::Down | Btn::Left | Btn::Right).then(|| (b, Instant::now() + REPEAT_FIRST));
+            let did = e.button(b, false);
+            return self.edited(did);
         }
         if !down {
             let was = s.held.take_if(|h| h.0 == b);
@@ -1147,6 +1200,11 @@ impl Panel {
     }
 
     fn go(&mut self, page: &str) {
+        if matches!(page, bar::EDIT | bar::EDIT_PC | bar::EDIT_GAME) {
+            // Over whatever is open; just opened for it, alone.
+            let alone = self.shown.as_ref().is_some_and(|s| !s.win && !self.configured);
+            return self.edit_dock(page, alone);
+        }
         if let Some(i) = self.parts.iter().position(|p| p.page == page) {
             self.section(SECTIONS + i);
         }
@@ -1154,6 +1212,7 @@ impl Panel {
 
     fn section(&mut self, n: usize) {
         let Some(s) = &mut self.shown else { return };
+        s.editor = None;
         if s.section == n {
             return;
         }
@@ -1491,6 +1550,7 @@ impl Panel {
     /// To the middle of the screen, or back to the side.
     fn window(&mut self, win: bool) {
         let Some(s) = &mut self.shown else { return };
+        s.editor = None;
         if s.win == win || s.closing.is_some() {
             return;
         }
@@ -1592,6 +1652,10 @@ impl Panel {
 
     /// An arrow; `again`: held.
     fn steer(&mut self, b: Btn, again: bool) {
+        if let Some(e) = self.shown.as_mut().and_then(|s| s.editor.as_mut()) {
+            let did = e.button(b, again);
+            return self.edited(did);
+        }
         self.moved = true;
         let graph = match self.shown.as_ref().map(|s| &s.focus) {
             Some(W::Line(k)) => self.curve(k),
@@ -2024,6 +2088,10 @@ impl Panel {
                     }
                 }
             }
+            Kind::Button { .. } if matches!(key, bar::EDIT_PC | bar::EDIT_GAME) => {
+                self.edit_dock(key, false);
+                self.snd = Some(Sound::Into);
+            }
             Kind::Button { danger, .. } => {
                 if s.busy.is_some() {
                     return;
@@ -2126,7 +2194,7 @@ impl Panel {
             Keysym::F11 => Btn::Start,
             _ => {
                 // In the window letters look for a setting.
-                if down && s.win && let Some(t) = text {
+                if down && s.win && s.editor.is_none() && let Some(t) = text {
                     s.query.clear();
                     self.press(W::Search);
                     self.typed(Typed::Text(t, 0));
@@ -2531,12 +2599,20 @@ impl Panel {
     }
 
     fn touch_down(&mut self, id: i32, x: f32, y: f32) {
-        let Some(s) = &self.shown else { return };
+        let Some(s) = &mut self.shown else { return };
         if s.closing.is_some() || s.touch.is_some() {
             return;
         }
         let at = pos2(x / s.ui, y / s.ui);
+        if let Some(e) = &mut s.editor {
+            s.pad = false;
+            s.held = None;
+            e.down(id, at);
+            self.dirty = true;
+            return;
+        }
         let hit = self.hit(at);
+        let Some(s) = &self.shown else { return };
         let whole = if s.win { window(self.size, s.ui, dash::foot(&s.output)) } else { sheet(self.size, s.ui, s.left, 1.0, dash::foot(&s.output)) };
         let outside = !whole.contains(at);
         if s.edit.is_some() && !matches!(hit, Some((_, W::Peek))) {
@@ -2571,6 +2647,11 @@ impl Panel {
 
     fn touch_move(&mut self, id: i32, x: f32, y: f32) {
         let Some(s) = &mut self.shown else { return };
+        if let Some(e) = &mut s.editor {
+            e.drag(id, pos2(x / s.ui, y / s.ui));
+            self.dirty = true;
+            return;
+        }
         let (ui, scroll, view) = (s.ui, s.scroll, s.view);
         let (nav, nav_view) = (s.nav, s.nav_view);
         let Some(t) = s.touch.as_mut().filter(|t| t.id == id) else { return };
@@ -2621,6 +2702,12 @@ impl Panel {
 
     fn touch_up(&mut self, id: i32) {
         let Some(s) = &mut self.shown else { return };
+        if s.closing.is_none()
+            && let Some(e) = &mut s.editor
+        {
+            let did = e.up(id);
+            return self.edited(did);
+        }
         let Some(t) = s.touch.take_if(|t| t.id == id) else { return };
         s.drag = None;
         self.dirty = true;
@@ -2841,7 +2928,7 @@ fn track(r: Rect) -> Rect {
 }
 
 /// One line, cut with "…".
-fn line(p: &Painter, at: Pos2, align: Align2, text: &str, size: f32, c: Color32, width: f32) -> Rect {
+pub fn line(p: &Painter, at: Pos2, align: Align2, text: &str, size: f32, c: Color32, width: f32) -> Rect {
     let mut job = egui::text::LayoutJob::single_section(text.to_owned(), egui::TextFormat::simple(FontId::proportional(size), c));
     job.wrap = egui::text::TextWrapping {
         max_width: width.max(10.0),
@@ -2937,6 +3024,9 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown, all: &All, size: (u32, u32), pics: &mu
         Some((t, _)) => 1.0 - ease(t.elapsed().as_secs_f32() / s.slide()),
         None => ease(s.since.elapsed().as_secs_f32() / SLIDE),
     };
+    if s.editor.is_some() {
+        return placing(ui, s, size, k);
+    }
     let m = s.morph();
     let foot = dash::foot(&s.output);
     let (a, b) = (sheet(size, s.ui, s.left, k, foot), window(size, s.ui, foot));
@@ -3060,6 +3150,30 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown, all: &All, size: (u32, u32), pics: &mu
     if k < 1.0 || (m > 0.0 && m < 1.0) {
         s.hits.clear();
     }
+}
+
+/// The dock's items being placed, over all else.
+fn placing(ui: &mut egui::Ui, s: &mut Shown, size: (u32, u32), k: f32) {
+    s.hits.clear();
+    let mut free = free(size, s.ui);
+    if let Some(f) = dash::foot(&s.output) {
+        free = f.leave(free, s.ui);
+    }
+    // From the window it is as dim already.
+    let Some(e) = &mut s.editor else { return };
+    let k = if e.alone || s.closing.is_some() { k } else { 1.0 };
+    ui.painter().rect_filled(ui.max_rect(), 0.0, Color32::from_black_alpha((BACKDROP_MOST as f32 * k) as u8));
+    // The real one gives way: this is drawn in its place.
+    crate::bar::cover(s.closing.is_none().then_some(s.output.as_str()));
+    dash::cover(None);
+    let mut show = || e.draw(ui, s.ui, &s.output, free, k);
+    let backs = if crate::glass::panel() {
+        crate::glass::record(show).1
+    } else {
+        show();
+        Vec::new()
+    };
+    crate::glass::put("panel", &s.output, s.ui, backs);
 }
 
 /// What the buttons do, or what there is to say.
@@ -4947,7 +5061,7 @@ pub fn sliders_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
     }
 }
 
-fn bolt_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+pub fn bolt_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
     for pts in [[(0.12, -0.48), (-0.28, 0.08), (0.04, 0.08)], [(-0.12, 0.48), (0.28, -0.08), (-0.04, -0.08)]] {
         p.add(egui::Shape::convex_polygon(pts.iter().map(|&(x, y)| c + vec2(x, y) * s).collect(), col, Stroke::NONE));
     }
@@ -5082,6 +5196,10 @@ impl TouchHandler for Panel {
     fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
         if let Some(s) = &mut self.shown {
             s.touch = None;
+            if let Some(e) = &mut s.editor {
+                e.cancel();
+                self.dirty = true;
+            }
         }
     }
 }
@@ -5112,6 +5230,9 @@ impl Panel {
                 PointerEventKind::Motion { .. } => {
                     if let Some(s) = &mut self.shown {
                         s.hover = Some(pos2(x / s.ui, y / s.ui));
+                        if let Some(e) = &mut s.editor {
+                            e.hover(s.hover);
+                        }
                         self.dirty = true;
                     }
                     self.touch_move(MOUSE, x, y);
@@ -5119,11 +5240,14 @@ impl Panel {
                 PointerEventKind::Leave { .. } => {
                     if let Some(s) = &mut self.shown {
                         s.hover = None;
+                        if let Some(e) = &mut s.editor {
+                            e.hover(None);
+                        }
                         self.dirty = true;
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
-                    let Some(s) = &mut self.shown else { continue };
+                    let Some(s) = self.shown.as_mut().filter(|s| s.editor.is_none()) else { continue };
                     let by = vertical.absolute as f32 * 2.0 / s.ui;
                     let at = pos2(x / s.ui, y / s.ui);
                     let (to, view) = match s.nav_view.filter(|v| v.0.contains(at)) {

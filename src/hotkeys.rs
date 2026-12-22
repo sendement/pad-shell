@@ -26,6 +26,7 @@ const ACTS: &[(&str, &str, &str, &str, Action)] = &[
     ("calendar", "shell", "Clock and calendar", "Часы и календарь", Action::Panel("today")),
     ("load", "shell", "Load monitor", "Монитор нагрузки", Action::Panel("load")),
     ("settings", "shell", "Settings window", "Окно настроек", Action::Settings),
+    (crate::bar::EDIT, "shell", "Place the dock's items", "Расстановка на доке", Action::Panel(crate::bar::EDIT)),
     ("play", "shell", "Play or pause", "Воспроизведение или пауза", Action::Media("play")),
     ("track_next", "shell", "The next track", "Следующий трек", Action::Media("next")),
     ("track_prev", "shell", "The track before", "Предыдущий трек", Action::Media("prev")),
@@ -143,6 +144,10 @@ pub fn action(target: &str) -> Option<Action> {
     }
     // As the paddles' settings have it.
     let target = if target == "menu" { "switcher" } else { target };
+    // Of a profile that may not be the one on: only from its settings.
+    if let Some(t) = [crate::bar::EDIT_PC, crate::bar::EDIT_GAME].into_iter().find(|t| *t == target) {
+        return Some(Action::Panel(t));
+    }
     ACTS.iter().find(|a| a.0 == target).map(|a| a.4)
 }
 

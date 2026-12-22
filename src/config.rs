@@ -133,6 +133,8 @@ pub struct Config {
     pub bar_items_game: Option<Vec<String>>,
     pub bar_place_game: Option<std::collections::HashMap<String, String>>,
     pub bar_order_game: Option<Vec<String>>,
+    pub bar_parts_game: Option<usize>,
+    pub bar_align_game: Option<Vec<String>>,
     pub bar_islands: Vec<String>,
     /// Which new notifications come up for a moment: "all", "important" or
     /// "none"; the same over a full-screen window; for how long (s).
@@ -173,8 +175,13 @@ pub struct Config {
     /// The control panel: "sheet" (the whole side) or "bubble" (off the
     /// edges by the theme's margin).
     pub panel_style: String,
-    /// Where each item of the dock is: "left", "center", "right" (the
-    /// order in `bar_items` within each).
+    /// The dock is so many equal parts side by side, and how what is in each
+    /// lies there: "left", "center", "right" ("" or missing: the first to
+    /// the left, the last to the right, the rest in their middles).
+    pub bar_parts: usize,
+    pub bar_align: Vec<String>,
+    /// The part each item of the dock is in, from "1"; "left", "center" and
+    /// "right" are the first, the middle and the last of however many.
     pub bar_place: std::collections::HashMap<String, String>,
     /// The dock's items left to right (those missing: after, as built in).
     pub bar_order: Vec<String>,
@@ -458,6 +465,8 @@ impl Default for Config {
             bar_items_game: None,
             bar_place_game: None,
             bar_order_game: None,
+            bar_parts_game: None,
+            bar_align_game: None,
             bar_tdp: "limit".into(),
             clock_12: false,
             clock_secs: false,
@@ -486,6 +495,8 @@ impl Default for Config {
             theme_margin: 0.0,
             bar_style: "solid".into(),
             panel_style: "sheet".into(),
+            bar_parts: 3,
+            bar_align: Vec::new(),
             bar_place: std::collections::HashMap::new(),
             bar_order: Vec::new(),
             bar_seen: Vec::new(),
@@ -633,10 +644,17 @@ pub fn path() -> PathBuf {
 
 /// Change one setting in config.toml, keeping the rest (and comments).
 pub fn set(key: &str, value: toml_edit::Item) -> anyhow::Result<()> {
+    set_all([(key.to_owned(), value)])
+}
+
+/// Several at once: nobody reads some of them without the rest.
+pub fn set_all(values: impl IntoIterator<Item = (String, toml_edit::Item)>) -> anyhow::Result<()> {
     let path = path();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let mut doc: toml_edit::DocumentMut = text.parse()?;
-    doc[key] = value;
+    for (key, value) in values {
+        doc[&key] = value;
+    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -674,9 +692,154 @@ pub struct BarSide {
     pub size: f32,
     pub pad: f32,
     pub items: Vec<String>,
-    /// Where items are (`bar::place_of`), and in what order (`bar::in_order`).
+    /// The part each item is in (`part_of`), and in what order they go
+    /// (`bar::in_order`).
     pub places: std::collections::HashMap<String, String>,
     pub order: Vec<String>,
+    /// How many parts (`count`), and how each lies (`align`).
+    pub parts: usize,
+    pub aligns: Vec<String>,
+}
+
+/// The dock has no more parts than this.
+pub const PARTS: usize = 7;
+
+/// How what is in a part of the dock lies there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+impl Align {
+    pub fn next(self) -> Align {
+        match self {
+            Align::Left => Align::Center,
+            Align::Center => Align::Right,
+            Align::Right => Align::Left,
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Align::Left => "left",
+            Align::Center => "center",
+            Align::Right => "right",
+        }
+    }
+}
+
+impl BarSide {
+    pub fn count(&self) -> usize {
+        if self.parts == 0 { 3 } else { self.parts.min(PARTS) }
+    }
+
+    /// The part this item is in, or would be, from 0.
+    pub fn part_of(&self, id: &str) -> usize {
+        let last = self.count() - 1;
+        let word = self.places.get(id).map_or("", String::as_str);
+        if let Ok(n) = word.parse::<usize>() {
+            return n.saturating_sub(1).min(last);
+        }
+        match if matches!(word, "left" | "center" | "right") { word } else { crate::bar::home(id) } {
+            "left" => 0,
+            "center" => last / 2,
+            _ => last,
+        }
+    }
+
+    fn align_as_built(&self, part: usize) -> Align {
+        match part {
+            _ if self.count() == 1 => Align::Center,
+            0 => Align::Left,
+            p if p + 1 == self.count() => Align::Right,
+            _ => Align::Center,
+        }
+    }
+
+    pub fn align(&self, part: usize) -> Align {
+        match self.aligns.get(part).map(String::as_str) {
+            Some("left") => Align::Left,
+            Some("center") => Align::Center,
+            Some("right") => Align::Right,
+            _ => self.align_as_built(part),
+        }
+    }
+
+    pub fn set_align(&mut self, part: usize, a: Align) {
+        let n = self.count();
+        self.aligns.resize(n, String::new());
+        if part < n {
+            self.aligns[part] = if a == self.align_as_built(part) { String::new() } else { a.word().to_owned() };
+        }
+    }
+
+    pub fn shows(&self, id: &str) -> bool {
+        self.items.iter().any(|i| i == id)
+    }
+
+    /// What shows in this part, left to right.
+    pub fn group(&self, part: usize) -> Vec<&'static str> {
+        crate::bar::in_order(&self.order).into_iter().filter(|i| self.shows(i) && self.part_of(i) == part).collect()
+    }
+
+    /// Where this item is: the part, and which in it.
+    pub fn spot(&self, id: &str) -> Option<(usize, usize)> {
+        let part = self.part_of(id);
+        self.group(part).iter().position(|i| *i == id).map(|n| (part, n))
+    }
+
+    /// Off the dock (its part is remembered).
+    pub fn take(&mut self, id: &str) {
+        self.items.retain(|i| i != id);
+    }
+
+    /// Into this part, before the `n`-th of the others there.
+    pub fn put(&mut self, id: &str, part: usize, n: usize) {
+        self.take(id);
+        let part = part.min(self.count() - 1);
+        let there = self.group(part);
+        let mut order = crate::bar::in_order(&self.order);
+        let Some(me) = order.iter().position(|i| *i == id).map(|i| order.remove(i)) else { return };
+        let of = |i: &str| order.iter().position(|o| *o == i);
+        let at = match there.get(n) {
+            Some(i) => of(i),
+            None => there.last().and_then(|i| of(i)).map(|i| i + 1),
+        };
+        order.insert(at.unwrap_or(order.len()), me);
+        self.order = order.into_iter().map(str::to_owned).collect();
+        self.items.push(id.to_owned());
+        // By a word where there is one: it holds with any number of parts.
+        let last = self.count() - 1;
+        if self.part_of(id) != part {
+            let word = match part {
+                0 => "left".to_owned(),
+                p if p == last => "right".to_owned(),
+                p if p * 2 == last => "center".to_owned(),
+                p => (p + 1).to_string(),
+            };
+            self.places.insert(id.to_owned(), word);
+        }
+    }
+
+    /// Into so many parts: what is in them stays about where it was.
+    pub fn split(&mut self, to: usize) {
+        let (old, to) = (self.count(), to.clamp(1, PARTS));
+        let (a, b) = (old - 1, to - 1);
+        for w in self.places.values_mut() {
+            if let Ok(n) = w.parse::<usize>() {
+                let i = n.saturating_sub(1).min(a);
+                *w = ((i * b * 2 + a) / (a * 2).max(1) + 1).to_string();
+            }
+        }
+        // An alignment only to a part in the very same place.
+        let was = std::mem::take(&mut self.aligns);
+        if a > 0 && b > 0 {
+            self.aligns = (0..to).map(|j| (0..old).find(|i| i * b == j * a).and_then(|i| was.get(i).cloned()).unwrap_or_default()).collect();
+        }
+        self.parts = to;
+    }
 }
 
 impl Config {
@@ -716,6 +879,8 @@ impl Config {
             items: self.bar_items.clone(),
             places: self.bar_place.clone(),
             order: self.bar_order.clone(),
+            parts: self.bar_parts,
+            aligns: self.bar_align.clone(),
         };
         if !game {
             return pc;
@@ -725,6 +890,8 @@ impl Config {
             items: self.bar_items_game.clone().unwrap_or_else(|| pc.items.iter().filter(|i| mouse(i)).cloned().collect()),
             places: self.bar_place_game.clone().unwrap_or_else(|| pc.places.clone()),
             order: self.bar_order_game.clone().unwrap_or_else(|| pc.order.clone()),
+            parts: self.bar_parts_game.unwrap_or(pc.parts),
+            aligns: self.bar_align_game.clone().unwrap_or_else(|| pc.aligns.clone()),
             ..pc
         }
     }
@@ -933,6 +1100,63 @@ pub fn set_scale(pc: bool, id: &str, scale: Option<f64>) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dock() -> BarSide {
+        Config::default().bar_side(false)
+    }
+
+    #[test]
+    fn the_dock_of_old_settings() {
+        let mut d = dock();
+        assert_eq!(d.count(), 3);
+        assert_eq!(d.group(0), ["start", "spaces", "mode"]);
+        assert_eq!(d.group(1), ["clock"]);
+        assert_eq!([0, 1, 2].map(|i| d.align(i)), [Align::Left, Align::Center, Align::Right]);
+        d.places.insert("tray".into(), "left".into());
+        assert_eq!(d.part_of("tray"), 0);
+        // More parts: the middle stays the middle, the right the last.
+        d.split(5);
+        assert_eq!((d.part_of("clock"), d.part_of("battery"), d.part_of("tray")), (2, 4, 0));
+        assert_eq!([0, 1, 2, 3, 4].map(|i| d.align(i)), [Align::Left, Align::Center, Align::Center, Align::Center, Align::Right]);
+    }
+
+    #[test]
+    fn placing_on_the_dock() {
+        let mut d = dock();
+        d.split(5);
+        d.put("clock", 1, 0);
+        d.put("battery", 1, 0);
+        d.put("tdp", 1, 9);
+        assert_eq!(d.group(1), ["battery", "clock", "tdp"]);
+        assert_eq!(d.spot("clock"), Some((1, 1)));
+        // Within its part, counted without itself.
+        d.put("battery", 1, 1);
+        assert_eq!(d.group(1), ["clock", "battery", "tdp"]);
+        d.take("clock");
+        assert_eq!((d.spot("clock"), d.part_of("clock")), (None, 1));
+        // To one part and back nothing with a word for its place is lost.
+        let mut one = dock();
+        one.split(1);
+        one.put("panel", 0, 0);
+        assert_eq!((one.group(0).len(), one.group(0)[0]), (one.items.len(), "panel"));
+        one.split(3);
+        assert_eq!((one.part_of("clock"), one.part_of("panel")), (1, 2));
+    }
+
+    #[test]
+    fn alignment_of_the_parts() {
+        let mut d = dock();
+        d.set_align(1, Align::Left);
+        d.set_align(2, Align::Right);
+        assert_eq!(d.aligns, ["", "left", ""]);
+        d.split(5);
+        assert_eq!((d.align(2), d.align(1)), (Align::Left, Align::Center));
+        d.split(2);
+        assert_eq!((d.align(0), d.align(1)), (Align::Left, Align::Right));
+        // A number too big for the parts there are: the last one.
+        d.places.insert("tdp".into(), "7".into());
+        assert_eq!(d.part_of("tdp"), 1);
+    }
 
     #[test]
     fn sizes_as_the_screen() {

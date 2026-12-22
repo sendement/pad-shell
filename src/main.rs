@@ -23,6 +23,7 @@ mod dummy;
 mod edges;
 mod dash;
 mod edge;
+mod dockedit;
 mod emoji;
 mod fans;
 mod feed;

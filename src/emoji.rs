@@ -187,11 +187,15 @@ mod tests {
             dress(ctx, &mut out);
             out
         };
-        let out = draw(&ctx);
+        let mut out = draw(&ctx);
         let images = out.shapes.iter().find_map(|s| if let Shape::Vec(v) = &s.shape { Some(v.len() - 1) } else { None });
         assert_eq!(images, Some(2));
         // Their textures come with the very same frame, and once.
         assert!(out.textures_delta.set.len() >= 2);
-        assert!(draw(&ctx).textures_delta.set.is_empty());
+        // Nothing paints them here; dropped with them, epaint complains.
+        out.textures_delta.clear();
+        let mut again = draw(&ctx);
+        assert!(again.textures_delta.set.is_empty());
+        again.textures_delta.clear();
     }
 }

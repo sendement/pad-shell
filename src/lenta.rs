@@ -89,6 +89,11 @@ pub async fn serve() -> Result<()> {
         "press" if page == crate::off::PAGE => crate::off::press(&l, id),
         "press" if page == crate::off::SHELLS && id.starts_with("shell:") => crate::off::press(&l, id),
         "press" if page == "code" => code_press(&l, id),
+        // Lenta's own window: the shell opens it over that.
+        "press" if id == bar::EDIT_PC || id == bar::EDIT_GAME => match crate::actions::tell(id) {
+            Ok(()) => page_named(&mut h, &l, page).await,
+            Err(e) => json!({ "error": format!("{e:#}") }),
+        },
         "press" if id == "dash_swap" || id == "dash_keep" => {
             let res = if id == "dash_swap" { dash_swap() } else { Ok(()) };
             let _ = std::fs::remove_file(dash_wish());
@@ -709,8 +714,6 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
             crate::theme::apply_hypr();
             r
         }
-        id if id.starts_with("bar_at_") => bar_put(false, &id["bar_at_".len()..], v.as_str().unwrap_or("hidden")),
-        id if id.starts_with("bar_game_at_") => bar_put(true, &id["bar_game_at_".len()..], v.as_str().unwrap_or("hidden")),
         id if id.starts_with("bar_island_") => {
             let what = &id["bar_island_".len()..];
             let mut now = Config::load().bar_islands;
@@ -1162,37 +1165,6 @@ fn notes_sample(l: &Lang) -> Value {
     if ok { json!({}) } else { json!({ "error": e }) }
 }
 
-/// Where a dock item may go (hidden, or a place in a group), and where it is.
-fn bar_spots(l: &Lang, side: &BarSide, id: &str) -> (String, Vec<Value>) {
-    let order = bar::in_order(&side.order);
-    let shown = |i: &str| side.items.iter().any(|x| x == i);
-    let mut options = vec![json!({ "value": "hidden", "label": l.t("Hidden", "Скрыт") })];
-    let mut value = "hidden".to_owned();
-    for (g, en, ru) in [("left", "Left", "Слева"), ("center", "Middle", "По центру"), ("right", "Right", "Справа")] {
-        let others: Vec<&str> = order.iter().copied().filter(|i| *i != id && shown(i) && bar::place_of(&side.places, i) == g).collect();
-        for n in 1..=others.len() + 1 {
-            let label = if others.is_empty() { l.t(en, ru).to_owned() } else { format!("{} · {n}", l.t(en, ru)) };
-            options.push(json!({ "value": format!("{g}:{n}"), "label": label }));
-        }
-        if shown(id) && bar::place_of(&side.places, id) == g {
-            let at = order.iter().copied().filter(|i| shown(i) && bar::place_of(&side.places, i) == g).position(|i| i == id).unwrap_or(0);
-            value = format!("{g}:{}", at + 1);
-        }
-    }
-    (value, options)
-}
-
-/// Every item of the dock now placed or hidden by the user.
-fn seen_all() -> anyhow::Result<()> {
-    // Those that showed by themselves, being new, are there to stay.
-    let now = Config::load().bar_items;
-    config::set("bar_items", toml_edit::value(now.iter().map(String::as_str).collect::<toml_edit::Array>()))?;
-    if let Some(game) = Config::load().bar_items_game {
-        config::set("bar_items_game", toml_edit::value(game.iter().map(String::as_str).collect::<toml_edit::Array>()))?;
-    }
-    config::set("bar_seen", toml_edit::value(bar::ITEMS.iter().map(|i| i.0).collect::<toml_edit::Array>()))
-}
-
 /// The profiles' docks, the same till now, each with settings of its own:
 /// a change to one is not to show on the other.
 fn bar_split() -> anyhow::Result<()> {
@@ -1212,43 +1184,33 @@ fn bar_split() -> anyhow::Result<()> {
         let table: toml_edit::InlineTable = game.places.iter().map(|(k, v)| (k.as_str(), toml_edit::Value::from(v.as_str()))).collect();
         config::set("bar_place_game", toml_edit::value(table))?;
     }
+    if cfg.bar_parts_game.is_none() {
+        config::set("bar_parts_game", toml_edit::value(game.count() as i64))?;
+    }
+    if cfg.bar_align_game.is_none() {
+        config::set("bar_align_game", list(&game.aligns))?;
+    }
     Ok(())
 }
 
-/// A dock item put somewhere ("hidden" or "group:n").
-fn bar_put(game: bool, id: &str, to: &str) -> anyhow::Result<()> {
+/// The dock of this profile with its items placed so (`dockedit`).
+pub fn bar_save(game: bool, side: &BarSide) -> anyhow::Result<()> {
     bar_split()?;
-    let side = Config::load().bar_side(game);
-    let key = |k: &str| if game { format!("{k}_game") } else { k.to_owned() };
-    let mut items = side.items.clone();
-    items.retain(|i| i != id);
-    let Some((g, n)) = to.split_once(':') else {
-        seen_all()?;
-        return config::set(&key("bar_items"), toml_edit::value(items.iter().map(String::as_str).collect::<toml_edit::Array>()));
-    };
-    let n: usize = n.parse().unwrap_or(1).max(1);
-    items.push(id.to_owned());
-    let mut places = side.places.clone();
-    places.insert(id.to_owned(), g.to_owned());
-    let mut order: Vec<&str> = bar::in_order(&side.order).into_iter().filter(|i| *i != id).collect();
-    // Before the n-th of the others shown there, or after the last of them.
-    let there: Vec<usize> = order
-        .iter()
-        .enumerate()
-        .filter(|(_, i)| items.iter().any(|x| x == *i) && bar::place_of(&places, i) == g)
-        .map(|(k, _)| k)
-        .collect();
-    let at = match there.get(n - 1) {
-        Some(&k) => k,
-        None => there.last().map_or(order.len(), |&k| k + 1),
-    };
-    order.insert(at, bar::ITEMS.iter().find(|i| i.0 == id).map_or("", |i| i.0));
-    order.retain(|i| !i.is_empty());
-    seen_all()?;
-    config::set(&key("bar_items"), toml_edit::value(items.iter().map(String::as_str).collect::<toml_edit::Array>()))?;
-    config::set(&key("bar_order"), toml_edit::value(order.into_iter().collect::<toml_edit::Array>()))?;
-    let table: toml_edit::InlineTable = places.iter().map(|(k, v)| (k.as_str(), toml_edit::Value::from(v.as_str()))).collect();
-    config::set(&key("bar_place"), toml_edit::value(table))
+    // The other's as they are: those that showed by themselves, being new,
+    // are there to stay.
+    let other = Config::load().bar_side(!game);
+    let list = |v: &[String]| toml_edit::value(v.iter().map(String::as_str).collect::<toml_edit::Array>());
+    let key = |k: &str, game: bool| if game { format!("{k}_game") } else { k.to_owned() };
+    let table: toml_edit::InlineTable = side.places.iter().map(|(k, v)| (k.as_str(), toml_edit::Value::from(v.as_str()))).collect();
+    config::set_all([
+        (key("bar_items", !game), list(&other.items)),
+        (key("bar_items", game), list(&side.items)),
+        (key("bar_order", game), list(&side.order)),
+        (key("bar_place", game), toml_edit::value(table)),
+        (key("bar_parts", game), toml_edit::value(side.count() as i64)),
+        (key("bar_align", game), list(&side.aligns)),
+        ("bar_seen".to_owned(), toml_edit::value(bar::ITEMS.iter().map(|i| i.0).collect::<toml_edit::Array>())),
+    ])
 }
 
 fn theme_page(l: &Lang) -> Value {
@@ -1533,7 +1495,7 @@ fn corners(l: &Lang, id: &str, now: &str, round: f32, on: bool, hint: &str) -> [
 fn bar_side_page(l: &Lang, game: bool) -> Value {
     let cfg = Config::load();
     let side = cfg.bar_side(game);
-    let (size, pad, at) = if game { ("bar_size", "bar_pad", "bar_game_at_") } else { ("bar_size_pc", "bar_pad_pc", "bar_at_") };
+    let (size, pad, edit) = if game { ("bar_size", "bar_pad", bar::EDIT_GAME) } else { ("bar_size_pc", "bar_pad_pc", bar::EDIT_PC) };
     let [same, own] = sized(l, &cfg, size, (50, 200), !cfg.bar);
     let mut items = vec![
         same,
@@ -1543,13 +1505,12 @@ fn bar_side_page(l: &Lang, game: bool) -> Value {
                 "hint": l.t("Between its items and its edges", "От содержимого до краёв дока") }),
         json!({ "type": "header", "text": l.t("Items", "Элементы") }),
     ];
-    items.push(json!({ "type": "text", "text": l.t(
-        "◀ ▶ move an item along the bar: left, middle, right, and its place among the others there.",
-        "◀ ▶ двигают элемент по панели: слева, по центру, справа и его место среди соседей.") }));
-    for (id, en, ru) in bar::ITEMS {
-        let (value, options) = bar_spots(l, &side, id);
-        items.push(json!({ "type": "choice", "id": format!("{at}{id}"), "label": l.t(en, ru),
-                           "value": value, "options": options, "disabled": !cfg.bar }));
+    items.push(json!({ "type": "button", "id": edit, "label": l.t("Place them on the dock", "Расставить на доке"), "text": l.t("Open", "Открыть"), "disabled": !cfg.bar,
+        "hint": l.t("What shows, where, and how many parts the dock is divided into", "Что показывать и где, и на сколько частей поделён док") }));
+    for (id, en, ru) in bar::ITEMS.iter().filter(|i| side.shows(i.0)) {
+        if matches!(*id, "clock" | "tdp") {
+            items.push(json!({ "type": "header", "text": l.t(en, ru) }));
+        }
         if *id == "clock" {
             items.push(json!({ "type": "choice", "id": "clock_date", "label": l.t("Beside the time", "Рядом со временем"), "value": cfg.clock_date, "disabled": !cfg.bar,
                 "options": [

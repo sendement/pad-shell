@@ -8,7 +8,7 @@
 //! Two threads: one gathers (sysfs, UPower, Hyprland's events), one draws
 //! (egui on layer-shell surfaces).
 
-use crate::config::{BarSide, Config};
+use crate::config::{Align, BarSide, Config};
 use crate::edge::{self, Corners};
 use crate::cards::Card;
 use crate::popup::{self, Which};
@@ -78,6 +78,12 @@ pub const ITEMS: &[(&str, &str, &str)] = &[
     ("battery", "Battery", "Батарея"),
     ("panel", "Control panel button", "Кнопка панели управления"),
 ];
+
+/// The panel's "pages" where the items are placed: by profile, and of the one
+/// that is on (`dockedit`).
+pub const EDIT_PC: &str = "dock_edit_pc";
+pub const EDIT_GAME: &str = "dock_edit_game";
+pub const EDIT: &str = "dock_edit";
 
 /// Items to click: not on the game profile's dock until put there, never
 /// islands.
@@ -230,16 +236,66 @@ pub fn in_order(order: &[String]) -> Vec<&'static str> {
     v
 }
 
-/// Where an item of the dock goes: "left", "center" or "right".
-pub fn place_of<'a>(places: &'a std::collections::HashMap<String, String>, id: &str) -> &'a str {
-    match places.get(id).map(String::as_str) {
-        Some(p @ ("left" | "center" | "right")) => p,
-        _ => match id {
-            "mode" | "start" | "spaces" => "left",
-            "clock" => "center",
-            _ => "right",
-        },
+/// Where an item goes till the user has put it somewhere.
+pub fn home(id: &str) -> &'static str {
+    match id {
+        "mode" | "start" | "spaces" => "left",
+        "clock" => "center",
+        _ => "right",
     }
+}
+
+/// Left edges of the items in each part of the dock, the parts equal between
+/// the `side`s of `w`. An item: how much of it is there, and its width.
+/// Fuller than its part, one takes of the others' room; it pushes them.
+fn lay(parts: &[(Align, Vec<(f32, f32)>)], w: f32, side: f32, between: f32) -> Vec<Vec<f32>> {
+    let cell = (w - side * 2.0) / parts.len().max(1) as f32;
+    // The width of each, and the gap it wants beside it.
+    let size: Vec<(f32, f32)> = parts
+        .iter()
+        .map(|(_, items)| {
+            let gap = between * items.iter().map(|i| i.0).fold(0.0, f32::max);
+            ((items.iter().map(|(k, iw)| (iw + between) * k).sum::<f32>() - gap).max(0.0), gap)
+        })
+        .collect();
+    let mut x: Vec<f32> = parts
+        .iter()
+        .zip(&size)
+        .enumerate()
+        .map(|(i, ((align, _), (all, _)))| {
+            let left = side + cell * i as f32;
+            match align {
+                Align::Left => left,
+                Align::Center => left + (cell - all) / 2.0,
+                Align::Right => left + cell - all,
+            }
+        })
+        .collect();
+    let there: Vec<usize> = (0..parts.len()).filter(|i| size[*i].1 > 0.0).collect();
+    let mut edge = w - side;
+    for &i in there.iter().rev() {
+        x[i] = x[i].min(edge - size[i].0);
+        edge = x[i] - size[i].1;
+    }
+    let mut edge = side;
+    for &i in &there {
+        x[i] = x[i].max(edge);
+        edge = x[i] + size[i].0 + size[i].1;
+    }
+    parts
+        .iter()
+        .zip(x)
+        .map(|((_, items), mut x)| {
+            items
+                .iter()
+                .map(|(k, iw)| {
+                    let at = x;
+                    x += (iw + between) * k;
+                    at
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// What the bar shows now, for drawing it elsewhere too (the switcher).
@@ -1823,6 +1879,153 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
     }
 }
 
+/// What the dock leaves free at its ends.
+fn sides(d: &Data, lk: Look) -> f32 {
+    crate::theme::get().room(10.0) * lk.ui + d.off() * lk.ui + if d.bubble { tall(lk.big, lk.pad, lk.ui) * 0.3 } else { 0.0 }
+}
+
+/// Between its items.
+fn between(lk: Look) -> f32 {
+    crate::theme::get().room(14.0) * lk.ui
+}
+
+/// The items' own pictures, for where they are chosen.
+pub fn mark(p: &egui::Painter, id: &str, c: Pos2, s: f32, col: Color32) {
+    let st = Stroke::new((s * 0.09).max(1.0), col);
+    match id {
+        "start" => crate::panel::windows_icon(p, c, s, col),
+        "panel" => crate::panel::sliders_icon(p, c, s, col),
+        "spaces" => {
+            pill(p, Rect::from_center_size(c - vec2(s * 0.3, 0.0), vec2(s * 0.5, s * 0.26)), col);
+            for x in [0.17, 0.5] {
+                p.circle_filled(c + vec2(x * s, 0.0), s * 0.13, col.gamma_multiply(0.6));
+            }
+        }
+        "mode" => pad_icon(p, c, s * 0.85, col),
+        "clock" => {
+            p.circle_stroke(c, s * 0.42, st);
+            p.add(egui::Shape::line(vec![c - vec2(0.0, s * 0.26), c, c + vec2(s * 0.18, s * 0.1)], st));
+        }
+        "tray" => {
+            for (x, y) in [(-0.24, -0.24), (0.24, -0.24), (-0.24, 0.24), (0.24, 0.24)] {
+                p.rect_stroke(Rect::from_center_size(c + vec2(x, y) * s, vec2(s * 0.3, s * 0.3)), s * 0.08, st, egui::StrokeKind::Middle);
+            }
+        }
+        "layout" => {
+            p.text(c, egui::Align2::CENTER_CENTER, "RU", FontId::proportional(s * 0.85), col);
+        }
+        "update" => update_icon(p, c, s, 60, col),
+        "notes" => {
+            // A bell.
+            let v = |x: f32, y: f32| c + vec2(x, y) * s;
+            let mut pts = vec![v(-0.42, 0.24), v(-0.3, 0.08)];
+            pts.extend((0..=10).map(|i| {
+                let a = std::f32::consts::PI * (1.0 + i as f32 / 10.0);
+                v(a.cos() * 0.3, a.sin() * 0.32 - 0.1)
+            }));
+            pts.extend([v(0.3, 0.08), v(0.42, 0.24)]);
+            p.add(egui::Shape::closed_line(pts, st));
+            p.circle_filled(v(0.0, 0.38), s * 0.09, col);
+        }
+        "devices" => device_icon(p, c, s, "headset", col),
+        "tdp" => crate::panel::bolt_icon(p, c, s, col),
+        "battery" => battery_icon(p, c - vec2(s * 0.68, 0.0), s, 70, false, col),
+        _ => {}
+    }
+}
+
+/// The dock while its items are being placed (`dockedit`).
+pub struct Plan {
+    d: Data,
+    mode: PadMode,
+    clock: String,
+    lk: Look,
+    w: f32,
+    edge: f32,
+    /// Its body, and the part of the screen's width that is divided.
+    pub bar: Rect,
+    pub from: f32,
+    pub to: f32,
+    pub gap: f32,
+    pub bottom: bool,
+    sizes: HashMap<&'static str, f32>,
+}
+
+impl Plan {
+    /// That of this monitor, as this profile has it (`z`: logical pixels to
+    /// a point); none: the dock is off.
+    pub fn of(p: &egui::Painter, screen: Rect, z: f32, output: &str, game: bool) -> Option<Plan> {
+        let (mut d, mode) = now()?;
+        if !d.on {
+            return None;
+        }
+        d.game_profile = game;
+        if let Some(i) = d.monitors.iter().position(|m| m.name == output) {
+            d.focused = i;
+        }
+        let zoom = d.zoom();
+        let lk = Look { ui: zoom * d.side().size / z, pad: d.side().pad, round: d.round * zoom / z, big: if game { 1.0 } else { 0.0 }, mon: d.focused };
+        let (w, h, mg) = (screen.width(), tall(lk.big, lk.pad, lk.ui), d.off() * lk.ui);
+        let y = if d.bottom { screen.bottom() - mg - h / 2.0 } else { screen.top() + mg + h / 2.0 };
+        let clock = clock(&d);
+        let side = sides(&d, lk);
+        let mut plan = Plan {
+            bar: Rect::from_center_size(pos2(w / 2.0, y), vec2(w - mg * 2.0, h)),
+            from: side,
+            to: w - side,
+            gap: between(lk),
+            bottom: d.bottom,
+            edge: if d.bottom { screen.bottom() } else { screen.top() },
+            sizes: HashMap::new(),
+            d,
+            mode,
+            clock,
+            lk,
+            w,
+        };
+        for (id, ..) in ITEMS {
+            let iw = plan.item(p, id, 0.0, true);
+            // Nothing to show at the moment: its picture stands for it.
+            plan.sizes.insert(id, if iw > 0.0 { iw } else { plan.icon() * 1.4 });
+        }
+        Some(plan)
+    }
+
+    fn icon(&self) -> f32 {
+        (14.0 + self.lk.big) * self.lk.ui * 1.05
+    }
+
+    fn item(&self, p: &egui::Painter, id: &str, x: f32, measure: bool) -> f32 {
+        item(p, id, &self.d, self.mode, &self.clock, self.lk, x, self.bar.center().y, measure)
+    }
+
+    /// Its items so placed: left edge and width.
+    pub fn lay(&self, side: &BarSide) -> Vec<(&'static str, f32, f32)> {
+        let ids: Vec<_> = (0..side.count()).map(|n| side.group(n)).collect();
+        let parts: Vec<_> = ids.iter().enumerate().map(|(n, g)| (side.align(n), g.iter().map(|i| (1.0, self.sizes[i])).collect())).collect();
+        let at = lay(&parts, self.w, self.from, self.gap);
+        ids.into_iter().flatten().zip(at.into_iter().flatten()).map(|(id, x)| (id, x, self.sizes[id])).collect()
+    }
+
+    /// Its back alone.
+    pub fn back(&self, p: &egui::Painter) {
+        let mut d = self.d.clone();
+        for s in &mut d.sides {
+            s.items.clear();
+        }
+        let how = How { full: 1.0, show: 1.0, seen: None, free: egui::Rangef::EVERYTHING, blur: None };
+        draw(p, &d, self.mode, "", self.lk, self.w, self.edge, &how, &mut Vec::new());
+    }
+
+    pub fn paint(&self, p: &egui::Painter, id: &str, x: f32) {
+        if self.item(p, id, x, true) > 0.0 {
+            self.item(p, id, x, false);
+        } else {
+            mark(p, id, pos2(x + self.sizes.get(id).copied().unwrap_or(0.0) / 2.0, self.bar.center().y), self.icon(), DIM);
+        }
+    }
+}
+
 /// `w` wide, at the screen's edge `edge`.
 #[allow(clippy::too_many_arguments)]
 fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f32, edge: f32, how: &How, hits: &mut Vec<(Hit, Rect)>) {
@@ -1838,7 +2041,7 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
     let bar_mid = edge + into * (h / 2.0 + mg - bar_out);
     let isl_mid = edge + into * (h * (0.5 + OFF) - out);
     let t = crate::theme::get();
-    let (pad, gap) = (t.room(10.0) * lk.ui, t.room(14.0) * lk.ui);
+    let (pad, gap) = (t.room(10.0) * lk.ui, between(lk));
     let own = d.side();
     let on_isl = |id: &str| island(d, id);
     // How much of it is there, and its width.
@@ -1856,36 +2059,15 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
     // One just taken off stays till it has faded.
     let going = |id: &str| how.seen.is_some() && !on_isl(id) && of(id).0 > 0.0;
     let on_bar = |id: &str| own.items.iter().any(|i| i == id) || going(id);
-    // Where items go: left, middle or right as set, in the order of the
-    // items' list. Left edges, with so much at the sides and between.
+    // Where items go: each in its part, in the order of the items' list.
+    // Left edges, with so much at the sides and between.
     let in_order = in_order(&own.order);
     let place = |has: &dyn Fn(&str) -> bool, side: f32, between: f32| -> HashMap<&str, f32> {
-        let mut at = HashMap::new();
-        let group = |g: &str| in_order.iter().copied().filter(|id| has(id) && place_of(&own.places, id) == g).collect::<Vec<_>>();
-        let mut x = side;
-        for id in group("left") {
-            let (k, iw) = of(id);
-            at.insert(id, x);
-            x += (iw + between) * k;
-        }
-        let mid = group("center");
-        let all: f32 = mid.iter().map(|id| of(id)).map(|(k, iw)| (iw + between) * k).sum::<f32>() - between;
-        let mut x = (w - all.max(0.0)) / 2.0;
-        for id in mid {
-            let (k, iw) = of(id);
-            at.insert(id, x);
-            x += (iw + between) * k;
-        }
-        let mut x = w - side;
-        for id in group("right").into_iter().rev() {
-            let (k, iw) = of(id);
-            x -= iw * k;
-            at.insert(id, x);
-            x -= between * k;
-        }
-        at
+        let ids: Vec<Vec<&str>> = (0..own.count()).map(|n| in_order.iter().copied().filter(|id| has(id) && own.part_of(id) == n).collect()).collect();
+        let parts: Vec<_> = ids.iter().enumerate().map(|(n, g)| (own.align(n), g.iter().map(|id| of(id)).collect())).collect();
+        ids.into_iter().flatten().zip(lay(&parts, w, side, between).into_iter().flatten()).collect()
     };
-    let bar = place(&on_bar, pad + mg + if d.bubble { h * 0.3 } else { 0.0 }, gap);
+    let bar = place(&on_bar, sides(d, lk), gap);
     let isl = place(&on_isl, pad + h * 0.45, h + gap * 0.5);
     if how.full > 0.0 {
         let fill = t.dock().gamma_multiply(how.full);
@@ -2384,6 +2566,26 @@ mod tests {
         assert_eq!(o[2..6], ["tray", "layout", "update", "notes"]);
         assert_eq!(o.len(), ITEMS.len());
         assert_eq!(in_order(&[]), ITEMS.iter().map(|i| i.0).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn three_parts_are_as_ever() {
+        // Two on the left, one in the middle, two on the right.
+        let parts = [(Align::Left, vec![(1.0, 20.0), (1.0, 30.0)]), (Align::Center, vec![(1.0, 60.0)]), (Align::Right, vec![(1.0, 40.0), (1.0, 50.0)])];
+        assert_eq!(lay(&parts, 1000.0, 10.0, 14.0), [vec![10.0, 44.0], vec![470.0], vec![886.0, 940.0]]);
+    }
+
+    #[test]
+    fn a_full_part_pushes_the_next() {
+        let full = |a, iw| (a, vec![(1.0, iw)]);
+        let at = lay(&[full(Align::Left, 300.0), full(Align::Center, 200.0), full(Align::Right, 50.0)], 620.0, 10.0, 10.0);
+        assert_eq!(at, [[10.0], [320.0], [560.0]]);
+        // And back from the right end.
+        let at = lay(&[full(Align::Left, 50.0), full(Align::Center, 100.0), full(Align::Right, 350.0)], 620.0, 10.0, 10.0);
+        assert_eq!(at, [[10.0], [150.0], [260.0]]);
+        // An empty one takes no room; one that is going, less and less.
+        let at = lay(&[(Align::Left, vec![]), (Align::Center, vec![(0.0, 90.0), (1.0, 100.0)])], 420.0, 10.0, 10.0);
+        assert_eq!(at, [vec![], vec![260.0, 260.0]]);
     }
 
     #[test]

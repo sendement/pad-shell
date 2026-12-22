@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,7 +47,8 @@ struct shared {
 	uint64_t at[RING];     /* a frame shown: CLOCK_MONOTONIC, ns */
 	uint64_t marked[RING]; /* a frame drawn, by the game's marks */
 };
-_Static_assert(sizeof(struct shared) == 256 + 16 * RING, "layout");
+/* The same in a 32-bit game's. */
+_Static_assert(sizeof(struct shared) == 256 + 16 * RING && offsetof(struct shared, count) == 32 && offsetof(struct shared, at) == 256, "layout");
 
 #ifdef OUT
 #define SUFFIX ".out"

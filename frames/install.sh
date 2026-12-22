@@ -11,7 +11,10 @@ conf=${XDG_CONFIG_HOME:-$HOME/.config}
 to=${1:-$data/pad-shell/frames}
 ./build.sh "$to"
 mkdir -p "$conf/vulkan/implicit_layer.d" "$data/vulkan/explicit_layer.d"
-cp "$to/PAD_SHELL_frames.json" "$conf/vulkan/implicit_layer.d/pad_shell_frames.json"
-cp "$to/PAD_SHELL_screen.json" "$data/vulkan/explicit_layer.d/pad_shell_screen.json"
+for arch in "" .x86; do
+	[ -e "$to/PAD_SHELL_frames$arch.json" ] || continue
+	cp "$to/PAD_SHELL_frames$arch.json" "$conf/vulkan/implicit_layer.d/pad_shell_frames$arch.json"
+	cp "$to/PAD_SHELL_screen$arch.json" "$data/vulkan/explicit_layer.d/pad_shell_screen$arch.json"
+done
 # Where it was before there were two.
 rm -f "$data/vulkan/implicit_layer.d/pad_shell_frames.json" "$to/pad_shell_frames.json"

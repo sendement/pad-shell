@@ -121,6 +121,8 @@ pub enum Action {
     LastWindow,
     /// The microphone off or on again.
     MicMute,
+    /// The numbers over a game (src/hud.rs), there or away.
+    Hud,
     /// So many percent up or down.
     Level(crate::quick::Level, i8),
     FloatToggle,

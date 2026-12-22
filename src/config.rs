@@ -198,6 +198,8 @@ pub struct Config {
     pub bar_zone_right: String,
     /// A chip with the level when it changes past the panel.
     pub level_card: bool,
+    /// Frames a second and the load over a running game (src/hud.rs).
+    pub hud: bool,
     /// The workspaces' dots on the dock, times the built-in size.
     pub bar_spaces_size: f32,
     /// How they look: one of `desks::STYLES`.
@@ -534,6 +536,7 @@ impl Default for Config {
             bar_zone_mid: "spaces".into(),
             bar_zone_right: "volume".into(),
             level_card: true,
+            hud: false,
             bar_spaces_size: 1.0,
             bar_spaces_style: "dots".into(),
             desks_tidy: true,

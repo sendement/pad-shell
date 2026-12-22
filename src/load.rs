@@ -27,16 +27,16 @@ type Ear = Box<dyn Fn() + Send>;
 static EAR: Mutex<Option<Ear>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Copy, Default)]
-struct Now {
-    cpu: f32,
-    cpu_temp: Option<f32>,
+pub struct Now {
+    pub cpu: f32,
+    pub cpu_temp: Option<f32>,
     /// None: no such card.
-    gpu: Option<f32>,
-    gpu_temp: Option<f32>,
+    pub gpu: Option<f32>,
+    pub gpu_temp: Option<f32>,
     /// Bytes: used, all.
-    ram: (u64, u64),
-    vram: (u64, u64),
-    watts: Option<u32>,
+    pub ram: (u64, u64),
+    pub vram: (u64, u64),
+    pub watts: Option<u32>,
     /// Bytes a second: in, out.
     net: (f32, f32),
 }
@@ -67,9 +67,25 @@ pub fn card(on: bool) {
     }
 }
 
-/// As the panel asks, or lightly for a card.
+/// The HUD over a game (src/hud.rs) shows them.
+static HUD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn hud(on: bool) {
+    if HUD.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+        let _w = lock(&WATCH);
+        WAKE.notify_all();
+    }
+}
+
+/// As last measured, a second ago at most.
+pub fn now() -> Option<Now> {
+    lock(&STATE).past.back().copied()
+}
+
+/// As the panel asks, or lightly for a card or the HUD.
 fn want(w: Watch) -> Watch {
-    if w == Watch::No && CARD.load(std::sync::atomic::Ordering::Relaxed) { Watch::Light } else { w }
+    let asked = |a: &std::sync::atomic::AtomicBool| a.load(std::sync::atomic::Ordering::Relaxed);
+    if w == Watch::No && (asked(&CARD) || asked(&HUD)) { Watch::Light } else { w }
 }
 
 pub fn watch(w: Watch) {

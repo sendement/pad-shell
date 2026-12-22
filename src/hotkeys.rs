@@ -45,6 +45,7 @@ const ACTS: &[(&str, &str, &str, &str, Action)] = &[
     ("lock", "shell", "Lock", "Заблокировать", Action::Lock),
     ("screen_off", "shell", "Screen off", "Погасить экран", Action::ScreenOff),
     ("mic", "shell", "Microphone off or on", "Выключить или включить микрофон", Action::MicMute),
+    ("hud", "shell", "Frame rate over the game", "Кадры в секунду поверх игры", Action::Hud),
     ("volume_up", "shell", "Louder", "Громче", Action::Level(Level::Speaker, 5)),
     ("volume_down", "shell", "Quieter", "Тише", Action::Level(Level::Speaker, -5)),
     ("light_up", "shell", "Brighter screen", "Экран ярче", Action::Level(Level::Brightness, 5)),

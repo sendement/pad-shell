@@ -36,6 +36,7 @@ mod hotkeys;
 mod hover;
 mod joints;
 mod hypr;
+mod hud;
 mod glass;
 mod lock;
 mod locks;
@@ -51,6 +52,7 @@ mod load;
 mod media;
 mod native;
 mod notes;
+mod nvml;
 mod off;
 mod tray;
 mod lenta_net;
@@ -450,6 +452,7 @@ async fn main() -> anyhow::Result<()> {
     saver::spawn();
     fans::spawn();
     osd::spawn();
+    hud::spawn();
     outs::spawn();
     if let Err(e) = popup::spawn() {
         log::warn!("popups: {e:#}");

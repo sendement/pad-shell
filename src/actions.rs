@@ -123,6 +123,7 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
             anyhow::ensure!(out.success(), "wpctl: {out}");
             Ok(())
         }
+        Action::Hud => crate::config::set("hud", toml_edit::value(!crate::config::Config::load().hud)),
         Action::FloatToggle => h.dispatch("hl.dsp.window.float({ action = \"toggle\" })").await,
         Action::Close => {
             let w = h.json("activewindow").await?;

@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use zbus::fdo::RequestNameFlags;
 use zbus::object_server::SignalEmitter;
@@ -26,7 +26,11 @@ const MOST: usize = 40;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
+    /// The program's number for it: some make their menu anew every few
+    /// seconds, with other numbers.
     pub id: i32,
+    /// Ours, by what it says: the same as long as that is.
+    pub key: i32,
     pub label: String,
     pub enabled: bool,
     /// Checked or not, when it can be.
@@ -55,15 +59,18 @@ pub struct Item {
     pub menu: Option<Vec<Entry>>,
     names: Vec<String>,
     pid: Option<u32>,
+    /// Its picture is a file that is not there.
+    lost_pic: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Do {
     /// Open the program itself.
     Open(String),
-    /// Read its menu, an entry's submenu about to be shown (0: the whole).
-    Menu(String, i32),
-    Click(String, i32),
+    /// Read its menu, an entry's submenu about to be shown (by the way to
+    /// it, as `parse` gives; empty: the whole).
+    Menu(String, Vec<i32>),
+    Click(String, Vec<i32>),
 }
 
 enum Work {
@@ -156,7 +163,15 @@ async fn run() -> Result<()> {
                     let (c, s) = (conn.clone(), svc.clone());
                     // Told of twice: followed anew.
                     if let Some(old) = followed.insert(svc, tokio::spawn(async move {
-                        if let Err(e) = follow(&c, &s).await {
+                        let both = async {
+                            tokio::join!(follow(&c, &s), async {
+                                if let Err(e) = menu_news(&c, &s).await {
+                                    log::debug!("tray: {s}: menu: {e:#}");
+                                }
+                            })
+                        };
+                        // The menu's part never ends the item.
+                        if let (Err(e), ()) = both.await {
                             log::debug!("tray: {s}: {e:#}");
                             send(Work::Gone(s));
                         }
@@ -207,6 +222,46 @@ async fn proxy<'a>(conn: &Connection, bus: &'a str, path: &'a str, what: &'stati
         .await?)
 }
 
+/// Whose menu was on screen lately, and when: only that one is read again
+/// as it changes.
+static LOOKED: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+fn looked(svc: &str) {
+    *LOOKED.lock().unwrap_or_else(|e| e.into_inner()) = Some((svc.to_owned(), Instant::now()));
+}
+
+fn looking(svc: &str) -> bool {
+    LOOKED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(s, t)| s == svc && t.elapsed() < Duration::from_secs(60))
+}
+
+/// Its menu read ahead, then as it changes while it is looked at.
+async fn menu_news(conn: &Connection, svc: &str) -> Result<()> {
+    let of = || items().iter().find(|i| i.svc == svc).and_then(|i| i.menu_path.clone());
+    // A program just started has it a little later.
+    let mut path = of();
+    for _ in 0..10 {
+        if path.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        path = of();
+    }
+    let Some(path) = path else { return Ok(()) };
+    let m = proxy(conn, split(svc).0, &path, MENU).await?;
+    let mut news = m.receive_all_signals().await?;
+    if looking(svc) || items().iter().any(|i| i.svc == svc && i.menu.is_none()) {
+        act(Do::Menu(svc.to_owned(), Vec::new()));
+    }
+    while news.next().await.is_some() {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        while futures_util::FutureExt::now_or_never(news.next()).flatten().is_some() {}
+        if looking(svc) {
+            act(Do::Menu(svc.to_owned(), Vec::new()));
+        }
+    }
+    Ok(())
+}
+
 /// Read an item, and again whenever it says that it changed.
 async fn follow(conn: &Connection, svc: &str) -> Result<()> {
     let (bus, path) = split(svc);
@@ -216,36 +271,59 @@ async fn follow(conn: &Connection, svc: &str) -> Result<()> {
     let pid = dbus.get_connection_unix_process_id(bus.try_into()?).await.ok();
     let mut first = true;
     loop {
-        let props = tokio::time::timeout(Duration::from_secs(5), all(conn, bus, path)).await.context("no answer")??;
-        let s = svc.to_owned();
-        let mut new = tokio::task::spawn_blocking(move || item(s, &props)).await?;
+        let mut new = Item::default();
+        // Some show a file of their own, and put another in its place every
+        // few seconds: it may be gone by now, and the next one there.
+        for left in (0..4).rev() {
+            let props = tokio::time::timeout(Duration::from_secs(5), all(conn, bus, path)).await.context("no answer")??;
+            let s = svc.to_owned();
+            new = tokio::task::spawn_blocking(move || item(s, &props)).await?;
+            if !new.lost_pic || left == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
         new.pid = pid;
         if first {
             first = false;
-            {
+            let came = {
                 let mut l = items();
-                l.retain(|i| i.svc != svc);
-                l.push(new);
-                l.sort_by_key(|i| i.name.to_lowercase());
-            }
-            tell();
-            let _ = Watcher::status_notifier_item_registered(&SignalEmitter::new(conn, PATH)?, svc).await;
-        } else {
-            change(svc, |i| {
-                new.menu = i.menu.take();
-                // The same picture again: no need for a new texture.
-                if let (Some(a), Some(b)) = (&i.pic, &new.pic)
-                    && a.img == b.img
-                {
-                    new.pic = i.pic.clone();
+                let known = l.iter().any(|i| i.svc == svc);
+                if !known {
+                    l.push(new.clone());
+                    l.sort_by_key(|i| i.name.to_lowercase());
                 }
-                *i = new;
-            });
+                !known
+            };
+            if came {
+                tell();
+                let _ = Watcher::status_notifier_item_registered(&SignalEmitter::new(conn, PATH)?, svc).await;
+            }
         }
+        // Also one that tells of itself anew (some do with every change of
+        // their menu): what is known of it stays.
+        change(svc, |i| {
+            let old = std::mem::replace(i, new);
+            keep(i, old);
+        });
         news.next().await.context("gone")?;
         // They come in bunches (icon, title, status), and some blink.
         tokio::time::sleep(Duration::from_millis(150)).await;
         while futures_util::FutureExt::now_or_never(news.next()).flatten().is_some() {}
+    }
+}
+
+/// What a fresh reading of an item does not tell: its menu as last read;
+/// and its picture, when the file was gone just now, or is the same again
+/// (no need for a new texture).
+fn keep(new: &mut Item, old: Item) {
+    if new.menu.is_none() && new.menu_path.is_some() {
+        new.menu = old.menu;
+    }
+    if let Some(was) = old.pic
+        && (new.lost_pic || new.pic.as_ref().is_some_and(|p| p.img == was.img))
+    {
+        new.pic = Some(was);
     }
 }
 
@@ -270,6 +348,7 @@ fn item(svc: String, p: &HashMap<String, OwnedVariant>) -> Item {
         }
         pic = icons::by_name(&text(name), PIC, Some(&own)).or_else(|| pixmap(p.get(map)?));
     }
+    let lost_pic = pic.is_none() && text("IconName").starts_with('/');
     let pic = pic.or_else(|| icons::of(&id, PIC)).map(icons::for_dark).map(Pic::new);
     // (icon, pictures, title, words)
     let (tip, more) = match p.get("ToolTip").map(|v| &**v) {
@@ -298,6 +377,7 @@ fn item(svc: String, p: &HashMap<String, OwnedVariant>) -> Item {
         svc,
         menu: None,
         pid: None,
+        lost_pic,
     }
 }
 
@@ -324,27 +404,62 @@ async fn work(conn: &Connection, d: Do) -> Result<()> {
             proxy(conn, bus, path, ITEM).await?.call_method("Activate", &(0i32, 0i32)).await.context("Activate")?;
             crate::notes::raise(&i.names, i.pid).await;
         }
-        Do::Menu(svc, id) => {
-            let Some(path) = of(&svc).and_then(|i| i.menu_path) else { return Ok(()) };
+        Do::Menu(svc, way) => {
+            let Some(i) = of(&svc) else { return Ok(()) };
+            let Some(path) = i.menu_path else { return Ok(()) };
             let m = proxy(conn, split(&svc).0, &path, MENU).await?;
             // Many fill it in only now; some do not know the call.
+            let id = i.menu.as_deref().and_then(|m| down(m, &way)).map_or(0, |e| e.id);
             let _: zbus::Result<bool> = m.call("AboutToShow", &(id,)).await;
-            let (_, top): (u32, (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>)) =
-                m.call("GetLayout", &(0i32, -1i32, Vec::<&str>::new())).await.context("GetLayout")?;
-            let menu = tidy(top.2.iter().filter_map(|v| entry(v, 0)).collect());
+            let mut menu = layout(&m).await?;
+            if menu.is_empty() && i.menu.as_ref().is_some_and(|m| !m.is_empty()) {
+                // Just being made anew. What was there stays meanwhile.
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                menu = layout(&m).await?;
+                if menu.is_empty() {
+                    return Ok(());
+                }
+            }
             change(&svc, |i| i.menu = Some(menu));
         }
-        Do::Click(svc, id) => {
+        Do::Click(svc, way) => {
             let Some(i) = of(&svc) else { return Ok(()) };
             let Some(path) = &i.menu_path else { return Ok(()) };
             let m = proxy(conn, split(&svc).0, path, MENU).await?;
+            let was = i.menu.as_deref().and_then(|m| down(m, &way)).context("the entry is gone")?;
+            // Its number may be another by now.
+            let now = layout(&m).await?;
+            let id = number(&now, was, &way).context("the entry is gone")?;
             m.call_method("Event", &(id, "clicked", Variant::I32(0), 0u32)).await.context("Event")?;
             // What it marks may be other now.
             tokio::time::sleep(Duration::from_millis(120)).await;
-            Box::pin(work(conn, Do::Menu(svc, 0))).await?;
+            Box::pin(work(conn, Do::Menu(svc, Vec::new()))).await?;
         }
     }
     Ok(())
+}
+
+async fn layout(m: &Proxy<'_>) -> Result<Vec<Entry>> {
+    let (_, top): (u32, (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>)) =
+        m.call("GetLayout", &(0i32, -1i32, Vec::<&str>::new())).await.context("GetLayout")?;
+    Ok(tidy(top.2.iter().filter_map(|v| entry(v, 0)).collect()))
+}
+
+/// The entry at the end of this way down.
+fn down<'a>(menu: &'a [Entry], way: &[i32]) -> Option<&'a Entry> {
+    let (first, rest) = way.split_first()?;
+    let e = menu.iter().find(|e| e.key == *first)?;
+    if rest.is_empty() { Some(e) } else { down(&e.kids, rest) }
+}
+
+/// The number to click for an entry as it was read before: the one saying
+/// the same in the same place, else that number, if it is still in use
+/// (its words changed: a count, a state).
+fn number(now: &[Entry], was: &Entry, way: &[i32]) -> Option<i32> {
+    fn any(menu: &[Entry], id: i32) -> bool {
+        menu.iter().any(|e| e.id == id || any(&e.kids, id))
+    }
+    down(now, way).map(|e| e.id).or_else(|| any(now, was.id).then_some(was.id))
 }
 
 /// (number, properties, entries under it)
@@ -355,7 +470,7 @@ fn entry(v: &Variant, deep: u8) -> Option<Entry> {
         _ => return None,
     };
     let [Variant::I32(id), Variant::Dict(props), Variant::Array(kids)] = s.fields() else { return None };
-    let mut e = Entry { id: *id, label: String::new(), enabled: true, mark: None, rule: false, menu: false, kids: Vec::new() };
+    let mut e = Entry { id: *id, key: 0, label: String::new(), enabled: true, mark: None, rule: false, menu: false, kids: Vec::new() };
     let mut checks = false;
     let mut on = false;
     for (k, v) in props.iter() {
@@ -392,7 +507,7 @@ fn unmarked(s: &str) -> String {
     out
 }
 
-/// No nameless entries, and rules only between others.
+/// No nameless entries, and rules only between others; each with its key.
 fn tidy(all: Vec<Entry>) -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
     for e in all {
@@ -401,6 +516,13 @@ fn tidy(all: Vec<Entry>) -> Vec<Entry> {
     }
     if out.last().is_some_and(|l| l.rule) {
         out.pop();
+    }
+    let mut same: HashMap<String, u32> = HashMap::new();
+    for e in &mut out {
+        // The second one that says so has another.
+        let n = same.entry(e.label.clone()).or_default();
+        *n += 1;
+        e.key = (tag(&format!("{n}{}", e.label)) >> 33) as i32;
     }
     out
 }
@@ -493,6 +615,7 @@ fn page_of(list: &[Item], open: Option<&str>) -> Vec<Line> {
         let unfolded = open.is_some_and(|o| under(o, &key));
         out.push(line(key.clone(), &i.name, &i.note, false, Kind::Item { pic: i.pic.clone(), alert: i.alert, menu: i.menu_path.is_some(), open: unfolded }));
         if unfolded {
+            looked(&i.svc);
             match &i.menu {
                 None => out.push(line(format!("{key}|"), "Читаю меню…", "", true, Kind::Act { depth: 1, mark: None, more: None })),
                 Some(m) if m.is_empty() => out.push(line(format!("{key}|"), "Меню пустое", "", true, Kind::Act { depth: 1, mark: None, more: None })),
@@ -510,7 +633,7 @@ fn under(open: &str, key: &str) -> bool {
 
 fn entries(out: &mut Vec<Line>, menu: &[Entry], at: &str, depth: u8, open: &str) {
     for e in menu {
-        let key = format!("{at}|{}", e.id);
+        let key = format!("{at}|{}", e.key);
         let here = e.menu && under(open, &key);
         let kind = if e.rule { Kind::Rule } else { Kind::Act { depth, mark: e.mark, more: e.menu.then_some(here) } };
         out.push(Line { key: key.clone(), label: e.label.clone(), hint: String::new(), off: !e.enabled, kind });
@@ -520,12 +643,12 @@ fn entries(out: &mut Vec<Line>, menu: &[Entry], at: &str, depth: u8, open: &str)
     }
 }
 
-/// A line's key as the program and the entry ("t:<svc>|12|15": 15).
-pub fn parse(key: &str) -> Option<(&str, Option<i32>)> {
-    let k = key.strip_prefix("t:")?;
-    let mut parts = k.split('|');
+/// A line's key as the program and the way down its menu ("t:<svc>|12|15":
+/// 12, 15).
+pub fn parse(key: &str) -> Option<(&str, Vec<i32>)> {
+    let mut parts = key.strip_prefix("t:")?.split('|');
     let svc = parts.next()?;
-    Some((svc, parts.next_back().and_then(|n| n.parse().ok())))
+    Some((svc, parts.filter_map(|n| n.parse().ok()).collect()))
 }
 
 #[cfg(test)]
@@ -533,7 +656,7 @@ mod tests {
     use super::*;
 
     fn e(id: i32, label: &str, kids: Vec<Entry>) -> Entry {
-        Entry { id, label: label.into(), enabled: true, mark: None, rule: label == "-", menu: !kids.is_empty(), kids }
+        Entry { id, key: id, label: label.into(), enabled: true, mark: None, rule: label == "-", menu: !kids.is_empty(), kids }
     }
 
     #[test]
@@ -547,8 +670,39 @@ mod tests {
             keys(Some("t::1.5/Item|2")),
             ["t::1.5/Item", "t::1.5/Item|1", "t::1.5/Item|2", "t::1.5/Item|2|3", "t::1.5/Item|20"]
         );
-        assert_eq!(parse("t::1.5/Item|2|3"), Some((":1.5/Item", Some(3))));
-        assert_eq!(parse("t::1.5/Item"), Some((":1.5/Item", None)));
+        assert_eq!(parse("t::1.5/Item|2|3"), Some((":1.5/Item", vec![2, 3])));
+        assert_eq!(parse("t::1.5/Item"), Some((":1.5/Item", vec![])));
+    }
+
+    #[test]
+    fn told_of_again() {
+        let pic = |c| Some(Pic::new(egui::ColorImage::filled([2, 2], c)));
+        let old = Item { menu_path: Some("/m".into()), menu: Some(vec![e(1, "a", vec![])]), pic: pic(egui::Color32::GREEN), ..Default::default() };
+        let mut new = Item { menu_path: Some("/m".into()), pic: pic(egui::Color32::GREEN), ..Default::default() };
+        keep(&mut new, old.clone());
+        assert_eq!((&new.menu, &new.pic), (&old.menu, &old.pic));
+        // Another picture, or none: its file went.
+        let mut red = Item { pic: pic(egui::Color32::RED), ..Default::default() };
+        keep(&mut red, old.clone());
+        assert_ne!(red.pic, old.pic);
+        assert_eq!(red.menu, None);
+        let mut lost = Item { lost_pic: true, ..Default::default() };
+        keep(&mut lost, old.clone());
+        assert_eq!(lost.pic, old.pic);
+    }
+
+    #[test]
+    fn a_menu_made_anew() {
+        let menu = |n: i32, state: &str| tidy(vec![e(n, state, vec![]), e(n + 1, "Ещё", tidy(vec![e(n + 2, "Выход", vec![])])), e(n + 3, "Ещё", vec![])]);
+        let (old, new) = (menu(10, "Вкл"), menu(50, "Выкл"));
+        assert_eq!(old[1].key, new[1].key);
+        assert_ne!(old[1].key, old[2].key);
+        let way = [old[1].key, old[1].kids[0].key];
+        assert_eq!(number(&new, down(&old, &way).unwrap(), &way), Some(52));
+        // Says something else, under another number: not to be guessed.
+        assert_eq!(number(&new, &old[0], &[old[0].key]), None);
+        // The same number: it is that one.
+        assert_eq!(number(&menu(10, "Выкл"), &old[0], &[old[0].key]), Some(10));
     }
 
     #[test]

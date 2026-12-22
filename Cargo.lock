@@ -1458,6 +1458,7 @@ dependencies = [
  "rodio",
  "serde",
  "serde_json",
+ "skrifa",
  "smithay-client-toolkit",
  "tokio",
  "toml",

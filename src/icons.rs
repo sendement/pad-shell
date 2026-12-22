@@ -171,12 +171,14 @@ fn file(icon: &str, px: u32, dirs: &[PathBuf], kinds: &[&str]) -> Option<PathBuf
         .find(|f| f.is_file())
 }
 
-/// Premultiplied RGBA, `px` on a side.
+/// Premultiplied RGBA, `px` on a side. What it is, by what is inside: the
+/// tray's programs give files of no name to speak of.
 fn load(path: &Path, px: u32) -> Option<egui::ColorImage> {
     let size = [px as usize, px as usize];
-    if path.extension().is_some_and(|e| e == "svg" || e == "svgz") {
+    let data = std::fs::read(path).ok()?;
+    if path.extension().is_some_and(|e| e == "svg" || e == "svgz") || data.trim_ascii_start().starts_with(b"<") {
         use resvg::{tiny_skia, usvg};
-        let tree = usvg::Tree::from_data(&std::fs::read(path).ok()?, &usvg::Options::default()).ok()?;
+        let tree = usvg::Tree::from_data(&data, &usvg::Options::default()).ok()?;
         let s = tree.size();
         let k = px as f32 / s.width().max(s.height());
         let t = tiny_skia::Transform::from_scale(k, k)
@@ -185,7 +187,7 @@ fn load(path: &Path, px: u32) -> Option<egui::ColorImage> {
         resvg::render(&tree, t, &mut pm.as_mut());
         return Some(egui::ColorImage::from_rgba_premultiplied(size, pm.data()));
     }
-    Some(fit(image::open(path).ok()?, px))
+    Some(fit(image::load_from_memory(&data).ok()?, px))
 }
 
 /// Into a square, `px` on a side.
@@ -345,6 +347,20 @@ impl Textures {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_by_what_is_inside() {
+        let at = std::env::temp_dir().join(format!("pad-shell-icon-{}", std::process::id()));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([63, 185, 80, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#3fb950"/></svg>"##;
+        for data in [png.get_ref().as_slice(), svg] {
+            std::fs::write(&at, data).unwrap();
+            let img = by_name(at.to_str().unwrap(), 16, None).unwrap();
+            assert_eq!(img.pixels[8 * 16 + 8], egui::Color32::from_rgb(63, 185, 80));
+        }
+        std::fs::remove_file(&at).unwrap();
+    }
 
     #[test]
     fn desktop_files_suit_classes() {

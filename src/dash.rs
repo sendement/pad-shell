@@ -1521,6 +1521,7 @@ impl Dash {
                 crate::glass::record(|| self.ctx.run_ui(raw, |u| region = draw(&faded(u.painter(), s.bare.now()), data, live, s, pics, vec2(w as f32, h as f32))));
             crate::glass::put("dash", &s.output, 1.0, backs);
             crate::theme::reshape(&mut out.shapes);
+            crate::emoji::dress(&self.ctx, &mut out);
             let mut prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
             crate::theme::recolor(&mut prims);
             if let Some(p) = &mut self.painter {

@@ -761,6 +761,7 @@ impl Start {
         });
         crate::glass::put("start", &s.output, ui, backs);
         crate::theme::reshape(&mut out.shapes);
+        crate::emoji::dress(&self.ctx, &mut out);
         let mut prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
         crate::theme::recolor(&mut prims);
         let px = [(w as f64 * f.scale).round() as u32, (h as f64 * f.scale).round() as u32];

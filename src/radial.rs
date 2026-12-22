@@ -277,6 +277,7 @@ impl Radial {
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
         let mut out = self.ctx.run_ui(raw, |ui| draw(ui, s, side));
         crate::theme::reshape(&mut out.shapes);
+        crate::emoji::dress(&self.ctx, &mut out);
         let mut prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
         crate::theme::recolor(&mut prims);
         if let Some(p) = &mut self.painter {

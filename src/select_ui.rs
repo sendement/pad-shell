@@ -464,6 +464,7 @@ impl Window {
         let view = &mut self.view;
         let mut out = self.ctx.run_ui(raw, |ui| draw(ui, view));
         crate::theme::reshape(&mut out.shapes);
+        crate::emoji::dress(&self.ctx, &mut out);
         let mut prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
         crate::theme::recolor(&mut prims);
         let px = [(w as f64 * self.scale).round() as u32, (h as f64 * self.scale).round() as u32];

@@ -685,8 +685,9 @@ impl Popup {
             left: None,
             open: match which {
                 Which::App(t) => tray::by_tag(t).map(|i| {
-                    if i.menu_path.is_some() && i.menu.is_none() {
-                        tray::act(tray::Do::Menu(i.svc.clone(), 0));
+                    // The last one read is shown till this one is.
+                    if i.menu_path.is_some() {
+                        tray::act(tray::Do::Menu(i.svc.clone(), Vec::new()));
                     }
                     format!("t:{}", i.svc)
                 }),
@@ -1100,9 +1101,9 @@ impl Popup {
                         Some(a) => notes::Do::Act(id, a.to_owned()),
                         None => notes::Do::Drop(id),
                     });
-                } else if let Some((svc, Some(id))) = tray::parse(key) {
+                } else if let Some((svc, way)) = tray::parse(key).filter(|w| !w.1.is_empty()) {
                     shut = mark.is_none();
-                    tray::act(tray::Do::Click(svc.to_owned(), id));
+                    tray::act(tray::Do::Click(svc.to_owned(), way));
                 }
             }
             _ => return,
@@ -1118,8 +1119,8 @@ impl Popup {
             Some(Kind::Note { open, .. } | Kind::Item { menu: true, open, .. } | Kind::Act { more: Some(open), .. }) => open,
             _ => return,
         };
-        if !open && let Some((svc, id)) = tray::parse(key) {
-            tray::act(tray::Do::Menu(svc.to_owned(), id.unwrap_or(0)));
+        if !open && let Some((svc, way)) = tray::parse(key) {
+            tray::act(tray::Do::Menu(svc.to_owned(), way));
         }
         if let Some(l) = &mut self.list {
             l.open = if open { key.rsplit_once('|').map(|k| k.0.to_owned()) } else { Some(key.to_owned()) };
@@ -1231,6 +1232,7 @@ fn paint(
         }
     });
     crate::theme::reshape(&mut out.shapes);
+    crate::emoji::dress(&b.ctx, &mut out);
     let mut prims = b.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
     crate::theme::recolor(&mut prims);
     let px = [(w as f64 * s.scale).round() as u32, (h as f64 * s.scale).round() as u32];

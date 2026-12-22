@@ -1211,8 +1211,8 @@ impl Panel {
             Kind::Act { more: Some(open), .. } => open,
             _ => return,
         };
-        if !open && let Some((svc, id)) = tray::parse(key) {
-            tray::act(tray::Do::Menu(svc.to_owned(), id.unwrap_or(0)));
+        if !open && let Some((svc, way)) = tray::parse(key) {
+            tray::act(tray::Do::Menu(svc.to_owned(), way));
         }
         let Some(s) = &mut self.shown else { return };
         s.choice = if open { key.rsplit_once('|').map(|k| k.0.to_owned()) } else { Some(key.to_owned()) };
@@ -2007,8 +2007,8 @@ impl Panel {
                         Some(a) => notes::act(notes::Do::Act(id, a.to_owned())),
                         None => notes::act(notes::Do::Drop(id)),
                     }
-                } else if let Some((svc, Some(id))) = tray::parse(key) {
-                    tray::act(tray::Do::Click(svc.to_owned(), id));
+                } else if let Some((svc, way)) = tray::parse(key).filter(|w| !w.1.is_empty()) {
+                    tray::act(tray::Do::Click(svc.to_owned(), way));
                     // A tick is looked at; the rest show something.
                     if mark.is_none() {
                         self.close(None);
@@ -2683,6 +2683,7 @@ impl Panel {
         let pics = &mut self.pics;
         let mut out = self.ctx.run_ui(raw, |ui| draw(ui, s, &all, size, pics));
         crate::theme::reshape(&mut out.shapes);
+        crate::emoji::dress(&self.ctx, &mut out);
         let mut prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
         crate::theme::recolor(&mut prims);
         let px = [(w as f64 * self.scale).round() as u32, (h as f64 * self.scale).round() as u32];

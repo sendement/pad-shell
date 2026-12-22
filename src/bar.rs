@@ -1401,6 +1401,7 @@ impl Bar {
             crate::glass::put("bar", &s.output, 1.0, backs);
             self.flowing |= s.seen.values().any(|s| s.k.moving());
             crate::theme::reshape(&mut out.shapes);
+            crate::emoji::dress(&self.ctx, &mut out);
             let mut prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
             crate::theme::recolor(&mut prims);
             if let Some(p) = &mut self.painter {

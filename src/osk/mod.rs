@@ -1073,6 +1073,7 @@ impl Osk {
             draw(ui, s)
         });
         crate::theme::reshape(&mut out.shapes);
+        crate::emoji::dress(&self.ctx, &mut out);
         let mut prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
         crate::theme::recolor(&mut prims);
         let px = [w * self.scale as u32, h * self.scale as u32];

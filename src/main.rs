@@ -23,6 +23,7 @@ mod dummy;
 mod edges;
 mod dash;
 mod edge;
+mod emoji;
 mod fans;
 mod feed;
 mod finger;

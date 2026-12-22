@@ -1396,6 +1396,7 @@ impl Window {
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
         let mut out = self.ctx.run_ui(raw, |ui| draw(ui, s));
         crate::theme::reshape(&mut out.shapes);
+        crate::emoji::dress(&self.ctx, &mut out);
         let mut prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
         crate::theme::recolor(&mut prims);
         let px = [(w as f64 * self.scale).round() as u32, (h as f64 * self.scale).round() as u32];
@@ -1447,6 +1448,7 @@ fn paint(ctx: &egui::Context, painter: &mut egui_glow::Painter, gl: &Gl, (w, h):
         }
     });
     crate::theme::reshape(&mut out.shapes);
+    crate::emoji::dress(&ctx, &mut out);
     let mut prims = ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
     crate::theme::recolor(&mut prims);
     let px = [(w as f64 * scale).round() as u32, (h as f64 * scale).round() as u32];

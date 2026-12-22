@@ -3884,7 +3884,7 @@ fn widget(d: &mut Draw, l: &Line, at: Pos2, w: f32, view: Rect) -> f32 {
     let h = match &l.kind {
         Kind::Player(p) if p.len > 0 => 182.0,
         Kind::Player(_) => 158.0,
-        Kind::Month(_) => 356.0,
+        Kind::Month(_) => 362.0,
         _ => 72.0,
     };
     let r = Rect::from_min_size(at, vec2(w, h));
@@ -3962,7 +3962,7 @@ fn widget(d: &mut Draw, l: &Line, at: Pos2, w: f32, view: Rect) -> f32 {
             }
             let one = (w - 28.0) / 7.0;
             let cell = |i: u32, y: f32| pos2(r.left() + 14.0 + (i as f32 + 0.5) * one, y);
-            let top = mid + 32.0;
+            let top = mid + 38.0;
             for (i, n) in ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"].iter().enumerate() {
                 line(&p, cell(i as u32, top), Align2::CENTER_CENTER, n, 11.5, DIM, one);
             }

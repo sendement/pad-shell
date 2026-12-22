@@ -180,7 +180,7 @@ const CARD: Vec2 = Vec2::new(400.0, 78.0);
 const CARD_GAP: f32 = 8.0;
 const LIST_W: f32 = 340.0;
 /// The clock's month: where its first row of days is, and the rows' step.
-const MONTH_TOP: f32 = 130.0;
+const MONTH_TOP: f32 = 142.0;
 const MONTH_ROW: f32 = 28.0;
 /// The mouse may be off the icon and the list for so long.
 const GRACE: Duration = Duration::from_millis(350);

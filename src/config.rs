@@ -177,6 +177,12 @@ pub struct Config {
     pub bar_seen: Vec<String>,
     /// The workspaces' dots on the dock, times the built-in size.
     pub bar_spaces_size: f32,
+    /// How they look: one of `desks::STYLES`.
+    pub bar_spaces_style: String,
+    /// The PC profile: empty workspaces between others go, the rest move up.
+    pub desks_tidy: bool,
+    /// The empty one at the end stays when it is left.
+    pub desks_keep_last: bool,
     /// The PC profile: the launcher closed in it (and back in the game one).
     pub pc_close_launcher: bool,
     /// Each window keeps its own keyboard layout (a new one starts with
@@ -477,6 +483,9 @@ impl Default for Config {
             bar_order: Vec::new(),
             bar_seen: Vec::new(),
             bar_spaces_size: 1.0,
+            bar_spaces_style: "dots".into(),
+            desks_tidy: true,
+            desks_keep_last: true,
             pc_close_launcher: true,
             layout_per_window: true,
             pc_gaps_in: -1,

@@ -400,7 +400,17 @@ fn windows_page(l: &Lang) -> Value {
         "hint": l.t("Of the screen this is on: each has its own. Also Xbox + View", "Для экрана, где открыты настройки: у каждого свой. Также Xbox + View")
     })];
     items.extend([
-        json!({ "type": "header", "text": l.t("PC profile", "Профиль ПК") }),
+        json!({ "type": "header", "text": l.t("Workspaces of the PC profile", "Рабочие столы в профиле ПК") }),
+        json!({ "type": "toggle", "id": "desks_tidy", "label": l.t("Remove empty ones", "Удалять пустые столы"), "value": cfg.desks_tidy,
+                "hint": l.t("An empty one goes when you leave it, those after it move up. Off: each keeps its number",
+                            "Пустой стол исчезает, когда вы с него уходите, следующие сдвигаются на его место. Выключено — номера не меняются") }),
+        json!({ "type": "toggle", "id": "desks_keep_last", "label": l.t("Keep the last one", "Сохранять крайний правый"), "value": cfg.desks_keep_last,
+                "hint": l.t("The rightmost stays though nothing is open there", "Самый правый стол остаётся, даже если на нём ничего нет") }),
+        json!({ "type": "choice", "id": "bar_spaces_style", "label": l.t("On the dock", "Вид на доке"), "value": cfg.bar_spaces_style,
+                "options": crate::desks::STYLES.iter().map(|(id, en, ru)| json!({ "value": id, "label": l.t(en, ru) })).collect::<Vec<_>>() }),
+        json!({ "type": "slider", "id": "bar_spaces_size", "label": l.t("Their size on the dock", "Размер на доке"),
+                "value": (cfg.bar_spaces_size * 100.0).round(), "min": 50, "max": 200, "step": 10, "unit": "%" }),
+        json!({ "type": "header", "text": l.t("Windows of the PC profile", "Окна в профиле ПК") }),
         json!({ "type": "toggle", "id": "pc_close_launcher",
                 "label": l.t("Close the launcher", "Закрывать лаунчер"), "value": cfg.pc_close_launcher,
                 "hint": l.t("It opens again in the game profile", "Он откроется снова в игровом профиле") }),
@@ -455,8 +465,6 @@ fn windows_page(l: &Lang) -> Value {
                     { "value": "kadr", "label": l.t("kadr: an area, notes on it", "kadr: область и пометки") },
                     { "value": "own", "label": l.t("The whole screen at once", "Сразу весь экран") },
                 ] }),
-        json!({ "type": "slider", "id": "bar_spaces_size", "label": l.t("Workspace dots", "Точки рабочих столов"),
-                "value": (cfg.bar_spaces_size * 100.0).round(), "min": 50, "max": 200, "step": 10, "unit": "%" }),
     ]);
     if !pc {
         items.push(json!({ "type": "text", "text": l.t(
@@ -616,6 +624,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "start_top" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(8.0).round() as i64)),
         "switcher_blur" => config::set(id, toml_edit::value((v.as_f64().unwrap_or(0.0) / 100.0).clamp(0.0, 1.0))),
         "switcher_live" => config::set(id, toml_edit::value(v.as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0))),
+        "bar_spaces_style" => config::set(id, toml_edit::value(v.as_str().unwrap_or("dots"))),
         "pc_shot" => config::set(id, toml_edit::value(v.as_str().unwrap_or("kadr"))),
         "mouse_speed_hl" => {
             let r = config::set(id, toml_edit::value((v.as_f64().unwrap_or(0.0).clamp(-100.0, 100.0)).round() / 100.0));
@@ -673,7 +682,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
             crate::theme::apply_hypr();
             r
         }
-        "pc_close_launcher" | "pc_resize" | "layout_per_window" | "anim" => {
+        "pc_close_launcher" | "desks_tidy" | "desks_keep_last" | "pc_resize" | "layout_per_window" | "anim" => {
             let r = config::set(id, toml_edit::value(v.as_bool().unwrap_or(true)));
             crate::theme::apply_hypr();
             r

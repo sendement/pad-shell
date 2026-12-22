@@ -9,6 +9,7 @@ mod bar;
 mod btagent;
 mod cards;
 mod defaults;
+mod desks;
 mod devices;
 mod dnd;
 mod night;
@@ -808,6 +809,7 @@ async fn main() -> anyhow::Result<()> {
                         if anim {
                             let _ = hypr.eval("hl.config({ animations = { enabled = true } })").await;
                         }
+                        let _ = hypr.eval("padshell.hold_desks(false)").await;
                         ui_open = false;
                         if osk_open || panel_open || auth_open {
                             input.hold();
@@ -840,6 +842,7 @@ async fn main() -> anyhow::Result<()> {
                         }
                     }
                     Reply::Cancelled => {
+                        let _ = hypr.eval("padshell.hold_desks(false)").await;
                         ui_open = false;
                         if osk_open || panel_open || auth_open {
                             input.hold();
@@ -1180,6 +1183,8 @@ async fn main() -> anyhow::Result<()> {
                     Ok(open) => {
                         log::info!("switcher: {} cards", open.cards.len());
                         ui_open = true;
+                        // Their numbers stay as told till it goes.
+                        let _ = hypr.eval("padshell.hold_desks(true)").await;
                         let _ = ui.send(Cmd::Open(open));
                         input.ui(true);
                     }

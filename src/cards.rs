@@ -158,7 +158,7 @@ fn battery() -> Vec<Line> {
 
 static ICONS: Mutex<Option<HashMap<String, Option<Pic>>>> = Mutex::new(None);
 
-fn icon(class: &str) -> Option<Pic> {
+pub fn icon(class: &str) -> Option<Pic> {
     let mut g = ICONS.lock().unwrap_or_else(|e| e.into_inner());
     g.get_or_insert_with(HashMap::new)
         .entry(class.to_owned())

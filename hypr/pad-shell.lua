@@ -381,6 +381,7 @@ function P.let_launcher_go() P.launcher_let_go = true end
 function P.ensure_launcher(show)
     P.launcher_let_go = false
     if not P.launcher_cmd or P.launcher_cmd == "" or launcher_running() then return end
+    if not P.any_game() and P.first_desk_free then P.first_desk_free() end
     hl.exec_cmd(P.launcher_cmd, { workspace = show and "1" or "1 silent" })
 end
 
@@ -472,6 +473,7 @@ function P.set_profile(p, which)
         close_launcher()
     end
     save()
+    P.tidy_soon()
     return p
 end
 
@@ -606,13 +608,125 @@ end
 -- themselves, or whose last window they closed): Hyprland would drop it as
 -- it is left, and stepping through the workspaces would lose it. Kept by a
 -- persistent rule, one per monitor; another one taking its place, or
--- windows coming onto it, let it go.
+-- windows coming onto it, let it go. A setting (P.keep_last).
+if P.keep_last == nil then P.keep_last = true end
+-- Empty workspaces between others go, those after them move up (a setting).
+if P.tidy_desks == nil then P.tidy_desks = true end
 P.kept = P.kept or {}
 P.ws_on = P.ws_on or {}
 local function let_go(name)
     local k = P.kept[name]
     if k then pcall(function() k.rule:set_enabled(false) end) end
     P.kept[name] = nil
+end
+
+local function keep(name, id)
+    P.kept[name] = { id = id, rule = hl.workspace_rule({ workspace = tostring(id), monitor = name, persistent = true }) }
+end
+
+-- Another number for a workspace, its windows and their places as they are.
+local function renumber(id, to)
+    local name
+    for n, k in pairs(P.kept) do
+        if k.id == id then name = n end
+    end
+    -- The rule is by the number: it would make the old one again.
+    if name then let_go(name) end
+    if hl.get_workspace(id) then hl.dispatch(hl.dsp.workspace.change_id({ workspace = id, id = to })) end
+    if name then keep(name, to) end
+    for n, on in pairs(P.ws_on) do
+        if on == id then P.ws_on[n] = to end
+    end
+end
+
+-- The numbers without gaps. A monitor with the game profile keeps its own
+-- (and 1 is the launcher's then), so do the config's persistent ones; an
+-- empty one on screen stays till it is left.
+local function tidy()
+    if not P.tidy_desks or P.desks_held then return end
+    local fixed, move = {}, {}
+    if P.any_game() then fixed[1] = true end
+    for _, ws in ipairs(hl.get_workspaces()) do
+        local id, mon = ws.id, ws.monitor
+        if id and id > 0 and mon and not is_special(ws) then
+            local k = P.kept[mon.name]
+            local kept = k ~= nil and k.id == id
+            if is_game(mon) or (ws.is_persistent and not kept) then
+                fixed[id] = true
+            elseif kept or ws.visible or ws.windows > 0 then
+                move[#move + 1] = id
+            end
+        end
+    end
+    table.sort(move)
+    local to = 0
+    for _, id in ipairs(move) do
+        to = to + 1
+        while fixed[to] do to = to + 1 end
+        if to < id then renumber(id, to) else to = id end
+    end
+end
+
+-- The last workspace of a monitor went while another was on screen (its
+-- windows closed or were carried away): kept as well, made anew. Known by
+-- what was last before: Hyprland tells only that some workspace is gone.
+P.last_ws = {}
+local function last_ones()
+    local last = {}
+    for _, ws in ipairs(hl.get_workspaces()) do
+        local mon = ws.monitor
+        if mon and ws.id and ws.id > 0 and not is_game(mon) then last[mon.name] = math.max(last[mon.name] or 0, ws.id) end
+    end
+    return last
+end
+
+local function keep_lost()
+    if not P.keep_last then return end
+    for name, id in pairs(last_ones()) do
+        local was = P.last_ws[name]
+        if was and was > id and not P.kept[name] and not hl.get_workspace(was) then keep(name, was) end
+    end
+end
+
+-- A little later: windows come and go in a row, and never from within
+-- Hyprland's own event.
+local function tidy_soon()
+    if P.tidying then P.tidying:set_enabled(false) end
+    P.tidying = hl.timer(function()
+        local ok, err = pcall(function()
+            if not P.desks_held then
+                keep_lost()
+                tidy()
+                P.last_ws = last_ones()
+            end
+        end)
+        if not ok then print("pad-shell: tidy: " .. tostring(err)) end
+    end, { timeout = 120, type = "oneshot" })
+end
+P.tidy_soon = tidy_soon
+
+-- The task view is up: it knows the workspaces by their numbers.
+function P.hold_desks(on)
+    P.desks_held = on or nil
+    if not on then tidy_soon() end
+end
+
+-- The settings (src/theme.rs).
+function P.desks(tidied, last)
+    P.tidy_desks, P.keep_last = tidied, last
+    if not last then
+        for name in pairs(P.kept) do let_go(name) end
+    end
+    tidy_soon()
+end
+
+-- The launcher asked for in the PC profile: workspace 1 is its own, those
+-- there before it move on by one.
+function P.first_desk_free()
+    if not P.tidy_desks or #hl.get_workspace_windows(1) == 0 then return end
+    local last = 1
+    while hl.get_workspace(last + 1) do last = last + 1 end
+    for id = last, 1, -1 do renumber(id, id + 1) end
 end
 
 local function keep_left(ws)
@@ -633,11 +747,11 @@ local function keep_left(ws)
     end
     local k = P.kept[name]
     if k and ((count[k.id] or 0) > 0 or k.id < last) then let_go(name) end
-    if not was or was == id or was <= 0 or is_game(mon) then return end
+    if not P.keep_last or not was or was == id or was <= 0 or is_game(mon) then return end
     if (count[was] or 0) > 0 or was < last or was <= 1 then return end
     if P.kept[name] and P.kept[name].id == was then return end
     let_go(name)
-    P.kept[name] = { id = was, rule = hl.workspace_rule({ workspace = tostring(was), monitor = name, persistent = true }) }
+    keep(name, was)
 end
 
 -- (Re)install hooks: a reload must not leave the old ones behind.
@@ -647,6 +761,10 @@ P.subs = {
     hl.on("window.open", fit_soon),
     hl.on("window.active", fit_soon),
     hl.on("workspace.active", keep_left),
+    hl.on("workspace.active", tidy_soon),
+    hl.on("workspace.removed", tidy_soon),
+    hl.on("window.close", tidy_soon),
+    hl.on("window.move_to_workspace", tidy_soon),
     hl.on("window.open", function(win)
         local ok, addr = pcall(function() return win.address end)
         if ok and addr and P.layout_prev ~= addr then P.win_layout[addr] = nil end
@@ -690,6 +808,8 @@ P.look()
 home()
 P.spread()
 save()
+P.desks_held = nil
+tidy_soon()
 bind_touch()
 -- The keyboard's chords, as the shell wrote them last (src/hotkeys.rs).
 pcall(dofile, (state_file:gsub("profile$", "keys.lua")))

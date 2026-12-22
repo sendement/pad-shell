@@ -303,26 +303,18 @@ fn label(a: Action) -> &'static str {
     }
 }
 
-/// Next/previous occupied workspace on the focused monitor, wrapping
-/// around from the last to the first.
+/// Next/previous workspace on the focused monitor (those the dock shows),
+/// wrapping around from the last to the first.
 async fn cycle(h: &mut Hypr, step: i64) -> Result<()> {
     let active = h.json("activeworkspace").await?;
     let cur = active["id"].as_i64().unwrap_or(1);
-    let mon = active["monitor"].as_str().unwrap_or_default().to_owned();
-    let mut ids: Vec<i64> = h
-        .json("workspaces")
-        .await?
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter(|w| w["monitor"].as_str() == Some(mon.as_str()))
-                .filter(|w| w["windows"].as_i64().unwrap_or(0) > 0 || w["ispersistent"].as_bool() == Some(true) || w["id"].as_i64() == Some(cur))
-                .filter_map(|w| w["id"].as_i64())
-                .filter(|id| *id > 0) // no special workspaces
-                .collect()
-        })
-        .unwrap_or_default();
-    ids.sort();
+    let (spaces, mons) = (h.json("workspaces").await?, h.json("monitors").await?);
+    let here = mons.as_array().and_then(|a| a.iter().position(|m| m["name"] == active["monitor"]));
+    let ids: Vec<i64> = crate::desks::list(&spaces, &mons, crate::config::Config::load().desks_tidy)
+        .iter()
+        .filter(|d| Some(d.mon) == here)
+        .map(|d| d.id)
+        .collect();
     if ids.len() < 2 {
         return Ok(());
     }
@@ -481,7 +473,8 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
     let cur = mon["activeWorkspace"]["id"].as_i64().unwrap_or(1);
     let clients = h.json("clients").await?;
     let clients = clients.as_array().cloned().unwrap_or_default();
-    let all = h.json("workspaces").await?.as_array().cloned().unwrap_or_default();
+    let told = h.json("workspaces").await?;
+    let all = told.as_array().cloned().unwrap_or_default();
     let taken: Vec<i64> = all.iter().filter_map(|w| w["id"].as_i64()).collect();
     let spaces = all.clone();
     let mut wss: Vec<serde_json::Value> = all
@@ -501,9 +494,17 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
             mons.as_array().into_iter().flatten().filter(|m| m["mirrorOf"].as_str().is_none_or(|s| s == "none")).collect();
         order.sort_by_key(|m| (m["focused"].as_bool() != Some(true), m["x"].as_i64(), m["y"].as_i64()));
         let desk_mons: Vec<crate::switcher::DeskMon> = order.iter().map(|m| desk_mon(m)).collect();
+        let tidy = crate::config::Config::load().desks_tidy;
+        // Those with nothing on them, by monitor as told: by ours.
+        let empty: Vec<(i64, usize)> = crate::desks::list(&told, &mons, tidy)
+            .iter()
+            .filter(|d| d.empty)
+            .filter_map(|d| Some((d.id, order.iter().position(|m| m["name"] == mons[d.mon]["name"])?)))
+            .collect();
         let on: std::collections::HashMap<i64, usize> = spaces
             .iter()
             .filter_map(|w| Some((crate::hypr::ws_id(w)?, order.iter().position(|m| m["name"] == w["monitor"])?)))
+            .chain(empty.iter().copied())
             .chain(desk_mons.iter().enumerate().map(|(i, m)| (m.active, i)))
             .filter(|(id, _)| *id != 0)
             .collect();
@@ -546,7 +547,7 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
             mscale,
             (mon["physicalWidth"].as_f64().unwrap_or(0.0), mon["physicalHeight"].as_f64().unwrap_or(0.0)),
         );
-        return Ok(Open { output, screen, cards, current, ui, grid: Some(crate::switcher::GridOpen { cur, taken, mons: desk_mons, on }) });
+        return Ok(Open { output, screen, cards, current, ui, grid: Some(crate::switcher::GridOpen { cur, taken, mons: desk_mons, on, empty: empty.iter().map(|e| e.0).collect(), tidy }) });
     }
     for w in wss {
         let ws = w["id"].as_i64().unwrap_or(0);

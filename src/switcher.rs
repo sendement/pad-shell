@@ -115,6 +115,10 @@ pub struct GridOpen {
     pub mons: Vec<DeskMon>,
     /// Which of them each workspace is on.
     pub on: HashMap<i64, usize>,
+    /// Desks with nothing on them, in the row all the same.
+    pub empty: Vec<i64>,
+    /// Empty ones go by themselves, the rest moving up.
+    pub tidy: bool,
 }
 
 /// A monitor as the task view needs it.

@@ -26,6 +26,10 @@ pub(super) struct Grid {
     pub cur: i64,
     /// Every workspace id in use (all monitors), for a new desk's id.
     pub taken: Vec<i64>,
+    /// Desks with nothing on them, in the row all the same; without `tidy`
+    /// also those left empty meanwhile.
+    pub empty: Vec<i64>,
+    pub tidy: bool,
     /// The desk whose windows are in the grid.
     pub view: i64,
     pub focus: Spot,
@@ -75,13 +79,15 @@ const HINT: f32 = 13.0;
 
 impl Grid {
     pub fn new(cards: &[Card], open: GridOpen, focus: Option<usize>) -> Grid {
-        let GridOpen { cur, taken, mons, on } = open;
+        let GridOpen { cur, taken, mons, on, empty, tidy } = open;
         let mut g = Grid {
             mons,
             on,
             desks: Vec::new(),
             cur,
             taken,
+            empty,
+            tidy,
             view: cur,
             focus: Spot::New(0),
             shown: HashMap::new(),
@@ -126,7 +132,7 @@ impl Grid {
 
     /// A new desk on monitor `m`.
     fn new_on(&mut self, m: usize) -> i64 {
-        let ws = self.free();
+        let ws = self.free(m);
         self.on.insert(ws, m);
         ws
     }
@@ -136,6 +142,14 @@ impl Grid {
         let mut d: Vec<i64> = cards.iter().map(|c| c.ws).collect();
         d.push(self.cur);
         d.extend(self.mons.iter().map(|m| m.active).filter(|&a| a > 0));
+        if !self.tidy {
+            // One left empty in between stays in the row.
+            let last = d.iter().copied().max().unwrap_or(0);
+            let left = self.desks.iter().copied().filter(|ws| (1..last).contains(ws) && !d.contains(ws));
+            let left: Vec<i64> = left.filter(|&ws| !self.mons.get(self.mon_of(ws)).is_some_and(|m| m.game)).collect();
+            d.extend(left);
+        }
+        d.extend(&self.empty);
         // The hidden one last on its monitor.
         d.sort_by_key(|&ws| (self.mon_of(ws), ws < 0, ws));
         d.dedup();
@@ -145,9 +159,13 @@ impl Grid {
         }
     }
 
-    /// An id for a new desk: the lowest not in use (1 is the launcher's).
-    pub fn free(&self) -> i64 {
-        (2..).find(|i| !self.taken.contains(i) && !self.desks.contains(i)).unwrap_or(2)
+    /// An id for a new desk on monitor `m`: after all the others; where the
+    /// game profile is, the lowest not in use (1 is the launcher's).
+    pub fn free(&self, m: usize) -> i64 {
+        if self.mons.get(m).is_some_and(|m| m.game) {
+            return (2..).find(|i| !self.taken.contains(i) && !self.desks.contains(i)).unwrap_or(2);
+        }
+        self.taken.iter().chain(&self.desks).copied().max().unwrap_or(0).max(0) + 1
     }
 
     pub fn in_view(&self, cards: &[Card]) -> Vec<usize> {
@@ -427,7 +445,7 @@ impl Ui {
                 } else {
                     s.phase = Phase::Held(window.unwrap_or(usize::MAX));
                     let window = window.map(|i| s.cards[i].address.clone());
-                    let monitor = (!g.desks.contains(&ws)).then(|| g.mons.get(g.mon_of(ws)).map(|m| m.name.clone())).flatten();
+                    let monitor = (!g.taken.contains(&ws) || !g.desks.contains(&ws)).then(|| g.mons.get(g.mon_of(ws)).map(|m| m.name.clone())).flatten();
                     let _ = self.reply.send(Reply::Choose { ws, window, monitor });
                 }
             }
@@ -479,7 +497,7 @@ impl Ui {
             return;
         }
         let ws = g.landing(&s.cards, ws);
-        let monitor = (!g.desks.contains(&ws)).then(|| g.mons.get(g.mon_of(ws)).map(|m| m.name.clone())).flatten();
+        let monitor = (!g.taken.contains(&ws) || !g.desks.contains(&ws)).then(|| g.mons.get(g.mon_of(ws)).map(|m| m.name.clone())).flatten();
         let _ = self.reply.send(Reply::MoveTo { address: s.cards[i].address.clone(), ws, monitor });
         crate::sfx::play(crate::sfx::Sound::Activate);
         s.cards[i].ws = ws;

@@ -110,6 +110,15 @@ pub struct Device {
     pub pair: Option<(u8, bool)>,
 }
 
+/// A workspace on the dock.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Space {
+    pub id: i64,
+    pub empty: bool,
+    /// The icon of the program used last there (only if icons are shown).
+    pub pic: Option<crate::icons::Pic>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Mon {
     pub name: String,
@@ -118,8 +127,8 @@ pub struct Mon {
     pub scale: f32,
     /// A full-screen window is in front.
     pub fullscreen: bool,
-    /// Its workspaces with windows (and the one shown), and that one.
-    pub spaces: Vec<i64>,
+    /// Its workspaces in a row (src/desks.rs), and the one shown.
+    pub spaces: Vec<Space>,
     pub active: i64,
     /// There are windows on the hidden desk; it is over this monitor's.
     pub hidden: bool,
@@ -161,6 +170,8 @@ pub struct Data {
     pub margin: f32,
     /// The workspaces' dots, times their size.
     pub spaces_size: f32,
+    /// How they look, of `desks::STYLES`.
+    pub spaces_style: String,
     /// The clock: 12 hours, seconds, the date beside it.
     pub clock_12: bool,
     pub clock_secs: bool,
@@ -622,15 +633,17 @@ fn monitors(cfg: &Config) -> (Vec<Mon>, usize) {
     let get = |what: &str| -> Option<serde_json::Value> {
         serde_json::from_str(&crate::hypr::request_blocking(&format!("j/{what}")).ok()?).ok()
     };
-    let (Some(mons), Some(clients)) = (get("monitors"), get("clients")) else { return (Vec::new(), 0) };
-    let clients = clients.as_array().cloned().unwrap_or_default();
-    let spaces = get("workspaces").and_then(|w| w.as_array().cloned()).unwrap_or_default();
+    let (Some(mons), Some(told)) = (get("monitors"), get("clients")) else { return (Vec::new(), 0) };
+    let desks = crate::desks::list(&get("workspaces").unwrap_or_default(), &mons, cfg.desks_tidy);
+    let icons = cfg.bar_spaces_style == "icons";
+    let clients = told.as_array().cloned().unwrap_or_default();
     let focused = mons.as_array().and_then(|a| a.iter().position(|m| m["focused"] == true)).unwrap_or(0);
     let all = mons
         .as_array()
         .map(|a| {
             a.iter()
-                .map(|m| {
+                .enumerate()
+                .map(|(i, m)| {
                     let f = |k: &str| m[k].as_f64().unwrap_or(0.0);
                     let ws = m["activeWorkspace"]["id"].as_i64();
                     let special = crate::hypr::ws_id(&m["specialWorkspace"]);
@@ -639,23 +652,21 @@ fn monitors(cfg: &Config) -> (Vec<Mon>, usize) {
                         (w == ws || (special.is_some() && w == special)) && c["fullscreen"].as_i64() == Some(2)
                     });
                     let name = m["name"].as_str().unwrap_or_default().to_owned();
-                    let mut ids: Vec<i64> = spaces
+                    let spaces = desks
                         .iter()
-                        .filter(|w| w["monitor"].as_str() == Some(name.as_str()))
-                        .filter(|w| w["windows"].as_i64().unwrap_or(0) > 0 || w["ispersistent"].as_bool() == Some(true) || w["id"].as_i64() == ws)
-                        .filter_map(|w| w["id"].as_i64())
-                        .filter(|id| *id > 0)
+                        .filter(|d| d.mon == i)
+                        .map(|d| Space {
+                            id: d.id,
+                            empty: d.empty,
+                            pic: icons.then(|| crate::cards::wins_on(&told, d.id)).and_then(|w| crate::cards::icon(&w.first()?.class)),
+                        })
                         .collect();
-                    if let Some(a) = ws.filter(|a| *a > 0 && !ids.contains(a)) {
-                        ids.push(a);
-                    }
-                    ids.sort();
                     Mon {
                         ui: cfg.ui_scale((f("width"), f("height")), f("scale").max(0.1), (f("physicalWidth"), f("physicalHeight"))),
                         name,
                         scale: f("scale").max(0.1) as f32,
                         fullscreen,
-                        spaces: ids,
+                        spaces,
                         active: ws.unwrap_or(0),
                         hidden: clients.iter().any(|c| crate::hypr::ws_id(&c["workspace"]).is_some_and(|i| i < 0)),
                         hidden_on: special.is_some(),
@@ -692,6 +703,7 @@ fn gather(devices: Vec<Device>) -> Data {
         bubble: cfg.bar_style == "bubble",
         margin: cfg.theme_margin.clamp(0.0, 60.0),
         spaces_size: cfg.bar_spaces_size.clamp(0.5, 2.5),
+        spaces_style: cfg.bar_spaces_style.clone(),
         clock_12: cfg.clock_12,
         clock_secs: cfg.clock_secs,
         clock_date: cfg.clock_date.clone(),
@@ -873,7 +885,7 @@ fn gather_loop(tx: channel::Sender<Cmd>) {
                         }
                         if matches!(
                             what,
-                            "fullscreen" | "workspacev2" | "focusedmonv2" | "activespecialv2" | "monitoraddedv2"
+                            "fullscreen" | "workspacev2" | "createworkspacev2" | "destroyworkspacev2" | "changeworkspaceid" | "focusedmonv2" | "activespecialv2" | "monitoraddedv2"
                                 | "monitorremovedv2" | "activelayout" | "closewindow" | "openwindow" | "movewindowv2"
                         ) && wake_tx.send(()).is_err()
                         {
@@ -1465,25 +1477,117 @@ fn island(d: &Data, id: &str) -> bool {
     !FOR_MOUSE.contains(&id) && d.islands.iter().any(|i| i == id)
 }
 
-/// The workspaces' dots from `x` (left edge) at mid-height `y`: each one's
-/// workspace and rectangle (to click), the shown one long.
-fn dots(d: &Data, lk: Look, x: f32, y: f32) -> Vec<(i64, bool, Rect)> {
+/// A workspace as drawn: its number (-1 the hidden desk), whether it is the
+/// one shown, whether nothing is there, its place (to click).
+struct Mark {
+    id: i64,
+    on: bool,
+    empty: bool,
+    r: Rect,
+}
+
+/// The workspaces from `x` (left edge) at mid-height `y`.
+fn marks(d: &Data, lk: Look, x: f32, y: f32) -> Vec<Mark> {
     let Some(m) = d.monitors.get(lk.mon).or(d.monitors.first()) else { return Vec::new() };
     let fs = (11.0 + 4.0 * lk.big) * lk.ui;
     let r = fs * 0.28 * d.spaces_size;
+    // Digits and icons fill the dock's height sooner than dots do.
+    let side = fs * 1.35 * d.spaces_size.min(1.15 + 0.3 * lk.big);
+    // Of one: its size, shown or not; and the room between them.
+    let (size, gap): (fn(bool, f32, f32) -> egui::Vec2, f32) = match d.spaces_style.as_str() {
+        "squares" => (|_, r, _| vec2(r * 2.2, r * 2.2), r * 1.2),
+        "lines" => (|on, r, _| vec2(if on { r * 7.0 } else { r * 4.0 }, r * 0.95), r * 1.2),
+        "numbers" => (|_, _, side| vec2(side, side), side * 0.12),
+        "icons" => (|_, _, side| vec2(side * 1.1, side * 1.1), side * 0.15),
+        _ => (|on, r, _| vec2(if on { r * 4.6 } else { r * 2.0 }, r * 2.0), r * 1.4),
+    };
     let mut at = x;
     let mut out = Vec::new();
-    for &id in &m.spaces {
-        let on = id == m.active;
-        let w = if on { r * 4.6 } else { r * 2.0 };
-        out.push((id, on, Rect::from_min_size(pos2(at, y - r), vec2(w, r * 2.0))));
-        at += w + r * 1.4;
+    let mut put = |id: i64, on: bool, empty: bool, size: egui::Vec2, gap: f32| {
+        out.push(Mark { id, on, empty, r: Rect::from_min_size(pos2(at, y - size.y / 2.0), size) });
+        at += size.x + gap;
+    };
+    if d.spaces_style == "count" {
+        if let Some(s) = m.spaces.iter().find(|s| s.id == m.active) {
+            let chars = count(m).chars().count() as f32;
+            put(s.id, true, s.empty, vec2(side * 0.42 * chars, side), r);
+        }
+    } else {
+        for s in &m.spaces {
+            let on = s.id == m.active;
+            put(s.id, on, s.empty, size(on, r, side), gap);
+        }
     }
     // The hidden desk: a ring after them.
     if m.hidden {
-        out.push((-1, m.hidden_on, Rect::from_min_size(pos2(at + r * 0.8, y - r), vec2(r * 2.0, r * 2.0))));
+        at += r * 0.8;
+        out.push(Mark { id: -1, on: m.hidden_on, empty: false, r: Rect::from_min_size(pos2(at, y - r), vec2(r * 2.0, r * 2.0)) });
     }
     out
+}
+
+/// "2 / 5": the one shown by its place in the row.
+fn count(m: &Mon) -> String {
+    let i = m.spaces.iter().position(|s| s.id == m.active).map_or(0, |i| i + 1);
+    format!("{i} / {}", m.spaces.len())
+}
+
+const SPACE_ON: Color32 = Color32::from_rgb(150, 190, 255);
+
+fn paint_mark(p: &egui::Painter, d: &Data, m: &Mon, k: &Mark) {
+    let (r, c) = (k.r, k.r.center());
+    let col = match (k.on, k.empty) {
+        (true, _) => SPACE_ON,
+        (_, false) => Color32::from_white_alpha(130),
+        (_, true) => Color32::from_white_alpha(80),
+    };
+    if k.id < 0 {
+        let w = r.height() * 0.22;
+        p.circle_stroke(c, r.height() / 2.0 - w / 2.0, Stroke::new(w, col));
+        return;
+    }
+    let digits = |t: String, size: f32, col: Color32| {
+        // By their own middle: a line's has room for tails below.
+        let g = p.layout_no_wrap(t, FontId::proportional(size), col);
+        p.galley(c - g.mesh_bounds.center().to_vec2(), g, col);
+    };
+    match d.spaces_style.as_str() {
+        // Nothing there: an outline.
+        "squares" if k.empty && !k.on => {
+            let w = (r.height() * 0.16).max(1.0);
+            p.rect_stroke(r, r.height() * 0.25, Stroke::new(w, col), egui::StrokeKind::Inside);
+        }
+        "squares" => {
+            p.rect_filled(r, r.height() * 0.25, col);
+        }
+        "numbers" => {
+            if k.on {
+                p.rect_filled(r, r.height() * 0.3, SPACE_ON);
+            }
+            let ink = if k.on { Color32::from_rgb(20, 24, 34) } else if k.empty { Color32::from_white_alpha(95) } else { FG };
+            digits(k.id.to_string(), r.height() * if k.id > 9 { 0.62 } else { 0.76 }, ink);
+        }
+        "count" => digits(count(m), r.height() * 0.76, FG),
+        "icons" => {
+            if k.on {
+                p.rect_filled(r, r.height() * 0.28, Color32::from_white_alpha(38));
+            }
+            match m.spaces.iter().find(|s| s.id == k.id).and_then(|s| s.pic.as_ref()) {
+                Some(pic) => PICS.with(|t| t.borrow_mut().paint(p, pic, r.shrink(r.width() * 0.13))),
+                // Nothing there, or a program with no icon.
+                None if k.empty => {
+                    p.circle_filled(c, r.width() * 0.14, col);
+                }
+                None => digits(k.id.to_string(), r.height() * 0.68, FG),
+            }
+        }
+        // Dots and lines.
+        _ if k.empty && !k.on && d.spaces_style != "lines" => {
+            let w = (r.height() * 0.2).max(1.0);
+            p.circle_stroke(c, r.height() / 2.0 - w / 2.0, Stroke::new(w, col));
+        }
+        _ => pill(p, r, if k.empty && !k.on { Color32::from_white_alpha(50) } else { col }),
+    }
 }
 
 thread_local! {
@@ -1574,22 +1678,17 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
             icon * 1.2
         }
         "spaces" => {
-            let all = dots(d, lk, x, y);
-            if all.len() < 2 {
+            let all = marks(d, lk, x, y);
+            let Some(m) = d.monitors.get(lk.mon).or(d.monitors.first()) else { return 0.0 };
+            if m.spaces.len() < 2 && !m.hidden {
                 return 0.0;
             }
             if !measure {
-                for (id, on, r) in &all {
-                    let c = if *on { Color32::from_rgb(150, 190, 255) } else { Color32::from_white_alpha(120) };
-                    if *id < 0 {
-                        let w = r.height() * 0.22;
-                        p.circle_stroke(r.center(), r.height() / 2.0 - w / 2.0, egui::Stroke::new(w, c));
-                        continue;
-                    }
-                    pill(p, *r, c);
+                for k in &all {
+                    paint_mark(p, d, m, k);
                 }
             }
-            all.last().map_or(0.0, |l| l.2.right() - x)
+            all.last().map_or(0.0, |l| l.r.right() - x)
         }
         "mode" => {
             // The pad's mode, of no pad.
@@ -1860,7 +1959,7 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
             }
             // Each dot first: what a click finds before the whole.
             if which == Hit::Spaces {
-                for (ws, _, r) in dots(d, lk, x, y) {
+                for Mark { id: ws, r, .. } in marks(d, lk, x, y) {
                     hits.push((Hit::Space(ws), Rect::from_min_max(pos2(r.left() - 3.0, y - h / 2.0), pos2(r.right() + 3.0, y + h / 2.0))));
                 }
             }
@@ -2073,8 +2172,8 @@ impl Bar {
         let step = self.wheeled.signum() as i64;
         self.wheeled = 0.0;
         let Some(m) = self.data.monitors.iter().find(|m| m.name == output) else { return };
-        let Some(i) = m.spaces.iter().position(|&w| w == m.active) else { return };
-        if let Some(&to) = m.spaces.get((i as i64 + step).max(0) as usize).filter(|&&w| w != m.active) {
+        let Some(i) = m.spaces.iter().position(|s| s.id == m.active) else { return };
+        if let Some(to) = m.spaces.get((i as i64 + step).max(0) as usize).map(|s| s.id).filter(|&w| w != m.active) {
             crate::actions::ask(crate::chord::Action::WsGo(to));
         }
     }

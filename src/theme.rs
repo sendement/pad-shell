@@ -364,6 +364,7 @@ pub fn apply_hypr() {
          PS_BLUR_PANEL:set_enabled({panel_any} and (not {shared} or PS_OVER == true)); \
          hl.config({{ general = {{ col = {{ active_border = \"{border}\" }} }} }}); \
          if padshell then padshell.pc_close_launcher = {close}; padshell.layout_per_window = {layouts} end; \
+         if padshell and padshell.desks then padshell.desks({tidy}, {keep_last}) end; \
          if padshell and padshell.pc_look then \
          padshell.pc_look.rounding = {rounding}; padshell.pc_look.border_size = {border_size}; padshell.pc_look.shadow = {shadow}; \
          padshell.pc_look.inactive_opacity = {inactive}; padshell.pc_look.dim = {dim}; \
@@ -378,6 +379,8 @@ pub fn apply_hypr() {
         close = cfg.pc_close_launcher,
         resize = cfg.pc_resize,
         layouts = cfg.layout_per_window,
+        tidy = cfg.desks_tidy,
+        keep_last = cfg.desks_keep_last,
         gaps = [("gaps_in", cfg.pc_gaps_in), ("gaps_out", cfg.pc_gaps_out)]
             .iter()
             .filter(|g| g.1 >= 0)

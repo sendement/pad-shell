@@ -7,6 +7,7 @@ use crate::chord::{Action, Btn, Dir, chord};
 use crate::config::{self, Config, Script};
 use crate::hypr::{lua_str, request_blocking};
 use crate::lenta::Lang;
+use crate::quick::Level;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -44,6 +45,10 @@ const ACTS: &[(&str, &str, &str, &str, Action)] = &[
     ("lock", "shell", "Lock", "Заблокировать", Action::Lock),
     ("screen_off", "shell", "Screen off", "Погасить экран", Action::ScreenOff),
     ("mic", "shell", "Microphone off or on", "Выключить или включить микрофон", Action::MicMute),
+    ("volume_up", "shell", "Louder", "Громче", Action::Level(Level::Speaker, 5)),
+    ("volume_down", "shell", "Quieter", "Тише", Action::Level(Level::Speaker, -5)),
+    ("light_up", "shell", "Brighter screen", "Экран ярче", Action::Level(Level::Brightness, 5)),
+    ("light_down", "shell", "Dimmer screen", "Экран темнее", Action::Level(Level::Brightness, -5)),
     ("fullscreen", "windows", "Full screen", "На весь экран", Action::Fullscreen),
     ("maximize", "windows", "Maximize, the dock stays", "Развернуть, док остаётся", Action::Maximize),
     ("last_window", "windows", "The window before", "Предыдущее окно", Action::LastWindow),
@@ -74,7 +79,7 @@ const ACTS: &[(&str, &str, &str, &str, Action)] = &[
 ];
 
 /// The chords a keyboard has from the start; those of hyprland.lua give way.
-const KEYS_SET: [(&str, &str); 37] = [
+const KEYS_SET: [(&str, &str); 39] = [
     ("SUPER + Tab", "switcher"),
     ("SUPER + SPACE", "layout"),
     ("SUPER + A", "panel"),
@@ -108,6 +113,8 @@ const KEYS_SET: [(&str, &str); 37] = [
     ("SUPER + O", "other_monitor"),
     ("SUPER + SHIFT + O", "send_monitor"),
     ("XF86AudioMicMute", "mic"),
+    ("XF86MonBrightnessUp", "light_up"),
+    ("XF86MonBrightnessDown", "light_down"),
     ("SUPER + ALT + T", "terminal"),
     ("SUPER + W", "browser"),
     ("SUPER + S", "hidden"),
@@ -226,6 +233,7 @@ const KEYS: &[(u32, &str, &str)] = &[
     (102, "Home", ""), (103, "Up", "↑"), (104, "Prior", "Page Up"), (105, "Left", "←"), (106, "Right", "→"), (107, "End", ""), (108, "Down", "↓"), (109, "Next", "Page Down"), (110, "Insert", ""), (111, "Delete", ""),
     (127, "Menu", ""), (163, "XF86AudioNext", "Следующий трек"), (164, "XF86AudioPlay", "Пауза"), (165, "XF86AudioPrev", "Прошлый трек"), (166, "XF86AudioStop", "Стоп"),
     (113, "XF86AudioMute", "Без звука"), (114, "XF86AudioLowerVolume", "Тише"), (115, "XF86AudioRaiseVolume", "Громче"), (140, "XF86Calculator", "Калькулятор"),
+    (224, "XF86MonBrightnessDown", "Экран темнее"), (225, "XF86MonBrightnessUp", "Экран ярче"),
     (155, "XF86Mail", "Почта"), (172, "XF86HomePage", "Браузер"), (217, "XF86Search", "Поиск"),
 ];
 
@@ -398,6 +406,7 @@ fn lua(cfg: &Config, me: &str, over: &[String], theirs: &[String]) -> String {
             // Held, the border goes on moving; the microphone also locked.
             let opts = match target.as_str() {
                 t if t.starts_with("resize_") => ", { repeating = true }",
+                "volume_up" | "volume_down" | "light_up" | "light_down" => ", { repeating = true, locked = true }",
                 "mic" => ", { locked = true }",
                 _ => "",
             };

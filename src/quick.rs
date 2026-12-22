@@ -192,9 +192,90 @@ fn outputs() -> Vec<Row> {
     crate::outs::rows()
 }
 
+/// Of the device's own screen.
 pub fn brightness() -> Option<f32> {
     let b = backlight()?;
     Some(number(b.join("brightness"))? / number(b.join("max_brightness"))?.max(1.0))
+}
+
+/// The screen the panel is on: the device's own, or a monitor asked by its
+/// cable. That is slow, and is done once each time the panel opens.
+#[derive(Default)]
+pub enum Light {
+    #[default]
+    Unknown,
+    Own,
+    Cable(crate::ddc::Monitor),
+    /// It cannot be told.
+    None(String),
+}
+
+/// Shared by the panel and the dock: they are to see each other's.
+pub static LIGHT: std::sync::Mutex<Light> = std::sync::Mutex::new(Light::Unknown);
+
+impl Light {
+    /// It may have been changed by the monitor's own buttons.
+    pub fn forget(&mut self) {
+        *self = Light::Unknown;
+    }
+
+    /// `own`: does that name go for a panel built in?
+    fn own(name: &str) -> bool {
+        ["eDP", "LVDS", "DSI"].iter().any(|p| name.starts_with(p))
+    }
+
+    /// The monitor in focus.
+    fn look(&mut self) {
+        let mons = screen::monitors();
+        match mons.iter().find(|m| m.focused).or(mons.first()) {
+            Some(m) => self.look_at(&m.name),
+            None => *self = Light::Own,
+        }
+    }
+
+    pub fn look_at(&mut self, name: &str) {
+        let same = match self {
+            Light::Unknown => false,
+            Light::Own => Self::own(name),
+            Light::Cable(c) => c.name == name,
+            Light::None(n) => n == name,
+        };
+        if same {
+            return;
+        }
+        *self = if Self::own(name) {
+            Light::Own
+        } else {
+            match crate::ddc::Monitor::open(name) {
+                Ok(c) => Light::Cable(c),
+                Err(e) => {
+                    log::info!("brightness of {name}: {e:#}");
+                    Light::None(name.to_owned())
+                }
+            }
+        };
+    }
+
+    pub fn level(&self) -> Option<f32> {
+        match self {
+            Light::Own => brightness(),
+            Light::Cable(c) => Some(c.level()),
+            _ => None,
+        }
+    }
+
+    pub fn set(&mut self, v: f32) -> (bool, String) {
+        match self {
+            Light::Cable(c) => match c.set(v.clamp(0.0, 1.0)) {
+                Ok(()) => (true, String::new()),
+                Err(e) => {
+                    log::warn!("brightness of {}: {e:#}", c.name);
+                    (false, "Монитор не принял яркость".into())
+                }
+            },
+            _ => set_level(Level::Brightness, v),
+        }
+    }
 }
 
 fn flips() -> Flips {
@@ -241,18 +322,40 @@ fn flip(f: Flip, on: bool) -> Result<(), String> {
     done.map_err(|e| format!("{e:#}"))
 }
 
-fn levels(old: &Levels, with_outputs: bool) -> Levels {
+/// How loud, and whether muted.
+pub fn sound(l: Level) -> Option<(f32, bool)> {
+    volume(&net::run("wpctl", &["get-volume", if l == Level::Mic { MIC } else { SPEAKER }]))
+}
+
+pub fn mute(l: Level, on: bool) -> (bool, String) {
+    net::act("wpctl", &["set-mute", if l == Level::Mic { MIC } else { SPEAKER }, if on { "1" } else { "0" }], 3)
+}
+
+/// When the panel last changed the sound: what is heard of it is its own.
+static SET: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+pub fn just_set() -> bool {
+    SET.lock().is_ok_and(|s| s.is_some_and(|t| t.elapsed() < Duration::from_millis(600)))
+}
+
+fn mark_set() {
+    if let Ok(mut s) = SET.lock() {
+        *s = Some(Instant::now());
+    }
+}
+
+fn levels(old: &Levels, light: Option<f32>, with_outputs: bool) -> Levels {
     Levels {
-        brightness: brightness(),
-        speaker: volume(&net::run("wpctl", &["get-volume", SPEAKER])),
-        mic: volume(&net::run("wpctl", &["get-volume", MIC])),
+        brightness: light,
+        speaker: sound(Level::Speaker),
+        mic: sound(Level::Mic),
         outputs: if with_outputs { outputs() } else { old.outputs.clone() },
         flips: flips(),
     }
 }
 
 pub fn set_level(l: Level, v: f32) -> (bool, String) {
-    let v = v.clamp(0.0, 1.0);
+    let v = v.max(0.0);
     let sound = |what| net::act("wpctl", &["set-volume", what, &format!("{v:.2}")], 3);
     match l {
         Level::Speaker => sound(SPEAKER),
@@ -261,7 +364,7 @@ pub fn set_level(l: Level, v: f32) -> (bool, String) {
             let Some(b) = backlight() else { return (false, "нет подсветки".into()) };
             let max = number(b.join("max_brightness")).unwrap_or(0.0);
             // Never quite black: there would be nothing to see it back by.
-            let raw = (max * v.max(0.01)).round().max(1.0) as u32;
+            let raw = (max * v.clamp(0.01, 1.0)).round().max(1.0) as u32;
             let name = b.file_name().unwrap_or_default().to_string_lossy().into_owned();
             net::act(
                 "busctl",
@@ -298,18 +401,30 @@ fn levels_loop(rx: Receiver<Do>, tell: impl Fn(News)) {
     let mut open = false;
     let mut now = Levels::default();
     let mut outputs_at: Option<Instant> = None;
+    let mut was = None;
     while let Some(all) = batch(&rx, open, Duration::from_millis(1000)) {
         for d in latest(all) {
             let (ok, msg) = match d {
                 Do::Open(o) => {
                     open = o;
                     outputs_at = None;
+                    LIGHT.lock().unwrap_or_else(|e| e.into_inner()).forget();
                     continue;
                 }
-                Do::Set(l, v) => set_level(l, v),
+                Do::Set(Level::Brightness, v) => {
+                    let mut light = LIGHT.lock().unwrap_or_else(|e| e.into_inner());
+                    light.look();
+                    light.set(v)
+                }
+                Do::Set(l, v) => {
+                    mark_set();
+                    let done = set_level(l, v.min(1.0));
+                    mark_set();
+                    done
+                }
                 Do::Mute(l, m) => {
-                    let what = if l == Level::Mic { MIC } else { SPEAKER };
-                    net::act("wpctl", &["set-mute", what, if m { "1" } else { "0" }], 3)
+                    mark_set();
+                    mute(l, m)
                 }
                 Do::Flip(f, on) => match flip(f, on) {
                     Ok(()) => continue,
@@ -332,7 +447,18 @@ fn levels_loop(rx: Receiver<Do>, tell: impl Fn(News)) {
             if with {
                 outputs_at = Some(Instant::now());
             }
-            now = levels(&now, with);
+            // The rest does not wait for the monitor to answer.
+            let mut light = LIGHT.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*light, Light::Unknown) {
+                now = levels(&now, None, with);
+                now.brightness = now.brightness.or(was);
+                tell(News::Levels(now.clone()));
+            }
+            light.look();
+            let own = light.level();
+            drop(light);
+            now = levels(&now, own, with);
+            was = now.brightness;
             tell(News::Levels(now.clone()));
         }
     }

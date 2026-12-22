@@ -93,6 +93,8 @@ pub enum Said {
     Lock(String, bool),
     /// The layout: from, to.
     Layout(String, String),
+    /// Sound or brightness, of the whole; muted.
+    Level(crate::quick::Level, f32, bool),
 }
 
 /// How long a chip stays.
@@ -100,7 +102,10 @@ const FLASH: Duration = Duration::from_millis(1500);
 
 struct Hint {
     what: Said,
+    /// It came; last told anew (the levels), and from what.
     since: Instant,
+    told: Instant,
+    from: f32,
     output: String,
     /// Its scale; the dock's (for the corners' size).
     ui: f32,
@@ -108,6 +113,25 @@ struct Hint {
     /// Its middle, logical px (None: the screen's), and at the bottom.
     mid: Option<f32>,
     bottom: bool,
+}
+
+impl Hint {
+    fn over(&self) -> bool {
+        self.told.elapsed() >= FLASH + HINT_FADE
+    }
+
+    /// The level as drawn: it runs to the new one.
+    fn level(&self) -> f32 {
+        let Said::Level(_, to, _) = self.what else { return 0.0 };
+        self.from + (to - self.from) * ease(self.told.elapsed().as_secs_f32() / 0.12)
+    }
+
+    /// The same level goes on: the chip stays where it is.
+    fn goes_on(&self, what: &Said, at: &Option<Place>) -> bool {
+        matches!((&self.what, what), (Said::Level(a, ..), Said::Level(b, ..)) if a == b)
+            && self.told.elapsed() < FLASH
+            && at.as_ref().is_none_or(|a| a.output == self.output)
+    }
 }
 
 static TO: Mutex<Option<channel::Sender<Cmd>>> = Mutex::new(None);
@@ -184,17 +208,18 @@ const HINT_FADE: Duration = Duration::from_millis(220);
 fn hint(p: &Painter, h: &Hint, size: Vec2) {
     let t = h.since.elapsed().as_secs_f32();
     let fade = HINT_FADE.as_secs_f32();
-    let k = ease((t / fade).min(((FLASH + HINT_FADE).as_secs_f32() - t) / fade).clamp(0.0, 1.0));
+    let k = ease((t / fade).min(((FLASH + HINT_FADE).as_secs_f32() - h.told.elapsed().as_secs_f32()) / fade).clamp(0.0, 1.0));
     let theme = crate::theme::get();
     let font = FontId::proportional(17.0);
     let parts: Vec<(String, Color32)> = match &h.what {
         Said::Lock(name, on) => vec![(name.clone(), if *on { FG } else { DIM })],
         Said::Layout(from, to) => vec![(from.clone(), DIM), ("  →  ".into(), DIM), (to.clone(), FG)],
+        Said::Level(..) => Vec::new(),
     };
     let galleys: Vec<_> = parts.into_iter().map(|(t, c)| p.layout_no_wrap(t, font.clone(), c)).collect();
     let text_w: f32 = galleys.iter().map(|g| g.size().x).sum();
     let dot = matches!(h.what, Said::Lock(..));
-    let w = text_w + 36.0 + if dot { 22.0 } else { 0.0 };
+    let w = if matches!(h.what, Said::Level(..)) { 270.0 } else { text_w + 36.0 + if dot { 22.0 } else { 0.0 } };
     let high = 40.0;
     let mid = h.mid.map_or(size.x / 2.0, |m| m / h.ui);
     let around = Around::of(&h.output, size * h.ui, h.ui);
@@ -227,6 +252,9 @@ fn hint(p: &Painter, h: &Hint, size: Vec2) {
             r
         }
     };
+    if let Said::Level(l, _, muted) = h.what {
+        return crate::panel::level(&p, r, l, h.level(), muted);
+    }
     let mut x = r.center().x - (w - 36.0) / 2.0;
     if let Said::Lock(_, on) = h.what {
         let c = pos2(x + 6.0, r.center().y);
@@ -539,6 +567,8 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
             Some(Duration::from_millis(4))
         } else if p.thumbs.any() {
             Some(p.thumbs.wait().min(Duration::from_millis(50)))
+        } else if p.hint.as_ref().is_some_and(|h| h.told.elapsed() < HINT_FADE || h.told.elapsed() > FLASH) {
+            Some(Duration::from_millis(4))
         } else if !p.toasts.is_empty() || p.list.is_some() || p.waiting.is_some() || p.hint.is_some() {
             Some(Duration::from_millis(50))
         } else {
@@ -558,7 +588,7 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
         }
         if let Some(h) = &p.hint {
             p.dirty = true;
-            if h.since.elapsed() >= FLASH + HINT_FADE {
+            if h.over() {
                 p.hint = None;
                 p.drop_surf(2);
             }
@@ -656,14 +686,21 @@ impl Popup {
                 }
                 self.dirty = true;
             }
+            Cmd::Hint { what, at } if self.hint.as_ref().is_some_and(|h| h.goes_on(&what, &at)) => {
+                if let Some(h) = &mut self.hint {
+                    h.from = h.level();
+                    (h.what, h.told) = (what, Instant::now());
+                }
+            }
             Cmd::Hint { what, at } => {
+                let from = if let Said::Level(_, v, _) = what { v } else { 0.0 };
                 let cfg = crate::config::Config::load();
                 let hint = match at {
-                    Some(at) => Hint { what, since: Instant::now(), output: at.output, ui: at.card, dock_ui: at.ui, mid: Some(at.x), bottom: at.bottom },
+                    Some(at) => Hint { what, since: Instant::now(), told: Instant::now(), from, output: at.output, ui: at.card, dock_ui: at.ui, mid: Some(at.x), bottom: at.bottom },
                     None => {
                         let Some((look, _)) = screen(&cfg) else { return };
                         let ui = crate::screen::named(&look.output).map_or(look.ui, |m| m.ui(&cfg, "card_zoom") * cfg.size_of("card_zoom"));
-                        Hint { what, since: Instant::now(), output: look.output, ui, dock_ui: look.ui, mid: None, bottom: true }
+                        Hint { what, since: Instant::now(), told: Instant::now(), from, output: look.output, ui, dock_ui: look.ui, mid: None, bottom: true }
                     }
                 };
                 if self.surfs[2].as_ref().is_none_or(|s| s.output != hint.output) {

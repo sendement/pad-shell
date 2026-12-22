@@ -8,6 +8,7 @@ mod backup;
 mod bar;
 mod btagent;
 mod cards;
+mod ddc;
 mod defaults;
 mod desks;
 mod devices;
@@ -54,6 +55,7 @@ mod off;
 mod tray;
 mod lenta_net;
 mod machine;
+mod osd;
 mod osk;
 mod pad;
 mod peek;
@@ -447,6 +449,7 @@ async fn main() -> anyhow::Result<()> {
     tune::spawn();
     saver::spawn();
     fans::spawn();
+    osd::spawn();
     outs::spawn();
     if let Err(e) = popup::spawn() {
         log::warn!("popups: {e:#}");
@@ -1101,7 +1104,7 @@ async fn main() -> anyhow::Result<()> {
             }
             match o {
                 // Locked: the power button may still put it to sleep.
-                Out::Do(a) if locked && a != Action::Sleep => log::debug!("locked: not {a:?}"),
+                Out::Do(a) if locked && !matches!(a, Action::Sleep | Action::Level(..)) => log::debug!("locked: not {a:?}"),
                 Out::Release if locked => {}
                 Out::Do(Action::ScreenOff) => {
                     // The panel's last frame goes first.

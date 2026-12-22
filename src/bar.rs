@@ -102,7 +102,38 @@ pub enum Hit {
     /// One workspace's dot, and the dots all (the wheel there).
     Space(i64),
     Spaces,
+    /// A third of it, under all of these: the wheel and drags (`ZONES`).
+    Zone(usize),
 }
+
+/// What a third of the dock does: id, words.
+pub const ZONES: &[(&str, &str, &str)] = &[
+    ("none", "Nothing", "Ничего"),
+    ("volume", "Volume", "Громкость"),
+    ("light", "Brightness", "Яркость"),
+    ("spaces", "Workspaces", "Рабочие столы"),
+    ("tracks", "Tracks", "Треки"),
+    ("mic", "Microphone", "Микрофон"),
+];
+
+/// A press on the dock: a click, unless it goes along.
+struct Drag {
+    /// The finger (`None`: the mouse).
+    id: Option<i32>,
+    surface: wl_surface::WlSurface,
+    start: f64,
+    /// Up to here it is done.
+    done: f64,
+    moved: bool,
+    zone: Option<usize>,
+}
+
+/// So far a press is a click, logical px at a dock's zoom of 1.
+const SLIP: f64 = 10.0;
+/// Along so much of the dock a level goes from nothing to all.
+const WHOLE: f64 = 320.0;
+/// A workspace or a track by so much.
+const LEAF: f64 = 90.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Device {
@@ -177,6 +208,8 @@ pub struct Data {
     pub spaces_size: f32,
     /// How they look, of `desks::STYLES`.
     pub spaces_style: String,
+    /// What its thirds do (`ZONES`).
+    pub zones: [String; 3],
     /// The clock: 12 hours, seconds, the date beside it.
     pub clock_12: bool,
     pub clock_secs: bool,
@@ -764,6 +797,7 @@ fn gather(devices: Vec<Device>) -> Data {
         margin: cfg.theme_margin.clamp(0.0, 60.0),
         spaces_size: cfg.bar_spaces_size.clamp(0.5, 2.5),
         spaces_style: cfg.bar_spaces_style.clone(),
+        zones: [&cfg.bar_zone_left, &cfg.bar_zone_mid, &cfg.bar_zone_right].map(Clone::clone),
         clock_12: cfg.clock_12,
         clock_secs: cfg.clock_secs,
         clock_date: cfg.clock_date.clone(),
@@ -1106,6 +1140,9 @@ struct Bar {
     over: Option<Which>,
     /// The wheel turned over the workspaces' dots, not yet a step.
     wheeled: f64,
+    drag: Option<Drag>,
+    /// A track was changed: one flick of the wheel is one.
+    track_at: Instant,
     compositor: CompositorState,
     layer_shell: LayerShell,
     gl: Gl,
@@ -1136,6 +1173,8 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
         pointer: None,
         over: None,
         wheeled: 0.0,
+        drag: None,
+        track_at: Instant::now(),
         compositor: CompositorState::bind(&globals, &qh)?,
         layer_shell: LayerShell::bind(&globals, &qh)?,
         gl,
@@ -2153,6 +2192,13 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
             hits.push((which, Rect::from_center_size(pos2(x + iw / 2.0, y), vec2(iw + gap, h))));
         }
     }
+    if how.full >= 1.0 && how.show >= 1.0 {
+        let r = Rect::from_center_size(pos2(w / 2.0, bar_mid), vec2(if d.bubble { w - mg * 2.0 } else { w }, h));
+        for (i, z) in d.zones.iter().enumerate().filter(|(_, z)| !matches!(z.as_str(), "" | "none")) {
+            debug_assert!(ZONES.iter().any(|k| k.0 == z));
+            hits.push((Hit::Zone(i), Rect::from_min_size(pos2(r.left() + r.width() / 3.0 * i as f32, r.top()), vec2(r.width() / 3.0, h))));
+        }
+    }
 }
 
 /// An arrow down in a ring, the ring filled so far.
@@ -2348,9 +2394,95 @@ impl Bar {
             Hit::Space(..0) => Action::Hidden,
             Hit::Space(ws) => Action::WsGo(ws),
             Hit::Layout => return next_layout(),
-            Hit::Pop(_) | Hit::Spaces => return,
+            Hit::Pop(_) | Hit::Spaces | Hit::Zone(_) => return,
         };
         crate::actions::ask(a);
+    }
+
+    /// The third of the dock there, and where a chip of it is to be.
+    fn zone_at(&self, surface: &wl_surface::WlSurface, x: f64) -> Option<(usize, popup::Place)> {
+        let s = self.surfs.iter().find(|s| s.layer.wl_surface() == surface)?;
+        let z = s.hits.iter().find_map(|h| match h.0 {
+            Hit::Zone(z) if (h.1.left()..h.1.right()).contains(&(x as f32)) => Some(z),
+            _ => None,
+        })?;
+        Some((z, popup::Place { output: s.output.clone(), ui: s.ui, card: self.data.card(&s.output), x: x as f32, bottom: s.bottom }))
+    }
+
+    /// The wheel turned over a third (10: a step; more: up or to the right).
+    fn turned(&mut self, zone: usize, at: popup::Place, by: f64) {
+        use crate::quick::Level;
+        let level = match self.data.zones[zone].as_str() {
+            "volume" => Level::Speaker,
+            "light" => Level::Brightness,
+            "mic" => Level::Mic,
+            // Down is on, as over the dots.
+            "spaces" => return self.wheel(&at.output, -by),
+            "tracks" => {
+                self.wheeled += by;
+                if self.wheeled.abs() >= 10.0 {
+                    if self.track_at.elapsed() > Duration::from_millis(500) {
+                        self.track_at = Instant::now();
+                        crate::actions::ask(crate::chord::Action::Media(if self.wheeled < 0.0 { "next" } else { "prev" }));
+                    }
+                    self.wheeled = 0.0;
+                }
+                return;
+            }
+            _ => return,
+        };
+        // What opens when pointed at would be under the chip.
+        popup::send(popup::Cmd::Hide);
+        crate::osd::nudge(level, (by * 0.005) as f32, Some(at));
+    }
+
+    fn pressed(&mut self, id: Option<i32>, surface: &wl_surface::WlSurface, x: f64) {
+        if self.drag.is_none() {
+            let zone = self.zone_at(surface, x).map(|z| z.0);
+            self.drag = Some(Drag { id, surface: surface.clone(), start: x, done: x, moved: false, zone });
+        }
+    }
+
+    fn dragged(&mut self, id: Option<i32>, x: f64) {
+        let Some(d) = self.drag.as_mut().filter(|d| d.id == id) else { return };
+        let (Some(zone), surface, start) = (d.zone, d.surface.clone(), d.start) else { return };
+        let Some((_, at)) = self.zone_at(&surface, start) else { return };
+        let ui = (at.ui as f64).max(0.1);
+        let Some(d) = self.drag.as_mut() else { return };
+        if !d.moved {
+            if (x - start).abs() < SLIP * ui {
+                return;
+            }
+            (d.moved, d.done) = (true, x);
+            self.wheeled = 0.0;
+            return;
+        }
+        let what = self.data.zones[zone].clone();
+        if matches!(what.as_str(), "spaces" | "tracks") {
+            // Pulled along: what is at the right comes from there.
+            let way = x - d.done;
+            if way.abs() >= LEAF * ui {
+                d.done = x;
+                self.wheeled = 0.0;
+                self.turned(zone, at, 10.0 * way.signum());
+            }
+        } else {
+            let by = (x - d.done) / (WHOLE * ui);
+            d.done = x;
+            if by != 0.0 {
+                self.turned(zone, at, by / 0.005);
+            }
+        }
+    }
+
+    /// Let go of: a click where it began, if it stayed there.
+    fn released(&mut self, id: Option<i32>) {
+        let Some(d) = self.drag.take_if(|d| d.id == id).filter(|d| !d.moved) else { return };
+        match self.icon_at(&d.surface, d.start) {
+            Some((Hit::Pop(which), at)) if id.is_some() => popup::send(popup::Cmd::Dock { which, at, tap: true }),
+            Some((h, at)) => self.click(h, &at.output),
+            None => {}
+        }
     }
 
     /// The wheel over the dots: the next workspace that way, no further.
@@ -2378,20 +2510,22 @@ impl TouchHandler for Bar {
         _: u32,
         _: u32,
         surface: wl_surface::WlSurface,
-        _: i32,
+        id: i32,
         p: (f64, f64),
     ) {
-        match self.icon_at(&surface, p.0) {
-            Some((Hit::Pop(which), at)) => popup::send(popup::Cmd::Dock { which, at, tap: true }),
-            Some((h, at)) => self.click(h, &at.output),
-            None => {}
-        }
+        self.pressed(Some(id), &surface, p.0);
     }
-    fn up(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, _: u32, _: i32) {}
-    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, _: i32, _: (f64, f64)) {}
+    fn up(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, _: u32, id: i32) {
+        self.released(Some(id));
+    }
+    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, id: i32, p: (f64, f64)) {
+        self.dragged(Some(id), p.0);
+    }
     fn shape(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64, _: f64) {}
     fn orientation(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64) {}
-    fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {}
+    fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
+        self.drag = self.drag.take().filter(|d| d.id.is_none());
+    }
 }
 
 impl PointerHandler for Bar {
@@ -2414,15 +2548,28 @@ impl Bar {
             let at = self.icon_at(&e.surface, e.position.0);
             match e.kind {
                 PointerEventKind::Press { button: LEFT, .. } => {
-                    if let Some((h, at)) = at {
-                        self.click(h, &at.output);
-                    }
+                    self.pressed(None, &e.surface, e.position.0);
                     continue;
                 }
-                PointerEventKind::Axis { vertical, .. } => {
+                PointerEventKind::Release { button: LEFT, .. } => {
+                    self.released(None);
+                    continue;
+                }
+                PointerEventKind::Motion { .. } if self.drag.as_ref().is_some_and(|d| d.id.is_none()) => {
+                    self.dragged(None, e.position.0);
+                    continue;
+                }
+                PointerEventKind::Axis { vertical, horizontal, .. } => {
+                    let steps = |a: &smithay_client_toolkit::seat::pointer::AxisScroll| match (a.value120, a.discrete) {
+                        (0, 0) => a.absolute,
+                        (0, d) => d as f64 * 10.0,
+                        (v, _) => v as f64 / 12.0,
+                    };
+                    let (v, h) = (steps(&vertical), steps(&horizontal));
                     if let Some((Hit::Space(_) | Hit::Spaces, place)) = &at {
-                        let by = if vertical.discrete != 0 { vertical.discrete as f64 * 10.0 } else { vertical.absolute };
-                        self.wheel(&place.output.clone(), by);
+                        self.wheel(&place.output.clone(), v);
+                    } else if let Some((zone, place)) = self.zone_at(&e.surface, e.position.0) {
+                        self.turned(zone, place, if v.abs() >= h.abs() { -v } else { h });
                     }
                     continue;
                 }

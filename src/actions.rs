@@ -228,6 +228,10 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
             h.eval(&format!("padshell.new_desk({a}, {to}, {m})")).await?;
             h.dispatch(&format!("hl.dsp.focus({{ window = {} }})", crate::hypr::lua_str(&format!("address:{address}")))).await
         }
+        Action::Level(l, by) => {
+            crate::osd::nudge(l, by as f32 / 100.0, None);
+            Ok(())
+        }
         Action::Media(what) => {
             crate::media::act("", what);
             Ok(())

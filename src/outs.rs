@@ -251,6 +251,9 @@ fn follow(was: &mut Was) {
     let out = child.stdout.take().expect("piped");
     std::thread::spawn(move || {
         for l in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            if l.contains(" sink #") || l.contains("server") {
+                crate::osd::heard();
+            }
             // "Event 'change' on card #53", "… on sink #61"; not streams.
             if (l.contains(" card ") || l.contains(" sink #") || l.contains("server")) && tx.send(()).is_err() {
                 break;

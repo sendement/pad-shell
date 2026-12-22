@@ -121,6 +121,8 @@ pub enum Action {
     LastWindow,
     /// The microphone off or on again.
     MicMute,
+    /// So many percent up or down.
+    Level(crate::quick::Level, i8),
     FloatToggle,
     Close,
     Osk,

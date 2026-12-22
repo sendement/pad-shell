@@ -4697,6 +4697,25 @@ fn small_tile(d: &mut Draw, r: Rect, w: W, name: &str, on: bool, icon: fn(&Paint
     d.hit(r, w, 14.0);
 }
 
+/// A level in a chip (`popup`): its sign, how far, in percent.
+pub fn level(p: &Painter, r: Rect, l: Level, v: f32, muted: bool) {
+    let at = pos2(r.left() + 24.0, r.center().y);
+    let c = if muted { BAD } else { FG };
+    match l {
+        Level::Brightness => sun_icon(p, at, 20.0, c),
+        Level::Speaker => speaker_icon(p, at, 20.0, c, muted),
+        Level::Mic => mic_icon(p, at, 20.0, c, muted),
+    }
+    let t = Rect::from_min_max(pos2(r.left() + 46.0, r.center().y - 3.0), pos2(r.right() - 62.0, r.center().y + 3.0));
+    p.rect_filled(t, 3.0, Color32::from_rgb(52, 57, 72));
+    let x = t.left() + t.width() * v.clamp(0.0, 1.0);
+    if x > t.left() + 1.0 {
+        p.rect_filled(Rect::from_min_max(t.min, pos2(x, t.bottom())), 3.0, if muted { Color32::from_rgb(92, 97, 112) } else { ACCENT });
+    }
+    let words = if muted { "выкл".to_owned() } else { format!("{:.0} %", v * 100.0) };
+    p.text(pos2(r.right() - 16.0, r.center().y), Align2::RIGHT_CENTER, words, FontId::proportional(14.0), if muted { BAD } else { FG });
+}
+
 fn slider(d: &mut Draw, r: Rect, l: Level, v: f32, muted: bool) {
     let t = track(r);
     let at = pos2(r.left() + 20.0, r.center().y);

@@ -596,6 +596,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         id if id == "shell_default" || id.starts_with("shell_free:") || id.starts_with("shell_shown:") => crate::off::set_shell(id, v),
         "panel_side" => set_side(id, v.as_str().unwrap_or("right")),
         "dash_side" => set_side(id, v.as_str().unwrap_or("bottom")),
+        "bar_zone_left" | "bar_zone_mid" | "bar_zone_right" => config::set(id, toml_edit::value(v.as_str().filter(|v| bar::ZONES.iter().any(|z| z.0 == *v)).unwrap_or("none"))),
         "bar_edge" => config::set(id, toml_edit::value(v.as_str().unwrap_or("top"))),
         "bar_tdp" => config::set(id, toml_edit::value(v.as_str().unwrap_or("limit"))),
         "clock_12" | "clock_secs" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(false))),
@@ -686,7 +687,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
             crate::theme::apply_hypr();
             r
         }
-        "pc_close_launcher" | "desks_tidy" | "desks_keep_last" | "pc_resize" | "layout_per_window" | "anim" => {
+        "pc_close_launcher" | "level_card" | "desks_tidy" | "desks_keep_last" | "pc_resize" | "layout_per_window" | "anim" => {
             let r = config::set(id, toml_edit::value(v.as_bool().unwrap_or(true)));
             crate::theme::apply_hypr();
             r
@@ -1369,6 +1370,14 @@ fn bar_page(l: &Lang) -> Value {
     }
     items.push(json!({ "type": "link", "page": "bar_over", "label": l.t("Over full-screen apps and games", "Поверх полноэкранных приложений и игр"), "value": shown(&cfg.bar_islands).to_string(),
         "hint": l.t("Islands in place of the bar", "Островки вместо панели") }));
+    items.push(json!({ "type": "header", "text": l.t("Wheel and drag on it", "Прокрутка и перетягивание на доке") }));
+    items.push(json!({ "type": "text", "text": l.t("The wheel, two fingers on a touchpad, or a drag along the dock", "Колесо, два пальца на тачпаде или перетягивание вдоль дока") }));
+    let zones: Vec<_> = bar::ZONES.iter().map(|z| json!({ "value": z.0, "label": l.t(z.1, z.2) })).collect();
+    for (id, en, ru, v) in [("bar_zone_left", "Left third", "Левая треть", &cfg.bar_zone_left), ("bar_zone_mid", "Middle", "Середина", &cfg.bar_zone_mid), ("bar_zone_right", "Right third", "Правая треть", &cfg.bar_zone_right)] {
+        items.push(json!({ "type": "choice", "id": id, "label": l.t(en, ru), "value": v, "options": zones, "disabled": !cfg.bar }));
+    }
+    items.push(json!({ "type": "toggle", "id": "level_card", "label": l.t("A card for volume and brightness", "Карточка громкости и яркости"), "value": cfg.level_card,
+        "hint": l.t("When they change past the control panel: here, by keys, by another program", "Когда их меняют не из панели: на доке, клавишами, другой программой") }));
     items.push(json!({ "type": "header", "text": l.t("Its menus: the tray, notifications and cards", "Меню лотка, уведомления и карточки") }));
     items.extend(sized(l, &cfg, "card_zoom", (50, 250), false));
     items.extend(shape(l, "list", &cfg.list_shape, &cfg.list_corners, &cfg, l.t("One with the dock bar they come from", "Одно целое с док-панелью, из которой выходят"), cfg.bar));

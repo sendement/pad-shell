@@ -191,6 +191,13 @@ pub struct Config {
     pub bar_order: Vec<String>,
     /// Items the user has placed or hidden: new ones not among them show.
     pub bar_seen: Vec<String>,
+    /// What the wheel and a drag do on the dock's left, middle and right
+    /// third: one of `bar::ZONES`.
+    pub bar_zone_left: String,
+    pub bar_zone_mid: String,
+    pub bar_zone_right: String,
+    /// A chip with the level when it changes past the panel.
+    pub level_card: bool,
     /// The workspaces' dots on the dock, times the built-in size.
     pub bar_spaces_size: f32,
     /// How they look: one of `desks::STYLES`.
@@ -520,6 +527,10 @@ impl Default for Config {
             bar_place: std::collections::HashMap::new(),
             bar_order: Vec::new(),
             bar_seen: Vec::new(),
+            bar_zone_left: "light".into(),
+            bar_zone_mid: "spaces".into(),
+            bar_zone_right: "volume".into(),
+            level_card: true,
             bar_spaces_size: 1.0,
             bar_spaces_style: "dots".into(),
             desks_tidy: true,

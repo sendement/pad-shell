@@ -11,6 +11,7 @@
 use crate::config::{Align, BarSide, Config};
 use crate::edge::{self, Corners};
 use crate::cards::Card;
+use crate::link::Way;
 use crate::popup::{self, Which};
 use crate::{notes, tray};
 use crate::switcher::{Gl, init_egl};
@@ -73,6 +74,7 @@ pub const ITEMS: &[(&str, &str, &str)] = &[
     ("layout", "Keyboard layout", "Раскладка клавиатуры"),
     ("update", "System update (while it runs)", "Обновление системы (пока идёт)"),
     ("notes", "Notifications", "Уведомления"),
+    ("net", "Network", "Сеть"),
     ("devices", "Bluetooth gear", "Bluetooth-аксессуары"),
     ("tdp", "TDP", "TDP"),
     ("battery", "Battery", "Батарея"),
@@ -99,6 +101,8 @@ pub enum Hit {
     Panel,
     /// The next keyboard layout.
     Layout,
+    /// The Wi-Fi page.
+    Net,
     /// One workspace's dot, and the dots all (the wheel there).
     Space(i64),
     Spaces,
@@ -187,6 +191,7 @@ pub struct Data {
     /// The saver is on.
     pub saver: bool,
     pub devices: Vec<Device>,
+    pub net: crate::link::Link,
     /// Of the monitor in focus; a dock draws its own (see `at`).
     pub game_profile: bool,
     pub monitors: Vec<Mon>,
@@ -784,6 +789,7 @@ fn gather(devices: Vec<Device>) -> Data {
         draw,
         saver: crate::saver::on(),
         devices,
+        net: crate::link::now(),
         game_profile: monitors.get(focused).is_none_or(|m| m.game),
         monitors,
         focused,
@@ -991,6 +997,7 @@ fn gather_loop(tx: channel::Sender<Cmd>) {
             }
         })
         .ok();
+    crate::link::spawn(nudge);
     let mut last = Data::default();
     let mut devs: (Vec<Device>, Option<Instant>) = (Vec::new(), None);
     loop {
@@ -1890,6 +1897,15 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
             }
             icon * 1.5 + gap + text(&format!("{pct} %"), x + icon * 1.5 + gap, col)
         }
+        "net" => {
+            if d.net.way == Way::None {
+                return 0.0;
+            }
+            if !measure {
+                net_icon(p, pos2(x + icon * 0.6, y), icon, d.net);
+            }
+            icon * 1.2
+        }
         "devices" => {
             let mut at = x;
             for (n, dev) in d.devices.iter().enumerate() {
@@ -1965,6 +1981,7 @@ pub fn mark(p: &egui::Painter, id: &str, c: Pos2, s: f32, col: Color32) {
             p.add(egui::Shape::closed_line(pts, st));
             p.circle_filled(v(0.0, 0.38), s * 0.09, col);
         }
+        "net" => crate::panel::wifi_icon(p, c, s, col, 100),
         "devices" => device_icon(p, c, s, "headset", col),
         "tdp" => crate::panel::bolt_icon(p, c, s, col),
         "battery" => battery_icon(p, c - vec2(s * 0.68, 0.0), s, 70, false, col),
@@ -2172,6 +2189,7 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
             "start" => Hit::Start,
             "panel" => Hit::Panel,
             "layout" => Hit::Layout,
+            "net" => Hit::Net,
             "spaces" => Hit::Spaces,
             _ => continue,
         };
@@ -2214,6 +2232,38 @@ fn update_icon(p: &egui::Painter, c: egui::Pos2, s: f32, pct: u8, col: Color32) 
     let v = |x: f32, y: f32| c + vec2(x, y) * s;
     p.line_segment([v(0.0, -0.2), v(0.0, 0.17)], Stroke::new(w, col));
     p.add(egui::Shape::line(vec![v(-0.15, 0.03), v(0.0, 0.18), v(0.15, 0.03)], Stroke::new(w, col)));
+}
+
+/// Arcs by the strength, or a plug; crossed out: not connected; amber: no
+/// internet behind it.
+fn net_icon(p: &egui::Painter, c: Pos2, s: f32, net: crate::link::Link) {
+    let col = if net.stuck { Color32::from_rgb(255, 200, 110) } else { FG };
+    let wifi = |col, arcs: u8| crate::panel::wifi_icon(p, c, s, col, [10, 30, 60, 100][arcs.min(3) as usize]);
+    match net.way {
+        Way::None => {}
+        Way::Wifi(n) => wifi(col, n),
+        Way::Joining => wifi(DIM, 1),
+        Way::Off | Way::Down => {
+            wifi(DIM, 3);
+            p.line_segment([c + vec2(-s * 0.5, -s * 0.5), c + vec2(s * 0.5, s * 0.5)], Stroke::new(s * 0.11, DIM));
+        }
+        Way::Wire => {
+            // A plug: its body, two contacts, the cable.
+            let st = Stroke::new((s * 0.11).max(1.3), col);
+            let body = Rect::from_min_max(c + vec2(-s * 0.32, -s * 0.18), c + vec2(s * 0.32, s * 0.2));
+            p.rect_stroke(body, s * 0.1, st, egui::StrokeKind::Middle);
+            for x in [-0.15, 0.15] {
+                p.line_segment([c + vec2(x * s, -s * 0.18), c + vec2(x * s, -s * 0.48)], st);
+            }
+            p.line_segment([c + vec2(0.0, s * 0.2), c + vec2(0.0, s * 0.5)], st);
+        }
+    }
+    if net.stuck {
+        // Beside the dot, where the arcs are not.
+        let at = c + vec2(s * 0.42, s * 0.12);
+        p.line_segment([at, at + vec2(0.0, s * 0.18)], Stroke::new((s * 0.12).max(1.4), col));
+        p.circle_filled(at + vec2(0.0, s * 0.34), s * 0.07, col);
+    }
 }
 
 /// A dot, or a dot drawn out, as one outline (a corner radius past half
@@ -2380,7 +2430,7 @@ impl Bar {
     fn click(&self, h: Hit, output: &str) {
         use crate::chord::Action;
         // A tap leaves the focus where it was: what opens is to open here.
-        if matches!(h, Hit::Start | Hit::Panel | Hit::Update | Hit::Space(..0)) {
+        if matches!(h, Hit::Start | Hit::Panel | Hit::Update | Hit::Net | Hit::Space(..0)) {
             let lua = format!("hl.dsp.focus({{ monitor = {} }})", crate::hypr::lua_str(output));
             let there = self.data.monitors.get(self.data.focused).is_some_and(|m| m.name == output);
             if !there && let Err(e) = crate::hypr::request_blocking(&format!("dispatch {lua}")) {
@@ -2391,6 +2441,7 @@ impl Bar {
             Hit::Start => Action::StartMenu,
             Hit::Panel => Action::QuickSettings,
             Hit::Update => Action::Panel(crate::updates::PAGE),
+            Hit::Net => Action::Panel("wifi"),
             Hit::Space(..0) => Action::Hidden,
             Hit::Space(ws) => Action::WsGo(ws),
             Hit::Layout => return next_layout(),
@@ -2583,6 +2634,7 @@ impl Bar {
                     Hit::Space(ws) if ws > 0 => Some((Which::Card(Card::Desk(ws)), p)),
                     // A click goes on to the next; pointed at, the list.
                     Hit::Layout => Some((Which::Card(Card::Layout), p)),
+                    Hit::Net => Some((Which::Card(Card::Net), p)),
                     _ => None,
                 }),
                 _ => continue,

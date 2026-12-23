@@ -5060,7 +5060,7 @@ fn arc(p: &Painter, c: Pos2, r: f32, a0: f32, a1: f32, st: Stroke) {
     p.add(egui::Shape::line(pts, st));
 }
 
-fn wifi_icon(p: &Painter, c: Pos2, s: f32, col: Color32, signal: u8) {
+pub fn wifi_icon(p: &Painter, c: Pos2, s: f32, col: Color32, signal: u8) {
     use std::f32::consts::FRAC_PI_4;
     let base = c + vec2(0.0, s * 0.36);
     p.circle_filled(base, s * 0.09, col);

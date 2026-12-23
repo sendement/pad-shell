@@ -18,6 +18,7 @@ pub enum Card {
     Tdp,
     /// Bluetooth gear.
     Devices,
+    Net,
     Layout,
     /// What the pad does now.
     Mode,
@@ -47,6 +48,7 @@ pub fn lines(c: Card) -> Vec<Line> {
         Card::Desk(ws) => desk(ws),
         Card::Tdp => tdp(),
         Card::Devices => devices(),
+        Card::Net => net_lines(&crate::link::known()),
         Card::Layout => layouts(),
         Card::Mode => mode(),
     };
@@ -379,6 +381,43 @@ fn devices() -> Vec<Line> {
     gear_lines(&devs, &if devs.is_empty() { HashMap::new() } else { codecs() })
 }
 
+// ------------------------------------------------------------ the network
+
+pub fn net_lines(k: &crate::link::Known) -> Vec<Line> {
+    use crate::link::Way;
+    let (label, words) = match k.link.way {
+        Way::None => ("Сеть", "адаптера нет".to_owned()),
+        Way::Off => ("Wi-Fi", "выключен".to_owned()),
+        Way::Down => ("Сеть", "не подключена".to_owned()),
+        Way::Joining => ("Подключается", k.name.clone()),
+        Way::Wire => ("Кабель", k.name.clone()),
+        Way::Wifi(_) => ("Wi-Fi", k.name.clone()),
+    };
+    let mut out = vec![line("way", label, Kind::Info(words))];
+    if !matches!(k.link.way, Way::Wire | Way::Wifi(_)) {
+        return out;
+    }
+    if k.link.stuck {
+        out.push(line("out", "Интернет", Kind::Info(if k.portal { "нужно войти в сеть через браузер" } else { "нет доступа" }.into())));
+    }
+    if let Some(s) = k.signal {
+        let band = match k.freq {
+            Some(..3000) => " · 2.4 ГГц",
+            Some(..5925) => " · 5 ГГц",
+            Some(_) => " · 6 ГГц",
+            None => "",
+        };
+        out.push(line("signal", "Сигнал", Kind::Info(format!("{s} %{band}"))));
+    }
+    if let Some(s) = k.speed {
+        out.push(line("speed", "Скорость связи", Kind::Info(format!("{s} Мбит/с"))));
+    }
+    if let Some(a) = &k.address {
+        out.push(line("address", "Адрес", Kind::Info(a.clone())));
+    }
+    out
+}
+
 // ------------------------------------------------------------ layouts
 
 pub fn layout_name(xkb: &str) -> String {
@@ -504,6 +543,24 @@ mod tests {
         assert!(l.iter().any(|l| l.label == "Левый стик" && l.kind == Kind::Info("прокрутка · LB средний, LT быстрее".into())));
         assert_eq!(layout_name("ru"), "Русская");
         assert_eq!(layout_name("de(neo)"), "DE(NEO)");
+    }
+
+    #[test]
+    fn the_network_told() {
+        use crate::link::{Known, Link, Way};
+        let k = Known {
+            link: Link { way: Way::Wifi(3), stuck: true },
+            name: "Home".into(),
+            signal: Some(78),
+            freq: Some(5180),
+            speed: Some(866),
+            address: Some("10.0.0.2".into()),
+            portal: false,
+        };
+        let l = net_lines(&k);
+        assert_eq!(l.iter().map(|l| l.key.as_str()).collect::<Vec<_>>(), ["way", "out", "signal", "speed", "address"]);
+        assert_eq!(l[2].kind, Kind::Info("78 % · 5 ГГц".into()));
+        assert_eq!(net_lines(&Known::default()).len(), 1);
     }
 
     #[test]

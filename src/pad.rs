@@ -1016,6 +1016,7 @@ async fn run(
                         continue;
                     }
                     lent = away;
+                    crate::sonypad::LENT.store(away, Ordering::SeqCst);
                     regrab = false;
                     if away {
                         out.rest(virt.dev());

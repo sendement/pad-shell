@@ -48,6 +48,7 @@ mod term;
 mod today;
 mod lenta;
 mod lights;
+mod link;
 mod load;
 mod media;
 mod native;

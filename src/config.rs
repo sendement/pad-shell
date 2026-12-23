@@ -531,7 +531,7 @@ impl Default for Config {
             weather_city: String::new(),
             weather_at: None,
             weather_week: false,
-            bar_items: ["start", "spaces", "mode", "clock", "tray", "layout", "update", "notes", "devices", "tdp", "battery", "panel"].map(String::from).to_vec(),
+            bar_items: ["start", "spaces", "mode", "clock", "tray", "layout", "update", "notes", "net", "devices", "tdp", "battery", "panel"].map(String::from).to_vec(),
             bar_islands: ["clock", "battery"].map(String::from).to_vec(),
             notes_toast: "all".into(),
             notes_full: "important".into(),
@@ -811,7 +811,7 @@ pub struct Preset {
 }
 
 /// Dock items that came after users had their own lists.
-const NEW_ITEMS: [&str; 5] = ["start", "spaces", "panel", "layout", "update"];
+const NEW_ITEMS: [&str; 6] = ["start", "spaces", "panel", "layout", "update", "net"];
 
 /// The dock as one of the profiles has it.
 #[derive(Debug, Clone, Default, PartialEq)]

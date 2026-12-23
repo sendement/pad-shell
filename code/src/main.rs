@@ -7,13 +7,16 @@
 //! The service reads the pad itself, with a grab: while a code is pressed
 //! nobody else sees the buttons or can make some up, and only real pads
 //! count, not ones programs make (uinput). The shell draws the window and
-//! is told how many buttons there were, never which.
+//! is told how many buttons there were, never which. (A Steam Controller
+//! cannot be grabbed: the user's own programs may hear it, as they do a
+//! keyboard's password.)
 //!
 //! Anything amiss (no code set, no pad, no shell, too many wrong tries)
 //! is a "no", and PAM goes on to the usual password.
 
 mod entry;
 mod pads;
+mod steam;
 mod store;
 mod talk;
 
@@ -331,7 +334,7 @@ impl Entering<'_> {
             let left = IDLE.checked_sub(last.elapsed()).context("nothing pressed")?;
             let mut fds = vec![self.screen.fd(), self.caller.fd()];
             fds.extend(pads.fds());
-            let ready = talk::poll(&fds, left)?;
+            let ready = talk::poll(&fds, left.min(pads::LOOK))?;
             if ready[1] {
                 // It has nothing more to say: it is gone.
                 bail!("the caller left");
@@ -343,10 +346,9 @@ impl Entering<'_> {
                     }
                 }
             }
-            if !ready[2..].contains(&true) {
-                continue;
-            }
-            for i in pads.pressed()? {
+            let new = if ready[2..].contains(&true) { pads.pressed()? } else { Vec::new() };
+            pads.look();
+            for i in new {
                 last = Instant::now();
                 match i {
                     In::Sym(s) if code.len() < MAX => code.push(s),

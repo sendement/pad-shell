@@ -8,6 +8,8 @@ StateDirectoryMode=0700
 # It reads the pads and its own folder, and needs nothing else.
 DevicePolicy=closed
 DeviceAllow=char-input rw
+# A Steam Controller is read past the kernel's gamepad.
+DeviceAllow=char-hidraw r
 CapabilityBoundingSet=
 NoNewPrivileges=yes
 ProtectSystem=strict

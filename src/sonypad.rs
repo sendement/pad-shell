@@ -33,6 +33,8 @@ pub const PRODUCTS: [u16; 5] = [0x0ce6, 0x0df2, 0x05c4, 0x09cc, 0x0ba0];
 
 /// The game in front sees the pad itself.
 pub static NATIVE: AtomicBool = AtomicBool::new(false);
+/// A code is pressed: its service has the pads (`pad::Handle::lend`).
+pub static LENT: AtomicBool = AtomicBool::new(false);
 
 /// As bits of `steampad::State`. Square and triangle are where they are, not
 /// as the Xbox pad's driver has them.
@@ -554,7 +556,7 @@ fn run(tx: UnboundedSender<Ev>, held: Arc<AtomicBool>, asked: Receiver<Shake>) {
         }
         let native = || NATIVE.load(Ordering::SeqCst) && !held.load(Ordering::SeqCst);
         for p in &mut pads {
-            p.take(!native());
+            p.take(!native() && !LENT.load(Ordering::SeqCst));
         }
         let mine = steampad::IN_HAND.load(Ordering::SeqCst) == steampad::SONY;
         while let Ok(r) = asked.try_recv() {

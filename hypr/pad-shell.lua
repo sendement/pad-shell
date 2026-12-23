@@ -460,10 +460,26 @@ end
 -- Closed by hand in the PC profile: it stays so till it is asked for.
 function P.let_launcher_go() P.launcher_let_go = true end
 
+-- When it was started last: at login it is asked for several times before its
+-- window is there. In a file: a reload of the config forgets the rest.
+local started = (os.getenv("XDG_RUNTIME_DIR") or "/tmp") .. "/pad-shell-launcher-" .. (os.getenv("HYPRLAND_INSTANCE_SIGNATURE") or "")
+local function starting()
+    local f = io.open(started, "r")
+    if not f then return false end
+    local at = tonumber(f:read("*l") or "")
+    f:close()
+    return at ~= nil and math.abs(os.time() - at) < 10
+end
+
 -- Start the launcher on workspace 1 unless it is up.
 function P.ensure_launcher(show)
     P.launcher_let_go = false
-    if not P.launcher_cmd or P.launcher_cmd == "" or launcher_running() then return end
+    if not P.launcher_cmd or P.launcher_cmd == "" or launcher_running() or starting() then return end
+    local f = io.open(started, "w")
+    if f then
+        f:write(os.time(), "\n")
+        f:close()
+    end
     if not P.any_game() and P.first_desk_free then P.first_desk_free() end
     hl.exec_cmd(P.launcher_cmd, { workspace = show and "1" or "1 silent" })
 end
@@ -473,6 +489,7 @@ local function on_close(w)
     if not w then return end
     if is_launcher(w) then
         if launcher_running(w.address) then return end
+        os.remove(started)
         -- Closed for the PC profile: it stays so.
         if not P.any_game() and (P.pc_close_launcher or P.launcher_let_go) then return end
         -- Closed or crashed: back in a moment (not at once: a crash loop

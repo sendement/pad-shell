@@ -167,6 +167,8 @@ mod tests {
             }
         }
         std::fs::remove_file(f).unwrap();
+        // Heard by itself or along with the answer, as the pipe has it.
+        all.retain(|s| *s != Said::Ready);
         all
     }
 

@@ -1,0 +1,3 @@
+# The virtual gamepad; brightness of external monitors.
+uinput
+i2c-dev

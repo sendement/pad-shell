@@ -18,7 +18,9 @@ use tokio::net::UnixStream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 /// Root's part of the switch, run through pkexec.
-const GUARD: &str = "/usr/local/lib/pad-shell/pad-shell-steam-guard";
+fn guard() -> String {
+    crate::part("pad-shell-steam-guard")
+}
 const SOCKET: &str = "/run/pad-shell-steam.sock";
 const PORT: u16 = 8080;
 const LOOK: Duration = Duration::from_secs(2);
@@ -63,7 +65,7 @@ pub fn open(id: u32) {
 
 /// The helper is installed.
 pub fn here() -> bool {
-    Path::new(GUARD).exists()
+    Path::new(&guard()).exists()
 }
 
 /// The guard refuses us as "prohibited", whether anybody listens or not.
@@ -145,7 +147,7 @@ pub async fn switch(on: bool) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let out = std::process::Command::new("pkexec").args([GUARD, if on { "on" } else { "off" }]).output()?;
+    let out = std::process::Command::new("pkexec").args([guard().as_str(), if on { "on" } else { "off" }]).output()?;
     let bad = String::from_utf8_lossy(&out.stderr).trim().to_owned();
     let now = guarded();
     settle(now)?;

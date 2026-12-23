@@ -11,7 +11,9 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 pub const PAGE: &str = "storage";
-const PROGRAM: &str = "/usr/local/lib/pad-shell/pad-shell-system";
+fn program() -> String {
+    crate::part("pad-shell-system")
+}
 const CONF: &str = "/etc/systemd/zram-generator.conf.d/90-pad-shell.conf";
 const UNIT: &str = "/etc/systemd/system/pad-shell-compress.service";
 const GENERATOR: &str = "/usr/lib/systemd/system-generators/zram-generator";
@@ -201,7 +203,7 @@ pub fn page(l: &Lang) -> Value {
             } }));
         }
     }
-    let here = Path::new(PROGRAM).exists();
+    let here = Path::new(&program()).exists();
     items.push(json!({ "type": "header", "text": "" }));
     items.push(json!({ "type": "button", "id": "apply", "label": l.t("Put it in force", "Применить выбранное"), "text": l.t("Apply", "Применить"), "disabled": args.is_empty() || !here,
         "hint": match () {
@@ -260,7 +262,7 @@ pub async fn run(what: &str) -> Result<()> {
         }
         _ => anyhow::bail!("storage apply|reset"),
     };
-    let out = std::process::Command::new("pkexec").arg(PROGRAM).args(&args).output()?;
+    let out = std::process::Command::new("pkexec").arg(program()).args(&args).output()?;
     let (said, bad) = (String::from_utf8_lossy(&out.stdout).trim().to_owned(), String::from_utf8_lossy(&out.stderr).trim().to_owned());
     let words = match out.status.code() {
         Some(0) => {

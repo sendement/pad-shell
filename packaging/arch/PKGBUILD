@@ -1,0 +1,75 @@
+# Maintainer: Sendem <18467008+sendement@users.noreply.github.com>
+# Built by packaging/installer/build.sh, which puts the sources beside this.
+pkgname=pad-shell
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Gamepad-first shell for Hyprland: panel, docks, switcher, on-screen keyboard, lock"
+arch=('x86_64')
+license=('MIT')
+depends=(
+  'hyprland' 'mesa' 'libglvnd' 'libxkbcommon' 'wayland' 'alsa-lib' 'gcc-libs' 'glibc'
+  'polkit' 'libpulse' 'wireplumber' 'glib2' 'curl' 'fontconfig' 'iproute2' 'pciutils'
+  'libnotify' 'xdg-user-dirs' 'xdg-utils' 'nftables'
+)
+optdepends=(
+  'lenta: the game launcher on the first desktop'
+  'polka: file manager'
+  'kadr-screenshot: screenshots with notes on them'
+  'kitty: terminal'
+  'networkmanager: Wi-Fi in the panel'
+  'bluez-utils: Bluetooth in the panel'
+  'upower: battery'
+  'power-profiles-daemon: power profiles'
+  'brightnessctl: brightness keys'
+  'pacman-contrib: looking for updates'
+  'fprintd: fingerprints'
+  'ryzenadj: finer TDP on AMD handhelds (AUR)'
+  'sddm: logging in by itself'
+)
+makedepends=('cargo')
+install=pad-shell.install
+options=('!lto' '!debug')
+
+# Any x86-64, not the machine it is built on (makepkg.conf may say native).
+_flags() {
+  export CARGO_HOME="$srcdir/cargo-home"
+  export RUSTFLAGS="-C opt-level=3 --remap-path-prefix=$srcdir=/build"
+  export CFLAGS="-O2 -march=x86-64 -mtune=generic -ffile-prefix-map=$srcdir=/build"
+  export CXXFLAGS="$CFLAGS"
+}
+# (No prepare(): build.sh lays the sources out itself, and it would be skipped.)
+build() { cd "$srcdir/pad-shell"; _flags; cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"; cargo build --frozen --release --workspace; sh frames/build.sh "$srcdir/frames"; }
+check() { cd "$srcdir/pad-shell"; _flags; cargo test --frozen --release --workspace; }
+
+package() {
+  cd "$srcdir/pad-shell/packaging"
+  local lib="$pkgdir/usr/lib/pad-shell" bin=../target/release f
+  # The units and scripts name the places of an install by hand.
+  _put() { install -Dm"$1" /dev/stdin "$pkgdir/$3" < <(sed -e 's#/usr/local/lib/pad-shell#/usr/lib/pad-shell#g' -e 's#%h/\.local/bin/pad-shell#/usr/bin/pad-shell#g' -e 's#/usr/local/bin/pad-shell-select#/usr/bin/pad-shell-select#g' "$2"); }
+  install -Dm755 $bin/pad-shell "$pkgdir/usr/bin/pad-shell"
+  for f in code power steam system; do install -Dm755 $bin/pad-shell-$f "$lib/pad-shell-$f"; done
+  for f in pad-shell-{code,power,steam}.{service,socket} pad-shell-steam-guard.service; do _put 644 $f usr/lib/systemd/system/$f; done
+  _put 644 pad-shell-rescue.service usr/lib/systemd/user/pad-shell-rescue.service
+  _put 644 pad-shell.service usr/lib/systemd/user/pad-shell.service
+  sed -i 's#^ExecStart=#ExecStartPre=-/usr/lib/pad-shell/frames-user\n&#; s#pad_shell=debug#pad_shell=info#' "$pkgdir/usr/lib/systemd/user/pad-shell.service"
+  _put 644 pad-shell-steam.nft usr/lib/pad-shell/pad-shell-steam.nft
+  _put 755 pad-shell-steam-guard usr/lib/pad-shell/pad-shell-steam-guard
+  _put 755 pad-shell-select usr/bin/pad-shell-select
+  _put 644 pad-shell-select.desktop usr/share/wayland-sessions/pad-shell-select.desktop
+  install -Dm755 pad-shell-setup "$pkgdir/usr/bin/pad-shell-setup"
+  install -Dm755 -t "$lib" install-code.sh steamos-session-select steam-desktop frames-user
+  install -Dm644 pad-shell-steam.sysusers "$pkgdir/usr/lib/sysusers.d/pad-shell-steam.conf"
+  install -Dm644 -t "$pkgdir/usr/lib/udev/rules.d" 60-pad-shell.rules 71-pad-shell-ally.rules
+  install -Dm644 pad-shell.modules "$pkgdir/usr/lib/modules-load.d/pad-shell.conf"
+  install -Dm644 -t "$pkgdir/usr/share/pad-shell" hyprland.lua ../hypr/pad-shell.lua
+  install -Dm755 fprint/install-fprint.sh "$lib/fprint/install-fprint.sh"
+  install -Dm755 fprint/libfprint-2.so.2 "$lib/fprint/libfprint-2.so.2"
+  install -Dm644 -t "$pkgdir/usr/share/doc/pad-shell/libfprint" fprint/build.sh fprint/sdcp-keys.patch
+  mkdir -p "$lib/frames/first"
+  install -m755 "$srcdir"/frames/*.so "$lib/frames/"
+  for f in "$srcdir"/frames/*.json "$srcdir"/frames/first/*.json "$srcdir"/frames/run; do
+    sed "s#$srcdir/frames#/usr/lib/pad-shell/frames#g" "$f" > "$lib/frames/${f#"$srcdir"/frames/}"
+  done
+  chmod 755 "$lib/frames/run"
+  install -Dm644 ../LICENSE "$pkgdir/usr/share/licenses/pad-shell/LICENSE"
+}

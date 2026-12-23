@@ -1,0 +1,11 @@
+post_install() {
+    echo "pad-shell: run pad-shell-setup as your user (not root) to set it up"
+}
+post_upgrade() {
+    systemctl try-restart pad-shell-code.socket pad-shell-power.socket 2>/dev/null || true
+    echo "pad-shell: the running shell stays the old one until: systemctl --user restart pad-shell"
+}
+# Out of PAM and of the login before the files go.
+pre_remove() {
+    /usr/bin/pad-shell-setup --system-remove || true
+}

@@ -103,6 +103,13 @@ use switcher::{Cmd, Reply};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
+/// A program of ours that root runs: put there by hand (packaging/install-*.sh),
+/// or else by the package.
+pub fn part(name: &str) -> String {
+    let by_hand = format!("/usr/local/lib/pad-shell/{name}");
+    if std::path::Path::new(&by_hand).exists() { by_hand } else { format!("/usr/lib/pad-shell/{name}") }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,usvg=error")).init();

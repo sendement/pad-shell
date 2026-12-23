@@ -8,7 +8,9 @@
 # (PAD_CODE_PAM: that one file instead, with nothing else done: for a trial.)
 set -eu
 cd "$(dirname "$0")"
-lib=/usr/local/lib/pad-shell
+# From the package the files are pacman's: only PAM and the socket are done.
+lib=/usr/local/lib/pad-shell packaged=
+[ "$(pwd -P)" != /usr/lib/pad-shell ] || { lib=/usr/lib/pad-shell packaged=1; }
 units=/etc/systemd/system
 state=/var/lib/pad-shell-code
 mark=pad-shell-code
@@ -54,14 +56,19 @@ if [ "${1:-}" = --remove ]; then
     pam_off /etc/pam.d/sudo
     systemctl disable --now pad-shell-code.socket || true
     systemctl stop pad-shell-code.service || true
-    rm -rf $lib/pad-shell-code $units/pad-shell-code.socket $units/pad-shell-code.service $state
-    rmdir $lib 2>/dev/null || true
+    rm -rf $state
+    if [ -z "$packaged" ]; then
+        rm -f $lib/pad-shell-code $units/pad-shell-code.socket $units/pad-shell-code.service
+        rmdir $lib 2>/dev/null || true
+    fi
     systemctl daemon-reload
     exit
 fi
-install -d -o root -g root -m 755 $lib
-install -o root -g root -m 755 pad-shell-code $lib/pad-shell-code
-install -o root -g root -m 644 pad-shell-code.socket pad-shell-code.service $units/
+if [ -z "$packaged" ]; then
+    install -d -o root -g root -m 755 $lib
+    install -o root -g root -m 755 pad-shell-code $lib/pad-shell-code
+    install -o root -g root -m 644 pad-shell-code.socket pad-shell-code.service $units/
+fi
 install -d -o root -g root -m 700 $state
 [ -e $state/sudo.pam.before ] || cp -p /etc/pam.d/sudo $state/sudo.pam.before
 if [ ! -e /etc/pam.d/polkit-1 ] && [ -e /usr/lib/pam.d/polkit-1 ]; then

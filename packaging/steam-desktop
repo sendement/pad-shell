@@ -1,0 +1,9 @@
+#!/bin/sh
+# Steam on the desktop without -steamdeck (steam-jupiter's /usr/bin/steam
+# adds it, and outside gamescope the Steam Deck UI never shows a window).
+# Inside the gamescope session the Deck wrapper still runs as before.
+# (pad-shell-setup puts this at /usr/local/bin/steam.)
+if [ -n "$GAMESCOPE_WAYLAND_DISPLAY" ] || [ "$XDG_CURRENT_DESKTOP" = "gamescope" ]; then
+    exec /usr/bin/steam "$@"
+fi
+exec /usr/lib/steam/steam "$@"

@@ -1,0 +1,293 @@
+#!/bin/bash
+# Sets pad-shell up on this machine after its package is installed. Run it as
+# your own user; it asks about each thing, and asks for root once.
+#   pad-shell-setup              ask and do
+#   pad-shell-setup --yes        the suggested answers, no questions
+#   … --with a,b --without c     answers given beforehand: hypr login code
+#                                power fprint pads steamfix network
+#   pad-shell-setup --remove     take back what it did (the package stays)
+# It can be run again: what is done already stays as it is.
+set -euo pipefail
+export PATH=/usr/bin:/usr/local/bin
+lib=/usr/lib/pad-shell share=/usr/share/pad-shell state=/var/lib/pad-shell-setup
+
+case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in ru*) ru=1 ;; *) ru= ;; esac
+t() { if [ -n "$ru" ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
+say() { printf '  %s\n' "$(t "$1" "$2")"; }
+head_() { printf '\n\033[1m%s\033[0m\n' "$(t "$1" "$2")"; }
+die() { printf '\033[31m%s\033[0m\n' "$(t "$1" "$2")" >&2; exit 1; }
+
+# ---------------------------------------------------------------- root's part
+login_conf() {
+    case "$1" in
+    sddm) echo /etc/sddm.conf.d/zzz-pad-shell-select.conf ;;
+    plasmalogin) echo /etc/plasmalogin.conf.d/zzz-pad-shell-select.conf ;;
+    esac
+}
+ours() { [ -f "$1" ] && cmp -s "$1" "$2"; }
+
+as_root() {
+    local user=$1 item conf
+    shift
+    id "$user" >/dev/null
+    install -d -m 755 $state
+    for item; do
+        case "$item" in
+        group:*) usermod -aG "${item#group:}" "$user" ;;
+        enable:*) systemctl enable "${item#enable:}" ;;
+        power) systemctl enable --now pad-shell-power.socket ;;
+        code) sh $lib/install-code.sh ;;
+        nofinger)
+            # CachyOS's chwd: sudo waits for a finger before anything else.
+            [ -e $state/sudo.pam.chwd ] || cp -p /etc/pam.d/sudo $state/sudo.pam.chwd
+            sed '/pam_fprintd\.so.*chwd-fprintd/d' /etc/pam.d/sudo > /etc/pam.d/sudo.pad-shell-new
+            grep -q '^[^#]*auth' /etc/pam.d/sudo.pad-shell-new
+            chmod 644 /etc/pam.d/sudo.pad-shell-new
+            mv -f /etc/pam.d/sudo.pad-shell-new /etc/pam.d/sudo
+            ;;
+        login:*)
+            conf=$(login_conf "${item#login:}")
+            install -d -m 755 "${conf%/*}"
+            printf '[Autologin]\nUser=%s\nSession=pad-shell-select.desktop\nRelogin=true\n' "$user" > "$conf.new"
+            chmod 644 "$conf.new"
+            mv -f "$conf.new" "$conf"
+            ;;
+        dm:*)
+            systemctl enable "${item#dm:}.service"
+            systemctl set-default graphical.target
+            ;;
+        gamemode)
+            [ -e /usr/local/bin/steamos-session-select ] || install -Dm755 $lib/steamos-session-select /usr/local/bin/steamos-session-select ;;
+        steamfix)
+            [ -e /usr/local/bin/steam ] || install -Dm755 $lib/steam-desktop /usr/local/bin/steam ;;
+        nopads)
+            systemctl mask --now inputplumber.service
+            touch $state/inputplumber.masked
+            ;;
+        fprint) sh $lib/fprint/install-fprint.sh ;;
+        *) echo "?: $item" >&2; exit 2 ;;
+        esac
+    done
+    systemctl daemon-reload
+    udevadm control --reload
+    udevadm trigger --subsystem-match=misc --subsystem-match=i2c-dev --subsystem-match=hid --subsystem-match=iio || true
+    systemctl restart systemd-modules-load.service || true
+}
+
+root_remove() {
+    # Each on its own: one that fails does not keep the others.
+    sh $lib/install-code.sh --remove || true
+    sh $lib/fprint/install-fprint.sh --remove || true
+    rm -f "$(login_conf sddm)" "$(login_conf plasmalogin)"
+    ! ours /usr/local/bin/steamos-session-select $lib/steamos-session-select || rm -f /usr/local/bin/steamos-session-select
+    ! ours /usr/local/bin/steam $lib/steam-desktop || rm -f /usr/local/bin/steam
+    [ ! -e $state/inputplumber.masked ] || systemctl unmask inputplumber.service || true
+    $lib/pad-shell-system reset || true
+    systemctl disable --now pad-shell-power.socket pad-shell-power.service || true
+    systemctl disable --now pad-shell-steam.socket pad-shell-steam.service pad-shell-steam-guard.service || true
+    # (Its table is there only while the guard is on.)
+    if nft list table inet pad_shell_steam >/dev/null 2>&1; then nft destroy table inet pad_shell_steam || true; fi
+    # sudo's file from before chwd's line went stays as a copy, should the user want it.
+    [ -e $state/sudo.pam.chwd ] || rm -rf $state
+    rm -f $state/inputplumber.masked
+}
+
+case "${1:-}" in
+--root) [ "$(id -u)" = 0 ] || exit 1; shift; as_root "$@"; exit ;;
+--system-remove) [ "$(id -u)" = 0 ] || exit 1; root_remove 2>&1; exit ;;
+esac
+
+# ---------------------------------------------------------------- the user's part
+[ "$(id -u)" != 0 ] || die "Run it as your own user, not as root." "Запустите от своего пользователя, не от root."
+me=$(id -un)
+hypr=${XDG_CONFIG_HOME:-$HOME/.config}/hypr
+mark='-- pad-shell-setup'
+
+yes= remove= with=, without=,
+while [ $# -gt 0 ]; do
+    case "$1" in
+    --yes | -y) yes=1 ;;
+    --remove) remove=1 ;;
+    --with) with=",${2:-},"; shift ;;
+    --without) without=",${2:-},"; shift ;;
+    -h | --help) sed -n '2,10s/^# \{0,1\}//p' "$0"; exit ;;
+    *) die "Unknown: $1" "Не понимаю: $1" ;;
+    esac
+    shift
+done
+
+if [ -n "$remove" ]; then
+    sudo /usr/bin/pad-shell-setup --system-remove
+    systemctl --user disable pad-shell.service 2>/dev/null || true
+    if [ -f "$hypr/hyprland.lua" ] && grep -qF -- "$mark" "$hypr/hyprland.lua"; then
+        sed -i "/^$mark begin/,/^$mark end/d" "$hypr/hyprland.lua"
+    fi
+    say "Taken back. Copies of your Hyprland config are in $hypr (*.before-pad-shell)." "Всё возвращено. Копии вашего конфига Hyprland лежат в $hypr (*.before-pad-shell)."
+    say "The package itself: sudo pacman -Rs pad-shell" "Сам пакет: sudo pacman -Rs pad-shell"
+    exit
+fi
+
+# ask <name> <y|n suggested> <en> <ru>
+ask() {
+    local a hint
+    case "$with" in *",$1,"*) return 0 ;; esac
+    case "$without" in *",$1,"*) return 1 ;; esac
+    if [ -n "$yes" ] || [ ! -t 0 ]; then [ "$2" = y ]; return; fi
+    if [ "$2" = y ]; then hint=$(t "Y/n" "Д/н"); else hint=$(t "y/N" "д/Н"); fi
+    while :; do
+        printf '  %s [%s] ' "$(t "$3" "$4")" "$hint"
+        read -r a || a=
+        case "${a:-$2}" in y* | Y* | д* | Д*) return 0 ;; n* | N* | н* | Н*) return 1 ;; esac
+    done
+}
+on() { systemctl is-enabled --quiet "$1" 2>/dev/null; }
+has() { pacman -Qq "$1" >/dev/null 2>&1; }
+
+dmi=$(cat /sys/class/dmi/id/product_name /sys/class/dmi/id/board_name 2>/dev/null | tr '\n' ' ' || true)
+handheld=n
+case "$(cat /sys/class/dmi/id/chassis_type 2>/dev/null || true)" in 11 | 30) handheld=y ;; esac
+case "$dmi" in *"ROG Ally"* | *"ROG Xbox Ally"* | *Jupiter* | *Galileo* | *"Legion Go"* | *"Claw"*) handheld=y ;; esac
+ally=; case "$dmi" in *"ROG Ally"* | *"ROG Xbox Ally"*) ally=1 ;; esac
+
+todo=()
+printf '\n\033[1mpad-shell\033[0m  %s\n' "$dmi"
+if [ -e "$HOME/.local/bin/pad-shell" ] || [ -e "$HOME/.config/systemd/user/pad-shell.service" ]; then
+    say "An older pad-shell installed by hand is in your home folder and goes before the package: ~/.local/bin/pad-shell, ~/.config/systemd/user/pad-shell*.service. Remove those to use the package." \
+        "В домашней папке есть pad-shell, поставленный вручную, он важнее пакета: ~/.local/bin/pad-shell, ~/.config/systemd/user/pad-shell*.service. Уберите их, чтобы работал пакет."
+fi
+
+id -nG "$me" | tr ' ' '\n' | grep -qx input || todo+=(group:input)
+id -nG "$me" | tr ' ' '\n' | grep -qx wheel || say "You are not in the group wheel: power settings and the gamepad code will not work for you." "Вас нет в группе wheel: настройки питания и код с геймпада работать не будут."
+
+head_ "Hyprland" "Hyprland"
+cfg=$hypr/hyprland.lua how=
+layout=$(localectl status 2>/dev/null | sed -n 's/^ *X11 Layout: *//p' || true)
+[ -n "$layout" ] && [ "$layout" != "(unset)" ] || layout=us
+if [ -n "$ru" ] && [ "$layout" = us ]; then layout=us,ru; fi
+if [ -f "$cfg" ] && grep -q 'pad-shell' "$cfg"; then
+    say "The config starts pad-shell already." "Конфиг уже запускает pad-shell."
+elif [ -f "$cfg" ] && ! grep -qiE '^[^-]*autogenerated' "$cfg"; then
+    say "You have a config of your own: a few lines are added at its end, a copy is kept. Take other bars, launchers and notification programs out of its autostart yourself." \
+        "У вас свой конфиг: в конец добавятся несколько строк, копия сохранится. Другие панели, меню и программы уведомлений уберите из автозапуска сами."
+    ! ask hypr y "Add pad-shell to it?" "Добавить в него pad-shell?" || how=add
+elif [ -f "$hypr/hyprland.conf" ] && [ ! -f "$cfg" ] && ! grep -qiE '^[^#]*autogenerated' "$hypr/hyprland.conf"; then
+    say "You have a config in the old format (hyprland.conf). pad-shell needs hyprland.lua, and with it Hyprland no longer reads the old one (the file stays)." \
+        "У вас конфиг в старом формате (hyprland.conf). pad-shell нужен hyprland.lua, а с ним Hyprland старый уже не читает (сам файл останется)."
+    ! ask hypr n "Make a new hyprland.lua for pad-shell?" "Создать новый hyprland.lua для pad-shell?" || how=new
+else
+    ! ask hypr y "Write a config for pad-shell?" "Записать конфиг для pad-shell?" || how=new
+fi
+
+head_ "Login" "Вход в систему"
+dm=
+for d in sddm plasmalogin gdm greetd lightdm ly lxdm; do if on "$d.service"; then dm=$d; break; fi; done
+[ -n "$dm" ] || { ! has sddm || dm=none; }
+case "$dm" in
+sddm | plasmalogin | none)
+    target=$dm; [ "$dm" != none ] || target=sddm
+    if [ -e "$(login_conf $target)" ]; then
+        say "Logging in by itself is on already." "Автоматический вход уже включён."
+    else
+        say "The system can log $me in by itself, straight into pad-shell. Then nobody is asked for a password at start-up." \
+            "Система может сама входить под $me сразу в pad-shell. Тогда при включении пароль не спрашивается."
+        ! ask login $handheld "Log in by itself?" "Включить автоматический вход?" || todo+=(login:$target)
+    fi
+    [ "$dm" != none ] || todo+=(dm:sddm)
+    ;;
+"") say "No login manager: start it from a console with pad-shell-select, or install sddm and run this again." "Менеджера входа нет: запускайте из консоли командой pad-shell-select или поставьте sddm и запустите настройку снова." ;;
+*) say "$dm stays as it is: choose the session «pad-shell» in it." "$dm остаётся как есть: выберите в нём сеанс «pad-shell»." ;;
+esac
+if [ -e /usr/share/wayland-sessions/gamescope-session.desktop ] && [ ! -e /usr/local/bin/steamos-session-select ]; then todo+=(gamemode); fi
+
+head_ "Password by gamepad" "Пароль с геймпада"
+if [ -e /etc/pam.d/sudo ] && grep -q pad-shell-code /etc/pam.d/sudo; then
+    say "Installed already." "Уже установлено."
+else
+    say "sudo and system windows can take a code of gamepad buttons. One line goes into /etc/pam.d/sudo and polkit-1, before the password; the password works as before, copies are kept. The code itself is set in the settings." \
+        "sudo и системные окна могут принимать код из кнопок геймпада. В /etc/pam.d/sudo и polkit-1 добавится по строке перед паролем; пароль работает как раньше, копии сохранятся. Сам код задаётся в настройках."
+    ! ask code $handheld "Install it?" "Установить?" || todo+=(code)
+fi
+if [ -r /etc/pam.d/sudo ] && grep -q 'pam_fprintd\.so.*chwd-fprintd' /etc/pam.d/sudo; then
+    case " ${todo[*]} $(grep -c pad-shell-code /etc/pam.d/sudo || true) " in *" code "* | *" 1 "*)
+        say "CachyOS makes sudo wait for a finger before anything else, 30 seconds. pad-shell takes the finger itself, beside the code." \
+            "В CachyOS sudo сначала 30 секунд ждёт палец. pad-shell сам принимает палец вместе с кодом."
+        ! ask fprint y "Remove that line?" "Убрать эту строку?" || todo+=(nofinger) ;;
+    esac
+fi
+
+head_ "Hardware" "Железо"
+if on pad-shell-power.socket; then
+    say "Power settings: on already." "Настройки питания: уже включены."
+else
+    ! ask power y "Power settings from the panel (TDP, fans, charge limit; for the group wheel)?" "Настройки питания из панели (TDP, вентиляторы, предел заряда; для группы wheel)?" || todo+=(power)
+fi
+if [ -n "$ally" ] && has inputplumber && [ "$(systemctl is-enabled inputplumber.service 2>/dev/null || true)" != masked ]; then
+    say "On the ROG Ally pad-shell reads the buttons itself, and InputPlumber hides them from it." "На ROG Ally pad-shell читает кнопки сам, а InputPlumber их от него прячет."
+    ! ask pads y "Turn InputPlumber off?" "Отключить InputPlumber?" || todo+=(nopads)
+fi
+if on hhd.service || systemctl is-active --quiet "hhd@$me.service" 2>/dev/null; then
+    say "Handheld Daemon is on: it may hide the gamepad from pad-shell or set the power against it." "Включён Handheld Daemon: он может прятать геймпад от pad-shell и перебивать настройки питания."
+fi
+if grep -qs 1c7a /sys/bus/usb/devices/*/idVendor && for d in /sys/bus/usb/devices/*/; do [ "$(cat "$d/idVendor" 2>/dev/null || true):$(cat "$d/idProduct" 2>/dev/null || true)" != 1c7a:0588 ] || break; false; done; then
+    if [ -e /etc/systemd/system/fprintd.service.d/pad-shell.conf ]; then
+        say "Fingerprint reader: set up already." "Сканер отпечатков: уже настроен."
+    elif has fprintd; then
+        say "This fingerprint reader needs a libfprint the distribution does not have yet; it comes with the package and only fprintd uses it." \
+            "Этому сканеру отпечатков нужна libfprint, которой в дистрибутиве ещё нет; она идёт в пакете, пользуется ею только fprintd."
+        ! ask fprint y "Set the reader up?" "Настроить сканер?" || todo+=(fprint)
+    else
+        say "For the fingerprint reader install fprintd and run this again." "Для сканера отпечатков поставьте fprintd и запустите настройку снова."
+    fi
+fi
+if [ -f /usr/bin/steam ] && grep -qs -- -steamdeck /usr/bin/steam && [ ! -e /usr/local/bin/steam ]; then
+    say "This Steam always starts in Steam Deck mode, and on the desktop shows no window." "Этот Steam всегда запускается в режиме Steam Deck и на рабочем столе не показывает окно."
+    ! ask steamfix y "Start it as usual outside the game session?" "Вне игрового сеанса запускать его как обычно?" || todo+=(steamfix)
+fi
+
+for s in bluetooth power-profiles-daemon; do
+    if [ -e "/usr/lib/systemd/system/$s.service" ] && ! on $s.service; then todo+=("enable:$s.service"); fi
+done
+if has networkmanager && ! on NetworkManager.service; then
+    other=
+    for s in iwd systemd-networkd dhcpcd connman netctl; do if on $s.service; then other=$s; break; fi; done
+    if [ -z "$other" ]; then
+        todo+=(enable:NetworkManager.service)
+    else
+        say "The network is run by $other; Wi-Fi in the panel needs NetworkManager." "Сетью управляет $other, а Wi-Fi в панели работает через NetworkManager."
+        say "To move over: sudo systemctl disable $other && sudo systemctl enable NetworkManager, then restart and enter the Wi-Fi password anew." \
+            "Чтобы перейти: sudo systemctl disable $other && sudo systemctl enable NetworkManager, затем перезагрузиться и заново ввести пароль Wi-Fi."
+        ! ask network n "Turn NetworkManager on beside it?" "Включить NetworkManager рядом с ним?" || todo+=(enable:NetworkManager.service)
+    fi
+fi
+
+# ---------------------------------------------------------------- doing it
+head_ "Setting up" "Настраиваю"
+if [ ${#todo[@]} -gt 0 ]; then
+    say "Root is needed: ${todo[*]}" "Нужны права root: ${todo[*]}"
+    sudo /usr/bin/pad-shell-setup --root "$me" "${todo[@]}" || die "Not everything could be set up; it is safe to run this again." "Не всё удалось настроить; можно спокойно запустить ещё раз."
+fi
+keep() { [ ! -e "$1" ] || cp -p "$1" "$1.before-pad-shell-$(date +%Y%m%d-%H%M%S)"; }
+case "$how" in
+new)
+    mkdir -p "$hypr"
+    keep "$cfg"
+    sed "s/@LAYOUT@/$layout/" $share/hyprland.lua > "$cfg.new"
+    mv "$cfg.new" "$cfg"
+    ;;
+add)
+    keep "$cfg"
+    cat >> "$cfg" <<L
+
+$mark begin
+hl.on("hyprland.start", function()
+    hl.exec_cmd("systemctl --user import-environment WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_CURRENT_DESKTOP && systemctl --user restart pad-shell")
+end)
+pcall(require, "pad-shell")
+$mark end
+L
+    ;;
+esac
+# The shell writes this itself, but Hyprland reads it before the shell's first start.
+[ -e "$hypr/pad-shell.lua" ] || { mkdir -p "$hypr"; cp $share/pad-shell.lua "$hypr/pad-shell.lua"; }
+say "Done. Restart the computer." "Готово. Перезагрузите компьютер."
+say "The Xbox (PS, Steam) button opens the menu of windows; everything else is in the settings." "Кнопка Xbox (PS, Steam) открывает меню окон, остальное есть в настройках."

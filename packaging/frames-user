@@ -1,0 +1,29 @@
+#!/bin/sh
+# The HUD's layer from the package into the user's own folders, where games in
+# Steam's container see it too (before the shell starts; nothing to do when it
+# is there and the same).
+set -eu
+from=/usr/lib/pad-shell/frames
+data=${XDG_DATA_HOME:-$HOME/.local/share}
+conf=${XDG_CONFIG_HOME:-$HOME/.config}
+to=$data/pad-shell/frames
+[ -d $from ] || exit 0
+# Built by hand (frames/install.sh): left alone.
+[ ! -e "$to/run" ] || [ -e "$to/packaged" ] || exit 0
+new=$(cat $from/*.so $from/*.json $from/run | sha256sum)
+[ "$(cat "$to/packaged" 2>/dev/null)" != "$new" ] || exit 0
+mkdir -p "$to/first" "$conf/vulkan/implicit_layer.d" "$data/vulkan/explicit_layer.d"
+# A game may be running with the old one: renamed over, never written into.
+for f in "$from"/*.so; do
+    cp "$f" "$to/.new"; mv "$to/.new" "$to/${f##*/}"
+done
+put() { sed "s|$from|$to|g" "$1" > "$2.new"; mv "$2.new" "$2"; }
+for f in "$from"/*.json "$from"/first/*.json; do put "$f" "$to/${f#"$from"/}"; done
+for arch in "" .x86; do
+    [ -e "$to/PAD_SHELL_frames$arch.json" ] || continue
+    cp "$to/PAD_SHELL_frames$arch.json" "$conf/vulkan/implicit_layer.d/pad_shell_frames$arch.json"
+    cp "$to/PAD_SHELL_screen$arch.json" "$data/vulkan/explicit_layer.d/pad_shell_screen$arch.json"
+done
+put "$from/run" "$to/run"
+chmod +x "$to/run"
+echo "$new" > "$to/packaged"

@@ -2000,7 +2000,7 @@ fn code_press(l: &Lang, id: &str) -> Value {
         return json!({});
     }
     // On its own: this process ends with the answer.
-    let (ok, e) = crate::lenta_net::act("systemd-run", &["--user", "--collect", "--quiet", "pkexec", crate::code::PROGRAM, id], 5);
+    let (ok, e) = crate::lenta_net::act("systemd-run", &["--user", "--collect", "--quiet", "pkexec", &crate::code::program(), id], 5);
     if ok { json!({}) } else { json!({ "error": format!("{}: {e}", l.t("Not started", "Не запустилось")) }) }
 }
 

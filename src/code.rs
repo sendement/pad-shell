@@ -15,7 +15,9 @@ use tokio::sync::mpsc;
 
 pub const SOCKET: &str = "/run/pad-shell-code.sock";
 /// What settings run through pkexec.
-pub const PROGRAM: &str = "/usr/local/lib/pad-shell/pad-shell-code";
+pub fn program() -> String {
+    crate::part("pad-shell-code")
+}
 
 /// `lend`: let go of the pad, or take it back. `service`: whose service
 /// we believe (root's).

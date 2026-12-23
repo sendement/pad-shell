@@ -20,6 +20,14 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 
 /// Locked now (the compositor said so).
 static LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The machine is going to sleep, or sleeps.
+static ASLEEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Locked and awake: a finger may open it.
+pub fn waits() -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    LOCKED.load(SeqCst) && !ASLEEP.load(SeqCst)
+}
 
 /// Kept while locked: a shell started again (after a crash) locks at once.
 fn mark() -> std::path::PathBuf {
@@ -29,6 +37,7 @@ fn mark() -> std::path::PathBuf {
 
 pub fn set_locked(on: bool) {
     LOCKED.store(on, std::sync::atomic::Ordering::SeqCst);
+    crate::prints::changed();
     if on {
         let _ = std::fs::write(mark(), b"");
     } else {
@@ -184,6 +193,8 @@ async fn watching(out: &UnboundedSender<Sleep>) -> anyhow::Result<()> {
     let mut went = None;
     while let Some(m) = signals.next().await {
         let going: bool = m.body().deserialize()?;
+        ASLEEP.store(going, std::sync::atomic::Ordering::SeqCst);
+        crate::prints::changed();
         if going {
             went = Some(SystemTime::now());
             let (tx, rx) = tokio::sync::oneshot::channel();

@@ -68,6 +68,7 @@ mod popup;
 mod polkit;
 mod power;
 mod presets;
+mod prints;
 mod profile;
 mod outs;
 mod quick;
@@ -449,6 +450,8 @@ async fn main() -> anyhow::Result<()> {
     let (opened_tx, mut opened_rx) = mpsc::unbounded_channel::<bool>();
     let (sleep_tx, mut sleep_rx) = mpsc::unbounded_channel();
     lock::watch(sleep_tx);
+    let (print_tx, mut print_rx) = mpsc::unbounded_channel::<()>();
+    prints::watch(auth.clone(), print_tx);
 
     tune::spawn();
     saver::spawn();
@@ -519,8 +522,14 @@ async fn main() -> anyhow::Result<()> {
         log::warn!("apps dock: {e:#}");
     }
     let mut bar_mode = bar::PadMode::Games;
+    // The password's window is out of the keyboard's way.
+    let mut auth_up = false;
 
     loop {
+        let up = osk_open && typing == Some(Field::Password);
+        if std::mem::replace(&mut auth_up, up) != up {
+            let _ = auth.send(auth::Cmd::Keys(up));
+        }
         // The panel and the apps menu go by a wheel and a mouse as well; a
         // keyboard, a password and the switcher are for fingers.
         pad::POINTED.store((panel_open || start_open) && !osk_open && !auth_open && !ui_open && !locked, std::sync::atomic::Ordering::SeqCst);
@@ -652,6 +661,24 @@ async fn main() -> anyhow::Result<()> {
                             screen_on(&mut hypr).await;
                         }
                         lock::touch_back();
+                    }
+                }
+                continue;
+            }
+            // The code's window, if it is up, goes with the lock and says "no"
+            // for itself (`opening` ends there).
+            Some(()) = print_rx.recv() => {
+                if locked {
+                    log::info!("lock: opened by a finger");
+                    let _ = auth.send(auth::Cmd::Unlock { quiet: false });
+                    locked = false;
+                    if !ui_open && !osk_open && !panel_open && !start_open && !auth_open {
+                        input.ui(false);
+                        input.pass().await;
+                    }
+                    if std::mem::take(&mut screen_off) {
+                        idle_dark = false;
+                        screen_on(&mut hypr).await;
                     }
                 }
                 continue;
@@ -991,13 +1018,11 @@ async fn main() -> anyhow::Result<()> {
                         auth_open = true;
                         input.hold();
                         input.ui(true);
-                        // All else of ours makes way.
+                        // The switcher makes way.
                         if ui_open {
                             let _ = ui.send(Cmd::Cancel);
                         }
-                        if panel_open {
-                            let _ = panel.send(panel::Cmd::Close);
-                        }
+                        // (The control panel stays, under it: it may have asked.)
                         if osk_open {
                             auth_types = types;
                             let _ = osk.send(osk::Cmd::Close);
@@ -1116,6 +1141,9 @@ async fn main() -> anyhow::Result<()> {
                 // Locked: the power button may still put it to sleep.
                 Out::Do(a) if locked && !matches!(a, Action::Sleep | Action::Level(..)) => log::debug!("locked: not {a:?}"),
                 Out::Release if locked => {}
+                Out::Do(Action::Print(add, n)) => {
+                    tokio::spawn(prints::manage(auth.clone(), add, n as usize));
+                }
                 Out::Do(Action::ScreenOff) => {
                     // The panel's last frame goes first.
                     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1773,6 +1801,8 @@ async fn lock_demo() -> anyhow::Result<()> {
             shot(&format!("comes{n}"))?;
             tokio::time::sleep(Duration::from_millis(70)).await;
         }
+        // As with a reader.
+        w.send(auth::Cmd::Print(true))?;
         tokio::time::sleep(Duration::from_millis(1500)).await;
         shot("screen")?;
         if cover {
@@ -1902,6 +1932,7 @@ async fn rescue() -> anyhow::Result<()> {
 }
 
 async fn auth_demo() -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(theme::apply_hypr).await?;
     let steps = std::env::args().nth(2).unwrap_or_else(|| "wait:600,type:abcdef,wait:400,shot:auth,b,wait:400".into());
     let (tx, mut replies) = mpsc::unbounded_channel();
     let w = auth::spawn(tx)?;
@@ -1913,6 +1944,8 @@ async fn auth_demo() -> anyhow::Result<()> {
     let (kind, message, who, command) = match std::env::var("PAD_SHELL_DEMO_KIND").as_deref() {
         Ok("confirm") => (auth::Kind::BtConfirm, "«Pixel 9» хочет подключиться. На нём должно быть это же число.".into(), None, Some("482916".into())),
         Ok("show") => (auth::Kind::BtShow, "Наберите это число на «K380 Keyboard» и нажмите Enter.".into(), None, Some("093517".into())),
+        Ok("print") => (auth::Kind::Print, "Правый большой палец: прикладывайте его к сканеру и убирайте, каждый раз немного иначе. Если сканер в кнопке питания, не нажимайте её.".into(), None, None),
+        Ok("code") => (auth::Kind::Code { new: false }, "Команда sudo ждёт подтверждения".into(), Some("fish".into()), Some("pacman -Syu".into())),
         Ok("pin") => (auth::Kind::BtPin, "«Old Speaker» просит PIN-код. Он есть в инструкции к устройству.".into(), None, None),
         _ => (
             auth::Kind::Password,
@@ -1949,6 +1982,9 @@ async fn auth_demo() -> anyhow::Result<()> {
                 }
             }
             "peek" => w.send(auth::Cmd::Peek)?,
+            "print" => w.send(auth::Cmd::Print(true))?,
+            "stage" => w.send(auth::Cmd::Stage(v.parse()?, 21))?,
+            "say" => w.send(auth::Cmd::Say(v.into()))?,
             "shot" => {
                 let path = format!("{}/.cache/pad-shell/auth-{v}.png", std::env::var("HOME")?);
                 capture::save_png(&capture::Capture::connect()?.output(&s.output)?, std::path::Path::new(&path))?;
@@ -1980,17 +2016,21 @@ async fn auth_demo() -> anyhow::Result<()> {
             tokio::select! {
                 Some(r) = replies.recv() => {
                     println!("window: {r:?}");
-                    let want = matches!(r, auth::Reply::Opened { .. } | auth::Reply::Keyboard(true));
+                    let want = matches!(r, auth::Reply::Opened { types: true } | auth::Reply::Keyboard(true));
                     if want && !up {
                         keys.send(osk::Cmd::Open(osk::Place { output: s.output.clone(), screen: s.screen, auto: false, own: true }))?;
                         up = true;
+                        w.send(auth::Cmd::Keys(true))?;
                     } else if !want {
                         keys.send(osk::Cmd::Close)?;
                     }
                 }
                 Some(r) = typed.recv() => match r {
                     osk::Reply::Typed(t) => w.send(auth::Cmd::Typed(t))?,
-                    osk::Reply::Closed => up = false,
+                    osk::Reply::Closed => {
+                        up = false;
+                        w.send(auth::Cmd::Keys(false))?;
+                    }
                     osk::Reply::Field => {}
                 },
                 Some(a) = answers.recv() => {

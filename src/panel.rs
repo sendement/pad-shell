@@ -288,7 +288,7 @@ const LINE_GAP: f32 = 6.0;
 pub const FG: Color32 = Color32::from_rgb(232, 234, 240);
 pub const DIM: Color32 = Color32::from_rgb(160, 166, 180);
 /// Rows and tiles: a little see-through too when the panels are.
-fn boxed() -> Color32 {
+pub fn boxed() -> Color32 {
     let t = crate::theme::get();
     // See-through for real on the blur, and lighter the more it is, so
     // that it still stands out of the panel under it.

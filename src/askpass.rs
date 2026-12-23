@@ -132,9 +132,18 @@ async fn answer(s: UnixStream, window: Sender<Cmd>) -> Result<()> {
         Some(sudo) => std::fs::read(format!("/proc/{sudo}/cmdline")).ok().and_then(|c| command(&c)),
         None => Some("pacman -Syu".into()),
     };
+    const WHO: &str = "Обновление";
+    const WHY: &str = "Для обновления системы нужны права администратора";
+    // With a gamepad code it is asked first, and the finger with it, when
+    // the sudo to come gets to it (PAM); here again only for the password.
+    if sudo.is_none() {
+        let c = command.clone();
+        if tokio::task::spawn_blocking(move || crate::code::expect(Some(WHO), c.as_deref(), WHY)).await.unwrap_or(false) {
+            return Ok(to.write_all(READY).await?);
+        }
+    }
     let id = format!("askpass-{pid}");
     let _turn = crate::polkit::TURN.lock().await;
-    let back = crate::panel::where_open();
     let place = crate::actions::finger_setup(&mut crate::hypr::Hypr::new()).await?;
     let (tx, mut answers) = mpsc::unbounded_channel();
     window
@@ -143,8 +152,8 @@ async fn answer(s: UnixStream, window: Sender<Cmd>) -> Result<()> {
             kind: Kind::Password,
             output: place.output,
             ui: place.ui,
-            message: "Для обновления системы нужны права администратора".into(),
-            who: Some("Обновление".into()),
+            message: WHY.into(),
+            who: Some(WHO.into()),
             command,
             user: std::env::var("USER").unwrap_or_default(),
             answer: tx,
@@ -190,14 +199,6 @@ async fn answer(s: UnixStream, window: Sender<Cmd>) -> Result<()> {
         None => {}
     }
     drop(to);
-    // The window put the panel away: back to the update in it.
-    if let Some(win) = back {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        if win {
-            crate::actions::ask(crate::chord::Action::Settings);
-        }
-        crate::actions::ask(crate::chord::Action::Panel(crate::updates::PAGE));
-    }
     Ok(())
 }
 

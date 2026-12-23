@@ -158,6 +158,8 @@ pub enum Action {
     SendMonitor,
     /// A program or a script of the user's (see `hotkeys`).
     Open(&'static str),
+    /// A finger for the reader (`prints::FINGERS`): taught to it, or away.
+    Print(bool, u8),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

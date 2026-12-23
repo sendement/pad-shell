@@ -368,6 +368,9 @@ pub fn apply_hypr() {
          if PS_BLUR_PANEL then PS_BLUR_PANEL:set_enabled(false) end; \
          PS_BLUR_PANEL = hl.layer_rule({{ name = \"pad-shell-blur-panel\", match = {{ namespace = \"pad-shell-panel\" }}, blur = true, xray = {light}, ignore_alpha = {panel_alpha} }}); \
          PS_BLUR_PANEL:set_enabled({panel_any} and (not {shared} or PS_OVER == true)); \
+         if PS_BLUR_PASS then PS_BLUR_PASS:set_enabled(false) end; \
+         PS_BLUR_PASS = hl.layer_rule({{ name = \"pad-shell-blur-password\", match = {{ namespace = \"pad-shell-password\" }}, blur = true, xray = {light}, ignore_alpha = {panel_alpha} }}); \
+         PS_BLUR_PASS:set_enabled({panel_any}); \
          hl.config({{ general = {{ col = {{ active_border = \"{border}\" }} }} }}); \
          if padshell then padshell.pc_close_launcher = {close}; padshell.layout_per_window = {layouts} end; \
          if padshell and padshell.desks then padshell.desks({tidy}, {keep_last}) end; \

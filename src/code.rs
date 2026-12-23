@@ -117,6 +117,13 @@ fn told(v: &Value) -> Option<Cmd> {
         return Some(Cmd::Checking);
     }
     let left = v["left"].as_u64();
+    // The fingerprint reader, listened to beside the pad.
+    match (v["finger"].as_str(), left) {
+        (Some("ready"), _) => return Some(Cmd::Print(true)),
+        (Some("off"), _) => return Some(Cmd::Print(false)),
+        (Some("wrong"), Some(n)) => return Some(Cmd::Say(format!("Палец не подошёл. Осталось попыток: {n}"))),
+        _ => {}
+    }
     Some(Cmd::Wrong(match (v["wrong"].as_str()?, left) {
         ("code", Some(0)) => "Неверный код. Теперь только обычный пароль".into(),
         ("code", Some(n)) => format!("Неверный код. Осталось попыток: {n}"),
@@ -235,6 +242,8 @@ mod tests {
         assert!(matches!(told(&json!({ "n": 3 })), Some(Cmd::Count(3))));
         assert!(matches!(told(&json!({ "check": true })), Some(Cmd::Checking)));
         assert!(matches!(told(&json!({ "wrong": "code", "left": 2 })), Some(Cmd::Wrong(t)) if t.ends_with(": 2")));
+        assert!(matches!(told(&json!({ "finger": "ready" })), Some(Cmd::Print(true))));
+        assert!(matches!(told(&json!({ "finger": "wrong", "left": 1 })), Some(Cmd::Say(_))));
         assert!(told(&json!({ "hello": 1 })).is_none());
     }
 }

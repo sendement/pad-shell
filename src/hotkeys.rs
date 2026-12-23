@@ -151,6 +151,10 @@ pub fn action(target: &str) -> Option<Action> {
     if target.starts_with("app:") || target.starts_with("run:") {
         return Some(Action::Open(intern(target)));
     }
+    // Only from the settings.
+    if let Some((add, n)) = crate::prints::wish(target) {
+        return Some(Action::Print(add, n as u8));
+    }
     // As the paddles' settings have it.
     let target = if target == "menu" { "switcher" } else { target };
     // Of a profile that may not be the one on: only from its settings.

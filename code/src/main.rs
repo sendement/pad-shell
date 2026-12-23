@@ -11,11 +11,15 @@
 //! cannot be grabbed: the user's own programs may hear it, as they do a
 //! keyboard's password.)
 //!
+//! Where there is a fingerprint reader with a finger of the user's in it,
+//! that finger answers just as well while the window is up (`print.rs`).
+//!
 //! Anything amiss (no code set, no pad, no shell, too many wrong tries)
 //! is a "no", and PAM goes on to the usual password.
 
 mod entry;
 mod pads;
+mod print;
 mod steam;
 mod store;
 mod talk;
@@ -23,6 +27,7 @@ mod talk;
 use anyhow::{Context, Result, bail};
 use entry::{In, MAX, MIN};
 use pads::Pads;
+use print::{Print, Said};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -77,8 +82,8 @@ enum Ask {
         #[serde(default)]
         polkit: bool,
     },
-    /// The shell's polkit agent: a check through polkit comes next; who
-    /// asks, for what, and in polkit's words.
+    /// The shell: a check through polkit, or the sudo of its update, comes
+    /// next; who asks, for what, and in what words.
     Expect { who: Option<String>, command: Option<String>, message: Option<String> },
     /// The caller itself, with its screen: is it them? (The shell chooser:
     /// a shell that wants a password.) Tries count as sudo's do.
@@ -137,7 +142,8 @@ fn pam() -> Result<()> {
     }
     let command = talk::cmdline(asker);
     let who = talk::parent(asker).and_then(talk::comm);
-    ask_ok(&Ask::Check { uid, who, command, polkit: false })
+    // Of the shell's update: it said this was coming, and in what words.
+    ask_ok(&Ask::Check { uid, who, command, polkit: talk::updating(asker, uid) })
 }
 
 fn manage(what: &str) -> Result<()> {
@@ -221,11 +227,13 @@ impl Service {
                 }
             }
             _ if !root => Err(anyhow::anyhow!("only for root")),
-            Ask::Check { uid, polkit: true, .. } => {
+            Ask::Check { uid, who, command, polkit: true } => {
                 let said = self.expected.lock().expect("not poisoned").remove(&uid).filter(|e| e.0.elapsed() < EXPECT);
                 match said {
                     Some((_, v)) => self.check(uid, v, &t),
-                    None => Err(anyhow::anyhow!("polkit asks, but not for the shell's agent")),
+                    // The update's sudo once more: in its own words.
+                    None if command.is_some() => self.check(uid, json!({ "who": who, "command": command }), &t),
+                    None => Err(anyhow::anyhow!("asked, but not for the shell")),
                 }
             }
             Ask::Check { uid, who, command, .. } => self.check(uid, json!({ "who": who, "command": command }), &t),
@@ -252,9 +260,17 @@ impl Service {
         what["new"] = json!(false);
         what["left"] = json!(left);
         let mut e = self.start(uid, what, caller)?;
+        // Only now: the window says what is being agreed to.
+        e.print = talk::name_of(uid).map(Print::start);
         let len = self.store.load(uid).and_then(|r| r.len());
         loop {
-            let code = e.code(len)?;
+            let code = match e.code(len)? {
+                Got::Code(c) => c,
+                Got::Finger => {
+                    println!("by the finger");
+                    return self.store.unlock(uid, None);
+                }
+            };
             e.screen.say(&json!({ "check": true }))?;
             // Counted first: pulling the plug is no way around it.
             let left = self.store.wrong(uid)?;
@@ -275,13 +291,13 @@ impl Service {
         let _one = self.busy.try_lock().ok().context("busy")?;
         let mut e = self.start(uid, json!({ "new": true }), caller)?;
         loop {
-            let code = e.code(None)?;
+            let code = e.new_code()?;
             if let Err(why) = entry::good(&code) {
                 e.screen.say(&json!({ "wrong": why }))?;
                 continue;
             }
             e.screen.say(&json!({ "again": true }))?;
-            if *e.code(None)? != *code {
+            if *e.new_code()? != *code {
                 e.screen.say(&json!({ "wrong": "differ" }))?;
                 continue;
             }
@@ -298,7 +314,7 @@ impl Service {
         while screen.heard(0)?.is_some() {}
         screen.say(&json!({ "show": show })).context("no shell to show it")?;
         // From here on it goes away with us.
-        let mut e = Entering { screen, pads: None, caller };
+        let mut e = Entering { screen, pads: None, print: None, caller };
         let v = e.screen.hear(Duration::from_secs(5))?.context("the shell is silent")?;
         if v["ready"] != true {
             bail!("refused");
@@ -312,6 +328,7 @@ impl Service {
 struct Entering<'a> {
     screen: Talk,
     pads: Option<Pads>,
+    print: Option<Print>,
     caller: &'a Talk,
 }
 
@@ -319,20 +336,36 @@ impl Drop for Entering<'_> {
     fn drop(&mut self) {
         // The pad first: the shell takes it back at once.
         self.pads = None;
+        self.print = None;
         let _ = self.screen.say(&json!({ "gone": true }));
     }
 }
 
+enum Got {
+    Code(Zeroizing<Vec<u8>>),
+    Finger,
+}
+
 impl Entering<'_> {
-    /// What is pressed, up to Menu, or up to `len` of them.
-    fn code(&mut self, len: Option<usize>) -> Result<Zeroizing<Vec<u8>>> {
+    fn new_code(&mut self) -> Result<Zeroizing<Vec<u8>>> {
+        match self.code(None)? {
+            Got::Code(c) => Ok(c),
+            Got::Finger => bail!("a finger is no code"),
+        }
+    }
+
+    /// What is pressed, up to Menu, or up to `len` of them; or the finger.
+    fn code(&mut self, len: Option<usize>) -> Result<Got> {
         // All the room it may need: growing would leave copies behind.
         let mut code = Zeroizing::new(Vec::with_capacity(MAX));
         let pads = self.pads.as_mut().context("no pad")?;
         let mut last = Instant::now();
         loop {
             let left = IDLE.checked_sub(last.elapsed()).context("nothing pressed")?;
-            let mut fds = vec![self.screen.fd(), self.caller.fd()];
+            if let Some(p) = &mut self.print {
+                p.tick();
+            }
+            let mut fds = vec![self.screen.fd(), self.caller.fd(), self.print.as_ref().map_or(-1, Print::fd)];
             fds.extend(pads.fds());
             let ready = talk::poll(&fds, left.min(pads::LOOK))?;
             if ready[1] {
@@ -346,7 +379,23 @@ impl Entering<'_> {
                     }
                 }
             }
-            let new = if ready[2..].contains(&true) { pads.pressed()? } else { Vec::new() };
+            if ready[2]
+                && let Some(said) = self.print.as_mut().and_then(Print::hear)
+            {
+                match said {
+                    Said::Right => {
+                        self.screen.say(&json!({ "check": true }))?;
+                        return Ok(Got::Finger);
+                    }
+                    Said::Ready => self.screen.say(&json!({ "finger": "ready" }))?,
+                    Said::Wrong(n) => {
+                        last = Instant::now();
+                        self.screen.say(&json!({ "finger": "wrong", "left": n }))?;
+                    }
+                    Said::Off => self.screen.say(&json!({ "finger": "off" }))?,
+                }
+            }
+            let new = if ready[3..].contains(&true) { pads.pressed()? } else { Vec::new() };
             pads.look();
             for i in new {
                 last = Instant::now();
@@ -362,11 +411,11 @@ impl Entering<'_> {
                         code = Zeroizing::new(Vec::with_capacity(MAX));
                         continue;
                     }
-                    In::Done => return Ok(code),
+                    In::Done => return Ok(Got::Code(code)),
                 }
                 self.screen.say(&json!({ "n": code.len() }))?;
                 if len.is_some_and(|n| n >= MIN && code.len() == n) {
-                    return Ok(code);
+                    return Ok(Got::Code(code));
                 }
             }
         }

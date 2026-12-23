@@ -58,6 +58,8 @@ pub enum Kind {
     BtConfirm,
     /// The number (`command`) to type on the device (a keyboard).
     BtShow,
+    /// A new finger for the reader: how far it is.
+    Print,
 }
 
 impl Kind {
@@ -122,6 +124,14 @@ pub enum Cmd {
     Count(usize),
     /// The code is being checked.
     Checking,
+    /// A finger will do too, from now on or no more.
+    Print(bool),
+    /// So much of the new finger is known.
+    Stage(usize, usize),
+    /// What went wrong; what is typed stays.
+    Say(String),
+    /// The shell's keyboard is up for the window, or gone.
+    Keys(bool),
     /// One more thing is wanted (a code); `shown`: no secret. An empty
     /// label: the window's first one.
     More { label: String, shown: bool },
@@ -178,6 +188,7 @@ fn pad() -> f32 {
     crate::theme::get().room(22.0)
 }
 const OPEN: f32 = 0.22;
+const LIFT: f32 = 0.3;
 /// Longer than this PAM would cut it.
 const LONGEST: usize = 500;
 
@@ -186,8 +197,6 @@ const MOUSE: i32 = i32::MIN;
 
 const FG: Color32 = Color32::from_rgb(232, 234, 240);
 const DIM: Color32 = Color32::from_rgb(160, 166, 180);
-const CARD: Color32 = Color32::from_rgb(22, 24, 32);
-const BOX: Color32 = Color32::from_rgb(38, 42, 54);
 const ACCENT: Color32 = Color32::from_rgb(70, 120, 220);
 const FOCUS: Color32 = Color32::from_rgb(150, 190, 255);
 const BAD: Color32 = Color32::from_rgb(255, 120, 110);
@@ -214,6 +223,12 @@ struct Shown {
     row: Option<f32>,
     /// On the lock with no keyboard of ours: a real one types.
     by_keys: bool,
+    /// A finger will do too (`Cmd::Print`).
+    print: bool,
+    /// Of a new finger: how much, of how much.
+    stage: (usize, usize),
+    /// Up out of the shell's keyboard's way, or in the middle; since when.
+    up: (bool, Option<Instant>),
 }
 
 impl Shown {
@@ -230,8 +245,14 @@ impl Shown {
         }
     }
 
+    /// 0 in the middle, 1 all the way up.
+    fn lift(&self) -> f32 {
+        let k = self.up.1.map_or(1.0, |t| ease(t.elapsed().as_secs_f32() / LIFT));
+        if self.up.0 { k } else { 1.0 - k }
+    }
+
     fn moving(&self) -> bool {
-        self.closing.is_some() || self.since.elapsed().as_secs_f32() < OPEN + 0.05 || self.shapes.moving()
+        self.closing.is_some() || self.up.1.is_some_and(|t| t.elapsed().as_secs_f32() < LIFT + 0.05) || self.since.elapsed().as_secs_f32() < OPEN + 0.05 || self.shapes.moving()
     }
 
     fn clear(&mut self, label: String, secret: bool) {
@@ -267,6 +288,7 @@ fn label(a: &Ask) -> String {
         Kind::BtPin => "PIN-код устройства (часто 0000 или 1234)".into(),
         Kind::BtConfirm => "Число на этом экране".into(),
         Kind::BtShow => "Число для устройства".into(),
+        Kind::Print => "Прикладывайте палец".into(),
     }
 }
 
@@ -326,6 +348,8 @@ struct Locking {
     tap: Option<(i32, &'static str)>,
     ui: f32,
     say: Option<String>,
+    /// The reader waits for a finger.
+    print: bool,
     /// The keyboard for the password.
     keys: Option<crate::osk::Embedded>,
     touch: Option<(i32, Option<(usize, usize)>)>,
@@ -577,6 +601,39 @@ impl Window {
                     s.edit.at = n;
                 }
             }
+            Cmd::Print(on) => {
+                if self.lock.lock.is_some() {
+                    self.lock.print = on;
+                }
+                if let Some(s) = &mut self.shown {
+                    s.print = on;
+                }
+            }
+            Cmd::Stage(at, of) => {
+                if at > 0 {
+                    sfx::play(Sound::Key);
+                }
+                if let Some(s) = &mut self.shown {
+                    s.say = None;
+                    s.stage = (at, of);
+                }
+            }
+            Cmd::Keys(on) => {
+                if let Some(s) = self.shown.as_mut().filter(|s| s.up.0 != on) {
+                    s.up = (on, Some(Instant::now()));
+                }
+            }
+            Cmd::Say(text) => {
+                sfx::play(Sound::Bad);
+                match &mut self.shown {
+                    Some(s) => {
+                        s.busy = false;
+                        s.shapes.waits = false;
+                        s.say = Some(text);
+                    }
+                    None => self.lock.say = Some(text),
+                }
+            }
             Cmd::Checking => {
                 if let Some(s) = &mut self.shown {
                     s.busy = true;
@@ -670,6 +727,9 @@ impl Window {
             hover: None,
             row: None,
             by_keys: false,
+            print: false,
+            stage: (0, 0),
+            up: (false, None),
             ask,
         });
         let types = self.shown.as_ref().is_some_and(|s| s.ask.kind.types());
@@ -723,6 +783,9 @@ impl Window {
             hover: None,
             row: None,
             by_keys,
+            print: self.lock.print,
+            stage: (0, 0),
+            up: (false, None),
             ask,
         });
         // The shell's keyboard does not show over the lock: never asked for.
@@ -1129,6 +1192,7 @@ impl Window {
                 }
                 let asking = self.shown.as_ref().is_some_and(|s| s.closing.is_none());
                 let live = self.lock.backs.iter().any(|b| b.ready);
+                self.lock.view.print = self.lock.print;
                 self.lock.view.step(&self.ctx, asking, asking && self.lock.keys.is_some(), live);
                 self.lock.drawn = Some(Instant::now());
             }
@@ -1424,6 +1488,30 @@ impl Window {
     }
 }
 
+/// A fingerprint: ridges round one another, open here and there.
+pub fn print_icon(p: &Painter, c: Pos2, size: f32, col: Color32) {
+    let s = size / 2.0;
+    let w = (size * 0.068).max(1.2);
+    // How far out, and the parts of it that are there (degrees, clockwise
+    // from the right; the top is at 270).
+    const RIDGES: [(f32, &[(f32, f32)]); 4] = [
+        (0.95, &[(205.0, 318.0), (338.0, 395.0)]),
+        (0.70, &[(150.0, 262.0), (284.0, 420.0)]),
+        (0.45, &[(110.0, 330.0), (352.0, 440.0)]),
+        (0.20, &[(180.0, 450.0)]),
+    ];
+    for (r, parts) in RIDGES {
+        for &(from, to) in parts {
+            let n = ((to - from) / 9.0).ceil() as usize;
+            let pts = (0..=n).map(|i| {
+                let a = (from + (to - from) * i as f32 / n as f32).to_radians();
+                c + vec2(a.cos() * r * s * 0.80, a.sin() * r * s)
+            });
+            p.add(egui::Shape::line(pts.collect(), Stroke::new(w, col)));
+        }
+    }
+}
+
 /// Text in `width`, at most so many rows.
 fn text(p: &Painter, t: &str, font: FontId, c: Color32, width: f32, rows: usize) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::single_section(t.to_owned(), egui::TextFormat::simple(font, c));
@@ -1533,7 +1621,12 @@ fn lock_field(ui: &mut egui::Ui, s: &mut Shown, place: Place) {
     };
     let empty = !s.typed() && !s.shapes.moving();
     if empty {
-        let words = if code { "Код с геймпада" } else { "Пароль" };
+        let words = match (code, s.print) {
+            (true, true) => "Код или палец",
+            (true, false) => "Код с геймпада",
+            (false, true) => "Пароль или палец",
+            (false, false) => "Пароль",
+        };
         line(&p, q.center(), Align2::CENTER_CENTER, words, 16.0, FG.gamma_multiply(0.6), q.width());
     } else if !s.busy && s.closing.is_none() && s.since.elapsed().as_millis() % 1000 < 620 {
         p.rect_filled(Rect::from_center_size(pos2(caret + 1.0, q.center().y), vec2(2.0, 24.0)), 1.0, FG);
@@ -1585,16 +1678,22 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     let screen = ui.ctx().content_rect();
     let here = s.here();
     let fade = |c: Color32| c.gamma_multiply(here);
-    p.rect_filled(screen, 0.0, Color32::from_black_alpha((150.0 * here) as u8));
+    // See-through and blurred as the control panel is (theme::apply_hypr tells
+    // the card from the dim by this alpha).
+    let t = crate::theme::get();
+    let (back, field) = (t.panel(), crate::panel::boxed());
+    p.rect_filled(screen, 0.0, Color32::from_black_alpha((crate::panel::BACKDROP_MOST as f32 * here) as u8));
 
     let w = WIDE.min(screen.width() - 24.0);
     let inner = w - pad() * 2.0;
     // What is said, then how high it all is.
     let code = s.ask.kind.code();
     let bt = s.ask.kind.bt();
-    let number = matches!(s.ask.kind, Kind::BtConfirm | Kind::BtShow);
+    let number = matches!(s.ask.kind, Kind::BtConfirm | Kind::BtShow | Kind::Print);
     let new = s.ask.kind == Kind::Code { new: true };
-    let title = if bt {
+    let title = if s.ask.kind == Kind::Print {
+        "Новый отпечаток"
+    } else if bt {
         "Сопряжение Bluetooth"
     } else if new {
         "Код с геймпада для sudo"
@@ -1608,17 +1707,21 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     h += who.as_ref().map_or(0.0, |g| g.size().y + 8.0);
     h += command.as_ref().map_or(0.0, |g| g.size().y + 16.0 + 10.0);
     h += 22.0 + 58.0 + 26.0 + 46.0 + pad();
-    // High up: the keyboard takes the lower part.
-    let top = screen.top() + if code || number { (screen.height() - h) * 0.4 } else { ((screen.height() - h) * 0.12).clamp(8.0, 70.0) } + (1.0 - here) * -26.0;
+    // In the middle; higher up while the keyboard has the lower part.
+    let (mid, high) = (((screen.height() - h) * 0.5).max(8.0), ((screen.height() - h) * 0.12).clamp(8.0, 70.0));
+    let top = screen.top() + mid + (high - mid) * s.lift() + (1.0 - here) * -26.0;
     let card = Rect::from_min_size(pos2(screen.center().x - w / 2.0, top), vec2(w, h));
-    p.rect_filled(card.translate(vec2(0.0, 6.0)).expand(5.0), ROUND + 5.0, fade(Color32::from_black_alpha(90)));
-    p.rect_filled(card, ROUND, fade(CARD));
-    p.rect_stroke(card, ROUND, Stroke::new(1.0, fade(Color32::from_rgb(58, 64, 82))), StrokeKind::Inside);
+    p.rect_filled(card, ROUND, fade(back));
+    p.rect_stroke(card, ROUND, Stroke::new(1.0, fade(Color32::from_rgba_unmultiplied(120, 130, 160, 90))), StrokeKind::Inside);
 
     s.hits.clear();
     let x = card.left() + pad();
     let mut y = card.top() + pad();
-    lock_icon(&p, pos2(x + 13.0, y + 14.0), 26.0, fade(ACCENT));
+    if s.ask.kind == Kind::Print {
+        print_icon(&p, pos2(x + 13.0, y + 14.0), 28.0, fade(ACCENT));
+    } else {
+        lock_icon(&p, pos2(x + 13.0, y + 14.0), 26.0, fade(ACCENT));
+    }
     line(&p, pos2(x + 38.0, y + 14.0), Align2::LEFT_CENTER, title, 20.0, fade(FG), inner - 38.0);
     y += 34.0 + 12.0;
     let g = message.size().y;
@@ -1631,7 +1734,7 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     }
     if let Some(g) = command {
         let r = Rect::from_min_size(pos2(x, y), vec2(inner, g.size().y + 16.0));
-        p.rect_filled(r, 10.0, fade(Color32::from_rgb(13, 14, 19)));
+        p.rect_filled(r, 10.0, fade(Color32::from_black_alpha(110)));
         p.galley(r.min + vec2(12.0, 8.0), g, FG);
         y = r.bottom() + 10.0;
     }
@@ -1640,6 +1743,7 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
         (Some(t), _) => (t.as_str(), BAD),
         (None, true) if code && !s.shapes.waits => ("Секунду…", Color32::from_rgb(140, 175, 245)),
         (None, true) => ("Проверяю…", Color32::from_rgb(140, 175, 245)),
+        (None, false) if code && !new && s.print => ("Код с геймпада или палец на сканере", Color32::from_rgb(140, 175, 245)),
         (None, false) => (s.edit.label.as_str(), Color32::from_rgb(140, 175, 245)),
     };
     line(&p, pos2(x + 2.0, y), Align2::LEFT_TOP, words, 13.0, fade(c), inner);
@@ -1648,11 +1752,21 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
     // The strip.
     let r = Rect::from_min_size(pos2(x + s.shapes.shake(), y), vec2(inner, 58.0));
     let wrong = s.say.is_some();
-    p.rect_filled(r, 14.0, fade(BOX));
+    p.rect_filled(r, 14.0, fade(field));
     p.rect_stroke(r, 14.0, Stroke::new(2.0, fade(if wrong { BAD } else { ACCENT })), StrokeKind::Inside);
     s.hits.push((r, W::Field));
     let q = Rect::from_min_max(r.min + vec2(16.0, 8.0), r.max - vec2(if s.edit.secret && !code { 62.0 } else { 16.0 }, 8.0));
-    let caret = if number {
+    let caret = if s.ask.kind == Kind::Print {
+        // How much of it is known.
+        let (at, of) = (s.stage.0, s.stage.1.max(1));
+        let k = p.ctx().animate_value_with_time(egui::Id::new("print-stage"), at as f32 / of as f32, 0.25);
+        print_icon(&p, pos2(q.left() + 16.0, q.center().y), 34.0, fade(FG));
+        let b = Rect::from_min_max(pos2(q.left() + 48.0, q.center().y - 5.0), pos2(q.right() - 62.0, q.center().y + 5.0));
+        p.rect_filled(b, 5.0, fade(Color32::from_black_alpha(110)));
+        p.rect_filled(Rect::from_min_size(b.min, vec2((b.width() * k).max(10.0), b.height())), 5.0, fade(ACCENT));
+        line(&p, pos2(q.right(), q.center().y), Align2::RIGHT_CENTER, &format!("{at} / {of}"), 16.0, fade(FG), 60.0);
+        f32::NAN
+    } else if number {
         // Spaced out, to read off and type.
         let spaced: String = s.edit.text.chars().flat_map(|c| [c, '\u{2009}']).collect();
         line(&p, q.center(), Align2::CENTER_CENTER, spaced.trim_end(), 30.0, fade(FG), q.width());
@@ -1688,6 +1802,7 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
         Kind::BtPin => "A клавиатура    B или X стереть",
         Kind::BtConfirm => "Совпадает с числом на устройстве?",
         Kind::BtShow => "Окно закроется само, когда устройство подключится",
+        Kind::Print => "",
     };
     line(&p, pos2(x + 2.0, y + 6.0), Align2::LEFT_TOP, words, 12.5, fade(DIM), inner);
     y += 26.0;
@@ -1698,7 +1813,7 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
         Kind::Code { new: true } => &[("Xbox", "Отмена", W::No)],
         Kind::BtPin => &[("B", "Отмена", W::No), ("RT", "Готово", W::Yes)],
         Kind::BtConfirm => &[("B", "Не совпадает", W::No), ("A", "Совпадает", W::Yes)],
-        Kind::BtShow => &[("B", "Отмена", W::No)],
+        Kind::BtShow | Kind::Print => &[("B", "Отмена", W::No)],
     };
     for (i, &(b, words, w)) in buttons.iter().enumerate() {
         // B erases while there is something typed.
@@ -1706,7 +1821,7 @@ fn draw(ui: &mut egui::Ui, s: &mut Shown) {
         let one = (inner + 12.0) / buttons.len() as f32 - 12.0;
         let r = Rect::from_min_size(pos2(x + i as f32 * (one + 12.0), y), vec2(one, 46.0));
         let off = w == W::Yes && s.busy;
-        let mut fill = if w == W::Yes { ACCENT } else { BOX };
+        let mut fill = if w == W::Yes { ACCENT } else { field };
         if off {
             fill = fill.gamma_multiply(0.45);
         }

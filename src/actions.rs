@@ -72,6 +72,8 @@ pub fn ask(a: Action) {
 
 pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
     match a {
+        // The password's window does it (the main loop has that).
+        Action::Print(..) => Ok(()),
         Action::WsGo(ws) => {
             h.eval("padshell.hidden(false)").await?;
             sfx::play(Sound::Tab);

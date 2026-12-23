@@ -10,6 +10,7 @@ DevicePolicy=closed
 DeviceAllow=char-input rw
 # A Steam Controller is read past the kernel's gamepad.
 DeviceAllow=char-hidraw r
+# (The fingerprint reader is fprintd's: asked over the system bus.)
 CapabilityBoundingSet=
 NoNewPrivileges=yes
 ProtectSystem=strict

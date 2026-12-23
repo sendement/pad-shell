@@ -52,6 +52,8 @@ pub struct View {
     looked: Option<Instant>,
     /// At a real keyboard.
     typing: bool,
+    /// A finger opens it too.
+    pub print: bool,
     /// Where the player's buttons are.
     pub hits: Vec<(Rect, &'static str)>,
 }
@@ -71,6 +73,7 @@ impl Default for View {
             cover: None,
             looked: None,
             typing: false,
+            print: false,
             hits: Vec::new(),
         }
     }
@@ -262,13 +265,14 @@ pub fn draw(ui: &mut egui::Ui, v: &mut View, pics: &Pics, zoom: f32, main: bool,
         Some(s) => {
             shaded(&q, pos2(mid, y), Align2::CENTER_CENTER, s, 16.0, BAD);
         }
-        None if v.typing => hint(&q, pos2(mid, y), "Enter", "разблокировать"),
         None => {
-            let two = v.player.as_ref().filter(|_| main).map(|p| if p.playing { "пауза" } else { "играть" });
-            hint(&q, pos2(mid - if two.is_some() { 62.0 } else { 0.0 }, y), "A", "разблокировать");
-            if let Some(words) = two {
-                hint(&q, pos2(mid + 90.0, y), "Y", words);
+            let two = v.player.as_ref().filter(|_| main && !v.typing).map(|p| if p.playing { "пауза" } else { "играть" });
+            let mut row = vec![(if v.typing { "Enter" } else { "A" }, "разблокировать")];
+            if main && v.print {
+                row.push(("", "или палец"));
             }
+            row.extend(two.map(|w| ("Y", w)));
+            hints(&q, pos2(mid, y), &row);
         }
     }
 
@@ -357,16 +361,34 @@ pub fn shaded(p: &Painter, at: Pos2, align: Align2, text: &str, size: f32, c: Co
     p.text(at, align, text, font, c)
 }
 
-/// A key and what it does.
-pub fn hint(p: &Painter, at: Pos2, key: &str, words: &str) {
-    let k = p.layout_no_wrap(key.to_owned(), FontId::proportional(13.0), FG);
-    let w = p.layout_no_wrap(words.to_owned(), FontId::proportional(16.0), DIM);
-    let cap = vec2((k.size().x + 16.0).max(26.0), 26.0);
-    let all = cap.x + 10.0 + w.size().x;
-    let r = Rect::from_min_size(pos2(at.x - all / 2.0, at.y - cap.y / 2.0), cap);
-    glass(p, r, 8.0);
-    p.galley(r.center() - k.size() / 2.0, k, FG);
-    p.galley(pos2(r.right() + 10.0, at.y - w.size().y / 2.0), w, DIM);
+/// Buttons and what they do, side by side, their middle at `at`. No key: the
+/// fingerprint reader.
+fn hints(p: &Painter, at: Pos2, row: &[(&str, &str)]) {
+    const GAP: f32 = 26.0;
+    let made: Vec<_> = row
+        .iter()
+        .map(|(key, words)| {
+            let k = p.layout_no_wrap((*key).to_owned(), FontId::proportional(13.0), FG);
+            let w = p.layout_no_wrap((*words).to_owned(), FontId::proportional(16.0), DIM);
+            (key.is_empty(), vec2((k.size().x + 16.0).max(26.0), 26.0), k, w)
+        })
+        .collect();
+    let wide = |m: &(bool, Vec2, _, std::sync::Arc<egui::Galley>)| m.1.x + 10.0 + m.3.size().x;
+    let all = made.iter().map(wide).sum::<f32>() + GAP * (row.len().max(1) - 1) as f32;
+    let mut x = at.x - all / 2.0;
+    for m in made {
+        let next = x + wide(&m) + GAP;
+        let (reader, cap, k, w) = m;
+        let r = Rect::from_min_size(pos2(x, at.y - cap.y / 2.0), cap);
+        if reader {
+            crate::auth::print_icon(p, r.center() + vec2(0.0, 1.0), 24.0, FG);
+        } else {
+            glass(p, r, 8.0);
+            p.galley(r.center() - k.size() / 2.0, k, FG);
+        }
+        p.galley(pos2(r.right() + 10.0, at.y - w.size().y / 2.0), w, DIM);
+        x = next;
+    }
 }
 
 fn time() -> String {

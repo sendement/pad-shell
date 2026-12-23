@@ -85,6 +85,15 @@ pub fn peer(s: &UnixStream) -> Result<u32> {
     Ok(c.uid)
 }
 
+pub fn name_of(uid: u32) -> Option<String> {
+    let all = std::fs::read_to_string("/etc/passwd").ok()?;
+    all.lines().find_map(|l| {
+        let mut f = l.split(':');
+        let name = f.next()?;
+        (f.nth(1)?.parse() == Ok(uid)).then(|| name.to_owned())
+    })
+}
+
 pub fn uid_of(user: &str) -> Option<u32> {
     let all = std::fs::read_to_string("/etc/passwd").ok()?;
     all.lines().find_map(|l| {
@@ -98,6 +107,16 @@ pub fn local(pid: u32, uid: u32) -> bool {
     let Some(id) = std::fs::read_to_string(format!("/proc/{pid}/sessionid")).ok() else { return false };
     let Ok(text) = std::fs::read_to_string(format!("/run/systemd/sessions/{}", id.trim())) else { return false };
     here(&text, uid)
+}
+
+/// Is this sudo the shell's update's (a service of the user's own manager)?
+pub fn updating(pid: u32, uid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|c| of_update(&c, uid))
+}
+
+fn of_update(cgroup: &str, uid: u32) -> bool {
+    let whole = format!("0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/pad-shell-update.service");
+    cgroup.lines().any(|l| l == whole)
 }
 
 fn here(session: &str, uid: u32) -> bool {
@@ -127,6 +146,14 @@ pub fn cmdline(pid: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_update_and_nothing_else() {
+        let own = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/pad-shell-update.service\n";
+        assert!(of_update(own, 1000));
+        assert!(!of_update(own, 1001));
+        assert!(!of_update("0::/user.slice/user-1000.slice/session-3.scope/pad-shell-update.service\n", 1000));
+    }
 
     #[test]
     fn at_the_machine_or_not() {

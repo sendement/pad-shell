@@ -89,6 +89,10 @@ pub async fn serve() -> Result<()> {
         "press" if page == crate::off::PAGE => crate::off::press(&l, id),
         "press" if page == crate::off::SHELLS && id.starts_with("shell:") => crate::off::press(&l, id),
         "press" if page == "code" => code_press(&l, id),
+        "press" if page == "prints" => match crate::actions::tell(id) {
+            Ok(()) => json!({}),
+            Err(e) => json!({ "error": format!("{e:#}") }),
+        },
         // Lenta's own window: the shell opens it over that.
         "press" if id == bar::EDIT_PC || id == bar::EDIT_GAME => match crate::actions::tell(id) {
             Ok(()) => page_named(&mut h, &l, page).await,
@@ -153,7 +157,8 @@ async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
         "find" => find_index(h, l).await,
             "power" => tune::page(l),
             "system" => system_page(h, l).await,
-            "code" => code_page(l),
+            "code" => code_page(l).await,
+            "prints" => prints_page(l).await,
             "finger" => finger_page(l),
             "finger_look" => finger_look_page(l),
             "finger_set" => finger_set_page(l),
@@ -213,7 +218,7 @@ async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
 }
 
 /// Pages reached from a section's page, and the section.
-const SUBPAGES: [(&str, &str); 22] = [
+const SUBPAGES: [(&str, &str); 23] = [
     (crate::updates::LOG, crate::updates::PAGE),
     (crate::presets::PAGE, "finger"),
     ("desk", "finger"),
@@ -223,6 +228,7 @@ const SUBPAGES: [(&str, &str); 22] = [
     ("radial", "finger"),
     ("finger_mouse", "finger"),
     ("osk_langs", "keyboard"),
+    ("prints", "code"),
     ("osk_place", "keyboard"),
     ("bar_game", "bar"),
     ("bar_pc", "bar"),
@@ -1931,7 +1937,7 @@ fn pads(l: &Lang) -> String {
 }
 
 /// The gamepad code for sudo. Changing it asks for the password.
-fn code_page(l: &Lang) -> Value {
+async fn code_page(l: &Lang) -> Value {
     let mut items = vec![json!({ "type": "text", "text": l.t(
         "A code pressed on the gamepad can answer sudo instead of the password. The password stays: without a gamepad, over ssh, or after 5 wrong codes.",
         "Код, нажатый на геймпаде, может отвечать sudo вместо пароля. Сам пароль остаётся: без геймпада, по ssh и после 5 неверных кодов.") })];
@@ -1955,10 +1961,38 @@ fn code_page(l: &Lang) -> Value {
         }
     }
     items.insert(0, json!({ "type": "header", "text": l.t("Gamepad code for sudo", "Код геймпада для sudo") }));
+    if let Some(have) = crate::prints::list().await {
+        items.push(json!({ "type": "header", "text": l.t("Fingerprint", "Отпечаток") }));
+        let value = if have.is_empty() { l.t("none yet", "пока нет").to_owned() } else { have.len().to_string() };
+        items.push(json!({ "type": "link", "page": "prints", "label": l.t("Fingers", "Пальцы"), "value": value,
+            "hint": l.t("Open the lock and answer the password windows", "Открывают блокировку и отвечают окнам пароля") }));
+    }
     items.push(json!({ "type": "header", "text": l.t("Lock", "Блокировка") }));
     crate::off::lock_items(l, &mut items);
     crate::off::free_items(l, &mut items);
     json!({ "title": l.t("Security", "Безопасность"), "items": items, "refresh": 2000 })
+}
+
+/// The fingers in the reader. The shell teaches it a new one, in a window.
+async fn prints_page(l: &Lang) -> Value {
+    let title = l.t("Fingerprint", "Отпечаток");
+    let Some(have) = crate::prints::list().await else {
+        return json!({ "title": title, "items": [{ "type": "text", "text": l.t("No fingerprint reader found.", "Сканер отпечатков не найден.") }] });
+    };
+    let mut items = vec![json!({ "type": "text", "text": l.t(
+        "A finger opens the lock screen and answers sudo and the system's password windows where the gamepad code is asked. The prints stay in the reader itself. The code and the password go on working.",
+        "Палец открывает экран блокировки и отвечает sudo и системным окнам там, где спрашивают код с геймпада. Сами отпечатки хранятся в сканере. Код и пароль продолжают работать.") })];
+    let ask = l.t("The code or the password will be asked", "Спросит код или пароль");
+    for (n, (id, en, ru)) in crate::prints::FINGERS.iter().enumerate() {
+        if n % 5 == 0 {
+            items.push(json!({ "type": "header", "text": if n == 0 { l.t("Right hand", "Правая рука") } else { l.t("Left hand", "Левая рука") } }));
+        }
+        let there = have.iter().any(|h| h == id);
+        let (act, text) = if there { ("drop", l.t("Delete", "Удалить")) } else { ("add", l.t("Add", "Записать")) };
+        items.push(json!({ "type": "button", "id": format!("print-{act}-{n}"), "label": l.t(en, ru), "text": text,
+            "hint": if there { l.t("Recorded", "Записан") } else { ask } }));
+    }
+    json!({ "title": title, "items": items, "refresh": 2000 })
 }
 
 fn code_press(l: &Lang, id: &str) -> Value {

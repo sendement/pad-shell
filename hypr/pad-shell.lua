@@ -338,6 +338,85 @@ end
 -- Going to another desk puts it away.
 hl.config({ binds = { hide_special_on_workspace_change = true } })
 
+-- A game set to "windowed" at the screen's own size asks for some place and
+-- is taken for a dialog: half of it hangs off the screen, the launcher shows
+-- beside it. On its own desk, over all of it; once, so that whoever wants
+-- it out of there can have it.
+P.filled = {}
+local function fill(w)
+    local m = w.monitor
+    if not m or not is_game(m) or not w.floating or not w.mapped or (w.fullscreen or 0) ~= 0 then return end
+    if P.filled[w.address] or is_launcher(w) or not w.workspace or is_special(w.workspace) then return end
+    local mw, mh = m.width / m.scale, m.height / m.scale
+    if (m.transform or 0) % 2 == 1 then mw, mh = mh, mw end
+    if math.abs(w.size.x - mw) > 1.5 or math.abs(w.size.y - mh) > 1.5 then return end
+    P.filled[w.address] = true
+    if w.workspace.id == 1 or #tiled(w.workspace, w.address) > 0 then own_workspace(w, true) end
+    hl.dispatch(hl.dsp.window.fullscreen({ mode = "fullscreen", action = "set", window = sel(w) }))
+end
+
+-- At once and later: some open small and grow.
+local function fill_soon(w)
+    if not w or not w.floating then return end
+    local address = w.address
+    fill(w)
+    for _, ms in ipairs({ 400, 2000, 6000 }) do
+        hl.timer(function()
+            local o = find_window(address)
+            if o then fill(o) end
+        end, { timeout = ms, type = "oneshot" })
+    end
+end
+
+-- Steam started for a game is told to be silent, and opens its window all
+-- the same: that one goes to its desk without being shown. Opened by hand
+-- later, it is like any other.
+local function silent_steam(w)
+    if w.class ~= "steam" or w.title ~= "Steam" or not w.pid then return false end
+    local up = io.open("/proc/uptime")
+    if not up then return false end
+    local now = up:read("n")
+    up:close()
+    local pid = w.pid
+    for _ = 1, 6 do
+        local f, c = io.open("/proc/" .. pid .. "/stat"), io.open("/proc/" .. pid .. "/cmdline")
+        local stat, cmd = f and f:read("a"), c and c:read("a")
+        if f then f:close() end
+        if c then c:close() end
+        if not stat or not cmd then return false end
+        local rest = {}
+        for v in (stat:match("^.*%)%s+(.*)$") or ""):gmatch("%S+") do rest[#rest + 1] = v end
+        -- Field 22 is when it started, in hundredths of a second.
+        if ("\0" .. cmd):find("\0-silent\0", 1, true) then
+            return now - (tonumber(rest[20]) or 0) / 100 < 120
+        end
+        pid = tonumber(rest[2]) or 0
+        if pid <= 1 then return false end
+    end
+    return false
+end
+
+-- What opens beside the launcher takes it out of full screen; that is moved
+-- to a desk of its own, and the launcher is as it was.
+local function launcher_shrunk(w)
+    if w and is_launcher(w) then P.shrunk = (w.fullscreen or 0) == 0 and os.time() or nil end
+end
+
+local function full_again(focus)
+    local shrunk = P.shrunk and os.time() - P.shrunk <= 1
+    P.shrunk = nil
+    for _, o in ipairs(hl.get_workspace_windows(1)) do
+        if is_launcher(o) then
+            if shrunk and (o.fullscreen or 0) == 0 then
+                hl.dispatch(hl.dsp.window.fullscreen({ mode = "fullscreen", action = "set", window = sel(o) }))
+            end
+            -- Else the pad is nobody's.
+            if focus then hl.dispatch(hl.dsp.focus({ window = sel(o) })) end
+            return
+        end
+    end
+end
+
 local function on_open(w)
     if not w or not P.any_game() then return end
     if is_launcher(w) then
@@ -355,7 +434,9 @@ local function on_open(w)
     end
     local ws = w.workspace and w.workspace.id
     if ws == 1 or #tiled(w.workspace, w.address) > 0 then
-        own_workspace(w, true)
+        local quiet = silent_steam(w)
+        own_workspace(w, not quiet)
+        if ws == 1 then full_again(quiet) end
     end
 end
 
@@ -760,6 +841,8 @@ for _, s in ipairs(P.subs or {}) do s:remove() end
 P.subs = {
     hl.on("window.open", on_open),
     hl.on("window.open", fit_soon),
+    hl.on("window.open", fill_soon),
+    hl.on("window.fullscreen", launcher_shrunk),
     hl.on("window.active", fit_soon),
     hl.on("workspace.active", keep_left),
     hl.on("workspace.active", tidy_soon),
@@ -772,6 +855,9 @@ P.subs = {
     end),
     hl.on("window.active", layout_follows),
     hl.on("window.close", layout_gone),
+    hl.on("window.close", function(w)
+        if w and w.address then P.filled[w.address] = nil end
+    end),
     hl.on("window.close", on_close),
     hl.on("monitor.focused", save),
     hl.on("monitor.added", settle_soon),

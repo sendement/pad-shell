@@ -337,6 +337,10 @@ async fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("lenta-module") {
         return lenta::serve().await;
     }
+    // Not a second shell over the first for a slip of the hand.
+    if let Some(word) = std::env::args().nth(1) {
+        anyhow::bail!("no such command: {word} (the shell itself starts without any)");
+    }
     lenta::install();
 
     let cfg = config::Config::load();

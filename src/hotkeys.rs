@@ -44,6 +44,7 @@ const ACTS: &[(&str, &str, &str, &str, Action)] = &[
     ("pointer", "shell", "Fingers on the sticks", "Палец на стиках", Action::PointerMode),
     ("desk", "shell", "Pad as keyboard and mouse", "Геймпад как клавиатура и мышь", Action::Desk),
     ("power", "shell", "Power menu", "Меню питания", Action::PowerMenu),
+    ("intro", "shell", "Introduction to the shell", "Знакомство с оболочкой", Action::Intro),
     ("lock", "shell", "Lock", "Заблокировать", Action::Lock),
     ("screen_off", "shell", "Screen off", "Погасить экран", Action::ScreenOff),
     ("mic", "shell", "Microphone off or on", "Выключить или включить микрофон", Action::MicMute),
@@ -195,6 +196,36 @@ fn on_button<'a>(cfg: &'a Config, b: Btn, id: &str) -> &'a str {
         Some(t) => t,
         None => chord(b).and_then(act_id).unwrap_or(""),
     }
+}
+
+/// The button that does it with Xbox: its place on the pad ("lb").
+pub fn button_of(cfg: &Config, target: &str) -> Option<&'static str> {
+    PAD.iter().find(|(b, id, _)| on_button(cfg, *b, id) == target).and_then(|p| crate::remap::place_of(p.0))
+}
+
+/// A chord of the keyboard in parts: "Super", "Ctrl"; "Tab"; those of them
+/// drawn on the keyboard (dummy.rs).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Combo {
+    pub mods: Vec<String>,
+    pub key: String,
+    pub lit: Vec<String>,
+}
+
+/// The first of the target's own.
+pub fn combo_of(cfg: &Config, target: &str) -> Option<Combo> {
+    if target == "start" {
+        return Some(Combo { mods: vec!["Super".into()], key: String::new(), lit: Vec::new() });
+    }
+    let all = keys(cfg);
+    let c = key_set(target).filter(|k| all.get(*k).is_some_and(|t| t == target)).map(str::to_owned);
+    let c = c.or_else(|| all.iter().find(|(_, t)| *t == target).map(|(k, _)| k.clone()))?;
+    let (mods, key) = c.rsplit_once(" + ").unwrap_or(("", c.as_str()));
+    let mods: Vec<&str> = mods.split(" + ").filter(|m| !m.is_empty()).collect();
+    let code = KEYS.iter().find(|k| k.1.eq_ignore_ascii_case(key)).map(|k| k.0);
+    let held = mods.iter().filter_map(|m| MODS.iter().find(|x| x.0 == *m && x.0 != "SUPER")).map(|m| m.3[0]);
+    let lit = held.chain(code).map(|c| format!("{:?}", evdev::KeyCode(c as u16))).collect();
+    Some(Combo { mods: mods.iter().map(|m| combo_label(m)).collect(), key: combo_label(key), lit })
 }
 
 fn paddle<'a>(cfg: &'a Config, id: &str) -> &'a str {

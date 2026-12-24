@@ -36,6 +36,7 @@ mod hotkeys;
 mod hover;
 mod joints;
 mod hypr;
+mod intro;
 mod hud;
 mod glass;
 mod lock;
@@ -83,6 +84,8 @@ mod select;
 mod select_ui;
 mod sfx;
 mod soft;
+#[cfg(test)]
+mod soft_test;
 mod sonypad;
 mod start;
 mod steamnotes;
@@ -349,6 +352,7 @@ async fn main() -> anyhow::Result<()> {
     if let Some(word) = std::env::args().nth(1) {
         anyhow::bail!("no such command: {word} (the shell itself starts without any)");
     }
+    let new_here = intro::due();
     lenta::install();
 
     let cfg = config::Config::load();
@@ -425,6 +429,11 @@ async fn main() -> anyhow::Result<()> {
     // The keyboard is up for a field of the shell's own.
     let mut typing: Option<Field> = None;
 
+    let (intro_tx, mut intro_replies) = mpsc::unbounded_channel();
+    let intro = intro::spawn(intro_tx)?;
+    // The finger was put on its stick for the introduction.
+    let mut intro_finger = false;
+
     let (auth_tx, mut auth_replies) = mpsc::unbounded_channel();
     let auth = auth::spawn(auth_tx)?;
     polkit::spawn(auth.clone());
@@ -485,6 +494,14 @@ async fn main() -> anyhow::Result<()> {
     let (off_tx, mut off_rx) = mpsc::unbounded_channel();
     actions::set_asker(off_tx.clone());
     actions::listen();
+    if new_here {
+        // Once the screens are laid out and the launcher is there.
+        let tx = off_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let _ = tx.send(Action::Intro);
+        });
+    }
     off::spawn(off_tx);
 
     let mut hypr = hypr::Hypr::new();
@@ -759,6 +776,13 @@ async fn main() -> anyhow::Result<()> {
                     continue;
                 }
                 pad_at = Instant::now();
+                // The introduction: chords go on below, and are only tried.
+                if intro::open() && !auth_open && b != Btn::Guide && !chords.guide_held() {
+                    if pressed {
+                        let _ = intro.send(intro::Cmd::Input(b));
+                    }
+                    continue;
+                }
                 // Back paddles: their own actions, anywhere.
                 if matches!(b, Btn::Paddle3 | Btn::Paddle4) {
                     // Nothing by themselves: only what a game's layout gives them.
@@ -806,7 +830,7 @@ async fn main() -> anyhow::Result<()> {
                     if b == Btn::Guide && pressed {
                         chords.binds = hotkeys::pad(&config::Config::load());
                         // In the switcher a tap closes it, as anywhere else.
-                        chords.menu_by_hold = !ui_open && game::on_screen(&mut hypr).await;
+                        chords.menu_by_hold = !ui_open && !intro::open() && game::on_screen(&mut hypr).await;
                     }
                     chords.event(b, pressed, Instant::now())
                 }
@@ -1100,6 +1124,30 @@ async fn main() -> anyhow::Result<()> {
                 }
                 continue;
             }
+            r = intro_replies.recv() => {
+                let on = match r {
+                    None => break,
+                    Some(intro::Reply::Finger(on)) => on,
+                    Some(intro::Reply::Closed) => {
+                        if !locked && !ui_open && !osk_open && !panel_open && !start_open && !auth_open {
+                            input.ui(false);
+                            input.pass().await;
+                        }
+                        false
+                    }
+                };
+                if let Input::Own(pad) = &input {
+                    if on && !fingers_on && !desk_on && let Ok(s) = actions::finger_setup(&mut hypr).await {
+                        pad.fingers(Some(s));
+                        (fingers_on, intro_finger) = (true, true);
+                    } else if !on && std::mem::take(&mut intro_finger) {
+                        pad.fingers(None);
+                        fingers_on = false;
+                    }
+                }
+                let _ = intro.send(intro::Cmd::Finger(fingers_on));
+                continue;
+            }
             c = radial_rx.recv() => {
                 let Some(c) = c else { continue };
                 log::info!("radial menu: {}", c.action);
@@ -1111,7 +1159,7 @@ async fn main() -> anyhow::Result<()> {
             g = gestures.recv() => {
                 let Some(g) = g else { continue };
                 log::debug!("swipe {g:?}");
-                if ui_open || auth_open {
+                if ui_open || auth_open || intro::open() {
                     continue;
                 }
                 if actions::guarded(&mut hypr).await
@@ -1153,6 +1201,32 @@ async fn main() -> anyhow::Result<()> {
                 // Locked: the power button may still put it to sleep.
                 Out::Do(a) if locked && !matches!(a, Action::Sleep | Action::Level(..)) => log::debug!("locked: not {a:?}"),
                 Out::Release if locked => {}
+                // What puts it to sleep or makes it louder is done; all else is only tried.
+                Out::Do(a) if intro::open() && !auth_open && !intro::lets(a) => {
+                    let _ = intro.send(intro::Cmd::Act(a));
+                }
+                Out::Do(Action::Intro) if auth_open => {}
+                Out::Do(Action::Intro) => match actions::finger_setup(&mut hypr).await {
+                    Ok(s) => {
+                        let _ = start.send(start::Cmd::Close);
+                        if ui_open {
+                            let _ = ui.send(Cmd::Cancel);
+                        }
+                        if panel_open {
+                            let _ = panel.send(panel::Cmd::Close);
+                        }
+                        if osk_open {
+                            let _ = osk.send(osk::Cmd::Close);
+                        }
+                        if intro.send(intro::Cmd::Show { output: s.output }).is_ok() {
+                            intro::up();
+                            input.hold();
+                            input.ui(true);
+                            let _ = intro.send(intro::Cmd::Finger(fingers_on));
+                        }
+                    }
+                    Err(e) => log::warn!("introduction: {e:#}"),
+                },
                 Out::Do(Action::Print(add, n)) => {
                     tokio::spawn(prints::manage(auth.clone(), add, n as usize));
                 }
@@ -1563,7 +1637,7 @@ impl Input {
     /// The shell's screen is up or gone (fingers work over it).
     fn ui(&self, open: bool) {
         if let Input::Own(h) = self {
-            h.ui(open);
+            h.ui(open || intro::open());
         }
     }
 
@@ -1576,6 +1650,10 @@ impl Input {
 
     /// Programs get the pad again.
     async fn pass(&self) {
+        // Whatever else has closed, the introduction still has it.
+        if intro::open() {
+            return self.hold();
+        }
         match self {
             Input::Own(h) => h.pass(),
             Input::Plumber(ip) => ip.set_mode_all(Mode::Pass).await,

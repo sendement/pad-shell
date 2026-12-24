@@ -24,6 +24,11 @@ impl Style {
     pub fn id(self) -> &'static str {
         Style::ALL.iter().find(|s| s.0 == self).map_or("", |s| s.1)
     }
+
+    /// Its main button: where it is in the picture, how big (from the middle).
+    pub fn guide(self) -> (Pos2, f32) {
+        (plan(self).guide, 11.0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -261,6 +266,11 @@ fn keys() -> Vec<Place> {
         key("back", "Назад", bx(m.left() + 4.0, m.top() + 100.0, 48.0, 22.0)),
     ]);
     out
+}
+
+/// The left Super key: it cannot be chosen, only told of.
+pub fn super_key() -> Rect {
+    bx(1.5 * U, 5.0 * U + 8.0, 1.25 * U, U).shrink(1.5)
 }
 
 /// The trackpad, and the names of its cells, line by line.

@@ -1086,6 +1086,11 @@ impl Config {
         )
     }
 
+    /// Is anything set on this system?
+    pub fn path_exists() -> bool {
+        path().exists()
+    }
+
     pub fn load() -> Config {
         let path = path();
         let Ok(text) = std::fs::read_to_string(&path) else { return Config::default() };

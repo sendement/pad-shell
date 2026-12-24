@@ -86,6 +86,10 @@ pub async fn serve() -> Result<()> {
         "set" if page == crate::frames::PAGE => crate::frames::set(&l, id, &req["value"]),
         "set" if page == "power" => tune::set(&l, id, &req["value"]),
         "press" if page == "power" => tune::press(&l, id),
+        "press" if page == "system" && id == "intro" => match crate::actions::tell("intro") {
+            Ok(()) => json!({}),
+            Err(e) => json!({ "error": format!("{e:#}") }),
+        },
         "press" if page == crate::off::PAGE => crate::off::press(&l, id),
         "press" if page == crate::off::SHELLS && id.starts_with("shell:") => crate::off::press(&l, id),
         "press" if page == "code" => code_press(&l, id),
@@ -2009,7 +2013,8 @@ fn code_press(l: &Lang, id: &str) -> Value {
 }
 
 async fn system_page(h: &mut Hypr, l: &Lang) -> Value {
-    let mut items = Vec::new();
+    let mut items = vec![json!({ "type": "button", "id": "intro", "label": l.t("Introduction to the shell", "Знакомство с оболочкой"), "text": l.t("Show", "Показать"),
+        "hint": l.t("The main button, the finger on a stick, the two profiles, the look", "Главная кнопка, палец на стике, консоль и ПК, вид") })];
     let mut info = |label: &str, value: Option<String>| {
         if let Some(v) = value {
             items.push(json!({ "type": "info", "label": label, "value": v }));

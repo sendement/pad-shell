@@ -1565,14 +1565,24 @@ fn title(l: &Lang) -> &'static str {
     l.t("Gamepad in games", "Геймпад в играх")
 }
 
-fn say(l: &Lang) -> Say {
-    let look = crate::config::Config::load().pad_look;
-    let style = match look.as_str() {
+/// A button's place on the drawn pad.
+pub fn place_of(b: Btn) -> Option<&'static str> {
+    BUTTONS.iter().find(|x| x.0 == b).map(|x| x.1)
+}
+
+/// How the pad is drawn, as set (`pad_look`).
+pub fn style(look: &str) -> Style {
+    match look {
         "auto" if crate::steampad::here() => Style::Steam,
         "auto" if crate::sonypad::here() => Style::Ps,
         "auto" => Style::Xbox,
         id => Style::named(id),
-    };
+    }
+}
+
+fn say(l: &Lang) -> Say {
+    let look = crate::config::Config::load().pad_look;
+    let style = style(&look);
     Say { lang: Lang(l.0), style, auto: look == "auto" }
 }
 

@@ -151,6 +151,8 @@ pub enum Action {
     ScreenOff,
     /// The apps menu of the PC profile, open or shut.
     StartMenu,
+    /// The first start's screens once more (src/intro.rs).
+    Intro,
     /// To this workspace (the dock's dots).
     WsGo(i64),
     /// The focus, or the window in it, to the next monitor.

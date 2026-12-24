@@ -1654,7 +1654,10 @@ impl LayerShellHandler for Osk {
                 layer.wl_surface().set_buffer_scale(self.scale);
             }
         }
-        self.configured = true;
+        // Opened after the fingers' circles: they go over it again.
+        if !std::mem::replace(&mut self.configured, true) {
+            crate::pad::raise_fingers();
+        }
         self.place();
     }
 }

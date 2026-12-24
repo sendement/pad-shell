@@ -1,0 +1,13 @@
+[package]
+name = "pad-shell-rec"
+version = "0.1.0"
+edition = "2024"
+description = "Records the screen or a window for pad-shell: frames stay on the graphics card from the compositor to the encoder"
+
+[dependencies]
+anyhow = "1.0.105"
+ffmpeg-sys-next = { version = "9.1.1", default-features = false, features = ["avcodec", "avformat", "avfilter"] }
+libc = "0.2.191"
+serde_json = "1.0.157"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }

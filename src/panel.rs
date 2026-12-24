@@ -4561,8 +4561,10 @@ fn quick_section(d: &mut Draw, s: &mut Shown, levels: &Levels, net: &Net, body: 
     // In rows, without holes where a tile is not there; a row not full
     // shares its width among those in it.
     let flow = |d: &mut Draw, tiles: &[Small], cols: usize, mut y: f32| -> f32 {
-        for row in tiles.chunks(cols.max(1)) {
-            let n = if row.len() < cols { row.len() } else { cols };
+        // As many in each as can be: five go three and two, not four and one.
+        let cols = tiles.len().div_ceil(tiles.len().div_ceil(cols.max(1)).max(1)).max(1);
+        for row in tiles.chunks(cols) {
+            let n = row.len();
             let w = (body.width() - gap() * (n as f32 - 1.0)) / n as f32;
             for (i, t) in row.iter().enumerate() {
                 let r = Rect::from_min_size(pos2(body.left() + i as f32 * (w + gap()), y), vec2(w, small_h));
@@ -4705,6 +4707,8 @@ fn small_tiles(levels: &Levels) -> (Vec<Small>, Vec<Small>) {
     }
     first.push(t(W::Do(Action::ProfileToggle), if console { "Консоль" } else { "ПК" }, false, if console { screen_icon } else { windows_icon }));
     first.push(t(W::Do(Action::Screenshot), "Снимок", false, camera_icon));
+    let rec = crate::record::state();
+    first.push(t(W::Do(Action::Record), &rec.map_or("Запись".to_owned(), |r| crate::record::words(r.0)), rec.is_some(), record_icon));
     let f = levels.flips;
     if let Some((hz, on)) = f.hz {
         first.push(t(W::Flip(Flip::Hz), &format!("{hz} Гц"), on, rate_icon));
@@ -4716,6 +4720,10 @@ fn small_tiles(levels: &Levels) -> (Vec<Small>, Vec<Small>) {
         first.push(t(W::Flip(Flip::Lights), "Подсветка", on, ring_icon));
     }
     first.push(t(W::Flip(Flip::Saver), "Экономия", f.saver, leaf_icon));
+    // Two lines of them at most: VRR has its place in the settings too.
+    if first.len() > 8 {
+        first.retain(|s| s.what != W::Flip(Flip::Vrr));
+    }
     let mut second = Vec::new();
     if pad {
         second.push(t(W::Jump(crate::remap::PAGE), "Геймпад", false, crate::bar::pad_icon));
@@ -5241,6 +5249,11 @@ pub fn windows_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
     for (x, y) in [(-0.22, -0.2), (0.22, -0.2), (-0.22, 0.2), (0.22, 0.2)] {
         p.rect_filled(Rect::from_center_size(c + vec2(x, y) * s, vec2(s * 0.36, s * 0.32)), s * 0.06, col);
     }
+}
+
+pub fn record_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    p.circle_stroke(c, s * 0.42, pen(s, col));
+    p.circle_filled(c, s * 0.22, col);
 }
 
 fn camera_icon(p: &Painter, c: Pos2, s: f32, col: Color32) {

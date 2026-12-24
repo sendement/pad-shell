@@ -38,6 +38,7 @@ fn mark() -> std::path::PathBuf {
 pub fn set_locked(on: bool) {
     LOCKED.store(on, std::sync::atomic::Ordering::SeqCst);
     crate::prints::changed();
+    crate::record::locked(on);
     if on {
         let _ = std::fs::write(mark(), b"");
     } else {

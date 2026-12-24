@@ -38,6 +38,7 @@ pub const ACTIONS: &[(&str, &str, &str)] = &[
     ("escape", "Esc", "Esc"),
     ("keyboard", "Keyboard", "Клавиатура"),
     ("screenshot", "Screenshot", "Скриншот"),
+    ("record", "Screen recording", "Запись экрана"),
     ("close", "Close window", "Закрыть окно"),
 ];
 

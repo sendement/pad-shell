@@ -9,7 +9,7 @@ license=('MIT')
 depends=(
   'hyprland' 'mesa' 'libglvnd' 'libxkbcommon' 'wayland' 'alsa-lib' 'gcc-libs' 'glibc'
   'polkit' 'libpulse' 'wireplumber' 'glib2' 'curl' 'fontconfig' 'iproute2' 'pciutils'
-  'libnotify' 'xdg-user-dirs' 'xdg-utils' 'nftables'
+  'libnotify' 'ffmpeg' 'libva' 'xdg-user-dirs' 'xdg-utils' 'nftables'
 )
 optdepends=(
   'lenta: the game launcher on the first desktop'
@@ -20,13 +20,14 @@ optdepends=(
   'bluez-utils: Bluetooth in the panel'
   'upower: battery'
   'power-profiles-daemon: power profiles'
+  'intel-media-driver: screen recording on Intel'
   'brightnessctl: brightness keys'
   'pacman-contrib: looking for updates'
   'fprintd: fingerprints'
   'ryzenadj: finer TDP on AMD handhelds (AUR)'
   'sddm: logging in by itself'
 )
-makedepends=('cargo')
+makedepends=('cargo' 'clang')
 install=pad-shell.install
 options=('!lto' '!debug')
 
@@ -47,7 +48,7 @@ package() {
   # The units and scripts name the places of an install by hand.
   _put() { install -Dm"$1" /dev/stdin "$pkgdir/$3" < <(sed -e 's#/usr/local/lib/pad-shell#/usr/lib/pad-shell#g' -e 's#%h/\.local/bin/pad-shell#/usr/bin/pad-shell#g' -e 's#/usr/local/bin/pad-shell-select#/usr/bin/pad-shell-select#g' "$2"); }
   install -Dm755 $bin/pad-shell "$pkgdir/usr/bin/pad-shell"
-  for f in code power steam system; do install -Dm755 $bin/pad-shell-$f "$lib/pad-shell-$f"; done
+  for f in code power rec steam system; do install -Dm755 $bin/pad-shell-$f "$lib/pad-shell-$f"; done
   for f in pad-shell-{code,power,steam}.{service,socket} pad-shell-steam-guard.service; do _put 644 $f usr/lib/systemd/system/$f; done
   _put 644 pad-shell-rescue.service usr/lib/systemd/user/pad-shell-rescue.service
   _put 644 pad-shell.service usr/lib/systemd/user/pad-shell.service

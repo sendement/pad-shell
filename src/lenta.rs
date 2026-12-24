@@ -125,6 +125,7 @@ pub async fn serve() -> Result<()> {
         "press" if crate::presets::ours(page) => crate::presets::press(page, id),
         "set" if crate::hotkeys::ours(page) => crate::hotkeys::set(&l, page, id, &req["value"]),
         "press" if crate::autostart::ours(page) => crate::autostart::press(&l, page, id),
+        "set" if page == crate::record::PAGE => crate::record::set(&l, id, &req["value"]),
         "press" if page == crate::updates::PAGE => crate::updates::press(&l, id),
         "set" if page == crate::updates::PAGE => crate::updates::set(id, &req["value"]),
         "press" if page == crate::weather::PAGE => crate::weather::press(&l, id),
@@ -196,6 +197,7 @@ async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
             crate::fans::PAGE => crate::fans::page(l),
             crate::lights::PAGE => crate::lights::page(l),
             crate::sfx::PAGE => crate::sfx::page(l),
+            crate::record::PAGE => crate::record::page(l),
             p if crate::hud::ours(p) => crate::hud::page(l, p),
             "keyboard" => keyboard_page(l),
             "input" => input_page(l),
@@ -327,6 +329,7 @@ fn nav(l: &Lang) -> Value {
         Some(json!({ "page": "notes_set", "label": l.t("Notifications", "Уведомления"), "icon": "about", "group": look })),
         Some(json!({ "page": "sound", "label": l.t("Sounds", "Звуки"), "icon": "settings", "group": look })),
         Some(json!({ "page": "windows", "label": l.t("Windows", "Окна"), "icon": "sliders", "group": system })),
+        Some(json!({ "page": crate::record::PAGE, "label": l.t("Screen recording", "Запись экрана"), "icon": "play", "group": system })),
         Some(json!({ "page": crate::defaults::PAGE, "label": l.t("Default programs", "Приложения по умолчанию"), "icon": "settings", "group": system })),
         Some(json!({ "page": crate::autostart::PAGE, "label": l.t("Autostart", "Автозапуск"), "icon": "play", "group": system,
                      "value": match Config::load().autostart.len() { 0 => String::new(), n => n.to_string() } })),
@@ -1593,6 +1596,7 @@ fn paddles_page(l: &Lang) -> Value {
         { "value": "home", "label": l.t("Launcher", "Лаунчер") },
         { "value": "keyboard", "label": l.t("Keyboard", "Клавиатура") },
         { "value": "screenshot", "label": l.t("Screenshot", "Скриншот") },
+        { "value": "record", "label": l.t("Screen recording", "Запись экрана") },
         { "value": "none", "label": l.t("Nothing", "Ничего") },
     ]);
     // Given something else on the hotkeys page: that too.

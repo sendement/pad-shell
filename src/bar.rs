@@ -73,6 +73,7 @@ pub const ITEMS: &[(&str, &str, &str)] = &[
     ("tray", "Background programs", "Лоток"),
     ("layout", "Keyboard layout", "Раскладка клавиатуры"),
     ("update", "System update (while it runs)", "Обновление системы (пока идёт)"),
+    ("record", "Screen recording (while it runs)", "Запись экрана (пока идёт)"),
     ("notes", "Notifications", "Уведомления"),
     ("net", "Network", "Сеть"),
     ("devices", "Bluetooth gear", "Bluetooth-аксессуары"),
@@ -98,6 +99,8 @@ pub enum Hit {
     Start,
     /// The page of the update that runs.
     Update,
+    /// Stops the recording.
+    Record,
     Panel,
     /// The next keyboard layout.
     Layout,
@@ -1865,6 +1868,24 @@ fn item(p: &egui::Painter, id: &str, d: &Data, mode: PadMode, clock: &str, lk: L
             text(&if asks { "?".to_owned() } else { format!("{pct} %") }, x + icon * 1.2 + gap * 0.7, col);
             icon * 1.2 + gap * 0.7 + text_w("00 %")
         }
+        "record" => {
+            let Some((secs, paused)) = crate::record::state() else { return 0.0 };
+            let col = if paused { DIM } else { Color32::from_rgb(255, 96, 88) };
+            if !measure {
+                let c = pos2(x + icon * 0.5, y);
+                if paused {
+                    for k in [-1.0, 1.0] {
+                        p.rect_filled(Rect::from_center_size(c + vec2(icon * 0.18 * k, 0.0), vec2(icon * 0.2, icon * 0.7)), icon * 0.06, col);
+                    }
+                } else {
+                    crate::panel::record_icon(p, c, icon, col);
+                }
+            }
+            let time = crate::record::words(secs);
+            text(&time, x + icon + gap * 0.7, col);
+            // As wide at any second.
+            icon + gap * 0.7 + text_w(&time.replace(|c: char| c.is_ascii_digit(), "0"))
+        }
         "notes" => {
             let n = notes::unread();
             // Do not disturb: the bell crossed out, there even with none new.
@@ -1969,6 +1990,7 @@ pub fn mark(p: &egui::Painter, id: &str, c: Pos2, s: f32, col: Color32) {
             p.text(c, egui::Align2::CENTER_CENTER, "RU", FontId::proportional(s * 0.85), col);
         }
         "update" => update_icon(p, c, s, 60, col),
+        "record" => crate::panel::record_icon(p, c, s, col),
         "notes" => {
             // A bell.
             let v = |x: f32, y: f32| c + vec2(x, y) * s;
@@ -2180,6 +2202,7 @@ fn draw(p: &egui::Painter, d: &Data, mode: PadMode, clock: &str, lk: Look, w: f3
             "tray" => Hit::Pop(Which::Tray),
             "notes" => Hit::Pop(Which::Notes),
             "update" => Hit::Update,
+            "record" => Hit::Record,
             // Cards when pointed at (src/cards.rs).
             "clock" => Hit::Pop(Which::Card(Card::Clock)),
             "battery" => Hit::Pop(Which::Card(Card::Battery)),
@@ -2441,6 +2464,7 @@ impl Bar {
             Hit::Start => Action::StartMenu,
             Hit::Panel => Action::QuickSettings,
             Hit::Update => Action::Panel(crate::updates::PAGE),
+            Hit::Record => Action::Record,
             Hit::Net => Action::Panel("wifi"),
             Hit::Space(..0) => Action::Hidden,
             Hit::Space(ws) => Action::WsGo(ws),
@@ -2761,7 +2785,7 @@ mod tests {
     fn a_new_item_goes_by_its_neighbour() {
         let order: Vec<String> = ["spaces", "clock", "tray", "notes", "devices", "tdp", "battery", "start", "mode", "panel"].map(String::from).to_vec();
         let o = in_order(&order);
-        assert_eq!(o[2..6], ["tray", "layout", "update", "notes"]);
+        assert_eq!(o[2..6], ["tray", "layout", "update", "record"]);
         assert_eq!(o.len(), ITEMS.len());
         assert_eq!(in_order(&[]), ITEMS.iter().map(|i| i.0).collect::<Vec<_>>());
     }

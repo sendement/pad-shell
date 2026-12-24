@@ -325,6 +325,15 @@ pub struct Config {
     pub usb_check: bool,
     /// Screenshots in the PC profile: "kadr" (when there is one) or "own".
     pub pc_shot: String,
+    /// Screen recording (src/record.rs): "auto" (a game's window, else the
+    /// screen), "screen", "window"; its sound: "system", "mic", "both",
+    /// "none"; h264, hevc or av1; quality 1 to 4.
+    pub rec_what: String,
+    pub rec_sound: String,
+    pub rec_fps: u32,
+    pub rec_codec: String,
+    pub rec_quality: u32,
+    pub rec_cursor: bool,
     /// The app switcher's windows live, so many pictures a second; 0: as
     /// they were when it opened.
     pub switcher_live: u32,
@@ -531,7 +540,7 @@ impl Default for Config {
             weather_city: String::new(),
             weather_at: None,
             weather_week: false,
-            bar_items: ["start", "spaces", "mode", "clock", "tray", "layout", "update", "notes", "net", "devices", "tdp", "battery", "panel"].map(String::from).to_vec(),
+            bar_items: ["start", "spaces", "mode", "clock", "tray", "layout", "update", "record", "notes", "net", "devices", "tdp", "battery", "panel"].map(String::from).to_vec(),
             bar_islands: ["clock", "battery"].map(String::from).to_vec(),
             notes_toast: "all".into(),
             notes_full: "important".into(),
@@ -631,6 +640,12 @@ impl Default for Config {
             disk_compress: None,
             usb_check: false,
             pc_shot: "kadr".into(),
+            rec_what: "auto".into(),
+            rec_sound: "system".into(),
+            rec_fps: 60,
+            rec_codec: "h264".into(),
+            rec_quality: 2,
+            rec_cursor: true,
             switcher_live: 0,
             switcher_blur: 0.0,
             paddle1: "desk".into(),
@@ -811,7 +826,7 @@ pub struct Preset {
 }
 
 /// Dock items that came after users had their own lists.
-const NEW_ITEMS: [&str; 6] = ["start", "spaces", "panel", "layout", "update", "net"];
+const NEW_ITEMS: [&str; 7] = ["start", "spaces", "panel", "layout", "update", "record", "net"];
 
 /// The dock as one of the profiles has it.
 #[derive(Debug, Clone, Default, PartialEq)]

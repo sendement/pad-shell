@@ -72,6 +72,7 @@ mod prints;
 mod profile;
 mod outs;
 mod quick;
+mod record;
 mod settings;
 mod shapes;
 mod radial;
@@ -1496,6 +1497,7 @@ async fn radial_action(
         }
         "keyboard" => return Some(Action::Osk),
         "screenshot" => return Some(Action::Screenshot),
+        "record" => return Some(Action::Record),
         "close" => return Some(Action::Close),
         "right_click" => {
             // The pointer to the finger, then a click there.

@@ -132,6 +132,9 @@ pub enum Action {
     PresetNext,
     ProfileToggle,
     Screenshot,
+    /// Recording the screen (src/record.rs): on or off; a pause in it.
+    Record,
+    RecordPause,
     /// PC layout on or off: the pad as keyboard and mouse.
     Desk,
     /// Back to the workspace before (the app used last).

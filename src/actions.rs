@@ -165,6 +165,29 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
             h.note(&format!("Скриншот: {}", saved.display())).await;
             Ok(())
         }
+        Action::Record => {
+            if crate::record::stop() {
+                return Ok(());
+            }
+            let w = h.json("activewindow").await?;
+            let window = w["address"].is_string() && crate::record::by_window(&crate::config::Config::load(), crate::game::is_game(&w));
+            let window = window.then(|| (crate::cards::stable(&w), w["title"].as_str().unwrap_or_default().to_owned()));
+            let out = h.json("activeworkspace").await?["monitor"].as_str().unwrap_or("").to_owned();
+            let alone = window.is_some();
+            match tokio::task::spawn_blocking(move || crate::record::flip(&out, window)).await? {
+                // (Not in the picture: it is the window's own.)
+                Ok(()) if alone => h.note("Запись окна началась").await,
+                Ok(()) => {}
+                Err(e) => h.note(&format!("Запись не началась: {e:#}")).await,
+            }
+            Ok(())
+        }
+        Action::RecordPause => {
+            if !crate::record::pause() {
+                h.note("Запись не идёт").await;
+            }
+            Ok(())
+        }
         Action::Open(target) => {
             let cmd = tokio::task::spawn_blocking(move || crate::hotkeys::command(&crate::config::Config::load(), target)).await?;
             match cmd {

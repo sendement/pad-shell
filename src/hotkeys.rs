@@ -38,6 +38,8 @@ const ACTS: &[(&str, &str, &str, &str, Action)] = &[
     ("keyboard", "shell", "Screen keyboard", "Экранная клавиатура", Action::Osk),
     ("layout", "shell", "Next keyboard layout", "Следующая раскладка", Action::Layout),
     ("screenshot", "shell", "Screenshot", "Скриншот", Action::Screenshot),
+    ("record", "shell", "Screen recording: start or stop", "Запись экрана: начать или остановить", Action::Record),
+    ("record_pause", "shell", "Screen recording: a pause", "Запись экрана: пауза", Action::RecordPause),
     ("profile", "shell", "Game or PC profile", "Игровой профиль или ПК", Action::ProfileToggle),
     ("pointer", "shell", "Fingers on the sticks", "Палец на стиках", Action::PointerMode),
     ("desk", "shell", "Pad as keyboard and mouse", "Геймпад как клавиатура и мышь", Action::Desk),
@@ -80,7 +82,7 @@ const ACTS: &[(&str, &str, &str, &str, Action)] = &[
 ];
 
 /// The chords a keyboard has from the start; those of hyprland.lua give way.
-const KEYS_SET: [(&str, &str); 40] = [
+const KEYS_SET: [(&str, &str); 41] = [
     ("SUPER + Tab", "switcher"),
     ("SUPER + SPACE", "layout"),
     ("SUPER + A", "panel"),
@@ -89,6 +91,7 @@ const KEYS_SET: [(&str, &str); 40] = [
     ("SUPER + X", "power"),
     ("SUPER + L", "lock"),
     ("Print", "screenshot"),
+    ("SUPER + ALT + R", "record"),
     ("XF86AudioPlay", "play"),
     ("XF86AudioNext", "track_next"),
     ("XF86AudioPrev", "track_prev"),

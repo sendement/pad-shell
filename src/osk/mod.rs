@@ -1083,7 +1083,7 @@ impl Osk {
         }
         wl.frame(qh, wl.clone());
         self.frame_pending = true;
-        let _ = self.gl.egl.swap_buffers(self.gl.display, surf);
+        self.gl.swap(surf, None);
         if let (Some(w), Some(s)) = (fitted, &mut self.shown)
             && w.iter().flatten().zip(s.widths.iter().flatten()).any(|(a, b)| (a - b).abs() > 0.01)
         {

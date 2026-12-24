@@ -72,6 +72,7 @@ mod presets;
 mod prints;
 mod profile;
 mod outs;
+mod pace;
 mod quick;
 mod record;
 mod settings;

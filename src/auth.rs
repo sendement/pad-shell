@@ -963,7 +963,7 @@ impl Window {
         }
         wl.frame(qh, wl.clone());
         sh.frame_pending = true;
-        let _ = self.gl.egl.swap_buffers(self.gl.display, surf);
+        self.gl.swap(surf, None);
         if !sh.shown {
             // The black is committed: the lock goes, it shows instead, and
             // fades. (No frames come for it while the lock is up.)
@@ -1213,7 +1213,7 @@ impl Window {
             });
             wl.frame(qh, wl.clone());
             self.lock.surfaces[i].frame_pending = true;
-            let _ = self.gl.egl.swap_buffers(self.gl.display, surf);
+            self.gl.swap(surf, None);
         }
     }
 
@@ -1470,7 +1470,7 @@ impl Window {
         }
         wl.frame(qh, wl.clone());
         self.frame_pending = true;
-        let _ = self.gl.egl.swap_buffers(self.gl.display, surf);
+        self.gl.swap(surf, None);
     }
 
     fn resize(&mut self) {

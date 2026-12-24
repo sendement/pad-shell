@@ -26,9 +26,9 @@ use std::time::{Duration, Instant, SystemTime};
 /// The saver's, not to be chosen: over any other while it is on.
 const SAVER: &str = "saver";
 
-/// The least power the machine can be held to, W.
+/// The least power the machine can be held to whatever it does, W.
 pub fn least() -> Option<u32> {
-    crate::power::find_at(Path::new("/")).map(|t| t.range.min.sustained)
+    crate::power::find_at(Path::new("/")).map(|t| t.held)
 }
 
 const SOCKET: &str = "/run/pad-shell-power.sock";
@@ -166,7 +166,7 @@ fn plan(c: &Choice, s: &State) -> Option<Plan> {
         return Some(Plan {
             base: "power-saver",
             all: Change {
-                tdp: s.range.map(|r| peaks(&r, r.min.sustained, None, None)),
+                tdp: s.range.map(|r| peaks(&r, s.held.unwrap_or(r.min.sustained), s.held, None, None)),
                 boost: None,
                 cpu: s.cpu.map(|_| 100),
                 gpu: s.gpu.map(|(_, _, hi)| hi),
@@ -181,8 +181,8 @@ fn plan(c: &Choice, s: &State) -> Option<Plan> {
     }
     let own = if c.profile == "own" { c.own(s.ac) } else { Own::default() };
     let tdp = s.range.map(|r| {
-        let w = own.tdp.unwrap_or_else(|| watts(if c.profile == "own" { "balanced" } else { &c.profile }, &r, s.ac));
-        peaks(&r, w, own.slow, own.fast)
+        let w = own.tdp.unwrap_or_else(|| watts(if c.profile == "own" { "balanced" } else { &c.profile }, &from(&r, s.held), s.ac));
+        peaks(&r, w, s.held, own.slow, own.fast)
     });
     Some(Plan {
         base: match c.profile.as_str() {
@@ -211,10 +211,23 @@ fn untouched(s: &State) -> Plan {
     p
 }
 
+/// The part of the range that holds with every core busy.
+fn from(r: &Range, held: Option<u32>) -> Range {
+    let least = |w: u32| held.map_or(w, |h| w.max(h));
+    Range { min: Limits { sustained: least(r.min.sustained), slow: least(r.min.slow), fast: least(r.min.fast) }, max: r.max }
+}
+
 /// Limits the range allows, whatever was saved (it changes with the power
 /// source).
-fn peaks(r: &Range, w: u32, slow: Option<u32>, fast: Option<u32>) -> Limits {
-    let base = r.with_peaks(w);
+fn peaks(r: &Range, w: u32, held: Option<u32>, slow: Option<u32>, fast: Option<u32>) -> Limits {
+    let base = match held {
+        // Lower than it holds anyway: no peaks either.
+        Some(h) if w < h => {
+            let w = w.max(r.min.sustained);
+            Limits { sustained: w, slow: w, fast: w }
+        }
+        _ => from(r, held).with_peaks(w),
+    };
     let w = base.sustained;
     let slow = slow.unwrap_or(base.slow).clamp(r.min.slow, r.max.slow).max(w);
     let fast = fast.unwrap_or(base.fast).clamp(r.min.fast, r.max.fast).max(slow);
@@ -358,6 +371,10 @@ pub fn spawn() {
         let mut look: Option<(Instant, u8)> = None;
         let mut plan_now: Option<Plan> = None;
         let mut touched = false;
+        // Since when more is drawn than the limits explain, and from when to
+        // look for it.
+        let mut above: Option<Instant> = None;
+        let mut watch_from = Instant::now();
         let mut clock = (Instant::now(), SystemTime::now());
         let mut class = front().map(|f| f.0);
         loop {
@@ -433,6 +450,25 @@ pub fn spawn() {
                     look = Some((now + Duration::from_secs(3), tries + 1));
                 }
             }
+            // The files may tell of limits that something has undone (a
+            // profile there and back, the firmware by itself).
+            let limit = plan_now.as_ref().and_then(|p| p.all.tdp).filter(|_| look.is_none() && next.is_none() && now >= watch_from);
+            let over = limit.filter(|l| crate::bar::drawn().is_some_and(|w| crate::power::beyond(l, w as f32)));
+            match over {
+                None => above = None,
+                Some(l) if now - *above.get_or_insert(now) >= Duration::from_secs(8) => {
+                    log::info!("power: more is drawn than {l:?} allows, set again");
+                    if helper()
+                        && let Err(e) = ask(&Change { tdp: Some(l), ..Change::default() })
+                    {
+                        log::warn!("power: {e:#}");
+                    }
+                    above = None;
+                    // If it does not help, not over and over.
+                    watch_from = now + Duration::from_secs(60);
+                }
+                Some(_) => {}
+            }
         }
     };
     for (name, f) in [("power-events", Box::new(watch) as Box<dyn FnOnce() + Send>), ("power", Box::new(follow))] {
@@ -481,7 +517,7 @@ fn page_of(l: &Lang, store: &Store, s: &State, front: Option<(String, String)>, 
             let note = match (s.range, *id) {
                 (None, _) => String::new(),
                 (_, "own") => choice.own(s.ac).tdp.map(|t| format!("{t}{w}")).unwrap_or_default(),
-                (Some(r), id) => format!("{}{w}", watts(id, &r, s.ac)),
+                (Some(r), id) => format!("{}{w}", watts(id, &from(&r, s.held), s.ac)),
             };
             json!({ "value": id, "label": l.t(en, ru), "note": note })
         })
@@ -501,6 +537,12 @@ fn page_of(l: &Lang, store: &Store, s: &State, front: Option<(String, String)>, 
         items.push(json!({ "type": "slider", "id": "tdp", "label": "TDP", "value": t.sustained,
             "min": r.min.sustained, "max": r.max.sustained, "step": 1, "unit": w, "disabled": !helper,
             "hint": format!("{now}{source}") }));
+        if let Some(h) = s.held.filter(|h| t.sustained < *h) {
+            items.push(json!({ "type": "text", "text": match l.0 {
+                false => format!("With every core busy it draws about {h} W all the same: the processor cannot go any slower."),
+                true => format!("Когда заняты все ядра, всё равно выйдет около {h} Вт: медленнее процессор не умеет."),
+            } }));
+        }
         items.push(json!({ "type": "header", "text": l.t("In detail", "Подробнее") }));
         for (id, en, ru, v, lo, hi) in [
             ("slow", "Peak for minutes", "Пик на минуты", t.slow, r.min.slow, r.max.slow),
@@ -645,6 +687,7 @@ mod tests {
             ac,
             way: Some("firmware attributes"),
             range: Some(Range { min: lim(7, 13, 19), max: lim(35, 45, 55) }),
+            held: Some(7),
             tdp: Some(lim(17, 21, 26)),
             usual: Some(lim(17, 21, 26)),
             boost: Some(true),
@@ -728,8 +771,25 @@ mod tests {
     fn saved_limits_fit_another_range() {
         let r = Range { min: lim(7, 13, 19), max: lim(20, 25, 30) };
         for (w, slow, fast) in [(35, Some(45), Some(55)), (3, Some(1), Some(1)), (20, Some(13), Some(19))] {
-            assert!(r.allows(&peaks(&r, w, slow, fast)), "{w} {slow:?} {fast:?}");
+            assert!(r.allows(&peaks(&r, w, Some(7), slow, fast)), "{w} {slow:?} {fast:?}");
         }
+    }
+
+    #[test]
+    fn lower_than_holds_is_ones_own_wish() {
+        let low = Range { min: lim(5, 5, 5), max: lim(35, 45, 55) };
+        let s = State { range: Some(low), ..ally(false) };
+        let was = State { range: Some(Range { min: lim(7, 7, 7), max: low.max }), ..ally(false) };
+        // The ready ones and the saver are as they were.
+        for p in ["quiet", "balanced", "fast", SAVER] {
+            let c = Choice { profile: p.into(), ..Choice::default() };
+            assert_eq!(plan(&c, &s), plan(&c, &was), "{p}");
+        }
+        let mut st = Store::default();
+        change(&mut st, &s, None, "tdp", &json!(5)).unwrap();
+        assert_eq!(plan(&st.usual, &s).unwrap().all.tdp, Some(lim(5, 5, 5)));
+        change(&mut st, &s, None, "tdp", &json!(7)).unwrap();
+        assert_eq!(plan(&st.usual, &s).unwrap().all.tdp, Some(lim(7, 7, 7)));
     }
 
     #[test]

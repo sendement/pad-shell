@@ -413,7 +413,7 @@ impl Win {
         let wl = f.layer.wl_surface().clone();
         wl.frame(qh, wl.clone());
         f.pending = true;
-        let _ = self.gl.egl.swap_buffers(self.gl.display, surf);
+        self.gl.swap(surf, None);
     }
 
     fn resize(&mut self) {

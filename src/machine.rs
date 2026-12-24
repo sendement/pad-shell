@@ -159,6 +159,8 @@ pub struct State {
     /// How the limits are set, their range, and what they are now.
     pub way: Option<&'static str>,
     pub range: Option<Range>,
+    /// The least that holds with every core busy, W.
+    pub held: Option<u32>,
     pub tdp: Option<Limits>,
     /// The maker's own, where it tells.
     pub usual: Option<Limits>,
@@ -267,6 +269,7 @@ pub fn state(root: &Path) -> State {
         ac: plugged_in(root),
         way: t.as_ref().map(|t| t.name()),
         range: t.as_ref().map(|t| t.range),
+        held: t.as_ref().map(|t| t.held),
         tdp: t.as_ref().and_then(|t| t.now()),
         usual: t.as_ref().and_then(|t| t.usual()),
         boost: read(boost_file(root)).map(|b| b == "1" && core_boosts(root).iter().all(|f| read(f).as_deref() == Some("1"))),

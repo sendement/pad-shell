@@ -1547,7 +1547,7 @@ impl Bar {
             }
             wl.frame(qh, wl.clone());
             s.frame_pending = true;
-            let _ = self.gl.egl.swap_buffers(self.gl.display, surf);
+            self.gl.swap(surf, None);
         }
     }
 }

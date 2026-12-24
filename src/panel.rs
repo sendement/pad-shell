@@ -2851,7 +2851,7 @@ impl Panel {
         crate::peek::publish("pad-shell-panel", &s.output, &self.gl.gl, px, self.scale as f32);
         wl.frame(qh, wl.clone());
         self.frame_pending = true;
-        let _ = self.gl.egl.swap_buffers(self.gl.display, surf);
+        self.gl.swap(surf, None);
         // How smoothly a motion went, to the log at its end.
         let now = Instant::now();
         let p = &mut self.pace;

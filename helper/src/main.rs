@@ -5,7 +5,7 @@
 //!
 //! A question is one line, a `machine::Change`; see there for what is
 //! checked. It takes no arguments, reads no config and runs no commands but
-//! /usr/bin/ryzenadj, on machines without a driver of their own.
+//! ryzenadj, on machines whose drivers cannot do it all.
 
 #[path = "../../src/machine.rs"]
 #[allow(dead_code)]

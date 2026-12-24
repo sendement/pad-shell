@@ -288,7 +288,7 @@ impl Radial {
         let wl = layer.wl_surface().clone();
         wl.frame(qh, wl.clone());
         self.frame_pending = true;
-        let _ = self.gl.egl.swap_buffers(self.gl.display, surf);
+        self.gl.swap(surf, None);
     }
 }
 

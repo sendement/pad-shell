@@ -1,10 +1,11 @@
 //! The processor's power limits (TDP), whatever the machine sets them with:
 //!
 //! 1. the maker's firmware attributes (`asus-armoury`, Lenovo's
-//!    `lenovo-wmi-other`), which also tell the allowed range; with
-//!    `ryzenadj` installed too, the peaks may go down to the sustained
-//!    limit (the firmware keeps them well above it: after waking the
-//!    processor runs at the peak for minutes);
+//!    `lenovo-wmi-other`), which also tell the allowed range. Their driver
+//!    keeps the peaks well above the sustained limit (after waking the
+//!    processor runs at the peak for minutes). Below that they go by the
+//!    driver before it (`asus-nb-wmi`: the same firmware, without that
+//!    least) on a ROG Ally, else by `ryzenadj`, if installed;
 //! 2. the Steam Deck's, in the GPU's hwmon;
 //! 3. `ryzenadj` on other mobile Ryzens, with a careful range of our own,
 //!    as it knows none.
@@ -24,6 +25,12 @@ pub struct Limits {
     pub sustained: u32,
     pub slow: u32,
     pub fast: u32,
+}
+
+impl Limits {
+    fn each(&self) -> [u32; 3] {
+        [self.sustained, self.slow, self.fast]
+    }
 }
 
 /// What each limit may be.
@@ -59,12 +66,19 @@ impl Range {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Way {
-    /// The attributes folder, and `ryzenadj` for the peaks below the
-    /// firmware's least.
-    Firmware(PathBuf, Option<PathBuf>),
+    /// The attributes folder, and what sets the peaks below its least.
+    Firmware(PathBuf, Option<Peaks>),
     /// The GPU's hwmon folder.
     Deck(PathBuf),
     /// The program.
+    RyzenAdj(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Peaks {
+    /// The older driver's folder. What it shows is only what was written to
+    /// it last, not what holds.
+    Wmi(PathBuf),
     RyzenAdj(PathBuf),
 }
 
@@ -72,10 +86,19 @@ enum Way {
 pub struct Tdp {
     way: Way,
     pub range: Range,
+    /// The least that holds with every core busy: below it the processor is
+    /// at its lowest frequency already. The ready profiles keep above it.
+    pub held: u32,
     root: PathBuf,
 }
 
 const ATTRS: [&str; 3] = ["ppt_pl1_spl", "ppt_pl2_sppt", "ppt_pl3_fppt"];
+/// The same in the older driver.
+const OLD: &str = "sys/devices/platform/asus-nb-wmi";
+const OLD_ATTRS: [&str; 3] = ["ppt_pl1_spl", "ppt_pl2_sppt", "ppt_fppt"];
+/// The least the older driver takes. An Ally X keeps 5 W with four threads
+/// busy, and draws 7 with all sixteen.
+const OLD_LEAST: u32 = 5;
 
 fn read(p: impl AsRef<Path>) -> Option<String> {
     std::fs::read_to_string(p).ok().map(|s| s.trim().to_owned())
@@ -102,15 +125,25 @@ pub fn find_at(root: &Path) -> Option<Tdp> {
     find_in(root, adj)
 }
 
-/// Where the helper notes the peaks `ryzenadj` set, and after how many
-/// sleeps (they are gone on waking).
+/// Where the helper notes the peaks set past the firmware's attributes, after
+/// how many sleeps and in which profile (both take them away).
 const NOTE: &str = "run/pad-shell-power/tdp";
 const SLEEPS: &str = "sys/power/suspend_stats/success";
+const PROFILE: &str = "sys/firmware/acpi/platform_profile";
+/// The firmware carries out what it was told a moment later, over what
+/// `ryzenadj` set meanwhile (seen on an Ally X).
+const FIRMWARE_TAKES: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// More than any of the limits explains, for a while: they do not hold,
+/// whatever the files say.
+pub fn beyond(l: &Limits, watts: f32) -> bool {
+    watts > l.fast as f32 * 1.15 + 1.5
+}
 
 fn find_in(root: &Path, ryzenadj: Option<PathBuf>) -> Option<Tdp> {
     firmware(root, ryzenadj.clone()).or_else(|| deck(root)).or_else(|| {
         let range = ryzen_range(&read(root.join("proc/cpuinfo"))?)?;
-        Some(Tdp { way: Way::RyzenAdj(ryzenadj?), range, root: root.to_owned() })
+        Some(Tdp { way: Way::RyzenAdj(ryzenadj?), range, held: range.min.sustained, root: root.to_owned() })
     })
 }
 
@@ -126,15 +159,25 @@ fn firmware(root: &Path, ryzenadj: Option<PathBuf>) -> Option<Tdp> {
             min: three(|a| number(d.join(a).join("min_value")))?,
             max: three(|a| number(d.join(a).join("max_value")))?,
         };
+        let held = range.min.sustained;
+        // Tried on an Ally only: other machines' firmwares may mean it.
+        let old = root.join(OLD);
+        let ally = d.parent().is_some_and(|p| p.ends_with("asus-armoury"))
+            && read(root.join("sys/class/dmi/id/board_name")).is_some_and(|b| b.starts_with("RC7"))
+            && OLD_ATTRS.iter().all(|a| old.join(a).exists());
         // Only AMD's: ryzenadj on anything else would do nothing good.
-        let adj = ryzenadj.clone().filter(|_| read(root.join("proc/cpuinfo")).is_some_and(|c| c.contains("AuthenticAMD")));
-        if adj.is_some() {
+        let amd = || read(root.join("proc/cpuinfo")).is_some_and(|c| c.contains("AuthenticAMD"));
+        let peaks = if ally { Some(Peaks::Wmi(old)) } else { ryzenadj.clone().filter(|_| amd()).map(Peaks::RyzenAdj) };
+        if peaks.is_some() {
+            if ally {
+                range.min.sustained = range.min.sustained.min(OLD_LEAST);
+            }
             range.min.slow = range.min.sustained;
             range.min.fast = range.min.sustained;
         }
         // Some firmwares have the attributes but nothing in them.
         (range.min.sustained > 0 && range.max.sustained > range.min.sustained)
-            .then(|| Tdp { way: Way::Firmware(d, adj), range, root: root.to_owned() })
+            .then(|| Tdp { way: Way::Firmware(d, peaks), range, held, root: root.to_owned() })
     })
 }
 
@@ -150,7 +193,7 @@ fn deck(root: &Path) -> Option<Tdp> {
         .map(|e| e.path())
         .find(|p| read(p.join("name")).as_deref() == Some("amdgpu") && p.join("power1_cap").exists() && p.join("power2_cap").exists())?;
     let all = |w| Limits { sustained: w, slow: w, fast: w };
-    Some(Tdp { way: Way::Deck(dir), range: Range { min: all(3), max: all(15) }, root: root.to_owned() })
+    Some(Tdp { way: Way::Deck(dir), held: 3, range: Range { min: all(3), max: all(15) }, root: root.to_owned() })
 }
 
 /// Careful limits for a mobile Ryzen, by the class in its name; `None` for
@@ -215,7 +258,8 @@ impl Tdp {
     pub fn name(&self) -> &'static str {
         match self.way {
             Way::Firmware(_, None) => "firmware attributes",
-            Way::Firmware(_, Some(_)) => "firmware attributes + ryzenadj",
+            Way::Firmware(_, Some(Peaks::Wmi(_))) => "firmware attributes + asus-nb-wmi",
+            Way::Firmware(_, Some(Peaks::RyzenAdj(_))) => "firmware attributes + ryzenadj",
             Way::Deck(_) => "Steam Deck",
             Way::RyzenAdj(_) => "ryzenadj",
         }
@@ -224,13 +268,13 @@ impl Tdp {
     /// The limits now. `ryzenadj` tells them only to root.
     pub fn now(&self) -> Option<Limits> {
         match &self.way {
-            Way::Firmware(d, adj) => {
+            Way::Firmware(d, peaks) => {
                 let fw = three(|a| number(d.join(a).join("current_value")))?;
-                // What ryzenadj set, while the firmware shows what it was
-                // given of it and no sleep came since.
-                let noted = adj.as_ref().and_then(|_| {
-                    let (l, sleeps) = serde_json::from_str::<(Limits, u64)>(&read(self.root.join(NOTE))?).ok()?;
-                    (sleeps == self.sleeps()? && self.firmwares(&l) == fw).then_some(l)
+                // What was set past it, while the firmware shows what it was
+                // given of it and neither a sleep nor a profile came since.
+                let noted = peaks.as_ref().and_then(|_| {
+                    let (l, sleeps, profile) = serde_json::from_str::<(Limits, u64, String)>(&read(self.root.join(NOTE))?).ok()?;
+                    (sleeps == self.sleeps()? && profile == self.profile() && self.firmwares(&l) == fw).then_some(l)
                 });
                 Some(noted.unwrap_or(fw))
             }
@@ -261,28 +305,40 @@ impl Tdp {
             bail!("{l:?} is outside {:?}", self.range);
         }
         match &self.way {
-            Way::Firmware(d, adj) => {
+            Way::Firmware(d, peaks) => {
                 let note = self.root.join(NOTE);
                 let _ = std::fs::remove_file(&note);
-                // The firmware gets what it allows, ryzenadj the rest.
+                // The attributes get what they allow, the other way the rest.
                 let fw = self.firmwares(&l);
                 // The order keeps a peak from being below what it is a peak
                 // of: raising from the top down, lowering from below.
-                let mut steps = [(ATTRS[2], fw.fast), (ATTRS[1], fw.slow), (ATTRS[0], fw.sustained)];
+                let mut order = [2, 1, 0];
                 if self.now().is_some_and(|n| n.sustained > l.sustained) {
-                    steps.reverse();
+                    order.reverse();
                 }
-                for (a, w) in steps {
-                    let f = d.join(a).join("current_value");
-                    std::fs::write(&f, w.to_string()).with_context(|| f.display().to_string())?;
+                let write = |f: PathBuf, w: u32| std::fs::write(&f, w.to_string()).with_context(|| f.display().to_string());
+                for i in order {
+                    write(d.join(ATTRS[i]).join("current_value"), fw.each()[i])?;
                 }
-                if let Some(p) = adj
+                if let Some(p) = peaks
                     && fw != l
                 {
-                    ryzenadj(p, &l)?;
+                    match p {
+                        Peaks::Wmi(old) => {
+                            for i in 0..3 {
+                                write(old.join(OLD_ATTRS[i]), l.each()[i])?;
+                            }
+                        }
+                        Peaks::RyzenAdj(p) => {
+                            if self.root == Path::new("/") {
+                                std::thread::sleep(FIRMWARE_TAKES);
+                            }
+                            ryzenadj(p, &l)?;
+                        }
+                    }
                     if let Some(sleeps) = self.sleeps() {
                         let _ = std::fs::create_dir_all(note.parent().expect("a folder"));
-                        std::fs::write(&note, serde_json::to_string(&(l, sleeps))?).context("note")?;
+                        std::fs::write(&note, serde_json::to_string(&(l, sleeps, self.profile()))?).context("note")?;
                         // The shell reads it to know what holds.
                         std::fs::set_permissions(&note, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
                     }
@@ -299,12 +355,15 @@ impl Tdp {
         Ok(())
     }
 
-    /// What of `l` the firmware itself takes: its peaks no lower than its
-    /// own least.
+    /// What of `l` the attributes take: nothing lower than their own least.
     fn firmwares(&self, l: &Limits) -> Limits {
         let Way::Firmware(d, _) = &self.way else { return *l };
         let least = three(|a| number(d.join(a).join("min_value"))).unwrap_or(self.range.min);
-        Limits { sustained: l.sustained, slow: l.slow.max(least.slow), fast: l.fast.max(least.fast) }
+        Limits { sustained: l.sustained.max(least.sustained), slow: l.slow.max(least.slow), fast: l.fast.max(least.fast) }
+    }
+
+    fn profile(&self) -> String {
+        read(self.root.join(PROFILE)).unwrap_or_default()
     }
 
     fn sleeps(&self) -> Option<u64> {
@@ -418,6 +477,50 @@ pub mod tests {
         // Not on Intel.
         f.file("proc/cpuinfo", "vendor_id\t: GenuineIntel\n");
         assert_eq!(find_in(&f.0, Some(f.0.join("ryzenadj"))).unwrap().name(), "firmware attributes");
+    }
+
+    #[test]
+    fn an_allys_peaks_go_by_the_older_driver() {
+        let f = Fake::new("ally");
+        asus(&f);
+        f.cpu("AMD Ryzen AI Z2 Extreme");
+        f.file(SLEEPS, "3");
+        f.file(PROFILE, "balanced");
+        for a in OLD_ATTRS {
+            f.file(&format!("{OLD}/{a}"), "5");
+        }
+        let adj = || Some(PathBuf::from("/nowhere/ryzenadj"));
+        // Another Asus: not tried there.
+        f.file("sys/class/dmi/id/board_name", "GA403UV");
+        assert_eq!(find_in(&f.0, None).unwrap().name(), "firmware attributes");
+        f.file("sys/class/dmi/id/board_name", "RC73XA");
+        let t = find_in(&f.0, adj()).unwrap();
+        assert_eq!(t.name(), "firmware attributes + asus-nb-wmi");
+        let low = Limits { sustained: 7, slow: 7, fast: 7 };
+        t.set(low).unwrap();
+        assert_eq!(f.text(&format!("{ASUS}/ppt_pl3_fppt/current_value")), "19");
+        for a in OLD_ATTRS {
+            assert_eq!(f.text(&format!("{OLD}/{a}")), "7");
+        }
+        assert_eq!(t.now(), Some(low));
+        // Lower than the attributes go.
+        assert_eq!((t.range.min.sustained, t.held), (5, 7));
+        let five = Limits { sustained: 5, slow: 5, fast: 5 };
+        t.set(five).unwrap();
+        assert_eq!((f.text(&format!("{ASUS}/ppt_pl1_spl/current_value")), f.text(&format!("{OLD}/ppt_pl1_spl"))), ("7".into(), "5".into()));
+        assert_eq!(t.now(), Some(five));
+        assert!(t.set(Limits { sustained: 4, slow: 5, fast: 5 }).is_err());
+        t.set(low).unwrap();
+        // A profile sets limits of its own.
+        f.file(PROFILE, "performance");
+        assert_eq!(t.now(), Some(Limits { sustained: 7, slow: 14, fast: 19 }));
+    }
+
+    #[test]
+    fn a_draw_the_limits_do_not_explain() {
+        let l = Limits { sustained: 7, slow: 7, fast: 7 };
+        assert!(!beyond(&l, 7.5) && !beyond(&l, 9.4) && beyond(&l, 13.0));
+        assert!(!beyond(&Limits { sustained: 7, slow: 14, fast: 19 }, 19.4));
     }
 
     #[test]

@@ -300,6 +300,10 @@ impl Gl {
     /// (pixels from the bottom left): the compositor does the rest, and its
     /// blur, not again.
     pub fn swap(&self, surf: egl::Surface, only: Option<[i32; 4]>) {
+        crate::pace::frame(|| self.swap_now(surf, only));
+    }
+
+    fn swap_now(&self, surf: egl::Surface, only: Option<[i32; 4]>) {
         type With = extern "system" fn(*const std::ffi::c_void, *const std::ffi::c_void, *const i32, i32) -> u32;
         static WITH: std::sync::OnceLock<Option<With>> = std::sync::OnceLock::new();
         let with = WITH.get_or_init(|| {
@@ -1159,7 +1163,7 @@ impl Ui {
         }
         wl.frame(qh, wl.clone());
         self.frame_pending = true;
-        let _ = self.gl.egl.swap_buffers(self.gl.display, surf);
+        self.gl.swap(surf, None);
         // How smoothly it went, to the log once a second and as it opens.
         let Some(s) = &mut self.shown else { return };
         let (n, worst, since, last) = &mut s.pace;

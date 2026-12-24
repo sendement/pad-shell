@@ -10,8 +10,9 @@
 //! The base profile is power-profiles-daemon's business and is asked of it;
 //! the rest is done by the root helper (`helper/`).
 
+use crate::hud::Limited;
 use crate::lenta::Lang;
-use crate::machine::{self, Change, State};
+use crate::machine::{self, Change, CoreNow, CoreWant, State};
 use crate::power::{Limits, Range};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,36 @@ pub struct Own {
     cpu: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     gpu: Option<u32>,
+    /// Second threads of the cores.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    smt: Option<bool>,
+    /// By the core's first thread; only those that are not as they come.
+    /// Each has a slider of its own on the page.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    apart: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    cores: BTreeMap<String, OwnCore>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OwnCore {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    off: bool,
+    /// No faster than this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mhz: Option<u32>,
+}
+
+impl Own {
+    /// What this core is to do. `cpu`: the common limit of before, %.
+    fn core(&self, c: &CoreNow) -> CoreWant {
+        let own = self.cores.get(&c.cpu().to_string());
+        let max = c.core.max;
+        let common = self.cpu.map_or(max, |p| max * p.clamp(machine::CPU.0, machine::CPU.1) / 100);
+        let mhz = own.and_then(|o| o.mhz).unwrap_or(common).clamp(c.core.min, max);
+        CoreWant { cpu: c.cpu(), on: c.cpu() == 0 || own.is_none_or(|o| !o.off), mhz }
+    }
 }
 
 /// A profile, and what "own" means plugged in and not.
@@ -65,7 +96,13 @@ pub struct Choice {
     ac: Option<Own>,
     #[serde(skip_serializing_if = "Option::is_none")]
     battery: Option<Own>,
+    /// No more frames a second than this, whatever the profile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fps: Option<u32>,
 }
+
+/// The fewest frames a second a game can be held to.
+const FPS_LEAST: u32 = 15;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -168,7 +205,9 @@ fn plan(c: &Choice, s: &State) -> Option<Plan> {
             all: Change {
                 tdp: s.range.map(|r| peaks(&r, s.held.unwrap_or(r.min.sustained), s.held, None, None)),
                 boost: None,
-                cpu: s.cpu.map(|_| 100),
+                cpu: s.cpu.filter(|_| s.cores.is_empty()).map(|_| 100),
+                smt: s.smt.map(|_| true),
+                cores: (!s.cores.is_empty()).then(|| s.cores.iter().map(|c| Own::default().core(c)).collect()),
                 gpu: s.gpu.map(|(_, _, hi)| hi),
                 charge: None,
                 fans: None,
@@ -194,7 +233,9 @@ fn plan(c: &Choice, s: &State) -> Option<Plan> {
             tdp,
             // The quiet one's base has its own way with it: off.
             boost: s.boost.filter(|_| c.profile != "quiet").map(|_| own.boost.unwrap_or(true)),
-            cpu: s.cpu.map(|_| own.cpu.unwrap_or(100).clamp(machine::CPU.0, machine::CPU.1)),
+            cpu: s.cpu.filter(|_| s.cores.is_empty()).map(|_| own.cpu.unwrap_or(100).clamp(machine::CPU.0, machine::CPU.1)),
+            smt: s.smt.map(|_| own.smt.unwrap_or(true)),
+            cores: (!s.cores.is_empty()).then(|| s.cores.iter().map(|c| own.core(c)).collect()),
             gpu: s.gpu.map(|(_, lo, hi)| own.gpu.unwrap_or(hi).clamp(lo, hi)),
             charge: None,
             fans: None,
@@ -240,6 +281,9 @@ fn missing(want: &Change, s: &State) -> Change {
         tdp: want.tdp.filter(|w| s.tdp != Some(*w)),
         boost: want.boost.filter(|w| s.boost != Some(*w)),
         cpu: want.cpu.filter(|w| s.cpu.is_none_or(|c| c.abs_diff(*w) > 1)),
+        smt: want.smt.filter(|w| s.smt != Some(*w)),
+        // All together: which of them stay on is looked at as a whole.
+        cores: want.cores.clone().filter(|w| w.iter().any(|w| s.cores.iter().any(|c| c.cpu() == w.cpu && !c.is(w)))),
         gpu: want.gpu.filter(|w| s.gpu.map(|g| g.0) != Some(*w)),
         charge: want.charge.filter(|w| s.charge != Some(*w)),
         fans: None,
@@ -321,6 +365,20 @@ fn limits(want: &Change) -> Result<()> {
     ask(&c)
 }
 
+/// Every core and thread is on for the way to sleep and back: an Ally does
+/// not always wake well without its second threads.
+pub fn before_sleep() {
+    let s = machine::state(Path::new("/"));
+    let some_off = s.smt == Some(false) || s.cores.iter().any(|c| !c.on);
+    if !some_off || !helper() {
+        return;
+    }
+    let cores = s.cores.iter().map(|c| CoreWant { cpu: c.cpu(), on: true, mhz: c.core.max }).collect();
+    if let Err(e) = ask(&Change { smt: s.smt.map(|_| true), cores: Some(cores), ..Change::default() }) {
+        log::warn!("power, before sleep: {e:#}");
+    }
+}
+
 static WAKE: Mutex<Option<Sender<()>>> = Mutex::new(None);
 
 /// The choices changed: look now.
@@ -377,10 +435,17 @@ pub fn spawn() {
         let mut watch_from = Instant::now();
         let mut clock = (Instant::now(), SystemTime::now());
         let mut class = front().map(|f| f.0);
+        let mut frames = crate::hud::Limiter::default();
         loop {
             let wait = if next.is_some() || look.is_some() { Duration::from_millis(300) } else { Duration::from_secs(1) };
             let woken = rx.recv_timeout(wait).is_ok();
             while rx.try_recv().is_ok() {}
+            // It goes to sleep: `before_sleep` had its say, all of it is set
+            // again on waking.
+            if crate::lock::asleep() {
+                (held, next, look) = (None, None, None);
+                continue;
+            }
             let now = Instant::now();
             // Asleep: the wall clock went on, ours did not.
             let wall = clock.1.elapsed().unwrap_or_default();
@@ -395,6 +460,7 @@ pub fn spawn() {
                     continue;
                 }
             };
+            frames.hold(&|class| store.choice(Some(class)).fps.map(|f| f.max(FPS_LEAST)));
             let before = class.clone();
             if woken && !store.apps.is_empty() {
                 class = front().map(|f| f.0);
@@ -485,13 +551,44 @@ pub fn page(l: &Lang) -> Value {
         Ok(s) => s,
         Err(e) => return json!({ "title": l.t("Performance", "Производительность"), "items": [{ "type": "text", "text": format!("{e:#}") }] }),
     };
-    let mut page = page_of(l, &store, &machine::state(Path::new("/")), front(), helper(), base());
+    let front = front();
+    let class = front.as_ref().map(|f| f.0.clone());
+    let mut page = page_of(l, &store, &machine::state(Path::new("/")), front, helper(), base());
+    if let Some(items) = page["items"].as_array_mut() {
+        let at = items.iter().position(|i| i["type"] == "header").unwrap_or(items.len());
+        let hz = crate::screen::monitors().into_iter().find(|m| m.focused).map_or(60.0, |m| m.hz);
+        let can = crate::hud::ready().then(|| class.as_deref().map_or(Limited::No, crate::hud::limited));
+        items.splice(at..at, fps_items(l, store.choice(class.as_deref()).fps, hz, can));
+    }
     // The watts and the frames are chosen together.
     if let (Some(link), Some(items)) = (crate::frames::link(l), page["items"].as_array_mut()) {
         let at = items.iter().position(|i| i["type"] == "header").unwrap_or(items.len());
         items.insert(at, link);
     }
     page
+}
+
+/// The limit of frames. `can`: None: the layer that does it isn't there.
+fn fps_items(l: &Lang, fps: Option<u32>, hz: f64, can: Option<Limited>) -> Vec<Value> {
+    let hint = match can {
+        None => l.t("The Vulkan layer that does it is not installed here", "Здесь не установлен слой Vulkan, который это делает"),
+        Some(Limited::Yes) => l.t("Works at once, in the running game too", "Действует сразу, прямо в запущенной игре"),
+        Some(Limited::Older) => l.t("Works from this game's next start", "Для этой игры заработает со следующего запуска"),
+        Some(Limited::No) => l.t(
+            "Works in games that have it turned on in Lenta: the game's “Shell” tab",
+            "Действует в играх, где это включено в Lenta: вкладка «Шелл» у игры",
+        ),
+    };
+    let mut items = vec![json!({ "type": "toggle", "id": "fps_on", "label": l.t("Limit the frames", "Ограничить кадры"),
+        "value": fps.is_some(), "hint": hint, "disabled": can.is_none() && fps.is_none() })];
+    if let Some(f) = fps {
+        let hz = hz.round().max(FPS_LEAST as f64) as u32;
+        let even: Vec<String> = (1..=hz).filter(|d| hz.is_multiple_of(*d)).map(|d| hz / d).take_while(|f| *f >= 20).map(|f| f.to_string()).collect();
+        items.push(json!({ "type": "slider", "id": "fps", "label": l.t("Frames a second, up to", "Кадров в секунду, не больше"),
+            "value": f.min(hz), "min": FPS_LEAST, "max": hz, "step": 1, "unit": "",
+            "hint": format!("{} {hz} {}: {}", l.t("Smoothest on this screen of", "Ровнее всего на этом экране,"), l.t("Hz", "Гц"), even.join(", ")) }));
+    }
+    items
 }
 
 fn page_of(l: &Lang, store: &Store, s: &State, front: Option<(String, String)>, helper: bool, system: Option<String>) -> Value {
@@ -537,10 +634,11 @@ fn page_of(l: &Lang, store: &Store, s: &State, front: Option<(String, String)>, 
         items.push(json!({ "type": "slider", "id": "tdp", "label": "TDP", "value": t.sustained,
             "min": r.min.sustained, "max": r.max.sustained, "step": 1, "unit": w, "disabled": !helper,
             "hint": format!("{now}{source}") }));
-        if let Some(h) = s.held.filter(|h| t.sustained < *h) {
+        let all_on = s.smt != Some(false) && s.cores.iter().all(|c| c.on);
+        if let Some(h) = s.held.filter(|h| t.sustained < *h && all_on) {
             items.push(json!({ "type": "text", "text": match l.0 {
-                false => format!("With every core busy it draws about {h} W all the same: the processor cannot go any slower."),
-                true => format!("Когда заняты все ядра, всё равно выйдет около {h} Вт: медленнее процессор не умеет."),
+                false => format!("With every core busy it draws about {h} W all the same. To hold less, switch some of the cores off."),
+                true => format!("Когда заняты все ядра, всё равно выйдет около {h} Вт. Чтобы удержать меньше, отключи часть ядер."),
             } }));
         }
         items.push(json!({ "type": "header", "text": l.t("In detail", "Подробнее") }));
@@ -561,7 +659,9 @@ fn page_of(l: &Lang, store: &Store, s: &State, front: Option<(String, String)>, 
             "value": want.boost.unwrap_or(b), "disabled": !helper,
             "hint": l.t("Off: cooler, and more watts for the graphics", "Без него прохладнее, и видеокарте достаётся больше ватт") }));
     }
-    if let Some(c) = s.cpu {
+    if let Some(link) = cores_link(l, s) {
+        items.push(link);
+    } else if let Some(c) = s.cpu {
         items.push(json!({ "type": "slider", "id": "cpu", "label": l.t("Processor, up to", "Процессор, не выше"),
             "value": want.cpu.unwrap_or(c), "min": machine::CPU.0, "max": machine::CPU.1, "step": 5, "unit": "%", "disabled": !helper }));
     }
@@ -586,6 +686,163 @@ fn page_of(l: &Lang, store: &Store, s: &State, front: Option<(String, String)>, 
     json!({ "title": l.t("Performance", "Производительность"), "items": items, "refresh": 2000 })
 }
 
+/// The page of the cores.
+pub const CORES: &str = "cores";
+/// A core this near to the fastest one is a fast one.
+const FAST: f32 = 0.9;
+
+fn is_fast(c: &CoreNow, all: &[CoreNow]) -> bool {
+    let top = all.iter().map(|c| c.core.max).max().unwrap_or(0);
+    c.core.max as f32 >= top as f32 * FAST
+}
+
+/// Its fast cores and the rest: numbers in `all`. One kind only: no rest.
+fn kinds(all: &[CoreNow]) -> [Vec<usize>; 2] {
+    let (a, b) = (0..all.len()).partition(|i| is_fast(&all[*i], all));
+    [a, b]
+}
+
+fn cores_link(l: &Lang, s: &State) -> Option<Value> {
+    if s.cores.is_empty() {
+        return None;
+    }
+    let on = s.cores.iter().filter(|c| c.on).count();
+    let of = l.t("of", "из");
+    let mut value = format!("{on} {of} {}", s.cores.len());
+    if s.smt == Some(false) {
+        value += l.t(", one thread each", ", по одному потоку");
+    }
+    Some(json!({ "type": "link", "page": CORES, "label": l.t("Processor cores", "Ядра процессора"), "value": value }))
+}
+
+pub fn cores_page(l: &Lang) -> Value {
+    let store = Store::load().unwrap_or_default();
+    cores_page_of(l, &store, &machine::state(Path::new("/")), front(), helper())
+}
+
+fn cores_page_of(l: &Lang, store: &Store, s: &State, front: Option<(String, String)>, helper: bool) -> Value {
+    let title = l.t("Processor cores", "Ядра процессора");
+    let choice = store.choice(front.as_ref().map(|f| f.0.as_str()));
+    let own = if choice.profile == "own" { choice.own(s.ac) } else { Own::default() };
+    let mut items = Vec::new();
+    if s.cores.is_empty() {
+        return json!({ "title": title, "items": [{ "type": "text", "text": l.t("Nothing is known of the cores here.", "О ядрах этого процессора ничего не узнать.") }] });
+    }
+    items.push(json!({ "type": "text", "text": if helper { l.t(
+        "Fewer cores hold a low TDP better, and leave more watts to the graphics. A heavy game may need them all.",
+        "С меньшим числом ядер проще удержать низкий TDP, и видеокарте достаётся больше ватт. Тяжёлой игре могут понадобиться все.") }
+        else { l.t("The power service isn't installed: the cores are only shown.", "Служба питания не установлена: ядра только показываются.") } }));
+    if s.smt.is_some() {
+        items.push(json!({ "type": "toggle", "id": "smt", "label": l.t("Virtual threads", "Виртуальные потоки"), "value": own.smt.unwrap_or(true), "disabled": !helper,
+            "hint": l.t("Two threads on each core instead of one (SMT)", "По два потока на ядро вместо одного (SMT)") }));
+    }
+    items.push(json!({ "type": "toggle", "id": "apart", "label": l.t("Each core its own speed", "У каждого ядра своя частота"), "value": own.apart, "disabled": !helper }));
+    let want: Vec<CoreWant> = s.cores.iter().map(|c| own.core(c)).collect();
+    let on = want.iter().filter(|w| w.on).count();
+    let ghz = |m: u32| format!("{:.1}", m as f32 / 1000.0).replace('.', l.t(".", ","));
+    let unit = l.t(" MHz", " МГц");
+    let kinds = kinds(&s.cores);
+    let one_kind = kinds[1].is_empty();
+    for (k, these) in kinds.iter().enumerate().filter(|k| !k.1.is_empty()) {
+        let max = these.iter().map(|i| s.cores[*i].core.max).max().unwrap_or(0);
+        let name = match (one_kind, k) {
+            (true, _) => l.t("Cores", "Ядра"),
+            (_, 0) => l.t("Fast cores", "Быстрые ядра"),
+            _ => l.t("Efficient cores", "Экономные ядра"),
+        };
+        items.push(json!({ "type": "header", "text": format!("{name}, {} {} {}", l.t("up to", "до"), ghz(max), l.t("GHz", "ГГц")) }));
+        let min = these.iter().map(|i| s.cores[*i].core.min).max().unwrap_or(0);
+        let now = these.iter().map(|i| want[*i].mhz).max().unwrap_or(max);
+        items.push(json!({ "type": "slider", "id": format!("mhz:{k}"), "label": l.t("All of them, up to", "Все вместе, не выше"),
+            "value": now, "min": step(min), "max": max, "step": STEP, "unit": unit, "disabled": !helper }));
+        for i in these {
+            let (c, w) = (&s.cores[*i], &want[*i]);
+            let label = format!("{} {}", l.t("Core", "Ядро"), i + 1);
+            let last = w.on && on <= machine::CORES_LEAST;
+            let hint = if c.cpu() == 0 {
+                l.t("The system stands on it: always on", "На нём держится система, поэтому всегда включено")
+            } else if last {
+                l.t("At least two stay on", "Хотя бы два должны работать")
+            } else {
+                ""
+            };
+            items.push(json!({ "type": "toggle", "id": format!("core:{}", c.cpu()), "label": label, "value": w.on, "hint": hint,
+                "disabled": !helper || c.cpu() == 0 || last }));
+            if w.on && own.apart {
+                items.push(json!({ "type": "slider", "id": format!("mhz:{k}:{}", c.cpu()), "label": format!("{label}, {}", l.t("up to", "не выше")),
+                    "value": w.mhz, "min": step(c.core.min), "max": c.core.max, "step": STEP, "unit": unit, "disabled": !helper }));
+            }
+        }
+    }
+    if own.smt.is_some() || own.apart || !own.cores.is_empty() || own.cpu.is_some() {
+        items.push(json!({ "type": "button", "id": "cores_back", "label": l.t("As they come", "Вернуть все ядра"), "text": l.t("Reset", "Сбросить"), "disabled": !helper }));
+    }
+    json!({ "title": title, "items": items, "refresh": 2000 })
+}
+
+const STEP: u32 = 100;
+
+fn step(mhz: u32) -> u32 {
+    mhz.div_ceil(STEP) * STEP
+}
+
+/// A change on the page of the cores.
+fn change_cores(o: &mut Own, s: &State, id: &str, v: &Value) -> Result<()> {
+    if id == "cores_back" {
+        (o.smt, o.cpu) = (None, None);
+        o.cores.clear();
+        o.apart = false;
+        return Ok(());
+    }
+    if id == "apart" {
+        o.apart = v.as_bool().context("on or off")?;
+        if !o.apart {
+            // One for all of a kind again: what the slider of them shows.
+            for (k, these) in kinds(&s.cores).iter().enumerate() {
+                if let Some(m) = these.iter().map(|i| o.core(&s.cores[*i]).mhz).max() {
+                    change_cores(o, s, &format!("mhz:{k}"), &json!(m))?;
+                }
+            }
+        }
+        return Ok(());
+    }
+    if id == "smt" {
+        o.smt = Some(v.as_bool().context("on or off")?).filter(|on| !on);
+        return Ok(());
+    }
+    // The limit common to all of before becomes each one's.
+    if let Some(p) = o.cpu.take() {
+        for c in &s.cores {
+            o.cores.entry(c.cpu().to_string()).or_default().mhz.get_or_insert(c.core.max * p / 100);
+        }
+    }
+    let of = |cpu: &str| s.cores.iter().find(|c| c.cpu().to_string() == cpu).context("no such core");
+    if let Some(cpu) = id.strip_prefix("core:") {
+        if of(cpu)?.cpu() == 0 {
+            bail!("core 0 is always on");
+        }
+        o.cores.entry(cpu.to_owned()).or_default().off = !v.as_bool().context("on or off")?;
+        if s.cores.iter().filter(|c| o.core(c).on).count() < machine::CORES_LEAST.min(s.cores.len()) {
+            bail!("at least {} cores stay on", machine::CORES_LEAST);
+        }
+    } else if let Some(which) = id.strip_prefix("mhz:") {
+        let mhz = v.as_f64().map(|f| f.round().max(0.0) as u32).context("a number")?;
+        let (kind, one) = which.split_once(':').map_or((which, None), |(k, c)| (k, Some(c)));
+        let these: Vec<&CoreNow> = match one {
+            Some(cpu) => vec![of(cpu)?],
+            None => kinds(&s.cores).get(kind.parse::<usize>()?).context("no such cores")?.iter().map(|i| &s.cores[*i]).collect(),
+        };
+        for c in these {
+            // At the top there is no limit.
+            o.cores.entry(c.cpu().to_string()).or_default().mhz = Some(mhz.max(c.core.min)).filter(|m| *m < c.core.max);
+        }
+    } else {
+        bail!("{id}?");
+    }
+    o.cores.retain(|_, c| *c != OwnCore::default());
+    Ok(())
+}
+
 /// For the list of sections.
 pub fn nav_value(l: &Lang) -> String {
     let store = Store::load().unwrap_or_default();
@@ -606,6 +863,7 @@ pub fn set(l: &Lang, id: &str, v: &Value) -> Value {
 pub fn press(l: &Lang, id: &str) -> Value {
     match id.strip_prefix("unpin:") {
         Some(class) => set(l, "unpin", &json!(class)),
+        None if id == "cores_back" => set(l, id, &Value::Null),
         None => json!({}),
     }
 }
@@ -630,6 +888,12 @@ fn change(store: &mut Store, s: &State, front: Option<(String, String)>, id: &st
         "unpin" => {
             store.apps.remove(v.as_str().unwrap_or_default());
         }
+        "fps_on" => {
+            let hz = crate::screen::monitors().into_iter().find(|m| m.focused).map_or(60.0, |m| m.hz);
+            let half = (hz / 2.0).round().max(30.0) as u32;
+            store.choice_mut(class).fps = v.as_bool().context("on or off")?.then_some(half);
+        }
+        "fps" => store.choice_mut(class).fps = Some(number()?.max(FPS_LEAST)),
         "charge" => store.charge = Some(number()?.clamp(machine::CHARGE.0, machine::CHARGE.1)),
         "profile" => {
             let p = v.as_str().filter(|v| PROFILES.iter().any(|p| p.0 == *v)).context("no such profile")?;
@@ -640,7 +904,7 @@ fn change(store: &mut Store, s: &State, front: Option<(String, String)>, id: &st
             }
             c.profile = p.to_owned();
         }
-        "tdp" | "slow" | "fast" | "boost" | "cpu" | "gpu" => {
+        _ if matches!(id, "tdp" | "slow" | "fast" | "boost" | "cpu" | "gpu" | "smt" | "apart" | "cores_back") || id.starts_with("core:") || id.starts_with("mhz:") => {
             let c = store.choice_mut(class);
             // Touching anything makes it one's own, from what holds now.
             if c.profile != "own" {
@@ -660,7 +924,8 @@ fn change(store: &mut Store, s: &State, front: Option<(String, String)>, id: &st
                 "boost" => o.boost = Some(v.as_bool().context("on or off")?),
                 // At the top there is no limit.
                 "cpu" => o.cpu = Some(number()?).filter(|p| *p < 100),
-                _ => o.gpu = Some(number()?).filter(|m| s.gpu.is_none_or(|g| *m < g.2)),
+                "gpu" => o.gpu = Some(number()?).filter(|m| s.gpu.is_none_or(|g| *m < g.2)),
+                _ => change_cores(o, s, id, v)?,
             }
         }
         _ => bail!("{id}?"),
@@ -694,7 +959,95 @@ mod tests {
             cpu: Some(100),
             gpu: Some((2900, 600, 2900)),
             charge: Some(100),
+            ..State::default()
         }
+    }
+
+    /// Three fast cores and five efficient ones.
+    fn with_cores() -> State {
+        let core = |i: u32| {
+            let max = if i < 3 { 5090 } else { 3324 };
+            CoreNow { core: machine::Core { threads: vec![i, i + 8], min: 623, max }, on: true, mhz: max, top: max }
+        };
+        State { smt: Some(true), cores: (0..8).map(core).collect(), ..ally(false) }
+    }
+
+    #[test]
+    fn frames_no_more_than() {
+        let (mut st, s) = (Store::default(), ally(false));
+        change(&mut st, &s, None, "profile", &json!("quiet")).unwrap();
+        let watts = plan(&st.usual, &s);
+        change(&mut st, &s, None, "fps", &json!(40)).unwrap();
+        // The profile stays; a game remembered begins with the common limit.
+        assert_eq!((plan(&st.usual, &s), st.usual.fps, st.usual.profile.as_str()), (watts, Some(40), "quiet"));
+        change(&mut st, &s, game(), "pin", &json!(true)).unwrap();
+        change(&mut st, &s, game(), "fps", &json!(3)).unwrap();
+        let class = game().unwrap().0;
+        assert_eq!((st.choice(Some(&class)).fps, st.choice(Some("other")).fps), (Some(FPS_LEAST), Some(40)));
+        assert_eq!(toml::from_str::<Store>(&toml::to_string(&st).unwrap()).unwrap(), st);
+        change(&mut st, &s, game(), "fps_on", &json!(false)).unwrap();
+        assert_eq!(st.choice(Some(&class)).fps, None);
+        let items = fps_items(&Lang(true), Some(40), 59.999, Some(Limited::Yes));
+        assert_eq!((items[1]["max"].as_u64(), items[1]["hint"].as_str()), (Some(60), Some("Ровнее всего на этом экране, 60 Гц: 60, 30, 20")));
+        assert_eq!(fps_items(&Lang(true), None, 60.0, None).len(), 1);
+    }
+
+    #[test]
+    fn cores_of_ones_own() {
+        let (mut st, s) = (Store::default(), with_cores());
+        change(&mut st, &s, None, "profile", &json!("balanced")).unwrap();
+        // As they come: nothing to do.
+        let m = missing(&plan(&st.usual, &s).unwrap().all, &s);
+        assert_eq!((m.cores, m.smt, m.cpu), (None, None, None));
+        for (id, v) in [("smt", json!(false)), ("core:1", json!(false)), ("mhz:1", json!(2000)), ("mhz:0:2", json!(4000))] {
+            change(&mut st, &s, None, id, &v).unwrap();
+        }
+        let back: Store = toml::from_str(&toml::to_string(&st).unwrap()).unwrap();
+        assert_eq!(back, st);
+        let all = plan(&st.usual, &s).unwrap().all;
+        assert_eq!((all.smt, all.cpu), (Some(false), None));
+        let w = all.cores.unwrap();
+        assert_eq!(w.iter().map(|w| (w.on, w.mhz)).collect::<Vec<_>>()[..4], [(true, 5090), (false, 5090), (true, 4000), (true, 2000)]);
+        // Never the first, nor all but one; an app without them has all.
+        assert!(change(&mut st, &s, None, "core:9", &json!(false)).is_err());
+        assert!(change(&mut st, &s, None, "core:0", &json!(false)).is_err());
+        for i in 2..7 {
+            change(&mut st, &s, None, &format!("core:{i}"), &json!(false)).unwrap();
+        }
+        assert!(change(&mut st, &s, None, "core:7", &json!(false)).is_err());
+        let quiet = Choice { profile: "quiet".into(), ..Choice::default() };
+        assert!(plan(&quiet, &s).unwrap().all.cores.unwrap().iter().all(|w| w.on));
+        assert!(untouched(&s).all.cores.unwrap().iter().all(|w| w.on));
+        change(&mut st, &s, None, "cores_back", &Value::Null).unwrap();
+        assert!(st.usual.own(false).cores.is_empty() && st.usual.own(false).smt.is_none());
+    }
+
+    #[test]
+    fn the_cores_page() {
+        let (mut st, s) = (Store::default(), with_cores());
+        change(&mut st, &s, None, "core:3", &json!(false)).unwrap();
+        let v = cores_page_of(&Lang(true), &st, &s, None, true);
+        let items = v["items"].as_array().unwrap();
+        let get = |id: &str| items.iter().find(|i| i["id"] == id);
+        let heads: Vec<&str> = items.iter().filter(|i| i["type"] == "header").filter_map(|i| i["text"].as_str()).collect();
+        assert_eq!(heads, ["Быстрые ядра, до 5,1 ГГц", "Экономные ядра, до 3,3 ГГц"]);
+        assert_eq!((&get("core:0").unwrap()["disabled"], &get("core:3").unwrap()["value"]), (&json!(true), &json!(false)));
+        assert!(get("mhz:1:4").is_none() && get("mhz:1").is_some() && get("cores_back").is_some());
+        for (id, v) in [("apart", json!(true)), ("mhz:1:4", json!(1500)), ("mhz:0:1", json!(4000))] {
+            change(&mut st, &s, None, id, &v).unwrap();
+        }
+        let v = cores_page_of(&Lang(true), &st, &s, None, true);
+        let has = |id: &str| v["items"].as_array().unwrap().iter().any(|i| i["id"] == id);
+        assert!(has("mhz:1:4") && !has("mhz:1:3"));
+        // Together again: as the common slider shows, the one off stays off.
+        change(&mut st, &s, None, "apart", &json!(false)).unwrap();
+        let own = st.usual.own(false);
+        assert_eq!((own.core(&s.cores[4]).mhz, own.core(&s.cores[1]).mhz, own.core(&s.cores[3]).on), (3324, 5090, false));
+        // The common limit of before is each one's.
+        let mut old = Own { cpu: Some(50), ..Own::default() };
+        assert_eq!(old.core(&s.cores[0]).mhz, 2545);
+        change_cores(&mut old, &s, "mhz:1", &json!(3324)).unwrap();
+        assert_eq!((old.core(&s.cores[0]).mhz, old.core(&s.cores[4]).mhz, old.cpu), (2545, 3324, None));
     }
 
     fn game() -> Option<(String, String)> {

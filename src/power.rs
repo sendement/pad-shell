@@ -290,6 +290,11 @@ impl Tdp {
         }
     }
 
+    /// The same, only where files tell it: to ask often.
+    pub fn told(&self) -> Option<Limits> {
+        if matches!(self.way, Way::RyzenAdj(_)) { None } else { self.now() }
+    }
+
     /// What the maker sets by itself (it may differ plugged in and not).
     pub fn usual(&self) -> Option<Limits> {
         match &self.way {
@@ -508,7 +513,7 @@ pub mod tests {
         let five = Limits { sustained: 5, slow: 5, fast: 5 };
         t.set(five).unwrap();
         assert_eq!((f.text(&format!("{ASUS}/ppt_pl1_spl/current_value")), f.text(&format!("{OLD}/ppt_pl1_spl"))), ("7".into(), "5".into()));
-        assert_eq!(t.now(), Some(five));
+        assert_eq!((t.now(), t.told()), (Some(five), Some(five)));
         assert!(t.set(Limits { sustained: 4, slow: 5, fast: 5 }).is_err());
         t.set(low).unwrap();
         // A profile sets limits of its own.

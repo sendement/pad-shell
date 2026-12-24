@@ -557,16 +557,10 @@ pub fn battery() -> Option<(u8, bool)> {
     None
 }
 
+/// The limit that holds. Not the driver's files alone: on an Ally one shows
+/// no less than 7 W, the other what was written to it last.
 fn tdp() -> Option<u32> {
-    for path in [
-        "/sys/class/firmware-attributes/asus-armoury/attributes/ppt_pl1_spl/current_value",
-        "/sys/devices/platform/asus-nb-wmi/ppt_pl1_spl",
-    ] {
-        if let Some(v) = read(path).and_then(|v| v.parse().ok()) {
-            return Some(v);
-        }
-    }
-    None
+    crate::power::find()?.told().map(|l| l.sustained)
 }
 
 /// What the chip (CPU and graphics in one) takes, as its graphics driver

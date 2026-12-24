@@ -22,6 +22,12 @@ pub struct Change {
     /// The highest processor frequency, % of each core's own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu: Option<u32>,
+    /// Two threads on a core, where it has them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smt: Option<bool>,
+    /// Cores on or off, and how fast each may go.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cores: Option<Vec<CoreWant>>,
     /// The highest graphics frequency, MHz.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu: Option<u32>,
@@ -35,6 +41,200 @@ pub struct Change {
     /// address. Unbound and bound again, and only if nothing is on it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revive: Option<String>,
+}
+
+/// What a core is to do; `cpu` is its first thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoreWant {
+    pub cpu: u32,
+    pub on: bool,
+    /// No faster than this; the core's own highest: no limit.
+    pub mhz: u32,
+}
+
+/// A core as it is made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Core {
+    /// Its threads, as the system numbers them; the first one names it.
+    pub threads: Vec<u32>,
+    pub min: u32,
+    pub max: u32,
+}
+
+/// A core as it is now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreNow {
+    pub core: Core,
+    pub on: bool,
+    /// Its limit, MHz; 0: its threads have different ones.
+    pub mhz: u32,
+    /// The highest it can have now: lower than its own without boost.
+    pub top: u32,
+}
+
+impl CoreNow {
+    pub fn cpu(&self) -> u32 {
+        self.core.threads[0]
+    }
+
+    /// Is it as wanted?
+    pub fn is(&self, w: &CoreWant) -> bool {
+        self.on == w.on && (!w.on || self.mhz.abs_diff(w.mhz.min(self.top)) <= 1)
+    }
+}
+
+/// At least so many stay on.
+pub const CORES_LEAST: usize = 2;
+const CPUS: &str = "sys/devices/system/cpu";
+/// The cores as they were when all were on: the system tells nothing of one
+/// that is off.
+const CORES: &str = "run/pad-shell-power/cores";
+
+/// "0-2,8" as numbers.
+fn list(s: &str) -> Vec<u32> {
+    s.split(',')
+        .filter_map(|p| {
+            let (a, b) = p.trim().split_once('-').unwrap_or((p.trim(), p.trim()));
+            Some(a.parse::<u32>().ok()?..=b.parse::<u32>().ok()?.min(4096))
+        })
+        .flatten()
+        .collect()
+}
+
+/// The cores that are on.
+fn cores_seen(root: &Path) -> Vec<Core> {
+    let cpus = root.join(CPUS);
+    let online = list(&read(cpus.join("online")).unwrap_or_default());
+    let one = |c: &u32| {
+        let d = cpus.join(format!("cpu{c}"));
+        let threads = list(&read(d.join("topology/thread_siblings_list"))?);
+        let p = cpus.join(format!("cpufreq/policy{c}"));
+        let mhz = |f: &str| read(p.join(f))?.parse::<u32>().ok().map(|k| k / 1000);
+        // `cpuinfo_max_freq` is lower while boost is off.
+        let max = mhz("amd_pstate_max_freq").or_else(|| mhz("cpuinfo_max_freq"))?;
+        (threads.first() == Some(c)).then_some(Core { threads, min: mhz("cpuinfo_min_freq")?, max })
+    };
+    online.iter().filter_map(one).filter(|c| c.min > 0 && c.max > c.min).collect()
+}
+
+/// All of them, the ones that are off too if it is known how they were.
+fn all_cores(root: &Path) -> Vec<Core> {
+    let seen = cores_seen(root);
+    let of = |f: &str| read(root.join(CPUS).join(f));
+    if of("online") == of("present") {
+        return seen;
+    }
+    let noted: Option<Vec<Core>> = read(root.join(CORES)).and_then(|t| serde_json::from_str(&t).ok());
+    noted.filter(|n| n.len() >= seen.len() && n.iter().all(|c| !c.threads.is_empty())).unwrap_or(seen)
+}
+
+fn cpu_on(root: &Path, cpu: u32) -> bool {
+    // The first one often has no switch: always on.
+    read(root.join(CPUS).join(format!("cpu{cpu}/online"))).is_none_or(|v| v == "1")
+}
+
+pub fn cores(root: &Path) -> Vec<CoreNow> {
+    let khz = |cpu: u32, f: &str| read(root.join(CPUS).join(format!("cpufreq/policy{cpu}/{f}")))?.parse::<u32>().ok();
+    all_cores(root)
+        .into_iter()
+        .map(|core| {
+            let on = cpu_on(root, core.threads[0]);
+            let mut all = core.threads.iter().filter(|c| cpu_on(root, **c)).filter_map(|c| khz(*c, "scaling_max_freq"));
+            let first = all.next().unwrap_or(0);
+            let mhz = if all.all(|k| k == first) { first / 1000 } else { 0 };
+            let top = khz(core.threads[0], "cpuinfo_max_freq").map_or(core.max, |k| k / 1000);
+            CoreNow { core, on, mhz, top }
+        })
+        .collect()
+}
+
+/// On or off; `None`: the processor has no second threads, or they cannot
+/// be switched.
+pub fn smt(root: &Path) -> Option<bool> {
+    match read(root.join(CPUS).join("smt/control"))?.as_str() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn check_cores(root: &Path, want: &[CoreWant]) -> Result<()> {
+    let now = cores(root);
+    for w in want {
+        let c = now.iter().find(|c| c.cpu() == w.cpu).with_context(|| format!("no core {} here", w.cpu))?;
+        if !(c.core.min..=c.core.max).contains(&w.mhz) {
+            bail!("core {}: {} MHz is outside {}..{}", w.cpu, w.mhz, c.core.min, c.core.max);
+        }
+        if !w.on && !root.join(CPUS).join(format!("cpu{}/online", w.cpu)).exists() {
+            bail!("core {} is always on", w.cpu);
+        }
+    }
+    let on = now.iter().filter(|c| want.iter().rfind(|w| w.cpu == c.cpu()).map_or(c.on, |w| w.on)).count();
+    if on < CORES_LEAST.min(now.len()) {
+        bail!("at least {CORES_LEAST} cores stay on");
+    }
+    Ok(())
+}
+
+fn apply_cores(root: &Path, c: &Change, note: &mut impl FnMut(Result<()>)) {
+    let cpus = root.join(CPUS);
+    let all = all_cores(root);
+    let of = |f: &str| read(cpus.join(f));
+    if of("online") == of("present")
+        && let (Some(d), Ok(t)) = (root.join(CORES).parent(), serde_json::to_string(&all))
+    {
+        // For when some are off; the shell reads it too.
+        let f = root.join(CORES);
+        let _ = std::fs::create_dir_all(d);
+        note(write(&f, &t).and_then(|()| Ok(std::fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o644))?)));
+    }
+    let switch = |cpu: u32, on: bool| -> Result<()> {
+        if cpu_on(root, cpu) == on { Ok(()) } else { write(&cpus.join(format!("cpu{cpu}/online")), if on { "1" } else { "0" }) }
+    };
+    if let Some(on) = c.smt {
+        note(write(&cpus.join("smt/control"), if on { "on" } else { "off" }));
+    }
+    let threads = smt(root) != Some(false);
+    let want = c.cores.as_deref().unwrap_or_default();
+    // On first: some always are.
+    for on in [true, false] {
+        for core in &all {
+            let first = core.threads[0];
+            let is = want.iter().rfind(|w| w.cpu == first).map_or_else(|| cpu_on(root, first), |w| w.on);
+            if is == on {
+                for (i, t) in core.threads.iter().enumerate() {
+                    // The second ones go by the switch of them all.
+                    if i == 0 || !on || threads {
+                        note(switch(*t, on));
+                    }
+                }
+            }
+        }
+    }
+    for w in want.iter().filter(|w| w.on) {
+        let Some(core) = all.iter().find(|k| k.threads[0] == w.cpu) else { continue };
+        for t in core.threads.iter().filter(|t| cpu_on(root, **t)) {
+            let p = cpus.join(format!("cpufreq/policy{t}"));
+            // All of it: to the last kHz.
+            let whole = || ["amd_pstate_max_freq", "cpuinfo_max_freq"].iter().find_map(|f| read(p.join(f)));
+            let khz = if w.mhz >= core.max { whole() } else { None }.unwrap_or_else(|| (w.mhz as u64 * 1000).to_string());
+            note(write(&p.join("scaling_max_freq"), &khz));
+        }
+    }
+}
+
+/// The kernel's thermal guard keeps the highest frequency there was when it
+/// last looked: without boost then, it holds the processor to its base
+/// frequency after boost is on again. Told anew what it says already (no
+/// slowing down), it looks again.
+fn thermal_looks_again(root: &Path) {
+    for d in dirs(root.join("sys/class/thermal")) {
+        let f = d.join("cur_state");
+        if read(d.join("type")).as_deref() == Some("Processor") && read(&f).as_deref() == Some("0") {
+            let _ = std::fs::write(&f, "0");
+        }
+    }
 }
 
 /// A PCI address as the kernel writes it: 0000:66:00.0.
@@ -166,6 +366,9 @@ pub struct State {
     pub usual: Option<Limits>,
     pub boost: Option<bool>,
     pub cpu: Option<u32>,
+    pub smt: Option<bool>,
+    /// None: it is not known how they are.
+    pub cores: Vec<CoreNow>,
     /// Now, and the range.
     pub gpu: Option<(u32, u32, u32)>,
     pub charge: Option<u32>,
@@ -222,7 +425,8 @@ pub fn boost_locked(root: &Path) -> bool {
 
 fn policies(root: &Path) -> Vec<PathBuf> {
     let all = dirs(root.join("sys/devices/system/cpu/cpufreq"));
-    all.into_iter().filter(|d| d.join("scaling_max_freq").exists()).collect()
+    // A core that is off keeps its files, but they cannot be read.
+    all.into_iter().filter(|d| read(d.join("scaling_max_freq")).is_some()).collect()
 }
 
 /// Lowest and highest frequency a core has, kHz.
@@ -274,6 +478,8 @@ pub fn state(root: &Path) -> State {
         usual: t.as_ref().and_then(|t| t.usual()),
         boost: read(boost_file(root)).map(|b| b == "1" && core_boosts(root).iter().all(|f| read(f).as_deref() == Some("1"))),
         cpu,
+        smt: smt(root),
+        cores: cores(root),
         gpu: gpu(root).map(|g| (g.1, g.2, g.3)),
         charge: charge_file(root).and_then(|f| read(f)?.parse().ok()),
     }
@@ -299,6 +505,10 @@ fn check(root: &Path, c: &Change) -> Result<()> {
             bail!("no processor frequencies here");
         }
     }
+    if c.smt.is_some() && smt(root).is_none() {
+        bail!("threads cannot be switched here");
+    }
+    check_cores(root, c.cores.as_deref().unwrap_or_default())?;
     if let Some(m) = c.gpu {
         let g = gpu(root).context("no graphics frequencies here")?;
         within("gpu", m, (g.2, g.3))?;
@@ -346,6 +556,12 @@ pub fn apply(root: &Path, c: &Change) -> Result<()> {
                 note(write(&f, v));
             }
         }
+    }
+    if c.boost == Some(true) || c.cpu.is_some() || c.cores.is_some() {
+        thermal_looks_again(root);
+    }
+    if c.smt.is_some() || c.cores.is_some() {
+        apply_cores(root, c, &mut note);
     }
     if let Some(pct) = c.cpu {
         // After boost: it moves the highest frequency.
@@ -422,6 +638,66 @@ mod tests {
             "OD_SCLK:\n0:        600Mhz\n1:       2900Mhz\nOD_RANGE:\nSCLK:     600Mhz       2900Mhz\n",
         );
         f
+    }
+
+    /// Two fast cores and one slow, two threads each.
+    fn with_cores(f: &Fake) {
+        let c = |n: &str| format!("{CPUS}/{n}");
+        for (n, v) in [("present", "0-5"), ("online", "0-5"), ("smt/control", "on")] {
+            f.file(&c(n), v);
+        }
+        for t in 0..6 {
+            let hi = if t % 3 == 2 { "3324676" } else { "5090910" };
+            f.file(&c(&format!("cpu{t}/topology/thread_siblings_list")), &format!("{},{}", t % 3, t % 3 + 3));
+            if t > 0 {
+                f.file(&c(&format!("cpu{t}/online")), "1");
+            }
+            for (n, v) in [("cpuinfo_min_freq", "623377"), ("cpuinfo_max_freq", hi), ("amd_pstate_max_freq", hi), ("scaling_max_freq", hi)] {
+                f.file(&c(&format!("cpufreq/policy{t}/{n}")), v);
+            }
+        }
+    }
+
+    #[test]
+    fn cores_off_and_slower() {
+        let f = ally("cores-off");
+        with_cores(&f);
+        let c = |n: &str| f.text(&format!("{CPUS}/{n}")).trim().to_owned();
+        let now = cores(&f.0);
+        assert_eq!(now.iter().map(|c| (c.cpu(), c.on, c.mhz, c.core.max)).collect::<Vec<_>>(), [(0, true, 5090, 5090), (1, true, 5090, 5090), (2, true, 3324, 3324)]);
+        let w = |cpu, on, mhz| CoreWant { cpu, on, mhz };
+        let ask = |v: &[CoreWant]| apply(&f.0, &Change { cores: Some(v.to_vec()), ..Change::default() });
+        // The first one, too few, no such core, no such speed.
+        for bad in [&[w(0, false, 5090)][..], &[w(1, false, 5090), w(2, false, 3324)], &[w(3, false, 5090)], &[w(1, true, 100)], &[w(2, true, 5000)]] {
+            assert!(ask(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(c("cpu1/online"), "1");
+        ask(&[w(0, true, 2000), w(1, false, 5090), w(2, true, 3324)]).unwrap();
+        assert_eq!((c("cpu1/online"), c("cpu4/online"), c("cpu2/online"), c("cpu5/online")), ("0".into(), "0".into(), "1".into(), "1".into()));
+        assert_eq!((c("cpufreq/policy0/scaling_max_freq"), c("cpufreq/policy3/scaling_max_freq"), c("cpufreq/policy2/scaling_max_freq")), ("2000000".into(), "2000000".into(), "3324676".into()));
+        // The system forgets what a core that is off was: it was noted.
+        f.file(&format!("{CPUS}/online"), "0,2-3,5");
+        std::fs::remove_dir_all(f.0.join(format!("{CPUS}/cpu1/topology"))).unwrap();
+        let now = cores(&f.0);
+        assert_eq!((now.len(), now[1].on, now[1].core.threads.clone()), (3, false, vec![1, 4]));
+        assert!(now[0].is(&w(0, true, 2000)) && now[1].is(&w(1, false, 5090)) && !now[1].is(&w(1, true, 5090)));
+        // One thread each: the second ones are left to the switch of them all.
+        f.file(&format!("{CPUS}/cpu3/online"), "0");
+        f.file(&format!("{CPUS}/cpu5/online"), "0");
+        apply(&f.0, &Change { smt: Some(false), cores: Some(vec![w(1, true, 5090)]), ..Change::default() }).unwrap();
+        assert_eq!((c("smt/control"), c("cpu1/online"), c("cpu4/online"), c("cpu3/online")), ("off".into(), "1".into(), "0".into(), "0".into()));
+        f.file(&format!("{CPUS}/smt/control"), "notsupported");
+        assert!(apply(&f.0, &Change { smt: Some(true), ..Change::default() }).is_err());
+    }
+
+    #[test]
+    fn a_limit_above_what_boost_leaves_is_kept() {
+        let c = |mhz, top| CoreNow { core: Core { threads: vec![0], min: 623, max: 5090 }, on: true, mhz, top };
+        let whole = CoreWant { cpu: 0, on: true, mhz: 5090 };
+        // Without boost it cannot have more; with it, it is held back.
+        assert!(c(2000, 2000).is(&whole) && !c(2000, 5090).is(&whole));
+        assert_eq!(list("0-2,8,10-11"), [0, 1, 2, 8, 10, 11]);
+        assert!(list("").is_empty() && list("x-3").is_empty());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 /* A Vulkan layer that writes down when each frame was shown, for the shell's
- * HUD (src/hud.rs). It draws nothing and changes nothing in the game.
+ * HUD (src/hud.rs), and shows no more of them than the shell allows (0, as
+ * it starts: any number). It draws nothing.
  *
  * The times go to /dev/shm/pad-shell-frames-<uid>/<pid>, a ring written by
  * the game and read by the shell; it gets its name when it is ready. The file is locked while the game lives:
@@ -39,7 +40,8 @@ struct shared {
 	uint32_t magic, version, pid, width, height, mode, ring, api;
 	_Atomic uint64_t count, marks;
 	uint32_t vendor, gpu; /* PCI: the card the game draws on */
-	uint32_t engine_version, spare;
+	uint32_t engine_version;
+	_Atomic uint32_t limit; /* the shell's to write: frames in 1000 s */
 	char name[64];  /* the program */
 	char title[64]; /* the game, as its launcher calls it */
 	char engine[32];
@@ -48,7 +50,7 @@ struct shared {
 	uint64_t marked[RING]; /* a frame drawn, by the game's marks */
 };
 /* The same in a 32-bit game's. */
-_Static_assert(sizeof(struct shared) == 256 + 16 * RING && offsetof(struct shared, count) == 32 && offsetof(struct shared, at) == 256, "layout");
+_Static_assert(sizeof(struct shared) == 256 + 16 * RING && offsetof(struct shared, count) == 32 && offsetof(struct shared, limit) == 60 && offsetof(struct shared, at) == 256, "layout");
 
 #ifdef OUT
 #define SUFFIX ".out"
@@ -155,7 +157,7 @@ static void open_out(void) {
 		return;
 	}
 	struct shared *s = m;
-	s->version = 2;
+	s->version = 3;
 	s->pid = (uint32_t)getpid();
 	s->ring = RING;
 	name_of(s->name, sizeof s->name);
@@ -321,11 +323,34 @@ static VKAPI_ATTR void VKAPI_CALL DestroySwapchainKHR(VkDevice h, VkSwapchainKHR
 	if (next) next(h, s, a);
 }
 
+#ifndef OUT
+/* The game's next frame begins no sooner than this. */
+static uint64_t due;
+
+/* How long this one waits after it was shown: with the lock held. Waiting
+ * then, not before, the game takes the buttons as they are when it goes on. */
+static uint64_t wait_till(uint32_t limit) {
+	/* Nothing below one frame a second: the shell's mistake would look like
+	 * a game that hangs. */
+	if (limit < 1000) {
+		due = 0;
+		return 0;
+	}
+	uint64_t span = 1000000000000u / limit, t = now();
+	due += span;
+	/* A slow frame is not made up for by fast ones; nor is a longer wait
+	 * left from a lower limit. */
+	if (due < t || due > t + span) due = due < t ? t : t + span;
+	return due;
+}
+#endif
+
 static VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue q, const VkPresentInfoKHR *info) {
 	uint64_t t = now();
 	pthread_mutex_lock(&lock);
 	struct device *d = device_of(KEY(q));
 	PFN_vkQueuePresentKHR next = d ? d->present : NULL;
+	int ours = 0;
 	if (d && out)
 		for (uint32_t i = 0; i < info->swapchainCount; i++) {
 			/* The main one gone: whichever is shown now. */
@@ -334,10 +359,26 @@ static VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue q, const VkPresent
 			uint64_t n = atomic_load_explicit(&out->count, memory_order_relaxed);
 			out->at[n % RING] = t;
 			atomic_store_explicit(&out->count, n + 1, memory_order_release);
+			ours = 1;
 			break;
 		}
 	pthread_mutex_unlock(&lock);
-	return next ? next(q, info) : VK_ERROR_DEVICE_LOST;
+	if (!next) return VK_ERROR_DEVICE_LOST;
+	VkResult r = next(q, info);
+#ifndef OUT
+	if (ours) {
+		pthread_mutex_lock(&lock);
+		uint64_t till = out ? wait_till(atomic_load_explicit(&out->limit, memory_order_relaxed)) : 0;
+		pthread_mutex_unlock(&lock);
+		if (till) {
+			struct timespec at = {.tv_sec = (time_t)(till / 1000000000u), .tv_nsec = (long)(till % 1000000000u)};
+			while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &at, NULL) == EINTR) {}
+		}
+	}
+#else
+	(void)ours;
+#endif
+	return r;
 }
 
 static VKAPI_ATTR void VKAPI_CALL SetLatencyMarkerNV(VkDevice h, VkSwapchainKHR s, const VkSetLatencyMarkerInfoNV *info) {

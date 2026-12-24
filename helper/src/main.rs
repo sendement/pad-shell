@@ -23,7 +23,7 @@ use std::time::Duration;
 
 /// Nobody asks for this long: leave (systemd starts us again).
 const IDLE_MS: i32 = 60_000;
-const LONGEST: u64 = 1024;
+const LONGEST: u64 = 16 * 1024;
 
 fn main() -> Result<()> {
     // The socket systemd hands over, as sd_listen_fds tells it.

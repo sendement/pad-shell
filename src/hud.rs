@@ -43,7 +43,11 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 
 /// The layout of `struct shared` in frames/frames.c.
 const MAGIC: u32 = 0x4648_5350;
-const VERSION: u32 = 2;
+/// 2 is the same without the limit: games started before an update.
+const VERSIONS: std::ops::RangeInclusive<u32> = 2..=LIMITS;
+const LIMITS: u32 = 3;
+/// Where the limit is: frames in 1000 s, 0 for none.
+const LIMIT: u64 = 60;
 const HEAD: usize = 256;
 const RING: usize = 1024;
 const SIZE: usize = HEAD + 16 * RING;
@@ -117,7 +121,7 @@ impl Tap {
         }
         let mut t = Tap { file, head: [0; HEAD], frames: Track::default(), marks: Track::default() };
         t.head = t.look()?;
-        (t.word(0) == MAGIC && t.word(1) == VERSION).then_some(t)
+        (t.word(0) == MAGIC && VERSIONS.contains(&t.word(1))).then_some(t)
     }
 
     fn look(&self) -> Option<[u8; HEAD]> {
@@ -370,6 +374,79 @@ fn find(anywhere: bool) -> Option<Here> {
     let title = Some(g.own.words(128..192)).filter(|t| !t.is_empty()).or_else(|| window().filter(|t| !t.is_empty()));
     let title = title.unwrap_or_else(|| exe.trim_end_matches(".exe").to_owned());
     (!exe.is_empty()).then_some(Here { exe, title })
+}
+
+/// Holding the games to a number of frames a second: the layer in them does
+/// it, here it is told how many. Whoever has the window, front or not.
+#[derive(Default)]
+pub struct Limiter {
+    /// The games known: the file to write to and the window's class.
+    games: Vec<(u32, Tap, File, String)>,
+}
+
+impl Limiter {
+    /// `of`: how many are allowed for a window class; None: any number.
+    pub fn hold(&mut self, of: &dyn Fn(&str) -> Option<u32>) {
+        let pids = pids();
+        self.games.retain(|g| pids.contains(&g.0) && g.1.alive());
+        let new: Vec<u32> = pids.into_iter().filter(|p| !self.games.iter().any(|g| g.0 == *p)).collect();
+        if !new.is_empty()
+            && let Some(clients) = ask("j/clients")
+        {
+            for pid in new {
+                // No window yet: asked again the next time.
+                if let Some(class) = class_of(&clients, pid, &parent)
+                    && let Some(tap) = Tap::open(&dir().join(pid.to_string())).filter(|t| t.word(1) == LIMITS)
+                    && let Ok(file) = File::options().write(true).custom_flags(libc::O_NOFOLLOW).open(dir().join(pid.to_string()))
+                {
+                    self.games.push((pid, tap, file, class));
+                }
+            }
+        }
+        for (pid, tap, file, class) in &self.games {
+            let want = of(class).unwrap_or(0) * 1000;
+            if tap.look().is_some_and(|h| word(&h, LIMIT as usize / 4) != want) {
+                log::info!("frames of {class} ({pid}): no more than {} a second", want / 1000);
+                if let Err(e) = file.write_all_at(&want.to_ne_bytes(), LIMIT) {
+                    log::warn!("frame limit of {class}: {e}");
+                }
+            }
+        }
+    }
+}
+
+/// The class of a game's window (may be empty): its own, else of what it was
+/// started by.
+fn class_of(clients: &Value, pid: u32, parent: &dyn Fn(u32) -> Option<u32>) -> Option<String> {
+    let all = clients.as_array()?;
+    std::iter::successors(Some(pid), |p| parent(*p)).take(32).find_map(|p| {
+        let w = all.iter().find(|w| w["pid"].as_u64() == Some(p.into()))?;
+        Some(w["class"].as_str().unwrap_or_default().to_owned())
+    })
+}
+
+/// Can the frames of this window class be held to a number?
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Limited {
+    Yes,
+    /// It runs with the layer of before.
+    Older,
+    /// It runs without the layer, or is no game.
+    No,
+}
+
+pub fn limited(class: &str) -> Limited {
+    let games: Vec<Tap> = {
+        let pids = pids();
+        let Some(clients) = (!pids.is_empty()).then(|| ask("j/clients")).flatten() else { return Limited::No };
+        let of = |p: &u32| class_of(&clients, *p, &parent).is_some_and(|c| c == class);
+        pids.into_iter().filter(of).filter_map(|p| Tap::open(&dir().join(p.to_string()))).collect()
+    };
+    match games.iter().map(|t| t.word(1)).max() {
+        None => Limited::No,
+        Some(LIMITS) => Limited::Yes,
+        Some(_) => Limited::Older,
+    }
 }
 
 fn home(var: &str, or: &str) -> PathBuf {
@@ -999,6 +1076,14 @@ mod tests {
         // No frames since: an empty end.
         let g = steps(&every(10, 10), 150_000_000, 100_000_000, 10);
         assert!(g[0].is_some() && g[9].is_none(), "{g:?}");
+    }
+
+    #[test]
+    fn class_of_a_game() {
+        let c = json!([{ "pid": 10, "class": "gamescope" }, { "pid": 20, "class": "" }]);
+        let up = |p: u32| (p == 12).then_some(11).or((p == 11).then_some(10));
+        assert_eq!(class_of(&c, 12, &up).as_deref(), Some("gamescope"));
+        assert_eq!((class_of(&c, 20, &up).as_deref(), class_of(&c, 30, &up)), (Some(""), None));
     }
 
     #[test]

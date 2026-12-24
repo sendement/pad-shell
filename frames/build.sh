@@ -27,8 +27,8 @@ one() {
     "library_path": "$to/$1$6.so",
     "library_arch": "$5",
     "api_version": "1.4.0",
-    "implementation_version": "2",
-    "description": "Frame times for pad-shell's HUD",
+    "implementation_version": "3",
+    "description": "Frame times and the frame limit of pad-shell",
     "functions": {
       "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
     }$4

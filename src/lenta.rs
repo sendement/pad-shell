@@ -84,8 +84,8 @@ pub async fn serve() -> Result<()> {
     let mut answer = match op {
         "set" if page == crate::native::PAGE => crate::native::set(&l, id, &req["value"], &req["game"]),
         "set" if page == crate::frames::PAGE => crate::frames::set(&l, id, &req["value"]),
-        "set" if page == "power" => tune::set(&l, id, &req["value"]),
-        "press" if page == "power" => tune::press(&l, id),
+        "set" if page == "power" || page == tune::CORES => tune::set(&l, id, &req["value"]),
+        "press" if page == "power" || page == tune::CORES => tune::press(&l, id),
         "press" if page == "system" && id == "intro" => match crate::actions::tell("intro") {
             Ok(()) => json!({}),
             Err(e) => json!({ "error": format!("{e:#}") }),
@@ -161,6 +161,7 @@ async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
     match page {
         "find" => find_index(h, l).await,
             "power" => tune::page(l),
+            tune::CORES => tune::cores_page(l),
             "system" => system_page(h, l).await,
             "code" => code_page(l).await,
             "prints" => prints_page(l).await,
@@ -224,7 +225,8 @@ async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
 }
 
 /// Pages reached from a section's page, and the section.
-const SUBPAGES: [(&str, &str); 23] = [
+const SUBPAGES: [(&str, &str); 24] = [
+    (tune::CORES, "power"),
     (crate::updates::LOG, crate::updates::PAGE),
     (crate::presets::PAGE, "finger"),
     ("desk", "finger"),

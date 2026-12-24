@@ -29,6 +29,11 @@ pub fn waits() -> bool {
     LOCKED.load(SeqCst) && !ASLEEP.load(SeqCst)
 }
 
+/// Going to sleep, or asleep.
+pub fn asleep() -> bool {
+    ASLEEP.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Kept while locked: a shell started again (after a crash) locks at once.
 fn mark() -> std::path::PathBuf {
     let run = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
@@ -203,7 +208,8 @@ async fn watching(out: &UnboundedSender<Sleep>) -> anyhow::Result<()> {
                 return Ok(());
             }
             // Locked, or not in time: logind goes on either way.
-            let _ = tokio::time::timeout(Duration::from_secs(3), rx).await;
+            let cores = tokio::task::spawn_blocking(crate::tune::before_sleep);
+            let _ = tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(rx, cores) }).await;
             held = None;
         } else {
             let slept = went.take().and_then(|t| t.elapsed().ok()).unwrap_or_default();

@@ -2454,7 +2454,7 @@ impl Panel {
         let Some(s) = &mut self.shown else { return };
         if act {
             s.busy = None;
-            if page == "power" {
+            if page == "power" || page == tune::CORES {
                 tune::poke();
             } else if crate::remap::ours(&page) {
                 crate::remap::poke();

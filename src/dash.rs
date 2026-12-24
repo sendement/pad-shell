@@ -101,6 +101,8 @@ struct Item {
 #[derive(Debug, Clone, PartialEq)]
 struct Mon {
     name: String,
+    /// What its profile is written down under.
+    key: String,
     ui: f32,
     /// Logical px, and pixels to one.
     size: (u32, u32),
@@ -427,6 +429,7 @@ fn gather(k: &mut Known) -> Option<Data> {
             let ws = m["activeWorkspace"]["id"].as_i64().unwrap_or(0);
             Mon {
                 name: m["name"].as_str().unwrap_or_default().to_owned(),
+                key: crate::profile::key_of(m).to_owned(),
                 ui,
                 size: {
                     let (w, h) = if turned { ("height", "width") } else { ("width", "height") };
@@ -496,6 +499,21 @@ fn gather(k: &mut Known) -> Option<Data> {
     Some(data)
 }
 
+/// `last` without the docks of the monitors that have gone over to a profile
+/// without one: known from the files alone, Hyprland has much to do just then.
+fn left(last: &Data) -> Option<Data> {
+    if !last.mons.iter().any(|m| m.on) {
+        return None;
+    }
+    let cfg = Config::load();
+    let off = |p: String| !(if p == "pc" { cfg.dash_pc } else { cfg.dash_game });
+    let mut now = last.clone();
+    for m in now.mons.iter_mut().filter(|m| m.on) {
+        m.on = !crate::profile::written(&m.key).is_some_and(off);
+    }
+    (now != *last).then_some(now)
+}
+
 static NUDGE: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();
 
 /// Look again: the dock bar takes another strip.
@@ -546,7 +564,12 @@ fn gather_loop(tx: channel::Sender<Cmd>) {
     let mut known = Known::default();
     let mut last = None;
     loop {
+        let from = Instant::now();
         let now = gather(&mut known);
+        let answered = now.is_some();
+        if from.elapsed() > Duration::from_millis(200) || !answered {
+            log::info!("apps dock: a look took {:?}{}", from.elapsed(), if answered { "" } else { ", with no answer" });
+        }
         if now.is_some() && now != last {
             last = now.clone();
             if let Some(d) = now
@@ -556,7 +579,15 @@ fn gather_loop(tx: channel::Sender<Cmd>) {
             }
         }
         // Events tell of all but a monitor's new scale: a look now and then.
-        if wake_rx.recv_timeout(Duration::from_secs(if last.is_some() { 20 } else { 2 })).is_ok() {
+        // No answer: again soon.
+        let wait = Duration::from_millis(if !answered { 300 } else if last.is_some() { 20_000 } else { 2000 });
+        if wake_rx.recv_timeout(wait).is_ok() {
+            if let Some(d) = last.as_ref().and_then(left) {
+                last = Some(d.clone());
+                if tx.send(Cmd::Data(d)).is_err() {
+                    return;
+                }
+            }
             std::thread::sleep(Duration::from_millis(50));
             while wake_rx.try_recv().is_ok() {}
         }
@@ -2242,6 +2273,9 @@ fn menu(p: &egui::Painter, m: &mut Menu, ui: f32, side: Side, foot: Pos2, size: 
 }
 
 fn drop_egl(gl: &Gl, s: &mut Surf) -> bool {
+    // Its back out of the common blur too, or that stays.
+    crate::glass::gone("dash", &s.output);
+    log::info!("apps dock: off {}, {:?} after the profile was written", s.output, crate::profile::age().unwrap_or_default());
     if let Some(e) = s.egl.take() {
         let _ = gl.egl.destroy_surface(gl.display, e);
     }

@@ -90,7 +90,17 @@ pub fn state_dir() -> PathBuf {
 /// The profile of the monitor with this description (or name, if it has
 /// none): "game" or "pc".
 pub fn of(monitor: &str) -> String {
-    std::fs::read_to_string(state_dir().join("profiles")).ok().and_then(|t| find(&t, monitor)).unwrap_or_else(current)
+    written(monitor).unwrap_or_else(current)
+}
+
+/// The same, only if it is written down for this very one.
+pub fn written(monitor: &str) -> Option<String> {
+    find(&std::fs::read_to_string(state_dir().join("profiles")).ok()?, monitor)
+}
+
+/// How long ago a profile was changed.
+pub fn age() -> Option<std::time::Duration> {
+    std::fs::metadata(state_dir().join("profiles")).ok()?.modified().ok()?.elapsed().ok()
 }
 
 fn find(all: &str, monitor: &str) -> Option<String> {
@@ -99,8 +109,13 @@ fn find(all: &str, monitor: &str) -> Option<String> {
 
 /// The same of a monitor as `hyprctl monitors` tells of it.
 pub fn of_monitor(m: &serde_json::Value) -> String {
+    of(key_of(m))
+}
+
+/// What it is written down under.
+pub fn key_of(m: &serde_json::Value) -> &str {
     let d = m["description"].as_str().map(str::trim).filter(|d| !d.is_empty());
-    of(d.or(m["name"].as_str()).unwrap_or_default())
+    d.or(m["name"].as_str()).unwrap_or_default()
 }
 
 /// The profile of the monitor in focus, as the module saved it.

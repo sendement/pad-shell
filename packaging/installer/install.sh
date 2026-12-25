@@ -81,6 +81,20 @@ for d in /sys/bus/usb/devices/*/; do
     if [ "$(cat "$d/idVendor" 2>/dev/null || true):$(cat "$d/idProduct" 2>/dev/null || true)" = 1c7a:0588 ]; then pkgs+=(fprintd); fi
 done
 
+# The ROG Ally: its gamepad has a driver of its own, and only the handheld
+# kernel has that. Without it: no rumble, no right ASUS button, and the back
+# buttons are one.
+deck=
+if grep -qi 'ROG.*Ally' /sys/class/dmi/id/product_name 2>/dev/null && ! has linux-cachyos-deckify; then
+    if pacman -Si linux-cachyos-deckify >/dev/null 2>&1; then
+        if ask y "This is a ROG Ally. Install the handheld kernel too (linux-cachyos-deckify)? Rumble, the right ASUS button and the back buttons need it." "Это ROG Ally. Поставить и ядро для портативок (linux-cachyos-deckify)? Без него нет вибрации, правой кнопки ASUS и задних кнопок."; then
+            deck=1; pkgs+=(linux-cachyos-deckify)
+        fi
+    else
+        say "This is a ROG Ally: rumble, the right ASUS button and the back buttons need a kernel with its driver (hid-asus-ally)." "Это ROG Ally: для вибрации, правой кнопки ASUS и задних кнопок нужно ядро с её драйвером (hid-asus-ally)."
+    fi
+fi
+
 # Graphics: only the Vulkan drivers, the kernel's part is not touched.
 gpu=$(cat /sys/bus/pci/devices/*/uevent | grep -A1 '^PCI_CLASS=3' | sed -n 's/^PCI_ID=\(....\):.*/\1/p' | sort -u | tr '\n' ' ' || true)
 vk=()
@@ -109,6 +123,7 @@ head_ "What will be done" "Что будет сделано"
 say "1. The system is brought up to date (pacman -Syu)." "1. Система обновится (pacman -Syu)."
 [ -z "$multilib" ] || say "   Before it the repository multilib is switched on in /etc/pacman.conf, for Steam (a copy is kept)." "   Перед этим в /etc/pacman.conf включится репозиторий multilib, он нужен Steam (копия сохранится)."
 say "2. From the distribution, if missing: ${pkgs[*]}" "2. Из репозиториев, если чего-то нет: ${pkgs[*]}"
+[ -z "$deck" ] || say "   The handheld kernel becomes the default one; yours stays in the boot menu." "   Ядро для портативок станет основным, прежнее останется в меню загрузки."
 say "3. From this folder: $(printf '%s\n' "${own[@]##*/}" | sed 's/-x86_64.*//' | tr '\n' ' ')" "3. Из этой папки: $(printf '%s\n' "${own[@]##*/}" | sed 's/-x86_64.*//' | tr '\n' ' ')"
 say "4. pad-shell-setup: login, Hyprland's config, gamepad code; it asks about each." "4. pad-shell-setup: вход, конфиг Hyprland, код с геймпада; о каждом пункте спросит."
 ask y "Begin?" "Начинаем?" || exit 0
@@ -128,4 +143,18 @@ fi
 # Everything at once: a system updated by halves breaks.
 sudo pacman -Syu --needed "${quiet[@]}" "${pkgs[@]}"
 sudo pacman -U --needed "${quiet[@]}" "${own[@]}"
+if [ -n "$deck" ]; then
+    # systemd-boot: the new kernel first, unless something was chosen before.
+    # Other loaders have their own order: said below.
+    l=/boot/loader/loader.conf
+    if sudo test -f $l && sudo test -f /boot/loader/entries/linux-cachyos-deckify.conf; then
+        if ! sudo grep -q '^default' $l; then
+            sudo cp $l $l.before-pad-shell
+            printf '\ndefault linux-cachyos-deckify.conf\n' | sudo tee -a $l >/dev/null
+        fi
+    fi
+    if ! sudo grep -qs '^default linux-cachyos-deckify' $l; then
+        say "After the restart choose linux-cachyos-deckify in the boot menu." "После перезагрузки выберите в меню загрузки linux-cachyos-deckify."
+    fi
+fi
 exec /usr/bin/pad-shell-setup "${pass[@]}"

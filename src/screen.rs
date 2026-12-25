@@ -46,6 +46,14 @@ pub fn per_inch(diag: f64) -> f64 {
     AT[AT.len() - 1].1
 }
 
+/// How much bigger the shell is by itself on the device's own screen of this
+/// diagonal (inches): of the usual size it was hard to read on the ROG Ally's
+/// 7, and half as big again was what its owner chose. A laptop's is as it was.
+fn held(diag: Option<f64>) -> f32 {
+    let d = diag.unwrap_or(16.0);
+    (1.5 - 0.5 * (d - 8.0) / 5.0).clamp(1.0, 1.5) as f32
+}
+
 /// The screen's size in mm as its EDID has it by the mode; Hyprland's is in
 /// whole centimetres, and some makers round them badly.
 fn exact(name: &str, told: (f64, f64)) -> (f64, f64) {
@@ -132,7 +140,7 @@ impl Mon {
 
     /// The size of the shell's menus on it, before what suits it.
     pub fn menu_zoom(&self, cfg: &Config) -> f32 {
-        let own = if self.built_in() { cfg.ui_zoom } else { 1.0 };
+        let own = if self.built_in() { cfg.ui_zoom.unwrap_or_else(|| held(self.diag())) } else { 1.0 };
         cfg.menu_zoom.get(&self.id).map_or(own, |z| *z as f32)
     }
 
@@ -147,7 +155,10 @@ impl Mon {
     /// The zoom here of a part of the shell (config::SIZED), before its own
     /// size; "": of one that has none.
     pub fn ui(&self, cfg: &Config, part: &str) -> f32 {
-        if cfg.as_screen(part) { self.menu(cfg) } else { cfg.ui_scale((self.px.0 as f64, self.px.1 as f64), self.scale, self.mm) }
+        if cfg.as_screen(part) { self.menu(cfg) } else {
+            let zoom = cfg.ui_zoom.unwrap_or_else(|| if self.built_in() { held(self.diag()) } else { 1.0 });
+            cfg.scale_by(zoom, crate::config::LEAST, (self.px.0 as f64, self.px.1 as f64), self.scale, self.mm)
+        }
     }
 
     /// The keyboard here: its width, middle and gap below, of the screen.
@@ -626,12 +637,28 @@ mod tests {
     }
 
     #[test]
+    fn bigger_on_a_handheld() {
+        let c = Config::default();
+        let mut ally = mon("eDP-1", (1920, 1080), (150.0, 90.0));
+        ally.scale = 1.5;
+        assert_eq!((ally.menu_zoom(&c), ally.menu(&c)), (1.5, 1.52));
+        let own = Config { own_size: vec!["dash_size".into()], ..Config::default() };
+        assert_eq!(ally.ui(&own, "dash_size"), 1.52);
+        // A laptop, a small monitor on a cable, an unknown size: as they were.
+        for (name, mm) in [("eDP-1", (340.0, 220.0)), ("DP-1", (150.0, 90.0)), ("eDP-1", (0.0, 0.0))] {
+            assert_eq!(mon(name, (1920, 1080), mm).menu_zoom(&c), 1.0, "{name} {mm:?}");
+        }
+        // As chosen by hand.
+        assert_eq!(ally.menu_zoom(&Config { ui_zoom: Some(1.0), ..Config::default() }), 1.0);
+    }
+
+    #[test]
     fn menus_and_keyboard_by_monitor() {
         let mut own = mon("eDP-1", (1920, 1080), (150.0, 90.0));
         own.scale = 1.5;
         let big = mon("DP-2", (3440, 1440), (810.0, 350.0));
         // Made bigger for the handheld: the big one stays as suits it.
-        let mut cfg = Config { ui_zoom: 1.5, osk_width: 0.87, ..Config::default() };
+        let mut cfg = Config { ui_zoom: Some(1.5), osk_width: 0.87, ..Config::default() };
         assert_eq!((own.menu(&cfg), big.menu(&cfg)), (1.52, 1.12));
         assert_eq!(own.osk(&cfg)[0], 0.87);
         assert!((0.3..0.4).contains(&big.osk(&cfg)[0]));

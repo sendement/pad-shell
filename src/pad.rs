@@ -153,6 +153,43 @@ impl Handle {
 /// Built-in controllers we know, by evdev name.
 const SOURCES: &[&str] = &["ASUS ROG Ally X Gamepad", "ASUS ROG Ally Gamepad"];
 
+/// The Ally X on a kernel without the driver for it (only the handheld ones
+/// have it): the pad is one of several devices of this id, all of one name.
+const PLAIN: (u16, u16) = (0x0b05, 0x1b4c);
+
+fn is_plain(dev: &Device) -> bool {
+    let id = dev.input_id();
+    // With the driver the ids are the same, and the buttons are right.
+    plain_id(dev.name().unwrap_or(""), (id.vendor(), id.product()))
+        && dev.supported_keys().is_some_and(|k| k.contains(KeyCode::BTN_SOUTH))
+        && dev.supported_absolute_axes().is_some_and(|a| a.contains(AbsoluteAxisCode::ABS_RX))
+}
+
+fn plain_id(name: &str, id: (u16, u16)) -> bool {
+    id == PLAIN && !SOURCES.contains(&name)
+}
+
+/// Its buttons are only numbered there, in this order (pressed one by one
+/// on the device).
+fn plain_key(k: KeyCode) -> KeyCode {
+    const ORDER: [KeyCode; 11] = [
+        KeyCode::BTN_SOUTH,
+        KeyCode::BTN_EAST,
+        KeyCode::BTN_NORTH,
+        KeyCode::BTN_WEST,
+        KeyCode::BTN_TL,
+        KeyCode::BTN_TR,
+        KeyCode::BTN_SELECT,
+        KeyCode::BTN_START,
+        KeyCode::BTN_THUMBL,
+        KeyCode::BTN_THUMBR,
+        KeyCode::BTN_MODE,
+    ];
+    let n = k.0.checked_sub(KeyCode::BTN_SOUTH.0).map(usize::from);
+    // The rest of the numbers are no buttons of it.
+    n.map_or(k, |n| ORDER.get(n).copied().unwrap_or(KeyCode::KEY_RESERVED))
+}
+
 /// The name, ids and ranges of the virtual pad: a wired Xbox 360 pad, which
 /// SDL, gilrs, Wine and Steam all know.
 const VIRTUAL_NAME: &str = "Microsoft X-Box 360 pad";
@@ -353,6 +390,8 @@ struct Source {
     path: PathBuf,
     /// Its axes' ranges, to turn values into the virtual pad's.
     ranges: HashMap<u16, (i32, i32)>,
+    /// Its buttons are only numbered ([`plain_key`]).
+    plain: bool,
     /// The USB controller it hangs off (PCI address), should it die.
     usb: Option<String>,
     /// Its folder in /sys, if it is soldered in: such a one never goes away
@@ -388,7 +427,8 @@ fn find_source() -> Option<Source> {
                 continue;
             }
         };
-        if !dev.name().is_some_and(|n| SOURCES.contains(&n)) {
+        let plain = is_plain(&dev);
+        if !plain && !dev.name().is_some_and(|n| SOURCES.contains(&n)) {
             continue;
         }
         let mut ranges = HashMap::new();
@@ -401,7 +441,7 @@ fn find_source() -> Option<Source> {
             log::warn!("{}: grab: {e} (InputPlumber still running?)", path.display());
             continue;
         }
-        log::info!("pad: {} ({})", dev.name().unwrap_or("?"), path.display());
+        log::info!("pad: {} ({}){}", dev.name().unwrap_or("?"), path.display(), if plain { ", without its driver: no rumble" } else { "" });
         let qam = path.file_name().map(|n| Path::new("/sys/class/input").join(n).join("device/device/qam_mode"));
         if qam.and_then(|q| std::fs::read_to_string(q).ok()).is_some_and(|v| v.trim() != "0") {
             log::warn!("the ASUS buttons pretend to be the Xbox one (qam_mode): packaging/71-pad-shell-ally.rules is not installed");
@@ -412,7 +452,7 @@ fn find_source() -> Option<Source> {
             Ok(stream) => {
                 let usb = usb_controller(&path);
                 let built_in = built_in(&path);
-                return Some(Source { stream, path, ranges, usb, built_in });
+                return Some(Source { stream, path, ranges, plain, usb, built_in });
             }
             Err(e) => log::warn!("{}: {e}", path.display()),
         }
@@ -839,6 +879,7 @@ async fn run(
                         let from = src.as_ref().and_then(|s| s.ranges.get(&a.0).copied()).unwrap_or(to);
                         InputEvent::new(EventType::ABSOLUTE.0, a.0, rescale(v, from, to))
                     }
+                    EventSummary::Key(_, k, v) if src.as_ref().is_some_and(|s| s.plain) => InputEvent::new(EventType::KEY.0, plain_key(k).0, v),
                     _ => ev,
                 };
                 got = Some((ev, false));
@@ -1364,6 +1405,23 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbered_only_without_the_driver() {
+        assert!(plain_id("ASUSTeK Computer Inc. N-KEY Device", PLAIN));
+        assert!(!plain_id("ASUS ROG Ally X Gamepad", PLAIN));
+        assert!(!plain_id("Microsoft X-Box 360 pad", (0x045e, 0x028e)));
+    }
+
+    #[test]
+    fn numbered_buttons() {
+        let b = |n: u16| btn_of(plain_key(KeyCode(0x130 + n)));
+        let all: Vec<_> = (0..11).map(b).collect();
+        let want = [Btn::A, Btn::B, Btn::X, Btn::Y, Btn::L1, Btn::R1, Btn::Select, Btn::Start, Btn::L3, Btn::R3, Btn::Guide];
+        assert_eq!(all, want.map(Some));
+        assert!((11..14).all(|n| b(n).is_none()));
+        assert_eq!(plain_key(KeyCode::KEY_F16), KeyCode::KEY_F16);
+    }
 
     #[test]
     fn pads_hidden_with_and_without_a_built_in_one() {

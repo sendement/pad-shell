@@ -2,6 +2,12 @@
 # shortcuts (the Xbox button, Xbox + A), so the shell cannot tell them from
 # the real Xbox button. 0: they report keys of their own.
 ACTION=="add|change|bind", SUBSYSTEM=="hid", KERNEL=="0003:0B05:1B4C*", DRIVER=="asus_rog_ally", TEST=="qam_mode", ATTR{qam_mode}="0"
+# The back buttons: the controller sends one code for both until it is given
+# two (M1 is the right one). The driver writes them again after sleep.
+ACTION=="add|change|bind", SUBSYSTEM=="hid", KERNEL=="0003:0B05:1B4C*", DRIVER=="asus_rog_ally", TEST=="btn_m1/remap", ATTR{btn_m1/remap}="KB_F15", ATTR{btn_m2/remap}="KB_F14", ATTR{apply_all}="1"
 # The gyroscope measures 25 times a second by default: too seldom to aim by it.
 # The shell asks for more while a game needs it, and puts it back after.
 ACTION=="add|change|bind", SUBSYSTEM=="iio", ATTR{name}=="bmi323-imu", RUN+="/usr/bin/chgrp input /sys%p/in_anglvel_sampling_frequency /sys%p/in_accel_sampling_frequency", RUN+="/usr/bin/chmod g+w /sys%p/in_anglvel_sampling_frequency /sys%p/in_accel_sampling_frequency"
+# The lights round the sticks, of any handheld whose driver has them: the
+# shell sets their colour and brightness.
+ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="*:joystick_rings", RUN+="/usr/bin/chgrp input /sys%p/brightness /sys%p/multi_intensity", RUN+="/usr/bin/chmod g+w /sys%p/brightness /sys%p/multi_intensity"

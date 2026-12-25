@@ -70,7 +70,7 @@ as_root() {
     done
     systemctl daemon-reload
     udevadm control --reload
-    udevadm trigger --subsystem-match=misc --subsystem-match=i2c-dev --subsystem-match=hid --subsystem-match=iio || true
+    udevadm trigger --subsystem-match=misc --subsystem-match=i2c-dev --subsystem-match=hid --subsystem-match=iio --subsystem-match=leds || true
     systemctl restart systemd-modules-load.service || true
 }
 

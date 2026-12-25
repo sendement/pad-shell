@@ -29,7 +29,8 @@ pub struct Config {
     pub scale_game: std::collections::BTreeMap<String, f64>,
     pub scale_pc: std::collections::BTreeMap<String, f64>,
     /// On top of "auto": bigger (1.2) or smaller (0.9).
-    pub ui_zoom: f32,
+    /// Not set: what suits it, bigger on a handheld (screen::held).
+    pub ui_zoom: Option<f32>,
     /// The size of the panel, the apps menu and the windows on a monitor
     /// (by its description), and the shell's keyboard there: width, x, y.
     /// One not here: `ui_zoom` and `osk_*` on the device's own screen, what
@@ -480,7 +481,7 @@ impl Default for Config {
             ui_scale: toml::Value::String("auto".into()),
             scale_game: Default::default(),
             scale_pc: Default::default(),
-            ui_zoom: 1.0,
+            ui_zoom: None,
             menu_zoom: Default::default(),
             own_size: Vec::new(),
             osk_on: Default::default(),
@@ -1210,8 +1211,9 @@ impl Config {
 
     /// The shell's own zoom on a monitor of `px` pixels (as Hyprland lays
     /// them out, its scale included) and `mm` millimetres.
-    pub fn ui_scale(&self, px: (f64, f64), hypr_scale: f64, mm: (f64, f64)) -> f32 {
-        self.scale_by(self.ui_zoom, LEAST, px, hypr_scale, mm)
+    #[cfg(test)]
+    fn ui_scale(&self, px: (f64, f64), hypr_scale: f64, mm: (f64, f64)) -> f32 {
+        self.scale_by(1.0, LEAST, px, hypr_scale, mm)
     }
 
     /// The same with another size of the user's, `zoom`, and down to `least`.

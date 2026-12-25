@@ -92,6 +92,7 @@ pub async fn serve() -> Result<()> {
         },
         "press" if page == crate::off::PAGE => crate::off::press(&l, id),
         "press" if page == crate::off::SHELLS && id.starts_with("shell:") => crate::off::press(&l, id),
+        "press" if page == crate::native::PAGE => crate::native::press(&l, id, &req["game"]),
         "press" if page == "code" => code_press(&l, id),
         "press" if page == "prints" => match crate::actions::tell(id) {
             Ok(()) => json!({}),

@@ -577,6 +577,10 @@ fn fps_items(l: &Lang, fps: Option<u32>, hz: f64, can: Option<Limited>) -> Vec<V
         None => l.t("The Vulkan layer that does it is not installed here", "Здесь не установлен слой Vulkan, который это делает"),
         Some(Limited::Yes) => l.t("Works at once, in the running game too", "Действует сразу, прямо в запущенной игре"),
         Some(Limited::Older) => l.t("Works from this game's next start", "Для этой игры заработает со следующего запуска"),
+        Some(Limited::Waits) => l.t(
+            "On in Lenta, but the game was started without it: close the game, then restart Steam in its “Shell” tab in Lenta",
+            "В Lenta включено, но игра запущена без этого: закрой её и перезапусти Steam на вкладке «Шелл» у игры в Lenta",
+        ),
         Some(Limited::No) => l.t(
             "Works in games that have it turned on in Lenta: the game's “Shell” tab",
             "Действует в играх, где это включено в Lenta: вкладка «Шелл» у игры",

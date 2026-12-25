@@ -22,6 +22,39 @@ const NAME: &str = "PAD_SHELL_GAME";
 /// where frames are not counted.
 const OLD: &str = "PROTON_DXVK_D3D8";
 
+/// The button that has lenta restart Steam.
+const RESTART: &str = "steam_restart";
+
+/// The Steam game of this window class, if lenta is to start it with the
+/// frames' layer.
+pub fn chosen_for(class: &str) -> Option<u64> {
+    let id: u64 = class.strip_prefix("steam_app_")?.parse().ok()?;
+    let data = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()).map(std::path::PathBuf::from);
+    let data = data.or_else(|| Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))?;
+    std::fs::read_to_string(data.join(format!("lenta/launch/steam_{id}.sh"))).is_ok_and(|s| has_layer(&s)).then_some(id)
+}
+
+/// Does Steam start this game through lenta's script? (Its file is written
+/// while it is closed, and read as it comes up.)
+pub fn steam_knows(id: u64) -> bool {
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else { return false };
+    [".local/share/Steam", ".steam/steam", ".var/app/com.valvesoftware.Steam/.local/share/Steam"]
+        .iter()
+        .filter_map(|r| std::fs::read_dir(home.join(r).join("userdata")).ok())
+        .flatten()
+        .flatten()
+        .any(|u| std::fs::read(u.path().join("config/localconfig.vdf")).is_ok_and(|t| goes_through(&String::from_utf8_lossy(&t), id)))
+}
+
+fn goes_through(config: &str, id: u64) -> bool {
+    let mark = format!("/lenta-run steam_{id} ");
+    config.lines().any(|l| l.trim_start().starts_with("\"LaunchOptions\"") && l.contains(&mark))
+}
+
+fn has_layer(script: &str) -> bool {
+    script.lines().any(|l| l.strip_prefix("export ").and_then(|l| l.strip_prefix(HUD)).is_some_and(|l| l.starts_with('=')))
+}
+
 /// For module.json.
 pub fn hook() -> Value {
     json!({ "label": { "en": "Shell", "ru": "Шелл" }, "sources": ["own", "steam"] })
@@ -104,9 +137,11 @@ fn page_with(l: &Lang, game: &Value, list: impl Fn() -> String, run: Option<Stri
 
 fn view(l: &Lang, now: Choice, game: &Value) -> Value {
     let ready = crate::hud::ready();
+    // lenta says how it was when the tab was opened: Steam may know by now.
+    let pending = game["launch"] == "pending" && !game["steam_appid"].as_u64().is_some_and(steam_knows);
     let mut items = vec![json!({
         "type": "toggle", "id": "hud", "label": l.t("Numbers and the frame limit", "Показатели и ограничение кадров"), "value": now.hud, "disabled": !ready && !now.hud,
-        "hint": match (ready, game["launch"] == "pending") {
+        "hint": match (ready, pending) {
             (false, _) => l.t("The Vulkan layer that counts frames is not installed here", "Здесь не установлен слой Vulkan, который считает кадры"),
             (_, true) => l.t("Works after Steam is restarted", "Заработает после перезапуска Steam"),
             _ => l.t("From the game's next start. Numbers: Super + G, the limit: “Performance” in the shell's settings", "Со следующего запуска игры. Показатели — Super + G, ограничение — «Производительность» в настройках шелла"),
@@ -115,10 +150,54 @@ fn view(l: &Lang, now: Choice, game: &Value) -> Value {
         "type": "toggle", "id": "old", "label": l.t("DirectX 8 through Vulkan", "DirectX 8 через Vulkan"), "value": now.old,
         "hint": l.t("For old games, as Morrowind, whose numbers don't show. With Proton; if the picture breaks, turn it off", "Для старых игр вроде Morrowind, если показатели не появляются. Работает с Proton; если картинка испортится — выключи"),
     })];
+    let waiting = game["source"] == "steam" && pending && (now.hud || now.old);
+    if waiting {
+        items.insert(0, waits(l, steam_game()));
+    }
     if game["source"] != "steam" {
         items.extend(pads(l, now.native));
     }
-    json!({ "title": l.t("Shell", "Шелл"), "items": items })
+    let mut page = json!({ "title": l.t("Shell", "Шелл"), "items": items });
+    if waiting {
+        // Till Steam is back, or the game closed.
+        page["refresh"] = json!(1500);
+    }
+    page
+}
+
+/// Chosen, but Steam reads a game's start only as it comes up itself. It
+/// takes the game that runs along, so that one is closed first.
+fn waits(l: &Lang, playing: bool) -> Value {
+    json!({
+        "type": "button", "id": RESTART, "disabled": playing,
+        "label": l.t("Not in effect yet: Steam must be restarted", "Ещё не действует: нужен перезапуск Steam"),
+        "text": l.t("Restart Steam", "Перезапустить"),
+        "hint": if playing {
+            l.t("Close the game first: restarting Steam would shut it", "Сначала закрой игру: вместе со Steam закроется и она")
+        } else {
+            l.t("Steam comes back by itself in the tray, then start the game", "Steam сам вернётся в трей, после этого запускай игру")
+        }
+    })
+}
+
+/// Is a game of Steam's running? Each has Steam's reaper over it.
+fn steam_game() -> bool {
+    std::fs::read_dir("/proc").into_iter().flatten().flatten().any(|e| {
+        e.file_name().to_string_lossy().bytes().all(|c| c.is_ascii_digit()) && std::fs::read(e.path().join("cmdline")).is_ok_and(|c| is_reaper(&c))
+    })
+}
+
+fn is_reaper(cmdline: &[u8]) -> bool {
+    let mut args = cmdline.split(|b| *b == 0);
+    args.next().is_some_and(|a| a.ends_with(b"/reaper") || a == b"reaper") && args.any(|a| a == b"SteamLaunch")
+}
+
+pub fn press(l: &Lang, id: &str, game: &Value) -> Value {
+    if id != RESTART || steam_game() {
+        return page(l, game);
+    }
+    // lenta does it: it writes the start down while Steam is away.
+    json!({ "restart_steam": true })
 }
 
 fn pads(l: &Lang, native: bool) -> Vec<Value> {
@@ -175,6 +254,29 @@ mod tests {
     fn the_games_list() {
         assert_eq!(without_sony("0x0b05/0x1b4c, 0x054C/0x0CE6,0x28de/0x11ff,0x054c/0x0df2"), "0x0b05/0x1b4c,0x28de/0x11ff");
         assert_eq!(without_sony(""), "");
+    }
+
+    #[test]
+    fn steam_must_be_restarted() {
+        let l = Lang(false);
+        let game = |state: &str, source: &str, added: Value| json!({ "title": "T", "source": source, "launch": state, "added": added });
+        let hud = json!({ "env": { HUD: "1", LAYERS: "x", NAME: "T" } });
+        let first = |g: &Value| view(&l, Choice::of(g), g)["items"][0]["id"].as_str().unwrap_or_default().to_owned();
+        assert_eq!(first(&game("pending", "steam", hud.clone())), RESTART);
+        assert_eq!(first(&game("ready", "steam", hud.clone())), "hud");
+        assert_eq!(first(&game("pending", "own", hud)), "hud");
+        // Something else waits for it, not ours.
+        assert_eq!(first(&game("pending", "steam", json!({}))), "hud");
+        assert_eq!((&waits(&l, true)["disabled"], &waits(&l, false)["disabled"]), (&json!(true), &json!(false)));
+        assert!(is_reaper(b"/home/u/.local/share/Steam/ubuntu12_32/reaper\0SteamLaunch\0AppId=1\0--\0game"));
+        assert!(!is_reaper(b"grep\0reaper\0SteamLaunch") && !is_reaper(b""));
+        assert!(has_layer("# Written by lenta.\nexport PAD_SHELL_FRAMES=1\n") && !has_layer("export PAD_SHELL_GAME='x'\n"));
+        assert_eq!((chosen_for("steam_app_../x"), chosen_for("kitty")), (None, None));
+        let line = "\t\t\"LaunchOptions\"\t\t\"/h/bin/lenta-run steam_206 --lenta-cmd %command% --lenta-end\"\n";
+        assert!(goes_through(line, 206) && !goes_through(line, 20) && !goes_through("", 206));
+        // Asked again while it waits, not after.
+        let p = |state: &str| view(&l, Choice { native: false, hud: true, old: false }, &game(state, "steam", json!({})));
+        assert_eq!((p("pending")["refresh"].as_u64(), p("ready").get("refresh")), (Some(1500), None));
     }
 
     #[test]

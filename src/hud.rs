@@ -431,19 +431,28 @@ pub enum Limited {
     Yes,
     /// It runs with the layer of before.
     Older,
+    /// It runs without the layer, though lenta has it on: Steam was not
+    /// restarted since.
+    Waits,
     /// It runs without the layer, or is no game.
     No,
 }
 
 pub fn limited(class: &str) -> Limited {
+    let no = || match crate::native::chosen_for(class) {
+        // Turned on while it ran: the next start has it.
+        Some(id) if crate::native::steam_knows(id) => Limited::Older,
+        Some(_) => Limited::Waits,
+        None => Limited::No,
+    };
     let games: Vec<Tap> = {
         let pids = pids();
-        let Some(clients) = (!pids.is_empty()).then(|| ask("j/clients")).flatten() else { return Limited::No };
+        let Some(clients) = (!pids.is_empty()).then(|| ask("j/clients")).flatten() else { return no() };
         let of = |p: &u32| class_of(&clients, *p, &parent).is_some_and(|c| c == class);
         pids.into_iter().filter(of).filter_map(|p| Tap::open(&dir().join(p.to_string()))).collect()
     };
     match games.iter().map(|t| t.word(1)).max() {
-        None => Limited::No,
+        None => no(),
         Some(LIMITS) => Limited::Yes,
         Some(_) => Limited::Older,
     }

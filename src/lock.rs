@@ -364,6 +364,14 @@ pub fn scene(output: String, dark: bool, live: Vec<Desk>) -> Scene {
     Scene { output, shot: shot.filter(|_| !dark), sharp, soft, wall, live, sigma }
 }
 
+/// A wallpaper as it is and blurred, for a monitor that came later. Takes a
+/// while too.
+pub fn pictures(b: &crate::wall::Backdrop, sigma: f32) -> (egui::ColorImage, egui::ColorImage) {
+    let img = egui::ColorImage::from_rgb([b.w, b.h], &b.rgb);
+    let soft = crate::wall::soften(&img, sigma * b.w as f32);
+    (img, soft)
+}
+
 pub fn blur_pass(src: &[[f32; 3]], w: usize, h: usize, r: isize, across: bool) -> Vec<[f32; 3]> {
     let mut out = vec![[0f32; 3]; w * h];
     for y in 0..h {

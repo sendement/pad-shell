@@ -1889,6 +1889,11 @@ async fn lock_demo() -> anyhow::Result<()> {
                 _ => {}
             }
         }
+        // "hold": monitors come and go meanwhile (from outside).
+        if std::env::args().nth(2).as_deref() == Some("hold") {
+            tokio::time::sleep(Duration::from_secs(11)).await;
+            return anyhow::Ok(());
+        }
         for n in 0..4 {
             shot(&format!("comes{n}"))?;
             tokio::time::sleep(Duration::from_millis(70)).await;

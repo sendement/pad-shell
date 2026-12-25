@@ -332,10 +332,16 @@ struct Locking {
     lock: Option<SessionLock>,
     /// The compositor said so.
     locked: bool,
+    /// The first one asks.
     surfaces: Vec<LockSurf>,
+    /// The monitor that asks whenever it is there.
+    home: String,
     /// Not made into textures yet.
     scene: Option<Box<crate::lock::Scene>>,
+    /// None yet, or one for each of `surfaces`.
     backs: Vec<Back>,
+    /// The pictures of a monitor that came later, in the making.
+    late: Option<(String, std::sync::mpsc::Receiver<LatePics>)>,
     wall: bool,
     sigma: f32,
     /// The windows' pictures, for what lives behind it; when they were last
@@ -360,7 +366,11 @@ struct Locking {
     revealed: Option<Instant>,
 }
 
+/// The wallpaper and the blurred one.
+type LatePics = (egui::ColorImage, egui::ColorImage);
+
 /// What is behind the lock on one monitor.
+#[derive(Default)]
 struct Back {
     shot: Option<egui::TextureHandle>,
     sharp: Option<egui::TextureHandle>,
@@ -818,26 +828,11 @@ impl Window {
         let mut outputs: Vec<_> =
             self.outputs.outputs().map(|o| (self.outputs.info(&o).and_then(|i| i.name).unwrap_or_default(), o)).collect();
         outputs.sort_by_key(|o| o.0 != scene.output);
-        for (name, output) in outputs {
-            let surface = self.compositor.create_surface(qh);
-            let frac = self.fractional.as_ref().map(|f| f.get_fractional_scale(&surface, qh, ()));
-            let viewport = if frac.is_some() { self.viewporter.as_ref().map(|v| v.get_viewport(&surface, qh, ())) } else { None };
-            let surface = lock.create_lock_surface(surface, &output, qh);
-            self.lock.surfaces.push(LockSurf {
-                output: name,
-                wl_output: output,
-                surface,
-                viewport,
-                frac,
-                egl_window: None,
-                egl_surface: None,
-                size: (0, 0),
-                scale: 1.0,
-                configured: false,
-                frame_pending: false,
-            });
-        }
+        self.lock.home = outputs.first().map(|o| o.0.clone()).unwrap_or_default();
         self.lock.lock = Some(lock);
+        for (n, (name, output)) in outputs.into_iter().enumerate() {
+            self.lock_on(n, name, output, qh);
+        }
         self.lock.locked = false;
         self.lock.drawn = None;
         self.drop_backs();
@@ -845,6 +840,73 @@ impl Window {
         self.lock.view = View::default();
         self.lock.ui = ui.max(0.1);
         self.lock.say = None;
+        self.dirty = true;
+    }
+
+    /// The lock on this monitor, the `at`th: every one is to have it, those
+    /// plugged in later too, else the compositor shows its own there.
+    fn lock_on(&mut self, at: usize, name: String, output: wl_output::WlOutput, qh: &QueueHandle<Window>) {
+        let Some(lock) = &self.lock.lock else { return };
+        let surface = self.compositor.create_surface(qh);
+        let frac = self.fractional.as_ref().map(|f| f.get_fractional_scale(&surface, qh, ()));
+        let viewport = if frac.is_some() { self.viewporter.as_ref().map(|v| v.get_viewport(&surface, qh, ())) } else { None };
+        let surface = lock.create_lock_surface(surface, &output, qh);
+        let l = LockSurf {
+            output: name,
+            wl_output: output,
+            surface,
+            viewport,
+            frac,
+            egl_window: None,
+            egl_surface: None,
+            size: (0, 0),
+            scale: 1.0,
+            configured: false,
+            frame_pending: false,
+        };
+        self.lock.surfaces.insert(at, l);
+    }
+
+    /// A monitor plugged in while it is locked.
+    fn lock_more(&mut self, output: wl_output::WlOutput, qh: &QueueHandle<Window>) {
+        if self.lock.lock.is_none() || self.lock.surfaces.iter().any(|l| l.wl_output == output) {
+            return;
+        }
+        let name = self.outputs.info(&output).and_then(|i| i.name).unwrap_or_default();
+        log::info!("lock: on {name} too");
+        // The one that asked is back.
+        let at = if name == self.lock.home { 0 } else { self.lock.surfaces.len() };
+        self.lock_on(at, name, output, qh);
+        if !self.lock.backs.is_empty() || self.lock.surfaces.len() == 1 {
+            self.lock.backs.insert(at, Back::default());
+        }
+        self.dirty = true;
+    }
+
+    /// A monitor pulled out: the next one asks, if it was that one.
+    fn lock_less(&mut self, output: &wl_output::WlOutput) {
+        let Some(i) = self.lock.surfaces.iter().position(|l| l.wl_output == *output) else { return };
+        let l = self.lock.surfaces.remove(i);
+        log::info!("lock: {} is gone", l.output);
+        let bare = self.gl.egl.make_current(self.gl.display, None, None, Some(self.gl.context)).is_ok();
+        self.drop_lock_surface(l);
+        if i < self.lock.backs.len()
+            && let Some(live) = self.lock.backs.remove(i).live
+            && let Some(p) = self.painter.as_mut().filter(|_| bare)
+        {
+            live.free(&self.gl.gl, p);
+        }
+        self.dirty = true;
+    }
+
+    /// Pressed on another monitor: that one asks from now on.
+    fn lock_ask_here(&mut self, surface: &wl_surface::WlSurface) {
+        let Some(i) = self.lock_surf(surface).filter(|i| *i > 0) else { return };
+        self.lock.surfaces.swap(0, i);
+        if i < self.lock.backs.len() {
+            self.lock.backs.swap(0, i);
+        }
+        self.lock.home = self.lock.surfaces[0].output.clone();
         self.dirty = true;
     }
 
@@ -997,16 +1059,20 @@ impl Window {
     }
 
     fn drop_lock_surfaces(&mut self) {
-        for l in self.lock.surfaces.drain(..) {
-            if let Some(surf) = l.egl_surface {
-                let _ = self.gl.egl.destroy_surface(self.gl.display, surf);
-            }
-            if let Some(v) = l.viewport {
-                v.destroy();
-            }
-            if let Some(f) = l.frac {
-                f.destroy();
-            }
+        for l in std::mem::take(&mut self.lock.surfaces) {
+            self.drop_lock_surface(l);
+        }
+    }
+
+    fn drop_lock_surface(&mut self, l: LockSurf) {
+        if let Some(surf) = l.egl_surface {
+            let _ = self.gl.egl.destroy_surface(self.gl.display, surf);
+        }
+        if let Some(v) = l.viewport {
+            v.destroy();
+        }
+        if let Some(f) = l.frac {
+            f.destroy();
         }
     }
 
@@ -1122,6 +1188,32 @@ impl Window {
         self.lock.backs = backs;
     }
 
+    /// The wallpaper of monitors that came later: once it is drawn there.
+    fn unpack_late(&mut self) {
+        if let Some((name, rx)) = &self.lock.late {
+            match rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Ok((sharp, soft)) => {
+                    let at = self.lock.surfaces.iter().position(|l| l.output == *name);
+                    if let Some(b) = at.and_then(|i| self.lock.backs.get_mut(i)) {
+                        let load = |i| Some(self.ctx.load_texture("lock", i, egui::TextureOptions::LINEAR));
+                        (b.sharp, b.soft) = (load(sharp), load(soft));
+                    }
+                }
+                Err(_) => {}
+            }
+            self.lock.late = None;
+        }
+        let bare = self.lock.surfaces.iter().zip(&self.lock.backs).filter(|(_, b)| b.soft.is_none() && b.sharp.is_none());
+        let Some((name, pic)) = bare.into_iter().find_map(|(l, _)| Some((l.output.clone(), crate::wall::backdrop(&l.output)?))) else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sigma = self.lock.sigma;
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::lock::pictures(&pic, sigma));
+        });
+        self.lock.late = Some((name, rx));
+    }
+
     /// What lives behind the lock, as it is now. The GL context is current.
     fn live(&mut self) {
         let lock = &mut self.lock;
@@ -1171,6 +1263,7 @@ impl Window {
         }
         self.dirty = false;
         self.unpack();
+        self.unpack_late();
         for i in 0..self.lock.surfaces.len() {
             let l = &self.lock.surfaces[i];
             if !l.configured || l.frame_pending {
@@ -1946,9 +2039,13 @@ impl OutputHandler for Window {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.outputs
     }
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn new_output(&mut self, _: &Connection, qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        self.lock_more(output, qh);
+    }
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        self.lock_less(&output);
+    }
 }
 
 impl LayerShellHandler for Window {
@@ -2077,6 +2174,7 @@ impl TouchHandler for Window {
         id: i32,
         p: (f64, f64),
     ) {
+        self.lock_ask_here(&surface);
         if self.layer.as_ref().is_some_and(|l| *l.wl_surface() == surface) || self.lock_surf(&surface) == Some(0) {
             self.touch_down(id, p.0 as f32, p.1 as f32);
         }
@@ -2100,6 +2198,9 @@ impl PointerHandler for Window {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         const BTN_LEFT: u32 = 0x110;
         for e in events {
+            if matches!(e.kind, PointerEventKind::Press { .. }) {
+                self.lock_ask_here(&e.surface);
+            }
             if self.layer.as_ref().is_none_or(|l| *l.wl_surface() != e.surface) && self.lock_surf(&e.surface) != Some(0) {
                 continue;
             }

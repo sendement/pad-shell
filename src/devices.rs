@@ -26,7 +26,7 @@ pub fn paddles() -> bool {
 
 /// An ASUS ROG Ally (or Ally X): what is measured or named for it alone.
 pub fn ally() -> bool {
-    std::fs::read_to_string("/sys/class/dmi/id/product_name").is_ok_and(|p| p.contains("ROG Ally"))
+    std::fs::read_to_string("/sys/class/dmi/id/product_name").is_ok_and(|p| is_ally(&p))
 }
 
 /// Pages and the bar ask many times a second: looked at anew every 2 s.
@@ -80,7 +80,7 @@ fn real_devices(class: &Path, udev: &Path) -> Vec<Dev> {
 /// device as one, or the Ally's buttons), not media or power keys (udev
 /// calls a keyboard only what has the letters).
 pub fn keyboard() -> bool {
-    cached(2, || typing(Path::new("/sys/class/input"), Path::new("/run/udev/data")))
+    cached(2, || typing(Path::new("/sys/class/input"), Path::new("/run/udev/data"), ally()))
 }
 
 /// Our own fields leave the on-screen keyboard down: there is a real one
@@ -89,13 +89,20 @@ pub fn at_keys() -> bool {
     crate::pad::used_ago() >= Duration::from_secs(20) && crate::config::Config::load().osk_auto_keys && keyboard()
 }
 
-fn typing(class: &Path, udev: &Path) -> bool {
+/// "ROG Ally X RC72LA", "ROG Xbox Ally X RC73XA".
+fn is_ally(product: &str) -> bool {
+    product.contains("ROG") && product.contains("Ally")
+}
+
+/// `no_ps2`: a PS/2 keyboard is only the firmware's word (the Ally's tells
+/// of one that is not there).
+fn typing(class: &Path, udev: &Path, no_ps2: bool) -> bool {
     let all = real_devices(class, udev);
     let has = |d: &Dev, p: &str| d.props.lines().any(|l| l == format!("E:{p}=1"));
     let pads: Vec<&str> = all.iter().filter(|d| has(d, "ID_INPUT_JOYSTICK")).filter_map(|d| usb_device(&d.path)).collect();
     all.iter().filter(|d| has(d, "ID_INPUT_KEYBOARD")).any(|d| {
         let name = std::fs::read_to_string(Path::new(&d.path).join("device/name")).unwrap_or_default();
-        !name.contains("N-KEY") && !usb_device(&d.path).is_some_and(|u| pads.contains(&u))
+        !name.contains("N-KEY") && !(no_ps2 && d.path.contains("/i8042/")) && !usb_device(&d.path).is_some_and(|u| pads.contains(&u))
     })
 }
 
@@ -142,6 +149,30 @@ mod tests {
         std::fs::write(udev.join("c13:66"), "E:ID_INPUT_JOYSTICK=1\n").unwrap();
         assert!(any(&class, &udev, "ID_INPUT_JOYSTICK"));
         let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn the_allys_ps2_keyboard_is_not_there() {
+        let t = std::env::temp_dir().join(format!("pad-shell-ps2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let (class, udev) = (t.join("class"), t.join("udev"));
+        let add = |name: &str, dir: &str, dev: &str| {
+            let d = t.join(dir);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("dev"), format!("{dev}\n")).unwrap();
+            std::fs::create_dir_all(&class).unwrap();
+            std::os::unix::fs::symlink(&d, class.join(name)).unwrap();
+            std::fs::create_dir_all(&udev).unwrap();
+            std::fs::write(udev.join(format!("c{dev}")), "E:ID_INPUT_KEYBOARD=1\n").unwrap();
+        };
+        add("event1", "devices/platform/i8042/serio0/input/input1/event1", "13:65");
+        assert!(typing(&class, &udev, false), "a laptop's own keyboard");
+        assert!(!typing(&class, &udev, true), "the Ally has none");
+        add("event2", "devices/pci0000:00/usb1/1-2/1-2:1.0/input/input2/event2", "13:66");
+        assert!(typing(&class, &udev, true), "one plugged into the Ally");
+        let _ = std::fs::remove_dir_all(&t);
+        assert!(is_ally("ROG Xbox Ally X RC73XA_RC73XA") && is_ally("ROG Ally X RC72LA_RC72LA"));
+        assert!(!is_ally("ROG Strix G16") && !is_ally("G1618-04"));
     }
 
     #[test]

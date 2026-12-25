@@ -760,7 +760,8 @@ fn now_ms() -> u64 {
 }
 
 fn used() {
-    USED.store(now_ms(), Ordering::Relaxed);
+    // 0 is "never", and the clock starts with the first press.
+    USED.store(now_ms().max(1), Ordering::Relaxed);
 }
 
 /// How long since a button was pressed or a stick moved.

@@ -77,6 +77,17 @@ pub fn wanted(cfg: &Config, saver: bool) -> Want {
     }
 }
 
+/// The LED takes only a part of a whole colour (machine::lights_node).
+fn cut(led: &Path) -> bool {
+    let whole = read(&led.join("multi_index")).is_some_and(|i| i.split_whitespace().any(|w| w == "rgb"));
+    whole && read(&led.join("multi_max_intensity")).is_some_and(|m| m.split_whitespace().any(|v| v.parse::<u32>().is_ok_and(|v| v <= 255)))
+}
+
+/// The colour as bright as it is to be.
+fn dimmed(c: [u8; 3], level: f32) -> [u8; 3] {
+    c.map(|v| (v as f32 * level.clamp(0.0, 1.0)).round() as u8)
+}
+
 /// Do it; `before`: how bright it was when we first darkened it, for giving
 /// it back to the device.
 fn write(led: &Path, w: Want, before: &mut Option<String>) -> std::io::Result<()> {
@@ -123,6 +134,22 @@ impl Lights {
             return;
         }
         let Some(led) = find() else { return };
+        if let Want::Color(c, level) = want && cut(&led) && crate::tune::helper() {
+            self.before = None;
+            self.now = Some(want);
+            // Not waited for: the root helper may have to be started.
+            std::thread::spawn(move || {
+                if anew {
+                    // The driver, awake again, sends its own once more.
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+                match crate::tune::ask(&crate::machine::Change { lights: Some(dimmed(c, level)), ..Default::default() }) {
+                    Ok(()) => log::info!("lights: {want:?}, by the helper"),
+                    Err(e) => log::warn!("lights: {e:#}"),
+                }
+            });
+            return;
+        }
         match write(&led, want, &mut self.before) {
             Ok(()) => log::info!("lights: {want:?}"),
             Err(e) => log::warn!("lights: {e}"),
@@ -162,6 +189,22 @@ mod tests {
         assert_eq!(words("red green blue", [1, 2, 3]).as_deref(), Some("1 2 3"));
         assert_eq!(words("white", [1, 2, 3]), None);
         assert_eq!(words("", [1, 2, 3]), None);
+    }
+
+    #[test]
+    fn cut_colours() {
+        assert_eq!(dimmed([255, 100, 0], 0.5), [128, 50, 0]);
+        let d = std::env::temp_dir().join(format!("pad-shell-led-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for (index, max, want) in [("rgb rgb", Some("255 255"), true), ("rgb rgb", Some("16777215 16777215"), false), ("red green blue", Some("255 255 255"), false), ("rgb rgb", None, false)] {
+            std::fs::write(d.join("multi_index"), index).unwrap();
+            let _ = std::fs::remove_file(d.join("multi_max_intensity"));
+            if let Some(m) = max {
+                std::fs::write(d.join("multi_max_intensity"), m).unwrap();
+            }
+            assert_eq!(cut(&d), want, "{index} {max:?}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

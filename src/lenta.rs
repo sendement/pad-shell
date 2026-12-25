@@ -1935,10 +1935,12 @@ fn ip() -> Option<String> {
 /// Our virtual pad and the real one behind it, from the input devices.
 fn pads(l: &Lang) -> String {
     let text = std::fs::read_to_string("/proc/bus/input/devices").unwrap_or_default();
-    let names: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("N: Name=")).map(|n| n.trim_matches('"')).collect();
-    let virt = names.iter().any(|n| *n == "Microsoft X-Box 360 pad");
-    let real: Vec<&&str> = names.iter().filter(|n| n.contains("Gamepad") || n.contains("Controller")).collect();
-    let real = real.first().map(|s| s.to_string()).unwrap_or_else(|| l.t("none", "нет").into());
+    // Asked by Lenta's process, which reads none: by the names then.
+    let made = ["Microsoft X-Box 360 pad", "Microsoft X-Box One S pad"];
+    let virt = text.split("\n\n").any(|d| d.contains("/devices/virtual/") && made.iter().any(|m| d.contains(&format!("Name=\"{m}\""))));
+    let own = text.split("\n\n").filter(|d| !d.contains("/devices/virtual/")).filter_map(|d| d.lines().find_map(|l| l.strip_prefix("N: Name="))).map(|n| n.trim_matches('"'));
+    let real = own.clone().find(|n| n.contains("Gamepad") || n.contains("Controller") || n.contains("X-Box"));
+    let real = crate::pad::real_name().or_else(|| real.map(str::to_owned)).unwrap_or_else(|| l.t("none", "нет").into());
     if virt {
         format!("{real} → Xbox 360")
     } else {

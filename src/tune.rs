@@ -212,6 +212,7 @@ fn plan(c: &Choice, s: &State) -> Option<Plan> {
                 charge: None,
                 fans: None,
                 revive: None,
+                lights: None,
             },
         });
     }
@@ -240,6 +241,7 @@ fn plan(c: &Choice, s: &State) -> Option<Plan> {
             charge: None,
             fans: None,
             revive: None,
+            lights: None,
         },
     })
 }
@@ -288,6 +290,7 @@ fn missing(want: &Change, s: &State) -> Change {
         charge: want.charge.filter(|w| s.charge != Some(*w)),
         fans: None,
         revive: None,
+        lights: None,
     }
 }
 

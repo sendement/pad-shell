@@ -41,6 +41,43 @@ pub struct Change {
     /// address. Unbound and bound again, and only if nothing is on it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revive: Option<String>,
+    /// The colour round the ROG Ally's sticks, where its LED does not take
+    /// one (see `lights_node`): red, green, blue as bright as they are to be.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lights: Option<[u8; 3]>,
+}
+
+/// The device the ROG Ally's stick lights listen on. From 7.4 on the kernel
+/// takes no more than 255 for a part of an LED's colour, and her driver has
+/// the whole colour in one: it all came out blue.
+pub fn lights_node(root: &Path) -> Option<PathBuf> {
+    let pad = |d: &PathBuf| d.file_name().is_some_and(|n| ["0003:0B05:1B4C.", "0003:0B05:1ABE."].iter().any(|p| n.to_string_lossy().starts_with(p)));
+    let d = dirs(root.join("sys/bus/hid/devices")).into_iter().filter(pad).find(|d| d.join("leds/ally:rgb:joystick_rings").exists())?;
+    let node = dirs(d.join("hidraw")).into_iter().next()?;
+    Some(root.join("dev").join(node.file_name()?))
+}
+
+/// As her driver sends it: one colour for each of the four lights.
+fn lights_report([r, g, b]: [u8; 3]) -> [u8; 16] {
+    let mut m = [0; 16];
+    m[..4].copy_from_slice(&[0x5a, 0xd1, 0x08, 0x0c]);
+    for l in m[4..].chunks_mut(3) {
+        l.copy_from_slice(&[r, g, b]);
+    }
+    m
+}
+
+fn send_lights(node: &Path, c: [u8; 3]) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let mut m = lights_report(c);
+    let f = std::fs::OpenOptions::new().read(true).write(true).open(node).with_context(|| node.display().to_string())?;
+    // HIDIOCSFEATURE(len) = _IOC(_IOC_WRITE | _IOC_READ, 'H', 6, len)
+    let ask = (3 << 30) | ((m.len() as libc::c_ulong) << 16) | (0x48 << 8) | 6;
+    // SAFETY: the kernel reads m.len() bytes of m, which outlives the call.
+    if unsafe { libc::ioctl(f.as_raw_fd(), ask as _, m.as_mut_ptr()) } < 0 {
+        return Err(std::io::Error::last_os_error()).context("the lights");
+    }
+    Ok(())
 }
 
 /// What a core is to do; `cpu` is its first thread.
@@ -527,6 +564,9 @@ fn check(root: &Path, c: &Change) -> Result<()> {
             Some(true) => {}
         }
     }
+    if c.lights.is_some() {
+        lights_node(root).context("no such lights here")?;
+    }
     Ok(())
 }
 
@@ -596,6 +636,9 @@ pub fn apply(root: &Path, c: &Change) -> Result<()> {
             write(&d.join("bind"), a)
         }));
     }
+    if let (Some(l), Some(n)) = (c.lights, lights_node(root)) {
+        note(send_lights(&n, l));
+    }
     if bad.is_empty() { Ok(()) } else { bail!("{}", bad.join("; ")) }
 }
 
@@ -656,6 +699,18 @@ mod tests {
                 f.file(&c(&format!("cpufreq/policy{t}/{n}")), v);
             }
         }
+    }
+
+    #[test]
+    fn stick_lights() {
+        assert_eq!(lights_report([1, 2, 3]), [0x5a, 0xd1, 8, 12, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3]);
+        let f = Fake::new("lights");
+        let c = Change { lights: Some([1, 2, 3]), ..Change::default() };
+        assert!(apply(&f.0, &c).unwrap_err().to_string().contains("no such lights"));
+        f.file("sys/bus/hid/devices/0003:0B05:1B4C.0002/hidraw/hidraw1/dev", "");
+        f.file("sys/bus/hid/devices/0003:0B05:1B4C.0003/hidraw/hidraw4/dev", "");
+        f.file("sys/bus/hid/devices/0003:0B05:1B4C.0003/leds/ally:rgb:joystick_rings/brightness", "0");
+        assert_eq!(lights_node(&f.0), Some(f.0.join("dev/hidraw4")));
     }
 
     #[test]

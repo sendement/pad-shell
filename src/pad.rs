@@ -194,6 +194,34 @@ fn plain_key(k: KeyCode) -> KeyCode {
 /// SDL, gilrs, Wine and Steam all know.
 const VIRTUAL_NAME: &str = "Microsoft X-Box 360 pad";
 const VIRTUAL_ID: (u16, u16, u16) = (0x045e, 0x028e, 0x0114);
+/// Where the real pad is one of those (GPD's and many others' built-in one
+/// is): pads are hidden from games by their ids, and ours would go with it.
+/// Laid out alike, and known as well.
+const OTHER_NAME: &str = "Microsoft X-Box One S pad";
+const OTHER_ID: (u16, u16, u16) = (0x045e, 0x02ea, 0x0408);
+
+/// The real one has our first id.
+static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Which of the two was made: it stays so.
+static MADE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// The virtual pad's name and ids.
+pub fn virtual_pad() -> (&'static str, (u16, u16, u16)) {
+    let other = MADE.get().copied().unwrap_or_else(|| {
+        // Hidden before we were started anew: it still is, from everything.
+        TAKEN.load(Ordering::Relaxed) || std::env::var(crate::native::VAR).is_ok_and(|v| lists(&v, (VIRTUAL_ID.0, VIRTUAL_ID.1)))
+    });
+    if other { (OTHER_NAME, OTHER_ID) } else { (VIRTUAL_NAME, VIRTUAL_ID) }
+}
+
+/// An id as SDL's lists have it.
+pub fn listed((v, p): (u16, u16)) -> String {
+    format!("0x{v:04x}/0x{p:04x}")
+}
+
+fn lists(list: &str, id: (u16, u16)) -> bool {
+    list.split(',').any(|d| d.trim().eq_ignore_ascii_case(&listed(id)))
+}
 
 /// Stick pushed this far (of 1) is a d-pad press for the shell's own UI.
 const STICK_ON: f32 = 0.6;
@@ -270,6 +298,94 @@ fn press(dev: &mut VirtualDevice, keys: &[KeyCode], down: bool) {
     }
     let _ = dev.emit(&ev);
 }
+
+/// A GPD handheld? (`PAD_SHELL_TRY_PAD`: for tests, see [`is_xpad`].)
+fn gpd() -> bool {
+    std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").is_ok_and(|v| v.trim() == "GPD") || std::env::var_os("PAD_SHELL_TRY_PAD").is_some()
+}
+
+/// GPD's back buttons: they type what the firmware has for them, on the
+/// second interface of the device that is also the mouse of the mouse mode.
+/// The first may be the keyboard people type on: not that.
+fn is_gpd_backs(id: (u16, u16), phys: &str) -> bool {
+    matches!(id, (0x2f24, 0x0135 | 0x0137) | (0x045e, 0x002d)) && phys.ends_with("/input1")
+}
+
+/// Which back button, by what the models and their firmwares send; as HHD
+/// has them, but for the letters some send: those could be typed.
+fn gpd_back(k: KeyCode) -> Option<usize> {
+    match k {
+        KeyCode::KEY_SYSRQ | KeyCode::KEY_F20 | KeyCode::KEY_F14 => Some(0),
+        KeyCode::KEY_PAUSE | KeyCode::KEY_F21 | KeyCode::KEY_F15 => Some(1),
+        _ => None,
+    }
+}
+
+fn find_gpd_backs() -> Option<evdev::EventStream> {
+    let all = std::fs::read_dir("/dev/input").ok()?.flatten().map(|e| e.path());
+    for path in all.filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("event"))) {
+        let Ok(mut dev) = Device::open(&path) else { continue };
+        let id = dev.input_id();
+        let has = |k| dev.supported_keys().is_some_and(|s| s.contains(k));
+        if !is_gpd_backs((id.vendor(), id.product()), dev.physical_path().unwrap_or("")) || !has(KeyCode::KEY_SYSRQ) || !has(KeyCode::KEY_PAUSE) {
+            continue;
+        }
+        // Else Print would take a screenshot each time.
+        if let Err(e) = dev.grab() {
+            log::warn!("{}: grab: {e}", path.display());
+        }
+        log::info!("back buttons: {} ({})", dev.name().unwrap_or("?").trim(), path.display());
+        return dev.into_event_stream().ok();
+    }
+    None
+}
+
+/// A held GPD back button is pressed again and again, let go of for some
+/// 20 ms in between: only longer is let go.
+#[derive(Default)]
+struct Backs {
+    down: [bool; 2],
+    lift: [Option<std::time::Instant>; 2],
+}
+
+impl Backs {
+    const GAP: Duration = Duration::from_millis(30);
+
+    /// Is it a press?
+    fn key(&mut self, i: usize, down: bool, now: std::time::Instant) -> bool {
+        if down {
+            self.lift[i] = None;
+            return !std::mem::replace(&mut self.down[i], true);
+        }
+        if self.down[i] {
+            self.lift[i] = Some(now + Self::GAP);
+        }
+        false
+    }
+
+    fn due(&self) -> Option<std::time::Instant> {
+        self.lift.iter().flatten().min().copied()
+    }
+
+    /// One that is let go of by now.
+    fn lifted(&mut self, now: std::time::Instant) -> Option<usize> {
+        let i = (0..2).find(|i| self.lift[*i].is_some_and(|t| t <= now))?;
+        self.lift[i] = None;
+        self.down[i] = false;
+        Some(i)
+    }
+
+    /// The device went: whatever is down is let go of.
+    fn gone(&mut self, now: std::time::Instant) {
+        for i in 0..2 {
+            if self.down[i] {
+                self.lift[i] = Some(now);
+            }
+        }
+    }
+}
+
+const BACKS: [Btn; 2] = [Btn::Paddle1, Btn::Paddle2];
 
 /// The back paddles' device (Ally: its keyboard, KEY_F14/F15). Read
 /// without taking it: its other keys stay the system's.
@@ -362,9 +478,10 @@ fn make_virtual() -> Result<VirtualDevice> {
     let hat = AbsInfo::new(0, -1, 1, 0, 0, 0);
     let mut ff = AttributeSet::<FFEffectCode>::new();
     ff.insert(FFEffectCode::FF_RUMBLE);
-    let (v, p, ver) = VIRTUAL_ID;
+    let (name, (v, p, ver)) = virtual_pad();
+    let _ = MADE.set(v == OTHER_ID.0 && p == OTHER_ID.1);
     let mut b = VirtualDevice::builder()?
-        .name(VIRTUAL_NAME)
+        .name(name)
         .input_id(InputId::new(BusType::BUS_USB, v, p, ver))
         .with_keys(&keys)?
         .with_ff(&ff)?
@@ -392,11 +509,32 @@ struct Source {
     ranges: HashMap<u16, (i32, i32)>,
     /// Its buttons are only numbered ([`plain_key`]).
     plain: bool,
+    /// One of the Xbox kind (the xpad driver's): a handheld's own, or on a cable.
+    xpad: bool,
     /// The USB controller it hangs off (PCI address), should it die.
     usb: Option<String>,
     /// Its folder in /sys, if it is soldered in: such a one never goes away
     /// by itself.
     built_in: Option<PathBuf>,
+}
+
+/// Of the kernel's driver for wired Xbox pads and all that say they are one.
+/// Not those that programs make (ours, Steam's copies): they have no driver.
+fn is_xpad(event: &Path, dev: &Device) -> bool {
+    let has = |k| dev.supported_keys().is_some_and(|s| s.contains(k));
+    if !has(KeyCode::BTN_SOUTH) || !has(KeyCode::BTN_START) || !dev.supported_absolute_axes().is_some_and(|a| a.contains(AbsoluteAxisCode::ABS_RX)) {
+        return false;
+    }
+    let driver = event.file_name().and_then(|n| std::fs::read_link(Path::new("/sys/class/input").join(n).join("device/device/driver")).ok());
+    // Tests make one by hand: known by its place then.
+    driver.is_some_and(|d| d.ends_with("xpad")) || std::env::var("PAD_SHELL_TRY_PAD").is_ok_and(|t| dev.physical_path() == Some(t.as_str()))
+}
+
+/// What the real pad is called, while there is one.
+static REAL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn real_name() -> Option<String> {
+    REAL.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// The hidden pad has been reported.
@@ -410,7 +548,13 @@ fn find_source() -> Option<Source> {
         .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("event")))
         .collect();
     paths.sort();
+    // The Ally's own goes before one on a cable.
+    source_of(&paths, false).or_else(|| source_of(&paths, true))
+}
+
+fn source_of(paths: &[PathBuf], xpad: bool) -> Option<Source> {
     for path in paths {
+        let path = path.clone();
         let mut dev = match Device::open(&path) {
             Ok(d) => d,
             Err(e) => {
@@ -428,7 +572,8 @@ fn find_source() -> Option<Source> {
             }
         };
         let plain = is_plain(&dev);
-        if !plain && !dev.name().is_some_and(|n| SOURCES.contains(&n)) {
+        let ours = if xpad { is_xpad(&path, &dev) } else { plain || dev.name().is_some_and(|n| SOURCES.contains(&n)) };
+        if !ours {
             continue;
         }
         let mut ranges = HashMap::new();
@@ -446,13 +591,21 @@ fn find_source() -> Option<Source> {
         if qam.and_then(|q| std::fs::read_to_string(q).ok()).is_some_and(|v| v.trim() != "0") {
             log::warn!("the ASUS buttons pretend to be the Xbox one (qam_mode): packaging/71-pad-shell-ally.rules is not installed");
         }
-        let id = dev.input_id();
-        hide(Some((id.vendor(), id.product())));
+        let id = (dev.input_id().vendor(), dev.input_id().product());
+        if id == (VIRTUAL_ID.0, VIRTUAL_ID.1) {
+            TAKEN.store(true, Ordering::Relaxed);
+        }
+        let (_, virt) = virtual_pad();
+        // Ours is there already and of the same id: it is not to be hidden.
+        hide(Some(id).filter(|id| *id != (virt.0, virt.1)));
+        *REAL.lock().unwrap_or_else(|e| e.into_inner()) = dev.name().map(|n| n.trim().to_owned());
         match dev.into_event_stream() {
             Ok(stream) => {
-                let usb = usb_controller(&path);
-                let built_in = built_in(&path);
-                return Some(Source { stream, path, ranges, plain, usb, built_in });
+                // One on a cable is unplugged, and GPD's goes with the mouse
+                // mode: nothing died then.
+                let usb = usb_controller(&path).filter(|_| !xpad);
+                let built_in = built_in(&path).filter(|_| !xpad);
+                return Some(Source { stream, path, ranges, plain, xpad, usb, built_in });
             }
             Err(e) => log::warn!("{}: {e}", path.display()),
         }
@@ -770,6 +923,12 @@ async fn run(
     let mut desk_held: Vec<&'static [KeyCode]> = Vec::new();
     let mut desk_clicks = [false; 2];
     let mut paddles = find_paddles();
+    // The same of a GPD, there only while its pad is.
+    let gpd = gpd();
+    let mut backs: Option<evdev::EventStream> = None;
+    let mut back = Backs::default();
+    let started = std::time::Instant::now();
+    let mut mouse_said = !gpd;
     // A pad beside the built-in one; which of them was used last.
     let (ext_tx, mut ext_rx) = mpsc::unbounded_channel();
     crate::iio::spawn(ext_tx.clone());
@@ -863,7 +1022,11 @@ async fn run(
                     Err(e) => {
                         let s = src.take().unwrap();
                         log::warn!("pad {} gone: {e}", s.path.display());
+                        *REAL.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         revive_later(s.usb.clone(), s.built_in.clone());
+                        // In the mouse mode its keys are for the system.
+                        backs = None;
+                        back.gone(std::time::Instant::now());
                         // The real effects went with it; the uploaded data stays.
                         for (_, (_, real)) in effects.iter_mut() {
                             *real = None;
@@ -1151,6 +1314,26 @@ async fn run(
                     }
                 }
             }
+            ev = async { backs.as_mut().unwrap().next_event().await }, if backs.is_some() => match ev {
+                Ok(ev) => if let EventSummary::Key(_, k, v) = ev.destructure() && v != 2 {
+                    if let Some(i) = gpd_back(k) {
+                        if back.key(i, v == 1, std::time::Instant::now()) {
+                            paddle = Some((BACKS[i], true, false));
+                        }
+                    } else if k == KeyCode::KEY_F13 {
+                        // The button beside the screen: as the Ally's right one.
+                        got = Some((InputEvent::new(EventType::KEY.0, KeyCode::KEY_PROG1.0, v), false));
+                    }
+                },
+                Err(e) => {
+                    log::warn!("back buttons gone: {e}");
+                    backs = None;
+                    back.gone(std::time::Instant::now());
+                }
+            },
+            _ = async { tokio::time::sleep_until(back.due().unwrap().into()).await }, if back.due().is_some() => {
+                paddle = back.lifted(std::time::Instant::now()).map(|i| (BACKS[i], false, false));
+            }
             _ = rescan.tick(), if src.is_none() || paddles.is_none() || regrab => {
                 if regrab {
                     regrab = src.as_mut().is_some_and(|s| s.stream.device_mut().grab().is_err());
@@ -1163,6 +1346,19 @@ async fn run(
                 }
                 if paddles.is_none() {
                     paddles = find_paddles();
+                }
+                if gpd && backs.is_none() && src.as_ref().is_some_and(|s| s.xpad) {
+                    backs = find_gpd_backs();
+                }
+                mouse_said |= src.is_some();
+                if !mouse_said && !lent && started.elapsed() > Duration::from_secs(15) {
+                    mouse_said = true;
+                    log::warn!("no pad on this GPD: in the mouse mode?");
+                    std::thread::spawn(|| {
+                        let _ = std::process::Command::new("notify-send")
+                            .args(["-a", "pad-shell", "-i", "input-gaming", "Геймпада не видно", "Похоже, устройство в режиме мыши. Переключите его в режим геймпада: переключателем или кнопкой на корпусе."])
+                            .status();
+                    });
                 }
             }
         } }
@@ -1405,6 +1601,42 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpd_back_buttons() {
+        assert!(is_gpd_backs((0x2f24, 0x0135), "usb-0000:73:00.3-4.2/input1"));
+        assert!(is_gpd_backs((0x045e, 0x002d), "usb-0000:c3:00.3-3/input1"));
+        // The keyboard one types on; the pad.
+        assert!(!is_gpd_backs((0x2f24, 0x0135), "usb-0000:73:00.3-4.2/input0"));
+        assert!(!is_gpd_backs((0x045e, 0x028e), "usb-0000:73:00.3-4.1/input1"));
+        assert_eq!([KeyCode::KEY_SYSRQ, KeyCode::KEY_F15, KeyCode::KEY_L].map(gpd_back), [Some(0), Some(1), None]);
+        let (t, ms) = (std::time::Instant::now(), Duration::from_millis);
+        let mut b = Backs::default();
+        assert!(b.key(0, true, t));
+        // Held: on and off, and it is one press.
+        for n in 1..5 {
+            assert!(!b.key(0, false, t + ms(n * 40)));
+            assert_eq!(b.lifted(t + ms(n * 40 + 19)), None);
+            assert!(!b.key(0, true, t + ms(n * 40 + 20)));
+            assert_eq!(b.due(), None);
+        }
+        assert!(!b.key(0, false, t + ms(300)));
+        assert_eq!((b.lifted(t + ms(331)), b.lifted(t + ms(400))), (Some(0), None));
+        assert!(b.key(0, true, t + ms(500)));
+        // Both, and the device goes.
+        assert!(b.key(1, true, t + ms(510)));
+        b.gone(t + ms(520));
+        assert_eq!([b.lifted(t + ms(520)), b.lifted(t + ms(520)), b.lifted(t + ms(520))], [Some(0), Some(1), None]);
+        // Let go of without a press.
+        assert!(!b.key(1, false, t + ms(600)) && b.due().is_none());
+    }
+
+    #[test]
+    fn ids_in_lists() {
+        assert!(lists("0x28de/0x11ff, 0x045E/0x028E", (0x045e, 0x028e)));
+        assert!(!lists("0x045e/0x02ea", (0x045e, 0x028e)) && !lists("", (0x045e, 0x028e)));
+        assert_ne!((VIRTUAL_ID.0, VIRTUAL_ID.1), (OTHER_ID.0, OTHER_ID.1));
+    }
 
     #[test]
     fn numbered_only_without_the_driver() {

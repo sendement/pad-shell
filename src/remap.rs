@@ -1386,7 +1386,8 @@ struct Front {
 
 /// Steam hides our pad from a program it has a layout for.
 fn hidden_by_steam(env: &[u8]) -> bool {
-    hidden(env, "0x045e/0x028e")
+    let (_, (v, p, _)) = crate::pad::virtual_pad();
+    hidden(env, &crate::pad::listed((v, p)))
 }
 
 /// Is this pad one that SDL (and Wine with it) leaves alone there?

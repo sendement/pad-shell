@@ -76,10 +76,12 @@ fn mark() -> std::path::PathBuf {
 }
 
 /// Should it come by itself? Asked before anything of ours is written: a
-/// system with settings or profiles already is not new. One that was put
+/// system with settings already is not new. One that was put
 /// away by a crash or a power cut comes again, thrice at most.
 pub fn due() -> bool {
-    let known = Config::path_exists() || crate::profile::state_dir().join("profiles").exists();
+    // Not by the state folder: Hyprland's part writes there before the shell
+    // has started for the first time.
+    let known = Config::path_exists();
     let was = std::fs::read_to_string(mark()).ok();
     let (show, now) = decide(was.as_deref(), known);
     if was.as_deref() != Some(now.as_str()) {

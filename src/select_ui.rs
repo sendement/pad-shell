@@ -1,22 +1,25 @@
 //! The shell chooser's screen (`pad-shell select-ui`, in its own Hyprland:
-//! see `select.rs`): the shells as cards, the power below. A shell that
+//! see `select.rs`): on the lock's wallpaper and under its clock
+//! (`lock/look.rs`) the shells as cards, the power below. A shell that
 //! wants a password asks for the gamepad code (the root service's window,
 //! `code.rs`) or the password (`auth.rs`, typed with the shell's keyboard).
 
 use crate::auth::{self, Answer, Ask, Kind};
 use crate::chord::Btn;
 use crate::osk;
+use crate::lock::look::{self, Pics};
 use crate::select::{self, Prefs, Shell};
 use crate::sfx::{self, Sound};
 use crate::switcher::{Gl, init_egl};
 use anyhow::Result;
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2, vec2};
 use khronos_egl as egl;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::{EventLoop, channel};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers};
 use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
 use smithay_client_toolkit::seat::touch::TouchHandler;
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
@@ -25,7 +28,7 @@ use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure,
 };
 use smithay_client_toolkit::{
-    delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry, delegate_seat, delegate_touch,
+    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer, delegate_registry, delegate_seat, delegate_touch,
     registry_handlers,
 };
 use std::sync::Arc;
@@ -33,15 +36,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 
-const FG: Color32 = Color32::from_rgb(232, 234, 240);
-const DIM: Color32 = Color32::from_rgb(150, 156, 172);
-const BG: Color32 = Color32::from_rgb(15, 17, 24);
-const CARD: Color32 = Color32::from_rgb(26, 29, 40);
+const FG: Color32 = Color32::from_rgb(240, 242, 248);
+const DIM: Color32 = Color32::from_rgb(200, 205, 216);
+/// The wallpaper is waited for so long, then all comes on the lock's plain
+/// ground; a slower one comes over that.
+const WAIT: Duration = Duration::from_millis(1500);
 const ACCENT: Color32 = Color32::from_rgb(70, 120, 220);
 const FOCUS: Color32 = Color32::from_rgb(150, 190, 255);
 const BAD: Color32 = Color32::from_rgb(255, 120, 110);
@@ -52,6 +56,10 @@ enum WCmd {
     Input(Btn),
     Say(Option<String>, bool),
     Prefs(Prefs),
+    /// A window that asks is up, or gone.
+    Asking(bool),
+    /// So is the keyboard.
+    Keys(bool),
 }
 
 /// From the screen.
@@ -73,9 +81,34 @@ struct View {
     prefs: Prefs,
     focus: Item,
     say: Option<(String, bool)>,
-    since: Instant,
     hits: Vec<(Rect, Item)>,
     touch: Option<(i32, Item)>,
+    /// The clock and what it is all on, as on the lock.
+    look: look::View,
+    back: Back,
+    /// It has come: at once with the wallpaper, or without.
+    begun: bool,
+    born: Instant,
+    /// Is one set at all?
+    wall: bool,
+    /// The shells' pictures (ours is drawn).
+    icons: Vec<Option<egui::TextureHandle>>,
+    /// How much each thing has the focus, on its way.
+    lit: Vec<f32>,
+    last: Instant,
+    /// A code or a password is asked: the cards make way for it, all but
+    /// the chosen one's name; the keyboard is up.
+    asking: bool,
+    keys: bool,
+    battery: (Option<Instant>, Option<(u8, bool)>),
+}
+
+/// The wallpaper: waited for from then on, being blurred, there (or not to be).
+enum Back {
+    Waits(Instant),
+    Made(std::sync::mpsc::Receiver<(egui::ColorImage, egui::ColorImage)>),
+    /// `late`: over the plain ground.
+    There { pic: Option<egui::TextureHandle>, late: bool },
 }
 
 impl View {
@@ -83,6 +116,58 @@ impl View {
         let mut v: Vec<Item> = (0..self.shells.len()).map(Item::Shell).collect();
         v.extend([Item::Off, Item::Reboot]);
         v
+    }
+
+    /// Before each frame. Is anything on its way?
+    fn turn(&mut self, ctx: &egui::Context, output: &str) -> bool {
+        self.back = match std::mem::replace(&mut self.back, Back::There { pic: None, late: false }) {
+            // None is set, or it cannot be read.
+            Back::Waits(t) if t.elapsed() > Duration::from_secs(20) => Back::There { pic: None, late: false },
+            Back::Waits(t) => match crate::wall::backdrop(output) {
+                Some(b) => {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let sigma = crate::lock::sigma(crate::config::Config::load().lock_blur, true);
+                    std::thread::spawn(move || tx.send(crate::lock::pictures(&b, sigma)));
+                    Back::Made(rx)
+                }
+                None => Back::Waits(t),
+            },
+            Back::Made(rx) => match rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => Back::Made(rx),
+                r => {
+                    let pic = r.ok().map(|(_, soft)| ctx.load_texture("select-back", soft, egui::TextureOptions::LINEAR));
+                    Back::There { pic, late: self.begun }
+                }
+            },
+            b => b,
+        };
+        let there = matches!(self.back, Back::There { .. });
+        if !self.begun && (there || !self.wall || self.born.elapsed() > WAIT) {
+            self.begun = true;
+            self.look.begin();
+        }
+        if self.battery.0.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+            self.battery = (Some(Instant::now()), crate::bar::battery());
+        }
+        let late = matches!(self.back, Back::There { late: true, .. });
+        self.look.step(ctx, self.asking, self.asking && self.keys, late);
+        let k = 1.0 - (-self.last.elapsed().as_secs_f32().min(0.05) * 14.0).exp();
+        self.last = Instant::now();
+        let mut moves = (self.wall && !there) || self.look.moving();
+        let mut go = |v: &mut f32, to: f32| {
+            *v += (to - *v) * k;
+            if (*v - to).abs() < 0.004 {
+                *v = to;
+            } else {
+                moves = true;
+            }
+        };
+        let items = self.items();
+        self.lit.resize(items.len(), 0.0);
+        for (v, it) in self.lit.iter_mut().zip(items) {
+            go(v, (it == self.focus) as u8 as f32);
+        }
+        moves
     }
 
     fn step(&mut self, b: Btn) {
@@ -112,12 +197,27 @@ pub async fn run(ask: Option<String>) -> Result<()> {
         prefs: prefs.clone(),
         focus: Item::Shell(start.unwrap_or(0)),
         say: None,
-        since: Instant::now(),
         hits: Vec::new(),
         touch: None,
+        look: look::View::quiet(),
+        back: Back::Waits(Instant::now()),
+        begun: false,
+        born: Instant::now(),
+        wall: crate::config::Config::load().wallpaper.is_some_and(|p| p.is_file()),
+        icons: Vec::new(),
+        lit: Vec::new(),
+        last: Instant::now(),
+        asking: false,
+        keys: false,
+        battery: (None, None),
     };
+    // Draws the wallpaper, and has it for us.
+    if let Err(e) = crate::wall::spawn() {
+        log::warn!("select: the wallpaper: {e:#}");
+    }
     let win = spawn(view, ev_tx.clone())?;
     let (rtx, mut replies) = mpsc::unbounded_channel();
+    auth::on_choice();
     let auth = auth::spawn(rtx)?;
     let (ktx, mut typed) = mpsc::unbounded_channel();
     let keys = osk::spawn(ktx)?;
@@ -130,6 +230,8 @@ pub async fn run(ask: Option<String>) -> Result<()> {
     // A check going on: its answers, and how it ended.
     let (done_tx, mut done) = mpsc::unbounded_channel::<(String, bool, Option<String>)>();
     let mut checking = false;
+    // The reader waits meanwhile; let go of, fprintd sees it end.
+    let mut finger: Option<tokio::task::JoinHandle<()>> = None;
     let (mut auth_open, mut keys_open) = (false, false);
     let mut asked = ask;
     loop {
@@ -141,6 +243,7 @@ pub async fn run(ask: Option<String>) -> Result<()> {
                 if lent.load(Ordering::Relaxed) {
                     continue;
                 }
+                crate::pad::used();
                 if keys_open {
                     let _ = keys.send(osk::Cmd::Input(b, down));
                 } else if auth_open {
@@ -150,9 +253,14 @@ pub async fn run(ask: Option<String>) -> Result<()> {
                 }
             }
             Some(r) = replies.recv() => match r {
-                auth::Reply::Opened { .. } => auth_open = true,
+                auth::Reply::Opened { .. } => {
+                    auth_open = true;
+                    let _ = win.send(WCmd::Asking(true));
+                }
                 auth::Reply::Keyboard(on) => {
                     keys_open = on;
+                    let _ = win.send(WCmd::Keys(on));
+                    let _ = auth.send(auth::Cmd::Keys(on));
                     let _ = keys.send(if on {
                         osk::Cmd::Open(osk::Place { output: place.0.clone(), screen: place.2, auto: false, own: true })
                     } else {
@@ -161,8 +269,10 @@ pub async fn run(ask: Option<String>) -> Result<()> {
                 }
                 auth::Reply::Closed => {
                     auth_open = false;
+                    let _ = win.send(WCmd::Asking(false));
                     if keys_open {
                         keys_open = false;
+                        let _ = win.send(WCmd::Keys(false));
                         let _ = keys.send(osk::Cmd::Close);
                     }
                 }
@@ -170,7 +280,11 @@ pub async fn run(ask: Option<String>) -> Result<()> {
             },
             Some(t) = typed.recv() => match t {
                 osk::Reply::Typed(t) => { let _ = auth.send(auth::Cmd::Typed(t)); }
-                osk::Reply::Closed => keys_open = false,
+                osk::Reply::Closed => {
+                    keys_open = false;
+                    let _ = win.send(WCmd::Keys(false));
+                    let _ = auth.send(auth::Cmd::Keys(false));
+                }
                 osk::Reply::Field => {}
             },
             Some(e) = ev.recv() => match e {
@@ -182,6 +296,11 @@ pub async fn run(ask: Option<String>) -> Result<()> {
                     }
                     checking = true;
                     let _ = win.send(WCmd::Say(None, false));
+                    let (a, d, id) = (auth.clone(), done_tx.clone(), s.id.clone());
+                    finger = Some(tokio::spawn(async move {
+                        crate::prints::finger(&a).await;
+                        let _ = d.send((id, true, None));
+                    }));
                     tokio::spawn(check(s, auth.clone(), place.clone(), done_tx.clone()));
                 }
                 Ev::Default(id) => {
@@ -200,6 +319,10 @@ pub async fn run(ask: Option<String>) -> Result<()> {
             },
             Some((id, right, why)) = done.recv() => {
                 checking = false;
+                if let Some(f) = finger.take() {
+                    f.abort();
+                    let _ = auth.send(auth::Cmd::Print(false));
+                }
                 if right {
                     return finish(&id);
                 }
@@ -274,11 +397,20 @@ fn finish(id: &str) -> Result<()> {
     // Tried in a running shell: that one stays.
     if std::env::var_os("PAD_SHELL_SELECT_TEST").is_some() {
         println!("chosen {id}");
-        std::process::exit(0);
+        end();
     }
     let _ = crate::hypr::request_blocking("dispatch hl.dsp.exit()");
     std::thread::sleep(Duration::from_millis(300));
-    Ok(())
+    end();
+}
+
+/// At once: the threads that draw would fall over what an orderly end takes
+/// from under them.
+fn end() -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    // SAFETY: only ends the process.
+    unsafe { libc::_exit(0) }
 }
 
 fn result_path() -> std::path::PathBuf {
@@ -294,6 +426,7 @@ struct Window {
     seats: SeatState,
     touch: Option<wl_touch::WlTouch>,
     pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
     _compositor: CompositorState,
     _fractional: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     _viewporter: Option<wp_viewporter::WpViewporter>,
@@ -309,6 +442,7 @@ struct Window {
     scale: f64,
     ui: f32,
     zoom: f32,
+    output: String,
     configured: bool,
     frame_pending: bool,
     dirty: bool,
@@ -360,6 +494,7 @@ fn window(
         seats: SeatState::new(&globals, &qh),
         touch: None,
         pointer: None,
+        keyboard: None,
         _compositor: compositor,
         _fractional: fractional,
         _viewporter: viewporter,
@@ -375,6 +510,7 @@ fn window(
         scale: 1.0,
         ui: zoom,
         zoom,
+        output: where_().0,
         configured: false,
         frame_pending: false,
         dirty: true,
@@ -392,10 +528,13 @@ fn window(
         })
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let _ = ok.send(Ok(()));
+    w.view.icons = w.view.shells.iter().map(|s| Some(w.ctx.load_texture("shell", picture(s)?, egui::TextureOptions::LINEAR))).collect();
+    let mut moving = true;
     loop {
-        let moving = w.view.since.elapsed() < Duration::from_millis(400);
-        event_loop.dispatch(if moving { Some(Duration::from_millis(8)) } else { None }, &mut w)?;
-        w.dirty |= moving;
+        // At rest the clock still goes.
+        event_loop.dispatch(Some(Duration::from_millis(if moving { 8 } else { 1000 })), &mut w)?;
+        moving = w.view.turn(&w.ctx, &w.output);
+        w.dirty = true;
         w.render(&qh);
         let _ = conn.flush();
     }
@@ -404,9 +543,15 @@ fn window(
 impl Window {
     fn command(&mut self, c: WCmd) {
         match c {
-            WCmd::Input(b) => self.input(b),
+            WCmd::Input(b) => {
+                // The hints are for the pad now.
+                self.view.look.look();
+                self.input(b)
+            }
             WCmd::Say(t, bad) => self.view.say = t.map(|t| (t, bad)),
             WCmd::Prefs(p) => self.view.prefs = p,
+            WCmd::Asking(on) => self.view.asking = on,
+            WCmd::Keys(on) => self.view.keys = on,
         }
         self.dirty = true;
     }
@@ -430,6 +575,10 @@ impl Window {
     }
 
     fn press(&mut self, it: Item) {
+        // The window over it has the word.
+        if self.view.asking {
+            return;
+        }
         self.view.focus = it;
         let _ = self.out.send(match it {
             Item::Shell(i) => Ev::Choose(self.view.shells[i].id.clone()),
@@ -502,62 +651,158 @@ fn line(p: &Painter, at: Pos2, align: Align2, text: &str, size: f32, c: Color32,
     r
 }
 
-fn draw(ui: &mut egui::Ui, v: &mut View) {
-    let p = ui.painter().clone();
-    let screen = ui.ctx().content_rect();
-    let k = (v.since.elapsed().as_secs_f32() / 0.35).min(1.0);
-    let here = 1.0 - (1.0 - k).powi(3);
-    let fade = |c: Color32| c.gamma_multiply(here);
-    p.rect_filled(screen, 0.0, BG);
-    v.hits.clear();
+/// A shell's picture; None: ours, or one without: drawn.
+fn picture(s: &Shell) -> Option<egui::ColorImage> {
+    let names: &[&str] = match s.id.as_str() {
+        "gamescope-session" | "gamescope-session-steam" => &["steam", "steam_tray_mono"],
+        "plasma" | "plasmawayland" | "plasmax11" => &["start-here-kde-plasma", "start-here-kde", "plasma", "kde"],
+        "gnome" | "gnome-wayland" => &["org.gnome.Shell", "gnome-logo", "start-here-gnome"],
+        _ if s.ours() => &[],
+        id => &[id],
+    };
+    names.iter().find_map(|n| crate::icons::by_name(n, 128, None))
+}
 
-    let n = v.shells.len().max(1) as f32;
-    let gap = 24.0;
-    let cw = ((screen.width() - 80.0 - gap * (n - 1.0)) / n).min(260.0);
-    let ch = cw * 0.8;
-    let total = cw * n + gap * (n - 1.0);
-    let top = screen.center().y - ch / 2.0 - 30.0 + (1.0 - here) * 20.0;
-    line(&p, pos2(screen.center().x, top - 58.0), Align2::CENTER_CENTER, "Какую оболочку запустить?", 28.0, fade(FG), screen.width() - 40.0);
+/// The cards: how wide, how high, on a screen so big (points) for so many.
+fn cards(screen: Vec2, n: usize) -> Vec2 {
+    let n = n.max(1) as f32;
+    let w = ((screen.x - 60.0 - GAP * (n - 1.0)) / n).min(200.0).min(screen.y * 0.36);
+    vec2(w, w * 0.84)
+}
+const GAP: f32 = 18.0;
+
+fn draw(ui: &mut egui::Ui, v: &mut View) {
+    let screen = ui.ctx().content_rect();
+    v.hits.clear();
+    if !v.begun {
+        ui.painter().rect_filled(screen, 0.0, Color32::BLACK);
+        return;
+    }
+    let mut pics = Pics::default();
+    if let Back::There { pic: Some(t), late } = &v.back {
+        *(if *late { &mut pics.live } else { &mut pics.soft }) = Some((t.id(), t.size_vec2()));
+    }
+    // The cards go before the field comes.
+    let here = (1.0 - v.look.ask * 1.6).max(0.0);
+    let under = look::choice(ui, &v.look, &pics);
+    let come = |n: f32| v.look.come(n);
+    let p = ui.painter().clone();
+    let soft = |k: f32| {
+        let mut q = p.clone();
+        q.multiply_opacity(k * here);
+        q
+    };
+
+    // What the password is for.
+    let k = v.look.ask * (1.0 - v.look.keys * 1.6).max(0.0);
+    if let Item::Shell(i) = v.focus
+        && let Some(s) = v.shells.get(i)
+        && k > 0.0
+    {
+        let mut q = p.clone();
+        q.multiply_opacity(k);
+        let g = q.layout_no_wrap(s.name.clone(), FontId::proportional(20.0), FG);
+        let y = (under + look::field(screen.height(), 0.0) - 28.0) / 2.0;
+        let x = screen.center().x - (g.size().x + 42.0) / 2.0;
+        emblem(&q, s, v.icons.get(i).and_then(|t| t.as_ref()), pos2(x + 15.0, y), 30.0);
+        look::shaded(&q, pos2(x + 42.0, y), Align2::LEFT_CENTER, &s.name, 20.0, FG);
+    }
+
+    // In the middle of what the date leaves, a little higher.
+    let size = cards(screen.size(), v.shells.len());
+    let total = size.x * v.shells.len() as f32 + GAP * v.shells.len().saturating_sub(1) as f32;
+    let room = Rect::from_min_max(pos2(screen.left(), under + 16.0), pos2(screen.right(), screen.bottom() - 150.0));
+    let top = (room.center().y - size.y / 2.0).max(room.top());
     let mut x = screen.center().x - total / 2.0;
     for (i, s) in v.shells.iter().enumerate() {
-        let r = Rect::from_min_size(pos2(x, top), vec2(cw, ch));
-        let on = v.focus == Item::Shell(i);
+        let k = come(1.5 + i as f32 * 0.6);
+        let q = soft(k);
+        let lit = v.lit.get(i).copied().unwrap_or(0.0);
         let pressed = v.touch.is_some_and(|t| t.1 == Item::Shell(i));
-        p.rect_filled(r, 20.0, fade(if on { Color32::from_rgb(36, 44, 66) } else { CARD }));
-        if on || pressed {
-            p.rect_stroke(r.expand(3.0), 23.0, Stroke::new(3.0, fade(FOCUS)), StrokeKind::Outside);
-        }
-        line(&p, r.center() - vec2(0.0, 12.0), Align2::CENTER_CENTER, &s.name, 26.0, fade(FG), cw - 24.0);
-        let mut notes = Vec::new();
-        if v.prefs.default == s.id {
-            notes.push("по умолчанию");
-        }
-        if !v.prefs.free(&s.id) {
-            notes.push("с паролем");
-        }
-        line(&p, r.center() + vec2(0.0, 26.0), Align2::CENTER_CENTER, &notes.join(" · "), 15.0, fade(DIM), cw - 24.0);
+        let r = Rect::from_min_size(pos2(x, top + (1.0 - k) * 26.0), size);
         v.hits.push((r, Item::Shell(i)));
-        x += cw + gap;
+        x += size.x + GAP;
+        let r = r.expand(lit * 4.0 - if pressed { 5.0 } else { 0.0 });
+        look::glass(&q, r, 22.0);
+        if lit > 0.0 {
+            q.rect_filled(r, 22.0, Color32::from_white_alpha((22.0 * lit) as u8));
+            q.rect_stroke(r.expand(2.0), 24.0, Stroke::new(2.5, FOCUS.gamma_multiply(lit)), StrokeKind::Outside);
+        }
+        let first = v.prefs.default == s.id;
+        let px = size.y * 0.36;
+        let down = if first { 0.0 } else { size.y * 0.06 };
+        let c = pos2(r.center().x, r.top() + down + size.y * 0.34);
+        emblem(&q, s, v.icons.get(i).and_then(|t| t.as_ref()), c, px);
+        line(&q, pos2(r.center().x, r.top() + down + size.y * 0.67), Align2::CENTER_CENTER, &s.name, (size.x * 0.1).clamp(13.0, 20.0), FG, r.width() - 20.0);
+        if first {
+            line(&q, pos2(r.center().x, r.top() + size.y * 0.84), Align2::CENTER_CENTER, "по умолчанию", 12.5, DIM, r.width() - 20.0);
+        }
+        // It asks for the code or the password.
+        if !v.prefs.free(&s.id) {
+            crate::panel::part_icon(&q, r.right_top() + vec2(-20.0, 20.0), 15.0, DIM, "code");
+        }
     }
+    let say = top + size.y + 26.0;
     if let Some((t, bad)) = &v.say {
-        line(&p, pos2(screen.center().x, top + ch + 34.0), Align2::CENTER_CENTER, t, 17.0, fade(if *bad { BAD } else { DIM }), screen.width() - 40.0);
+        look::shaded(&soft(1.0), pos2(screen.center().x, say), Align2::CENTER_CENTER, t, 15.0, if *bad { BAD } else { FG });
     }
+
     // The power, smaller.
-    let by = top + ch + 80.0;
-    let bw = 190.0;
+    let k = come(3.0);
+    let q = soft(k);
+    let (bw, bh) = (170.0f32.min(screen.width() / 2.0 - 24.0), 42.0);
+    let by = (say + 22.0).max(screen.bottom() - 122.0) + (1.0 - k) * 20.0;
     for (j, (it, label)) in [(Item::Off, "Выключить"), (Item::Reboot, "Перезагрузить")].into_iter().enumerate() {
-        let r = Rect::from_min_size(pos2(screen.center().x - bw - 8.0 + j as f32 * (bw + 16.0), by), vec2(bw, 48.0));
-        let on = v.focus == it;
-        p.rect_filled(r, 24.0, fade(if on { ACCENT } else { CARD }));
-        line(&p, r.center(), Align2::CENTER_CENTER, label, 17.0, fade(FG), bw - 20.0);
+        let r = Rect::from_min_size(pos2(screen.center().x - bw - 7.0 + j as f32 * (bw + 14.0), by), vec2(bw, bh));
+        let lit = v.lit.get(v.shells.len() + j).copied().unwrap_or(0.0);
+        look::glass(&q, r, bh / 2.0);
+        q.rect_filled(r, bh / 2.0, ACCENT.gamma_multiply(lit));
+        let g = q.layout_no_wrap(label.to_owned(), FontId::proportional(15.0), FG);
+        let left = r.center().x - (g.size().x + 26.0) / 2.0;
+        let c = pos2(left + 8.0, r.center().y);
+        if it == Item::Off { crate::panel::part_icon(&q, c, 16.0, FG, "off") } else { again_icon(&q, c, 16.0) }
+        q.galley(pos2(left + 26.0, r.center().y - g.size().y / 2.0), g, FG);
         v.hits.push((r, it));
     }
-    let hint = match v.focus {
-        Item::Shell(_) => "A запустить    Y по умолчанию    ◀ ▶ выбор",
-        _ => "A выбрать    вверх: к оболочкам",
+
+    let typing = v.look.typing;
+    let key = |pad: &'static str, real: &'static str| if typing { real } else { pad };
+    let row: &[(&str, &str)] = match v.focus {
+        Item::Shell(_) => &[(key("A", "Enter"), "запустить"), (key("Y", "Пробел"), "по умолчанию")],
+        _ => &[(key("A", "Enter"), "выбрать")],
     };
-    line(&p, pos2(screen.center().x, screen.bottom() - 28.0), Align2::CENTER_CENTER, hint, 15.0, fade(DIM), screen.width() - 40.0);
-    let _ = v.items();
+    look::hints(&soft(come(4.0)), pos2(screen.center().x, screen.bottom() - 36.0), row);
+
+    if let (_, Some((pct, charging))) = v.battery {
+        let q = soft(come(2.0));
+        let r = look::shaded(&q, screen.right_top() + vec2(-22.0, 26.0), Align2::RIGHT_CENTER, &format!("{pct}%"), 14.0, FG);
+        crate::bar::battery_icon(&q, pos2(r.left() - 31.0, 26.0 + screen.top()), 17.0, pct, charging, FG);
+    }
+}
+
+/// A shell's picture, ours drawn; without one its first letter.
+fn emblem(p: &Painter, s: &Shell, pic: Option<&egui::TextureHandle>, c: Pos2, px: f32) {
+    match pic {
+        Some(t) => {
+            p.image(t.id(), Rect::from_center_size(c, Vec2::splat(px)), Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        None if s.ours() => crate::bar::pad_icon(p, c, px, FG),
+        None => {
+            p.circle_filled(c, px / 2.0, Color32::from_white_alpha(26));
+            let first = s.name.chars().next().unwrap_or('?').to_uppercase().to_string();
+            p.text(c, Align2::CENTER_CENTER, first, FontId::proportional(px * 0.55), FG);
+        }
+    }
+}
+
+/// Round again: most of a ring and its arrow.
+fn again_icon(p: &Painter, c: Pos2, s: f32) {
+    let pen = Stroke::new((s * 0.11).max(1.5), FG);
+    let (r, from, to) = (s * 0.4, -0.35f32, 4.9f32);
+    let at = |a: f32| c + Vec2::angled(a) * r;
+    p.add(egui::Shape::line((0..=24).map(|i| at(from + (to - from) * i as f32 / 24.0)).collect(), pen));
+    let tip = at(from);
+    p.add(egui::Shape::line(vec![tip + vec2(-s * 0.3, 0.0), tip, tip + vec2(s * 0.02, -s * 0.3)], pen));
 }
 
 impl CompositorHandler for Window {
@@ -607,7 +852,6 @@ impl LayerShellHandler for Window {
             } else {
                 layer.wl_surface().set_buffer_scale(self.scale.round() as i32);
             }
-            self.view.since = Instant::now();
         } else {
             self.resize();
         }
@@ -643,6 +887,30 @@ impl TouchHandler for Window {
     }
 }
 
+impl KeyboardHandler for Window {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: KeyEvent) {
+        let b = match e.keysym {
+            Keysym::Left => Btn::Left,
+            Keysym::Right => Btn::Right,
+            Keysym::Up => Btn::Up,
+            Keysym::Down => Btn::Down,
+            Keysym::Return | Keysym::KP_Enter => Btn::A,
+            Keysym::space => Btn::Y,
+            _ => return,
+        };
+        if !self.view.asking {
+            self.input(b);
+            self.dirty = true;
+        }
+    }
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    #[allow(clippy::too_many_arguments)]
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: Modifiers, _: RawModifiers, _: u32) {}
+}
+
 impl PointerHandler for Window {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         const BTN_LEFT: u32 = 0x110;
@@ -664,6 +932,9 @@ impl SeatHandler for Window {
     fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
         if cap == Capability::Touch && self.touch.is_none() {
             self.touch = self.seats.get_touch(qh, &seat).ok();
+        }
+        if cap == Capability::Keyboard && self.keyboard.is_none() {
+            self.keyboard = self.seats.get_keyboard(qh, &seat, None).ok();
         }
         if cap == Capability::Pointer && self.pointer.is_none() {
             self.pointer = self.seats.get_pointer(qh, &seat).ok();
@@ -702,7 +973,25 @@ delegate_noop!(Window: ignore wp_viewport::WpViewport);
 delegate_seat!(Window);
 delegate_touch!(Window);
 delegate_pointer!(Window);
+delegate_keyboard!(Window);
 delegate_compositor!(Window);
 delegate_output!(Window);
 delegate_layer!(Window);
 delegate_registry!(Window);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cards_fit() {
+        for (w, h) in [(860.0, 560.0), (1280.0, 720.0), (1920.0, 1080.0), (600.0, 900.0f32)] {
+            for n in 1..=6 {
+                let c = cards(vec2(w, h), n);
+                assert!(c.x * n as f32 + GAP * (n - 1) as f32 <= w - 59.0 && c.x > 60.0, "{n} on {w}: {c:?}");
+                // Under the date (a third down), over the power.
+                assert!(h * 0.31 + c.y + 48.0 <= h - 122.0 + 30.0, "{n} on {h}: {c:?}");
+            }
+        }
+    }
+}

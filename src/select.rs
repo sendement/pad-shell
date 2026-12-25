@@ -303,12 +303,13 @@ fn write_conf(asked: Option<&str>) -> Result<PathBuf> {
             r#"-- pad-shell: the shell chooser's own Hyprland (written anew each time).
 hl.monitor({{ output = "", mode = "preferred", position = "auto", scale = 1 }})
 hl.config({{
-    misc = {{ disable_hyprland_logo = true, disable_splash_rendering = true, background_color = 0xff0f1118 }},
+    misc = {{ disable_hyprland_logo = true, disable_watchdog_warning = true, disable_splash_rendering = true, background_color = 0xff0f1118 }},
     animations = {{ enabled = false }},
     cursor = {{ inactive_timeout = 1 }},
 }})
 hl.on("hyprland.start", function()
-    hl.exec_cmd("{me} select-ui{ask}")
+    -- (However it ends, this Hyprland does with it: never an empty screen.)
+    hl.exec_cmd([[{me} select-ui{ask}; hyprctl dispatch 'hl.dsp.exit()']])
 end)
 "#,
             me = me.display()

@@ -324,7 +324,7 @@ pub struct Desk {
 const MOST_BLUR: f32 = 0.03;
 
 /// How blurred, as set. What was on the screen is never to be read.
-fn sigma(blur: f32, wall: bool) -> f32 {
+pub fn sigma(blur: f32, wall: bool) -> f32 {
     MOST_BLUR * blur.clamp(if wall { 0.05 } else { 0.4 }, 1.0)
 }
 

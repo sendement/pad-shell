@@ -2305,7 +2305,7 @@ pub fn pill(p: &egui::Painter, r: Rect, c: Color32) {
     p.add(egui::Shape::convex_polygon(pts, c, Stroke::NONE));
 }
 
-fn battery_icon(p: &egui::Painter, at: Pos2, s: f32, pct: u8, charging: bool, col: Color32) {
+pub fn battery_icon(p: &egui::Painter, at: Pos2, s: f32, pct: u8, charging: bool, col: Color32) {
     let body = Rect::from_min_size(pos2(at.x, at.y - s * 0.32), vec2(s * 1.3, s * 0.64));
     p.rect_stroke(body, s * 0.1, Stroke::new((s * 0.08).max(1.0), col), egui::StrokeKind::Inside);
     let nub = Rect::from_min_size(pos2(body.right(), at.y - s * 0.14), vec2(s * 0.1, s * 0.28));

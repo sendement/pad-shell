@@ -99,6 +99,17 @@ pub fn watch(window: Sender<auth::Cmd>, right: mpsc::UnboundedSender<()>) {
     });
 }
 
+/// The same where a shell is chosen: ends with the right finger, or never.
+pub async fn finger(window: &Sender<auth::Cmd>) {
+    match opens(window).await {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => log::info!("select: fingerprints: {e:#}"),
+    }
+    let _ = window.send(auth::Cmd::Print(false));
+    std::future::pending::<()>().await
+}
+
 /// True: a finger of the user's. False: too many strange ones.
 async fn opens(window: &Sender<auth::Cmd>) -> Result<bool> {
     let conn = Connection::system().await?;

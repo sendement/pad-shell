@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=pad-shell (choose the shell)
-Comment=Starts the shell chosen to start, or the choice (View held at start)
+Comment=Starts the shell chosen to start, or the choice (Xbox held at start)
 Exec=/usr/local/bin/pad-shell-select
 Type=Application
 DesktopNames=pad-shell

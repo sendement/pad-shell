@@ -612,7 +612,7 @@ impl Window {
                 }
             }
             Cmd::Print(on) => {
-                if self.lock.lock.is_some() {
+                if self.lock.lock.is_some() || choice() {
                     self.lock.print = on;
                 }
                 if let Some(s) = &mut self.shown {
@@ -737,7 +737,7 @@ impl Window {
             hover: None,
             row: None,
             by_keys: false,
-            print: false,
+            print: self.lock.print,
             stage: (0, 0),
             up: (false, None),
             ask,
@@ -1551,7 +1551,14 @@ impl Window {
             ..Default::default()
         };
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
-        let mut out = self.ctx.run_ui(raw, |ui| draw(ui, s));
+        let mut out = self.ctx.run_ui(raw, |ui| {
+            if choice() {
+                let r = ui.ctx().content_rect();
+                let at = pos2(r.center().x, r.top() + look::field(r.height(), s.lift()));
+                return lock_field(ui, s, Place { at, k: 1.0 });
+            }
+            draw(ui, s)
+        });
         crate::theme::reshape(&mut out.shapes);
         crate::emoji::dress(&self.ctx, &mut out);
         let mut prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
@@ -1635,6 +1642,18 @@ fn paint(ctx: &egui::Context, painter: &mut egui_glow::Painter, gl: &Gl, (w, h):
     let px = [(w as f64 * scale).round() as u32, (h as f64 * scale).round() as u32];
     egui_glow::painter::clear(&gl.gl, px, [0.0, 0.0, 0.0, clear]);
     painter.paint_and_update_textures(px, ppp, &prims, &mut out.textures_delta);
+}
+
+/// In the choice of a shell (src/select_ui.rs) what is asked is the lock's
+/// bare field, over that screen: set once, as it starts.
+static CHOICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn on_choice() {
+    CHOICE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn choice() -> bool {
+    CHOICE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The lock with what is asked on it.

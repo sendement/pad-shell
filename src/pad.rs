@@ -759,7 +759,7 @@ fn now_ms() -> u64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
-fn used() {
+pub fn used() {
     // 0 is "never", and the clock starts with the first press.
     USED.store(now_ms().max(1), Ordering::Relaxed);
 }

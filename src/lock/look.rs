@@ -51,7 +51,9 @@ pub struct View {
     cover: Option<(u64, egui::TextureHandle)>,
     looked: Option<Instant>,
     /// At a real keyboard.
-    typing: bool,
+    pub typing: bool,
+    /// No player: nothing plays before a shell runs.
+    quiet: bool,
     /// A finger opens it too.
     pub print: bool,
     /// Where the player's buttons are.
@@ -73,6 +75,7 @@ impl Default for View {
             cover: None,
             looked: None,
             typing: false,
+            quiet: false,
             print: false,
             hits: Vec::new(),
         }
@@ -80,6 +83,11 @@ impl Default for View {
 }
 
 impl View {
+    /// Without a player.
+    pub fn quiet() -> View {
+        View { quiet: true, ..View::default() }
+    }
+
     /// It comes from now on.
     pub fn begin(&mut self) {
         self.born = Instant::now();
@@ -119,9 +127,11 @@ impl View {
         if self.looked.is_none_or(|t| t.elapsed() >= Duration::from_millis(900)) {
             self.looked = Some(Instant::now());
             // The panel, closing, stops it: asked again and again.
-            crate::media::watch(true);
             self.typing = crate::devices::at_keys();
-            self.player = crate::media::now(self.player.as_ref().map(|p| p.bus.as_str()));
+            if !self.quiet {
+                crate::media::watch(true);
+                self.player = crate::media::now(self.player.as_ref().map(|p| p.bus.as_str()));
+            }
         }
         match self.player.as_ref().and_then(|p| p.pic.as_ref()) {
             Some(pic) if self.cover.as_ref().is_none_or(|c| c.0 != pic.id) => {
@@ -143,7 +153,7 @@ impl View {
     }
 
     /// The `n`th piece: how much of it is there.
-    fn come(&self, n: f32) -> f32 {
+    pub fn come(&self, n: f32) -> f32 {
         out((self.born.elapsed().as_secs_f32() - 0.12 - STEP * n) / COME)
     }
 }
@@ -205,27 +215,7 @@ pub fn draw(ui: &mut egui::Ui, v: &mut View, pics: &Pics, zoom: f32, main: bool,
     let h = screen.height();
     let (cy, size, field) = heights(h, ask, (keys, up));
 
-    // The clock.
-    let k = v.come(0.0);
-    let mut q = p.clone();
-    q.multiply_opacity(k * left);
-    let accent = crate::theme::get().colors[1];
-    let tint = |c: Color32, a: f32| {
-        let m = |x: u8, y: u8| mix(x as f32, y as f32, a) as u8;
-        Color32::from_rgb(m(c.r(), accent.r()), m(c.g(), accent.g()), m(c.b(), accent.b()))
-    };
-    let cy = screen.top() + cy + (1.0 - k) * 30.0 + rise;
-    clock(&q, pos2(mid, cy), size * mix(0.94, 1.0, k), h * 0.15, tint(FG, 0.45), v);
-
-    // The date under it.
-    let k = v.come(1.0);
-    let mut q = p.clone();
-    q.multiply_opacity(k * left);
-    let tm = now();
-    let date = format!("{}, {} {}", DAYS[tm.tm_wday.clamp(0, 6) as usize], tm.tm_mday, MONTHS[tm.tm_mon.clamp(0, 11) as usize]);
-    let y = cy + size * 0.5 + 10.0 + (1.0 - k) * 24.0;
-    let fs = mix(h * 0.026, h * 0.019, ask).max(12.0);
-    shaded(&q, pos2(mid, y), Align2::CENTER_TOP, &date, (fs * 2.0).round() / 2.0, FG);
+    let (y, fs) = head(&p, screen, v, (cy, size), ask, left, rise);
 
     // What came meanwhile: how many, from whom; never what.
     let rest = 1.0 - both(ask * 1.6);
@@ -282,6 +272,56 @@ pub fn draw(ui: &mut egui::Ui, v: &mut View, pics: &Pics, zoom: f32, main: bool,
     Place { at: pos2(mid, screen.top() + field + (1.0 - ask) * 34.0 + rise), k: ask * left }
 }
 
+/// The clock and the date under it, `at` so high and so big; returns the
+/// date's top and its size.
+fn head(p: &Painter, screen: Rect, v: &View, at: (f32, f32), ask: f32, left: f32, rise: f32) -> (f32, f32) {
+    let (cy, size) = at;
+    let (mid, h) = (screen.center().x, screen.height());
+    let k = v.come(0.0);
+    let mut q = p.clone();
+    q.multiply_opacity(k * left);
+    let accent = crate::theme::get().colors[1];
+    let tint = |c: Color32, a: f32| {
+        let m = |x: u8, y: u8| mix(x as f32, y as f32, a) as u8;
+        Color32::from_rgb(m(c.r(), accent.r()), m(c.g(), accent.g()), m(c.b(), accent.b()))
+    };
+    let cy = screen.top() + cy + (1.0 - k) * 30.0 + rise;
+    clock(&q, pos2(mid, cy), size * mix(0.94, 1.0, k), h * 0.15, tint(FG, 0.45), v);
+
+    // The date under it.
+    let k = v.come(1.0);
+    let mut q = p.clone();
+    q.multiply_opacity(k * left);
+    let tm = now();
+    let date = format!("{}, {} {}", DAYS[tm.tm_wday.clamp(0, 6) as usize], tm.tm_mday, MONTHS[tm.tm_mon.clamp(0, 11) as usize]);
+    let y = cy + size * 0.5 + 10.0 + (1.0 - k) * 24.0;
+    let fs = mix(h * 0.026, h * 0.019, ask).max(12.0);
+    shaded(&q, pos2(mid, y), Align2::CENTER_TOP, &date, (fs * 2.0).round() / 2.0, FG);
+
+    (y, fs)
+}
+
+/// The choice of a shell (src/select_ui.rs) is on the same wallpaper, blurred,
+/// under the same clock: `v.ask`: of the cards (0) or of the password (1),
+/// `v.keys`: with the keyboard up. Returns where the date ends.
+pub fn choice(ui: &mut egui::Ui, v: &View, pics: &Pics) -> f32 {
+    let p = ui.painter().clone();
+    let screen = ui.ctx().content_rect();
+    behind(&p, screen, v, pics, 1.0, 0.0);
+    let h = screen.height();
+    let (cy, size, _) = heights(h, 1.0, (h * KEYS, v.keys));
+    let (y, fs) = head(&p, screen, v, (cy * mix(0.8, 1.0, v.ask.max(v.keys)), size), 1.0, 1.0, 0.0);
+    y + fs * 1.3
+}
+
+/// About where the shell's keyboard begins.
+const KEYS: f32 = 0.52;
+
+/// Where the field is there; `up`: the keyboard.
+pub fn field(h: f32, up: f32) -> f32 {
+    heights(h, 1.0, (h * KEYS, up)).2
+}
+
 fn behind(p: &Painter, screen: Rect, v: &View, pics: &Pics, ask: f32, gone: f32) {
     let come = both(v.born.elapsed().as_secs_f32() / COME_BACK);
     let left = 1.0 - both(gone);
@@ -304,7 +344,7 @@ fn behind(p: &Painter, screen: Rect, v: &View, pics: &Pics, ask: f32, gone: f32)
     // It settles as it comes, and is a little closer when asked.
     let close = |k: f32| 1.0 + 0.05 * (1.0 - out(v.born.elapsed().as_secs_f32() / 1.0)) + 0.03 * k + 0.05 * both(gone);
     let soft = if pics.wall { ask } else { 1.0 };
-    let none = pics.sharp.is_none() && pics.soft.is_none() && pics.live.is_none();
+    let none = pics.sharp.is_none() && pics.soft.is_none() && (pics.live.is_none() || v.live < 1.0);
     if none {
         let mut mesh = egui::Mesh::default();
         let (a, b) = (Color32::from_rgb(26, 30, 46).gamma_multiply(here), Color32::from_rgb(9, 10, 15).gamma_multiply(here));
@@ -363,7 +403,7 @@ pub fn shaded(p: &Painter, at: Pos2, align: Align2, text: &str, size: f32, c: Co
 
 /// Buttons and what they do, side by side, their middle at `at`. No key: the
 /// fingerprint reader.
-fn hints(p: &Painter, at: Pos2, row: &[(&str, &str)]) {
+pub fn hints(p: &Painter, at: Pos2, row: &[(&str, &str)]) {
     const GAP: f32 = 26.0;
     let made: Vec<_> = row
         .iter()

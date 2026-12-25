@@ -91,8 +91,7 @@ struct View {
     born: Instant,
     /// Is one set at all?
     wall: bool,
-    /// The shells' pictures (ours is drawn).
-    icons: Vec<Option<egui::TextureHandle>>,
+    looks: Vec<Looks>,
     /// How much each thing has the focus, on its way.
     lit: Vec<f32>,
     last: Instant,
@@ -204,7 +203,7 @@ pub async fn run(ask: Option<String>) -> Result<()> {
         begun: false,
         born: Instant::now(),
         wall: crate::config::Config::load().wallpaper.is_some_and(|p| p.is_file()),
-        icons: Vec::new(),
+        looks: Vec::new(),
         lit: Vec::new(),
         last: Instant::now(),
         asking: false,
@@ -528,7 +527,7 @@ fn window(
         })
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let _ = ok.send(Ok(()));
-    w.view.icons = w.view.shells.iter().map(|s| Some(w.ctx.load_texture("shell", picture(s)?, egui::TextureOptions::LINEAR))).collect();
+    w.view.looks = w.view.shells.iter().map(|s| Looks::of(&w.ctx, s)).collect();
     let mut moving = true;
     loop {
         // At rest the clock still goes.
@@ -651,16 +650,84 @@ fn line(p: &Painter, at: Pos2, align: Align2, text: &str, size: f32, c: Color32,
     r
 }
 
-/// A shell's picture; None: ours, or one without: drawn.
-fn picture(s: &Shell) -> Option<egui::ColorImage> {
-    let names: &[&str] = match s.id.as_str() {
-        "gamescope-session" | "gamescope-session-steam" => &["steam", "steam_tray_mono"],
-        "plasma" | "plasmawayland" | "plasmax11" => &["start-here-kde-plasma", "start-here-kde", "plasma", "kde"],
-        "gnome" | "gnome-wayland" => &["org.gnome.Shell", "gnome-logo", "start-here-gnome"],
-        _ if s.ours() => &[],
-        id => &[id],
-    };
-    names.iter().find_map(|n| crate::icons::by_name(n, 128, None))
+/// What a shell is known by: words in its session's name, its mark
+/// (`shells/`, white), its colours from the upper left to the lower right.
+type Brand = (&'static [&'static str], Option<&'static str>, [u32; 2]);
+#[rustfmt::skip]
+const BRANDS: &[Brand] = &[
+    (&["plasma", "kde"], Some(include_str!("shells/kdeplasma.svg")), [0x2f_a8_ee, 0x15_4a_9c]),
+    // Its own picture comes with it.
+    (&["steam", "gamescope"], None, [0x2a_6f_a8, 0x10_1a_30]),
+    (&["unity"], Some(include_str!("shells/unity.svg")), [0xe9_54_20, 0x5e_27_50]),
+    (&["pop", "cosmic"], Some(include_str!("shells/popos.svg")), [0x48_b9_c7, 0x1d_56_6e]),
+    (&["gnome"], Some(include_str!("shells/gnome.svg")), [0x5b_8f_dc, 0x3b_2f_7a]),
+    (&["cinnamon"], Some(include_str!("shells/cinnamon.svg")), [0xe8_7a_3a, 0x8c_2c_1c]),
+    (&["mate"], Some(include_str!("shells/mate.svg")), [0x9a_da_5a, 0x3c_78_2c]),
+    (&["xfce"], Some(include_str!("shells/xfce.svg")), [0x1f_b4_e8, 0x0a_5a_80]),
+    (&["lxqt"], None, [0x2c_90_d8, 0x10_3a_66]),
+    (&["budgie"], None, [0x6b_ca_81, 0x2a_5f_8c]),
+    (&["deepin"], Some(include_str!("shells/deepin.svg")), [0x2c_a7_f8, 0x3a_3a_c0]),
+    (&["pantheon"], Some(include_str!("shells/elementary.svg")), [0x64_ba_ff, 0x2a_4c_7c]),
+    (&["niri"], Some(include_str!("shells/niri.svg")), [0xe0_5a_78, 0x6a_2a_70]),
+    (&["sway"], Some(include_str!("shells/sway.svg")), [0x68_b0_7a, 0x24_4c_4a]),
+    (&["i3"], Some(include_str!("shells/i3.svg")), [0x52_c0_ff, 0x1e_4e_78]),
+    (&["hyprland"], Some(include_str!("shells/hyprland.svg")), [0x40_d8_e0, 0x12_62_86]),
+];
+
+/// One not known: its own colours all the same, the same each time.
+const OTHERS: &[[u32; 2]] = &[[0x8a_74_e0, 0x3a_2c_70], [0xd0_70_a8, 0x5e_2a_58], [0x4a_b0_a0, 0x1c_4c_54], [0xc8_98_48, 0x5e_3c_24]];
+
+fn brand(id: &str) -> (Option<&'static str>, [u32; 2]) {
+    let id = id.to_lowercase();
+    match BRANDS.iter().find(|b| b.0.iter().any(|w| id.split(['-', '_', '.']).any(|p| p.starts_with(w)))) {
+        Some(b) => (b.1, b.2),
+        None => (None, OTHERS[id.bytes().map(usize::from).sum::<usize>() % OTHERS.len()]),
+    }
+}
+
+/// A shell's looks as textures.
+struct Looks {
+    /// Its mark; none: ours, or its first letter.
+    mark: Option<egui::TextureHandle>,
+    /// Its colours; ours lies on the theme's accent.
+    ground: egui::TextureHandle,
+}
+
+impl Looks {
+    fn of(ctx: &egui::Context, s: &Shell) -> Looks {
+        let (mark, [a, b]) = brand(&s.id);
+        let img = match mark {
+            _ if s.ours() => None,
+            Some(svg) => crate::icons::svg(svg.replacen("<svg", "<svg fill=\"#fff\"", 1).as_bytes(), 160),
+            None if a == BRANDS[1].2[0] => crate::icons::by_name("steam", 160, None),
+            None => crate::icons::by_name(&s.id, 160, None),
+        };
+        let load = |i: egui::ColorImage| ctx.load_texture("shell", i, egui::TextureOptions::LINEAR);
+        let ground = if s.ours() {
+            slope(|k| Color32::from_black_alpha((k * 150.0) as u8))
+        } else {
+            let of = |c: u32, by: u32| (c >> by & 255) as f32;
+            let at = |by: u32, k: f32| (of(a, by) + (of(b, by) - of(a, by)) * k).round() as u8;
+            slope(|k| Color32::from_rgb(at(16, k), at(8, k), at(0, k)))
+        };
+        Looks { mark: img.map(load), ground: load(ground) }
+    }
+
+    /// The ground in `r`, its corners round.
+    fn ground(&self, p: &Painter, r: Rect, round: f32, ours: bool, a: f32) {
+        if ours {
+            p.rect_filled(r, round, ACCENT.gamma_multiply(a));
+        }
+        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        p.add(egui::epaint::RectShape::filled(r, round, Color32::WHITE.gamma_multiply(a)).with_texture(self.ground.id(), uv));
+    }
+}
+
+/// A picture that goes from 0 in the upper left to 1 in the lower right.
+fn slope(c: impl Fn(f32) -> Color32) -> egui::ColorImage {
+    const N: usize = 64;
+    let px = (0..N * N).map(|i| c((i % N + i / N) as f32 / (2 * N - 2) as f32)).collect();
+    egui::ColorImage::new([N, N], px)
 }
 
 /// The cards: how wide, how high, on a screen so big (points) for so many.
@@ -704,7 +771,11 @@ fn draw(ui: &mut egui::Ui, v: &mut View) {
         let g = q.layout_no_wrap(s.name.clone(), FontId::proportional(20.0), FG);
         let y = (under + look::field(screen.height(), 0.0) - 28.0) / 2.0;
         let x = screen.center().x - (g.size().x + 42.0) / 2.0;
-        emblem(&q, s, v.icons.get(i).and_then(|t| t.as_ref()), pos2(x + 15.0, y), 30.0);
+        let c = pos2(x + 15.0, y);
+        if let Some(l) = v.looks.get(i) {
+            l.ground(&q, Rect::from_center_size(c, Vec2::splat(34.0)), 10.0, s.ours(), 1.0);
+        }
+        emblem(&q, s, v.looks.get(i), c, 20.0);
         look::shaded(&q, pos2(x + 42.0, y), Align2::LEFT_CENTER, &s.name, 20.0, FG);
     }
 
@@ -723,16 +794,19 @@ fn draw(ui: &mut egui::Ui, v: &mut View) {
         v.hits.push((r, Item::Shell(i)));
         x += size.x + GAP;
         let r = r.expand(lit * 4.0 - if pressed { 5.0 } else { 0.0 });
-        look::glass(&q, r, 22.0);
+        // A little of the wallpaper shows through, but for the chosen one.
+        if let Some(l) = v.looks.get(i) {
+            l.ground(&q, r, 22.0, s.ours(), 0.72 + 0.28 * lit);
+        }
+        q.rect_stroke(r, 22.0, Stroke::new(1.0, Color32::from_white_alpha(46)), StrokeKind::Inside);
         if lit > 0.0 {
-            q.rect_filled(r, 22.0, Color32::from_white_alpha((22.0 * lit) as u8));
             q.rect_stroke(r.expand(2.0), 24.0, Stroke::new(2.5, FOCUS.gamma_multiply(lit)), StrokeKind::Outside);
         }
         let first = v.prefs.default == s.id;
         let px = size.y * 0.36;
         let down = if first { 0.0 } else { size.y * 0.06 };
         let c = pos2(r.center().x, r.top() + down + size.y * 0.34);
-        emblem(&q, s, v.icons.get(i).and_then(|t| t.as_ref()), c, px);
+        emblem(&q, s, v.looks.get(i), c, px);
         line(&q, pos2(r.center().x, r.top() + down + size.y * 0.67), Align2::CENTER_CENTER, &s.name, (size.x * 0.1).clamp(13.0, 20.0), FG, r.width() - 20.0);
         if first {
             line(&q, pos2(r.center().x, r.top() + size.y * 0.84), Align2::CENTER_CENTER, "по умолчанию", 12.5, DIM, r.width() - 20.0);
@@ -780,9 +854,9 @@ fn draw(ui: &mut egui::Ui, v: &mut View) {
     }
 }
 
-/// A shell's picture, ours drawn; without one its first letter.
-fn emblem(p: &Painter, s: &Shell, pic: Option<&egui::TextureHandle>, c: Pos2, px: f32) {
-    match pic {
+/// A shell's mark, ours drawn; without one its first letter.
+fn emblem(p: &Painter, s: &Shell, looks: Option<&Looks>, c: Pos2, px: f32) {
+    match looks.and_then(|l| l.mark.as_ref()) {
         Some(t) => {
             p.image(t.id(), Rect::from_center_size(c, Vec2::splat(px)), Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
         }
@@ -982,6 +1056,18 @@ delegate_registry!(Window);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_by_their_marks() {
+        for id in ["plasma", "gnome-wayland", "cinnamon-wayland", "mate-wayland", "xfce-wayland", "sway", "niri", "cosmic", "pantheon-wayland", "deepin"] {
+            let svg = brand(id).0.unwrap_or_else(|| panic!("{id}: no mark"));
+            let img = crate::icons::svg(svg.replacen("<svg", "<svg fill=\"#fff\"", 1).as_bytes(), 64).expect(id);
+            let on = img.pixels.iter().filter(|c| c.a() > 128 && c.r() > 200).count();
+            assert!(on > 200, "{id}: {on} white of 4096");
+        }
+        assert_eq!(brand("gamescope-session-steam"), brand("gamescope-session"));
+        assert_eq!(brand("something"), brand("something"));
+    }
 
     #[test]
     fn the_cards_fit() {

@@ -174,20 +174,24 @@ fn file(icon: &str, px: u32, dirs: &[PathBuf], kinds: &[&str]) -> Option<PathBuf
 /// Premultiplied RGBA, `px` on a side. What it is, by what is inside: the
 /// tray's programs give files of no name to speak of.
 fn load(path: &Path, px: u32) -> Option<egui::ColorImage> {
-    let size = [px as usize, px as usize];
     let data = std::fs::read(path).ok()?;
     if path.extension().is_some_and(|e| e == "svg" || e == "svgz") || data.trim_ascii_start().starts_with(b"<") {
-        use resvg::{tiny_skia, usvg};
-        let tree = usvg::Tree::from_data(&data, &usvg::Options::default()).ok()?;
-        let s = tree.size();
-        let k = px as f32 / s.width().max(s.height());
-        let t = tiny_skia::Transform::from_scale(k, k)
-            .post_translate((px as f32 - s.width() * k) / 2.0, (px as f32 - s.height() * k) / 2.0);
-        let mut pm = tiny_skia::Pixmap::new(px, px)?;
-        resvg::render(&tree, t, &mut pm.as_mut());
-        return Some(egui::ColorImage::from_rgba_premultiplied(size, pm.data()));
+        return svg(&data, px);
     }
     Some(fit(image::load_from_memory(&data).ok()?, px))
+}
+
+/// An SVG in a square, `px` on a side.
+pub fn svg(data: &[u8], px: u32) -> Option<egui::ColorImage> {
+    use resvg::{tiny_skia, usvg};
+    let tree = usvg::Tree::from_data(data, &usvg::Options::default()).ok()?;
+    let s = tree.size();
+    let k = px as f32 / s.width().max(s.height());
+    let t = tiny_skia::Transform::from_scale(k, k)
+        .post_translate((px as f32 - s.width() * k) / 2.0, (px as f32 - s.height() * k) / 2.0);
+    let mut pm = tiny_skia::Pixmap::new(px, px)?;
+    resvg::render(&tree, t, &mut pm.as_mut());
+    Some(egui::ColorImage::from_rgba_premultiplied([px as usize, px as usize], pm.data()))
 }
 
 /// Into a square, `px` on a side.

@@ -61,3 +61,8 @@ install -m755 "$work/src/pad-shell/target/release/pad-shell-install" "$work/$top
 [ "$(grep -acF "$HOME" "$work/$top/pad-shell-install" || true)" = 0 ] || { echo "the installer names $HOME" >&2; exit 1; }
 tar -C "$work" --owner=0 --group=0 -cf "$out/$top.tar" "$top"
 (cd "$out" && sha256sum "$top.tar" > "$top.tar.sha256" && ls -lh "$top.tar")
+# For a release: get.sh asks for these names, whatever the version.
+mkdir -p "$out/release"
+ln -f "$out/$top.tar" "$out/release/pad-shell-installer.tar"
+install -m755 "$root/packaging/installer/get.sh" "$out/release/get.sh"
+(cd "$out/release" && sha256sum pad-shell-installer.tar > pad-shell-installer.tar.sha256)

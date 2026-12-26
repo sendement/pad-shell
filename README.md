@@ -1,0 +1,86 @@
+# pad-shell
+
+A shell for [Hyprland](https://hyprland.org) that is driven with a gamepad: on a
+handheld, on a TV, or on a laptop with a pad beside it. Mouse, keyboard and touch
+work too. Written in Rust.
+
+*По-русски — [ниже](#по-русски).*
+
+- **Two profiles**: Console, one program to a screen, for games and the sofa; and
+  PC, tiled windows with a dock. Open programs stay where they are.
+- **The Xbox (PS, Steam) button** opens the switcher of windows; held with another
+  button it is a shortcut for everything else. The game does not see it.
+- **Sticks** as a mouse, a finger on the touchscreen, or scrolling.
+- An on-screen keyboard, a control panel, docks, notifications, a lock opened by a
+  code of gamepad buttons, a finger or the password, which sudo takes too.
+- **Handhelds**: TDP, fans, charge limit, cores, a frame limit and a performance
+  overlay, the lights and the back buttons. Made and tried on the ROG Xbox Ally X.
+- Screen recording, updates, wallpapers, themes, a choice of shells at login.
+
+It is young. The interface is mostly in Russian for now.
+
+## Install
+
+Arch Linux or CachyOS, x86-64, as your own user:
+
+```sh
+curl -fsSL https://github.com/sendement/pad-shell/releases/latest/download/get.sh | bash
+```
+
+It downloads the installer, checks it and opens it: you choose what is wanted
+(the launcher [Lenta](https://github.com/sendement/lenta), the file manager
+[Polka](https://github.com/sendement/polka), the screenshots
+[kadr](https://github.com/sendement/kadr), Steam, logging in by itself, …) and see
+what will change before anything does. The system is brought up to date on the way
+(`pacman -Syu`). Rather look first? Read `packaging/installer/get.sh`, or take
+`pad-shell-installer.tar` from the
+[releases](https://github.com/sendement/pad-shell/releases), unpack it and run
+`./install.sh`.
+
+`./install.sh --text` asks in plain lines, `--yes` takes the suggested answers.
+
+To take it back: `pad-shell-setup --remove`, then `sudo pacman -Rs pad-shell`.
+
+## Build
+
+```sh
+sh packaging/fprint/build.sh         # once: libfprint for the Ally's reader
+bash packaging/installer/build.sh    # the packages and the installer, in dist/
+```
+
+or `cargo build --release --workspace` for the programs alone. How it all works is
+in [docs/SPEC.md](docs/SPEC.md) (in Russian).
+
+## По-русски
+
+Оболочка для Hyprland, которой управляют с геймпада: на портативке, на телевизоре
+или на ноутбуке. Мышь, клавиатура и сенсорный экран тоже работают.
+
+- **Два профиля**: «Консоль», одно приложение на экран, и «ПК», окна рядом и док.
+- **Кнопка Xbox (PS, Steam)** открывает список окон, а вместе с другой кнопкой
+  делает всё остальное. Игра её не видит.
+- **Стики** работают как мышь, палец на сенсорном экране или прокрутка.
+- Экранная клавиатура, панель управления, доки, уведомления, блокировка с кодом из
+  кнопок геймпада, отпечатком или паролем. Тот же код принимает и sudo.
+- **Портативки**: TDP, вентиляторы, предел заряда, ядра, ограничение кадров,
+  счётчик производительности, подсветка, задние кнопки. Сделано и проверено на
+  ROG Xbox Ally X.
+- Запись экрана, обновления, обои, темы, выбор оболочки при входе.
+
+Установка на Arch Linux или CachyOS, от своего пользователя:
+
+```sh
+curl -fsSL https://github.com/sendement/pad-shell/releases/latest/download/get.sh | bash
+```
+
+Установщик скачается, проверится и откроется. В нём можно выбрать, что ставить, и
+увидеть, что изменится, до начала работы. По пути обновится вся система
+(`pacman -Syu`). Вернуть как было: `pad-shell-setup --remove`, затем
+`sudo pacman -Rs pad-shell`.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). The package carries a build of
+[libfprint](https://gitlab.freedesktop.org/libfprint/libfprint) (LGPL 2.1 or later,
+`packaging/fprint/`), and the marks of other shells from
+[Simple Icons](https://simpleicons.org) (CC0); the marks belong to their projects.

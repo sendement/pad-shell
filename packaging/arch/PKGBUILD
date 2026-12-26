@@ -5,7 +5,7 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc="Gamepad-first shell for Hyprland: panel, docks, switcher, on-screen keyboard, lock"
 arch=('x86_64')
-license=('MIT')
+license=('MIT' 'LGPL-2.1-or-later')
 depends=(
   'hyprland' 'mesa' 'libglvnd' 'libxkbcommon' 'wayland' 'alsa-lib' 'gcc-libs' 'glibc'
   'polkit' 'libpulse' 'wireplumber' 'glib2' 'curl' 'fontconfig' 'iproute2' 'pciutils'
@@ -73,4 +73,6 @@ package() {
   done
   chmod 755 "$lib/frames/run"
   install -Dm644 ../LICENSE "$pkgdir/usr/share/licenses/pad-shell/LICENSE"
+  # (The library's own; how it is made from its sources: share/doc.)
+  install -Dm644 fprint/COPYING.libfprint "$pkgdir/usr/share/licenses/pad-shell/COPYING.libfprint"
 }

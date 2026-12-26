@@ -69,6 +69,11 @@ pub fn page(l: &Lang) -> Value {
     button("poweroff", true, l.t("Power off", "Выключение"), l.t("Power off", "Выключить"), lost);
     button("firmware", Path::new("/sys/firmware/efi").exists(), l.t("Restart into BIOS", "Перезагрузка в BIOS"), l.t("Restart", "Перезагрузить"),
         l.t("To the device's own settings", "В настройки самого устройства"));
+    // (More about them on a page of their own.)
+    if has_shells() && crate::select::shells().len() > 1 {
+        items.push(json!({ "type": "button", "id": format!("shell:{}", crate::select::CHOOSE), "label": l.t("Another shell", "Другая оболочка"), "text": l.t("Choose", "Выбрать"),
+            "hint": l.t("This shell closes, the choice comes up. Unsaved is lost", "Эта закроется, откроется выбор. Несохранённое пропадёт"), "danger": true }));
+    }
     items.push(json!({ "type": "header", "text": l.t("When nobody is about", "При бездействии") }));
     let cfg = Config::load();
     let mins = |v: &[u32]| -> Vec<Value> {

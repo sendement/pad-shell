@@ -169,6 +169,8 @@ struct View {
     pad: Option<String>,
     /// Told of the keyboard: there is no pad, or the keyboard was used last.
     keys: bool,
+    /// Other shells are there, and the choice of them.
+    others: bool,
     rows: Vec<Row>,
     windows: Vec<Row>,
     tried: Vec<bool>,
@@ -204,6 +206,7 @@ impl View {
             style,
             pad,
             keys,
+            others: crate::off::has_shells() && crate::select::shells().len() > 1,
             rows: Vec::new(),
             windows: Vec::new(),
             tried: Vec::new(),
@@ -975,6 +978,10 @@ fn looks(d: &Pen, v: &View) {
         }
     }
     d.text(80.0, 574.0, Align2::LEFT_CENTER, "Показать это знакомство снова: Настройки → Система → Об устройстве", 15.0, DIM);
+    if v.others {
+        let how = if v.keys { "" } else { ", или держите Xbox при включении" };
+        d.text(80.0, 598.0, Align2::LEFT_CENTER, &format!("Другая оболочка (Plasma, Steam…): Питание → Другая оболочка{how}"), 15.0, DIM);
+    }
 }
 
 #[cfg(test)]

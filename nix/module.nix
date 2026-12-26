@@ -114,11 +114,19 @@ in
       hardware.i2c.enable = mkDefault true;
 
       # Only where there is none yet: it is the user's to change.
-      systemd.user.tmpfiles.rules = [
-        "d %h/.config/hypr 0755 - - -"
-        "C %h/.config/hypr/hyprland.lua 0644 - - - ${hyprland}"
-        "C %h/.config/hypr/pad-shell.lua 0644 - - - ${cfg.package}/share/pad-shell/pad-shell.lua"
-      ];
+      # tmpfiles would do, but it calls a copy of root's file a failure.
+      systemd.user.services.pad-shell-config = {
+        description = "pad-shell's first settings for Hyprland";
+        wantedBy = [ "default.target" ];
+        before = [ "default.target" ];
+        unitConfig.ConditionUser = "!@system";
+        serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
+        script = ''
+          d="$HOME/.config/hypr"; mkdir -p "$d"
+          [ -e "$d/hyprland.lua" ] || install -m644 ${hyprland} "$d/hyprland.lua"
+          [ -e "$d/pad-shell.lua" ] || install -m644 ${cfg.package}/share/pad-shell/pad-shell.lua "$d/pad-shell.lua"
+        '';
+      };
     }
 
     (mkIf cfg.apps (

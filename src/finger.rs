@@ -409,6 +409,13 @@ pub struct Fingers {
     seen: Option<SystemTime>,
 }
 
+/// Has the file changed since it was last `seen`? One that is not there (a
+/// new system) stays the same too: a reading anew lifts the fingers.
+fn news(seen: &mut Option<SystemTime>, mtime: Option<SystemTime>) -> bool {
+    let now = Some(mtime.unwrap_or(SystemTime::UNIX_EPOCH));
+    std::mem::replace(seen, now) != now
+}
+
 fn make_touch() -> Result<VirtualDevice> {
     let mut keys = AttributeSet::<KeyCode>::new();
     for k in [KeyCode::BTN_TOUCH, KeyCode::BTN_TOOL_FINGER, KeyCode::BTN_TOOL_DOUBLETAP] {
@@ -744,12 +751,10 @@ impl Fingers {
     pub fn reload(&mut self) {
         let Some(s) = self.setup.clone() else { return };
         let path = crate::config::path();
-        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        if self.seen.is_some() && mtime == self.seen {
+        let first = self.seen.is_none();
+        if !news(&mut self.seen, std::fs::metadata(&path).and_then(|m| m.modified()).ok()) {
             return;
         }
-        let first = self.seen.is_none();
-        self.seen = mtime.or(Some(SystemTime::UNIX_EPOCH));
         let cfg = Config::load();
         self.speed = cfg.finger_speed.clamp(100.0, 10000.0) * s.pace();
         self.curve = cfg.finger_curve.clamp(0.5, 4.0);
@@ -1217,6 +1222,16 @@ impl Fingers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_that_are_not_there_do_not_change() {
+        let (mut seen, t) = (None, SystemTime::now());
+        assert!(news(&mut seen, None));
+        assert!(!news(&mut seen, None));
+        assert!(news(&mut seen, Some(t)));
+        assert!(!news(&mut seen, Some(t)));
+        assert!(news(&mut seen, None));
+    }
 
     #[test]
     fn a_thumb_that_slips_aside_still_scrolls() {

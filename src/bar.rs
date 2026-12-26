@@ -594,10 +594,14 @@ fn devices() -> Vec<Device> {
     // For trying the looks: UPower's answer out of a file.
     let text = match std::env::var_os("PAD_SHELL_FAKE_UPOWER") {
         Some(f) => std::fs::read_to_string(f).unwrap_or_default(),
-        None => match std::process::Command::new("upower").arg("-d").output() {
-            Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
-            Err(_) => return Vec::new(),
-        },
+        None => {
+            // Not `upower -d`: that asks for the critical action as well, and
+            // each time the daemon complains of it in the journal.
+            let ask = |args: &[&str]| std::process::Command::new("upower").args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+            let Ok(all) = ask(&["-e"]) else { return Vec::new() };
+            let gear = all.lines().map(str::trim).filter(|p| p.starts_with('/') && !p.contains("/line_power_") && !p.contains("/battery_BAT") && !p.ends_with("/DisplayDevice"));
+            gear.map(|p| format!("Device: {p}\n{}\n", ask(&["-i", p]).unwrap_or_default())).collect()
+        }
     };
     let list = parse_devices(&text);
     pairs(list, |path| set_of(path))

@@ -94,9 +94,9 @@ else printf '\n\033[1mpad-shell\033[0m → %s\n' "$name"; fi
 # ---------------------------------------------------------------- what is wanted
 pkgs=(
     hyprland xorg-xwayland xdg-desktop-portal-hyprland xdg-desktop-portal-gtk qt6-wayland polkit
-    pipewire pipewire-audio pipewire-pulse pipewire-alsa wireplumber
+    pipewire pipewire-audio pipewire-pulse pipewire-alsa wireplumber rtkit
     networkmanager bluez bluez-utils upower brightnessctl
-    kitty noto-fonts noto-fonts-emoji pacman-contrib mesa vulkan-icd-loader
+    kitty noto-fonts noto-fonts-emoji pacman-contrib fakeroot mesa vulkan-icd-loader
 )
 # Something else may do its part already.
 pacman -T power-profiles-daemon >/dev/null && prof= || prof=1

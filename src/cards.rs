@@ -345,8 +345,7 @@ fn kind_word(kind: &str) -> &'static str {
 
 /// Bluetooth audio by its name: the codec it plays with.
 fn codecs() -> HashMap<String, String> {
-    let out = std::process::Command::new("pactl").args(["-f", "json", "list", "sinks"]).output();
-    let v: serde_json::Value = out.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default();
+    let v = crate::outs::listed();
     v.as_array()
         .into_iter()
         .flatten()

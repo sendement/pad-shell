@@ -103,6 +103,7 @@ in
         pulseaudio
         xdg-user-dirs
         xdg-utils
+        xrdb
         hicolor-icon-theme
         adwaita-icon-theme
       ]);
@@ -134,6 +135,8 @@ in
         kadr = pkgs.callPackage ./kadr.nix { };
       in
       {
+        # Libraries into a Steam game's prefix, from Lenta's menu; only where Steam is.
+        programs.steam.protontricks.enable = mkDefault true;
         environment.systemPackages = [ (pkgs.callPackage ./lenta.nix { }) (pkgs.callPackage ./polka.nix { }) kadr ];
         # It reads the picture being shown; without this Kadr takes it another way.
         security.wrappers.kadr-kms = { source = "${kadr}/libexec/kadr-kms"; capabilities = "cap_sys_admin+ep"; owner = "root"; group = "root"; };

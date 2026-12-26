@@ -138,6 +138,9 @@ esac
 [ ${#vk[@]} -gt 0 ] || vk=(vulkan-swrast)
 pkgs+=("${vk[@]}")
 
+# Libraries into a Steam game's prefix, from Lenta's menu too.
+if has steam || has steam-jupiter-stable; then pkgs+=(protontricks); fi
+
 # Everything of the base, before what is chosen.
 base=("${pkgs[@]}")
 own=()
@@ -160,7 +163,7 @@ multilib= steam=
 if has steam || has steam-jupiter-stable; then [ -z "$list" ] || echo "done|steam"
 elif ask steam y "Install Steam too?" "Поставить и Steam?"; then steam=y; fi
 if [ -n "$steam" ]; then
-    pkgs+=(steam)
+    pkgs+=(steam protontricks)
     for v in "${vk[@]}"; do case "$v" in nvidia-utils) pkgs+=(lib32-nvidia-utils) ;; *) pkgs+=("lib32-$v") ;; esac; done
     pacman-conf --repo-list | grep -qx multilib || multilib=1
 fi

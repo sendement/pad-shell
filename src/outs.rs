@@ -92,6 +92,43 @@ fn sinks(all: &Value, inputs: &Value) -> Vec<Sink> {
     out
 }
 
+/// What pactl 17.0 writes in its JSON for any text beyond ASCII.
+const LOST: &str = "(null)";
+
+/// The sinks, by pactl.
+pub fn listed() -> Value {
+    let ask = |a: &[&str]| {
+        let out = std::process::Command::new("pactl").args(a).env("LC_ALL", "C").stderr(std::process::Stdio::null()).output();
+        out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+    };
+    let text = ask(&["-f", "json", "list", "sinks"]);
+    let mut all = serde_json::from_str(&text).unwrap_or_default();
+    if text.contains(LOST) {
+        found(&mut all, &ask(&["list", "sinks"]));
+    }
+    all
+}
+
+/// Puts back the texts lost in the JSON: the plain list has them whole.
+fn found(all: &mut Value, plain: &str) {
+    let lost = |v: &Value| v.as_str() == Some(LOST);
+    for block in plain.split("Sink #").skip(1) {
+        let index = block.lines().next().and_then(|l| l.trim().parse::<u64>().ok());
+        let Some(sink) = all.as_array_mut().into_iter().flatten().find(|v| index.is_some() && v["index"].as_u64() == index) else { continue };
+        let after = |start: &str| block.lines().find_map(|l| l.trim_start().strip_prefix(start));
+        if lost(&sink["description"]) {
+            sink["description"] = after("Description: ").unwrap_or_default().into();
+        }
+        for p in sink["ports"].as_array_mut().into_iter().flatten().filter(|p| lost(&p["description"])) {
+            let line = after(&format!("{}: ", p["name"].as_str().unwrap_or_default())).unwrap_or_default();
+            p["description"] = line.rsplit_once(" (type: ").map_or(line, |(text, _)| text).into();
+        }
+        for (key, v) in sink["properties"].as_object_mut().into_iter().flatten().filter(|(_, v)| lost(v)) {
+            *v = after(&format!("{key} = ")).unwrap_or_default().trim_matches('"').into();
+        }
+    }
+}
+
 /// What a real sink is called: its port where it has a few ("Динамики",
 /// "Наушники"), else its device.
 fn plain(s: &Sink) -> String {
@@ -130,8 +167,8 @@ fn rows_of(list: &[Sink], default: &str) -> Vec<Row> {
 }
 
 fn read() -> (Vec<Sink>, String) {
-    let j = |a: &[&str]| serde_json::from_str::<Value>(&net::run("pactl", a)).unwrap_or_default();
-    let list = sinks(&j(&["-f", "json", "list", "sinks"]), &j(&["-f", "json", "list", "sink-inputs"]));
+    let inputs = serde_json::from_str(&net::run("pactl", &["-f", "json", "list", "sink-inputs"])).unwrap_or_default();
+    let list = sinks(&listed(), &inputs);
     (list, net::run("pactl", &["get-default-sink"]).trim().to_owned())
 }
 
@@ -295,6 +332,22 @@ mod tests {
         }
         let inputs = json!([{ "index": 7, "sink": filter_into, "properties": { "node.group": "filter-chain-2142-29" } }, { "index": 8, "sink": 37, "properties": {} }]);
         (sinks, inputs)
+    }
+
+    #[test]
+    fn names_pactl_lost_are_found() {
+        let mut all = json!([{ "index": 63, "name": "alsa", "description": "(null)", "active_port": "analog-output-speaker",
+            "ports": [{ "name": "analog-output-speaker", "description": "(null)", "type": "Speaker" }, { "name": "hp", "description": "Phones", "type": "Headphones" }],
+            "properties": { "device.profile.description": "(null)", "node.nick": "ALC294" } }]);
+        let plain = "Sink #6\n\tDescription: Не тот\nSink #63\n\tState: RUNNING\n\tDescription: Ryzen Аналоговый стерео\n\tPorts:\n\t\t\
+            analog-output-speaker: Динамики (левый) (type: Speaker, priority: 10000)\n\t\thp: Phones (type: Headphones)\n\tProperties:\n\t\t\
+            device.profile.description = \"Аналоговый стерео\"\n";
+        found(&mut all, plain);
+        assert_eq!(all[0]["description"], "Ryzen Аналоговый стерео");
+        assert_eq!(all[0]["ports"][0]["description"], "Динамики (левый)");
+        assert_eq!(all[0]["ports"][1]["description"], "Phones");
+        assert_eq!(all[0]["properties"]["device.profile.description"], "Аналоговый стерео");
+        assert_eq!(all[0]["properties"]["node.nick"], "ALC294");
     }
 
     #[test]

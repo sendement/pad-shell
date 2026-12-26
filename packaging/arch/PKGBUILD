@@ -9,7 +9,7 @@ license=('MIT' 'LGPL-2.1-or-later')
 depends=(
   'hyprland' 'mesa' 'libglvnd' 'libxkbcommon' 'wayland' 'alsa-lib' 'gcc-libs' 'glibc'
   'polkit' 'libpulse' 'wireplumber' 'glib2' 'curl' 'fontconfig' 'iproute2' 'pciutils'
-  'libnotify' 'ffmpeg' 'libva' 'xdg-user-dirs' 'xdg-utils' 'nftables'
+  'libnotify' 'ffmpeg' 'libva' 'xdg-user-dirs' 'xdg-utils' 'nftables' 'xorg-xrdb'
 )
 optdepends=(
   'lenta: the game launcher on the first desktop'

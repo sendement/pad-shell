@@ -4,7 +4,9 @@
 #   pad-shell-setup              ask and do
 #   pad-shell-setup --yes        the suggested answers, no questions
 #   … --with a,b --without c     answers given beforehand: hypr login code
-#                                power fprint pads steamfix network
+#                                nofinger power fprint pads steamfix network
+#   pad-shell-setup --list       what it would ask here, for the installer's
+#                                screens; nothing is changed
 #   pad-shell-setup --remove     take back what it did (the package stays)
 # It can be run again: what is done already stays as it is.
 set -euo pipefail
@@ -13,8 +15,9 @@ lib=/usr/lib/pad-shell share=/usr/share/pad-shell state=/var/lib/pad-shell-setup
 
 case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in ru*) ru=1 ;; *) ru= ;; esac
 t() { if [ -n "$ru" ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
-say() { printf '  %s\n' "$(t "$1" "$2")"; }
-head_() { printf '\n\033[1m%s\033[0m\n' "$(t "$1" "$2")"; }
+list=
+say() { [ -n "$list" ] || printf '  %s\n' "$(t "$1" "$2")"; }
+head_() { [ -n "$list" ] || printf '\n\033[1m%s\033[0m\n' "$(t "$1" "$2")"; }
 die() { printf '\033[31m%s\033[0m\n' "$(t "$1" "$2")" >&2; exit 1; }
 
 # ---------------------------------------------------------------- root's part
@@ -103,14 +106,20 @@ me=$(id -un)
 hypr=${XDG_CONFIG_HOME:-$HOME/.config}/hypr
 mark='-- pad-shell-setup'
 
+# Something to know that is not asked about.
+warn() { if [ -n "$list" ]; then printf 'warn|%s\n' "$(t "$1" "$2")"; else say "$1" "$2"; fi; }
+# It is set up already: done <name> <en> <ru>
+done_() { if [ -n "$list" ]; then echo "done|$1"; else say "$2" "$3"; fi; }
+
 yes= remove= with=, without=,
 while [ $# -gt 0 ]; do
     case "$1" in
     --yes | -y) yes=1 ;;
     --remove) remove=1 ;;
+    --list) list=1 ;;
     --with) with=",${2:-},"; shift ;;
     --without) without=",${2:-},"; shift ;;
-    -h | --help) sed -n '2,10s/^# \{0,1\}//p' "$0"; exit ;;
+    -h | --help) sed -n '2,12s/^# \{0,1\}//p' "$0"; exit ;;
     *) die "Unknown: $1" "Не понимаю: $1" ;;
     esac
     shift
@@ -130,6 +139,7 @@ fi
 # ask <name> <y|n suggested> <en> <ru>
 ask() {
     local a hint
+    if [ -n "$list" ]; then echo "ask|$1|$2|$how_"; [ "$2" = y ]; return; fi
     case "$with" in *",$1,"*) return 0 ;; esac
     case "$without" in *",$1,"*) return 1 ;; esac
     if [ -n "$yes" ] || [ ! -t 0 ]; then [ "$2" = y ]; return; fi
@@ -141,7 +151,11 @@ ask() {
     done
 }
 on() { systemctl is-enabled --quiet "$1" 2>/dev/null; }
-has() { pacman -Qq "$1" >/dev/null 2>&1; }
+has() {
+    # The installer brings these before this runs.
+    [ -z "$list" ] || case "$1" in sddm | networkmanager | fprintd) return 0 ;; esac
+    pacman -Qq "$1" >/dev/null 2>&1
+}
 
 dmi=$(cat /sys/class/dmi/id/product_name /sys/class/dmi/id/board_name 2>/dev/null | tr '\n' ' ' || true)
 handheld=n
@@ -149,15 +163,15 @@ case "$(cat /sys/class/dmi/id/chassis_type 2>/dev/null || true)" in 11 | 30) han
 case "$dmi" in *"ROG Ally"* | *"ROG Xbox Ally"* | *Jupiter* | *Galileo* | *"Legion Go"* | *"Claw"*) handheld=y ;; esac
 ally=; case "$dmi" in *"ROG Ally"* | *"ROG Xbox Ally"*) ally=1 ;; esac
 
-todo=()
-printf '\n\033[1mpad-shell\033[0m  %s\n' "$dmi"
+todo=() how_=
+head_ "pad-shell  $dmi" "pad-shell  $dmi"
 if [ -e "$HOME/.local/bin/pad-shell" ] || [ -e "$HOME/.config/systemd/user/pad-shell.service" ]; then
-    say "An older pad-shell installed by hand is in your home folder and goes before the package: ~/.local/bin/pad-shell, ~/.config/systemd/user/pad-shell*.service. Remove those to use the package." \
+    warn "An older pad-shell installed by hand is in your home folder and goes before the package: ~/.local/bin/pad-shell, ~/.config/systemd/user/pad-shell*.service. Remove those to use the package." \
         "В домашней папке есть pad-shell, поставленный вручную, он важнее пакета: ~/.local/bin/pad-shell, ~/.config/systemd/user/pad-shell*.service. Уберите их, чтобы работал пакет."
 fi
 
 id -nG "$me" | tr ' ' '\n' | grep -qx input || todo+=(group:input)
-id -nG "$me" | tr ' ' '\n' | grep -qx wheel || say "You are not in the group wheel: power settings and the gamepad code will not work for you." "Вас нет в группе wheel: настройки питания и код с геймпада работать не будут."
+id -nG "$me" | tr ' ' '\n' | grep -qx wheel || warn "You are not in the group wheel: power settings and the gamepad code will not work for you." "Вас нет в группе wheel: настройки питания и код с геймпада работать не будут."
 
 head_ "Hyprland" "Hyprland"
 cfg=$hypr/hyprland.lua how=
@@ -165,19 +179,23 @@ layout=$(localectl status 2>/dev/null | sed -n 's/^ *X11 Layout: *//p' || true)
 [ -n "$layout" ] && [ "$layout" != "(unset)" ] || layout=us
 if [ -n "$ru" ] && [ "$layout" = us ]; then layout=us,ru; fi
 if [ -f "$cfg" ] && grep -q 'pad-shell' "$cfg"; then
-    say "The config starts pad-shell already." "Конфиг уже запускает pad-shell."
+    done_ hypr "The config starts pad-shell already." "Конфиг уже запускает pad-shell."
 elif [ -f "$cfg" ] && ! grep -qiE '^[^-]*autogenerated' "$cfg"; then
     say "You have a config of your own: a few lines are added at its end, a copy is kept. Take other bars, launchers and notification programs out of its autostart yourself." \
         "У вас свой конфиг: в конец добавятся несколько строк, копия сохранится. Другие панели, меню и программы уведомлений уберите из автозапуска сами."
+    how_=add
     ! ask hypr y "Add pad-shell to it?" "Добавить в него pad-shell?" || how=add
 elif [ -f "$hypr/hyprland.conf" ] && [ ! -f "$cfg" ] && ! grep -qiE '^[^#]*autogenerated' "$hypr/hyprland.conf"; then
     say "You have a config in the old format (hyprland.conf). pad-shell needs hyprland.lua, and with it Hyprland no longer reads the old one (the file stays)." \
         "У вас конфиг в старом формате (hyprland.conf). pad-shell нужен hyprland.lua, а с ним Hyprland старый уже не читает (сам файл останется)."
+    how_=old
     ! ask hypr n "Make a new hyprland.lua for pad-shell?" "Создать новый hyprland.lua для pad-shell?" || how=new
 else
+    how_=new
     ! ask hypr y "Write a config for pad-shell?" "Записать конфиг для pad-shell?" || how=new
 fi
 
+how_=
 head_ "Login" "Вход в систему"
 dm=
 for d in sddm plasmalogin gdm greetd lightdm ly lxdm; do if on "$d.service"; then dm=$d; break; fi; done
@@ -186,7 +204,7 @@ case "$dm" in
 sddm | plasmalogin | none)
     target=$dm; [ "$dm" != none ] || target=sddm
     if [ -e "$(login_conf $target)" ]; then
-        say "Logging in by itself is on already." "Автоматический вход уже включён."
+        done_ login "Logging in by itself is on already." "Автоматический вход уже включён."
     else
         say "The system can log $me in by itself, straight into pad-shell. Then nobody is asked for a password at start-up." \
             "Система может сама входить под $me сразу в pad-shell. Тогда при включении пароль не спрашивается."
@@ -195,29 +213,29 @@ sddm | plasmalogin | none)
     [ "$dm" != none ] || todo+=(dm:sddm)
     ;;
 "") say "No login manager: start it from a console with pad-shell-select, or install sddm and run this again." "Менеджера входа нет: запускайте из консоли командой pad-shell-select или поставьте sddm и запустите настройку снова." ;;
-*) say "$dm stays as it is: choose the session «pad-shell» in it." "$dm остаётся как есть: выберите в нём сеанс «pad-shell»." ;;
+*) warn "$dm stays as it is: choose the session «pad-shell» in it." "$dm остаётся как есть: выберите в нём сеанс «pad-shell»." ;;
 esac
 if [ -e /usr/share/wayland-sessions/gamescope-session.desktop ] && [ ! -e /usr/local/bin/steamos-session-select ]; then todo+=(gamemode); fi
 
 head_ "Password by gamepad" "Пароль с геймпада"
 if [ -e /etc/pam.d/sudo ] && grep -q pad-shell-code /etc/pam.d/sudo; then
-    say "Installed already." "Уже установлено."
+    done_ code "Installed already." "Уже установлено."
 else
     say "sudo and system windows can take a code of gamepad buttons. One line goes into /etc/pam.d/sudo and polkit-1, before the password; the password works as before, copies are kept. The code itself is set in the settings." \
         "sudo и системные окна могут принимать код из кнопок геймпада. В /etc/pam.d/sudo и polkit-1 добавится по строке перед паролем; пароль работает как раньше, копии сохранятся. Сам код задаётся в настройках."
     ! ask code $handheld "Install it?" "Установить?" || todo+=(code)
 fi
 if [ -r /etc/pam.d/sudo ] && grep -q 'pam_fprintd\.so.*chwd-fprintd' /etc/pam.d/sudo; then
-    case " ${todo[*]} $(grep -c pad-shell-code /etc/pam.d/sudo || true) " in *" code "* | *" 1 "*)
+    case " ${todo[*]} ${list:+code} $(grep -c pad-shell-code /etc/pam.d/sudo || true) " in *" code "* | *" 1 "*)
         say "CachyOS makes sudo wait for a finger before anything else, 30 seconds. pad-shell takes the finger itself, beside the code." \
             "В CachyOS sudo сначала 30 секунд ждёт палец. pad-shell сам принимает палец вместе с кодом."
-        ! ask fprint y "Remove that line?" "Убрать эту строку?" || todo+=(nofinger) ;;
+        ! ask nofinger y "Remove that line?" "Убрать эту строку?" || todo+=(nofinger) ;;
     esac
 fi
 
 head_ "Hardware" "Железо"
 if on pad-shell-power.socket; then
-    say "Power settings: on already." "Настройки питания: уже включены."
+    done_ power "Power settings: on already." "Настройки питания: уже включены."
 else
     ! ask power y "Power settings from the panel (TDP, fans, charge limit; for the group wheel)?" "Настройки питания из панели (TDP, вентиляторы, предел заряда; для группы wheel)?" || todo+=(power)
 fi
@@ -226,11 +244,11 @@ if [ -n "$ally" ] && has inputplumber && [ "$(systemctl is-enabled inputplumber.
     ! ask pads y "Turn InputPlumber off?" "Отключить InputPlumber?" || todo+=(nopads)
 fi
 if on hhd.service || systemctl is-active --quiet "hhd@$me.service" 2>/dev/null; then
-    say "Handheld Daemon is on: it may hide the gamepad from pad-shell or set the power against it." "Включён Handheld Daemon: он может прятать геймпад от pad-shell и перебивать настройки питания."
+    warn "Handheld Daemon is on: it may hide the gamepad from pad-shell or set the power against it." "Включён Handheld Daemon: он может прятать геймпад от pad-shell и перебивать настройки питания."
 fi
 if grep -qs 1c7a /sys/bus/usb/devices/*/idVendor && for d in /sys/bus/usb/devices/*/; do [ "$(cat "$d/idVendor" 2>/dev/null || true):$(cat "$d/idProduct" 2>/dev/null || true)" != 1c7a:0588 ] || break; false; done; then
     if [ -e /etc/systemd/system/fprintd.service.d/pad-shell.conf ]; then
-        say "Fingerprint reader: set up already." "Сканер отпечатков: уже настроен."
+        done_ fprint "Fingerprint reader: set up already." "Сканер отпечатков: уже настроен."
     elif has fprintd; then
         say "This fingerprint reader needs a libfprint the distribution does not have yet; it comes with the package and only fprintd uses it." \
             "Этому сканеру отпечатков нужна libfprint, которой в дистрибутиве ещё нет; она идёт в пакете, пользуется ею только fprintd."
@@ -250,6 +268,7 @@ done
 if has networkmanager && ! on NetworkManager.service; then
     other=
     for s in iwd systemd-networkd dhcpcd connman netctl; do if on $s.service; then other=$s; break; fi; done
+    how_=$other
     if [ -z "$other" ]; then
         todo+=(enable:NetworkManager.service)
     else
@@ -259,6 +278,8 @@ if has networkmanager && ! on NetworkManager.service; then
         ! ask network n "Turn NetworkManager on beside it?" "Включить NetworkManager рядом с ним?" || todo+=(enable:NetworkManager.service)
     fi
 fi
+
+[ -z "$list" ] || exit 0
 
 # ---------------------------------------------------------------- doing it
 head_ "Setting up" "Настраиваю"

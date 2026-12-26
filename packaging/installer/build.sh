@@ -55,5 +55,9 @@ done
 rmdir $at
 (cd "$work/$top/packages" && sha256sum -- *.pkg.tar.zst > SHA256SUMS)
 install -m755 "$root/packaging/installer/install.sh" "$work/$top/install.sh"
+# (Asked before the package is there.)
+install -m755 "$root/packaging/pad-shell-setup" "$work/$top/pad-shell-setup"
+install -m755 "$work/src/pad-shell/target/release/pad-shell-install" "$work/$top/pad-shell-install"
+[ "$(grep -acF "$HOME" "$work/$top/pad-shell-install" || true)" = 0 ] || { echo "the installer names $HOME" >&2; exit 1; }
 tar -C "$work" --owner=0 --group=0 -cf "$out/$top.tar" "$top"
 (cd "$out" && sha256sum "$top.tar" > "$top.tar.sha256" && ls -lh "$top.tar")

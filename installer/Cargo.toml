@@ -1,0 +1,12 @@
+[package]
+name = "pad-shell-install"
+version = "0.1.0"
+edition = "2024"
+description = "The installer's screens: what is wanted, how it goes; the work is install.sh's"
+
+[dependencies]
+anyhow = "1.0.105"
+evdev = "0.13.2"
+libc = "0.2.191"
+ratatui = "0.30"
+zeroize = "1"

@@ -342,7 +342,7 @@ fn nav(l: &Lang) -> Value {
                      "value": match Config::load().autostart.len() { 0 => String::new(), n => n.to_string() } })),
         Some(json!({ "page": crate::storage::PAGE, "label": l.t("Memory and disk", "Память и диск"), "icon": "settings", "group": system })),
         crate::off::has_shells().then(|| json!({ "page": crate::off::SHELLS, "label": l.t("Shells", "Оболочки"), "icon": "sliders", "group": system })),
-        Some(json!({ "page": crate::updates::PAGE, "label": l.t("Updates", "Обновления"), "icon": "about", "group": system, "value": crate::updates::nav_value(l) })),
+        crate::updates::here().then(|| json!({ "page": crate::updates::PAGE, "label": l.t("Updates", "Обновления"), "icon": "about", "group": system, "value": crate::updates::nav_value(l) })),
         Some(json!({ "page": crate::backup::PAGE, "label": l.t("Backup", "Резервная копия"), "icon": "settings", "group": system })),
         Some(json!({ "page": "code", "label": l.t("Security", "Безопасность"), "icon": "about", "group": system })),
         Some(json!({ "page": "system", "label": l.t("About", "Об устройстве"), "icon": "about", "group": system })),

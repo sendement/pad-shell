@@ -581,10 +581,17 @@ pub(crate) fn fonted() -> egui::Context {
     ctx
 }
 
+/// fontconfig's index: the face in the file, and over it (from bit 16) the
+/// named style of a variable font. True: there is one.
+fn face(index: &str) -> (u32, bool) {
+    let n: u32 = index.trim().parse().unwrap_or(0);
+    (n & 0xffff, n >> 16 != 0)
+}
+
 pub(crate) fn fonts(ctx: &egui::Context) {
-    static FOUND: std::sync::OnceLock<Vec<(String, &'static [u8], u32)>> = std::sync::OnceLock::new();
+    static FOUND: std::sync::OnceLock<Vec<(String, &'static [u8], u32, bool)>> = std::sync::OnceLock::new();
     let found = FOUND.get_or_init(|| {
-        let mut out: Vec<(String, &'static [u8], u32)> = Vec::new();
+        let mut out: Vec<(String, &'static [u8], u32, bool)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for (name, pattern) in [
             ("symbols", ":charset=232b 21e7 23ce"),
@@ -605,7 +612,7 @@ pub(crate) fn fonts(ctx: &egui::Context) {
             };
             let text = String::from_utf8_lossy(&out_.stdout);
             let mut lines = text.lines();
-            let (Some(file), index) = (lines.next(), lines.next().and_then(|i| i.parse().ok()).unwrap_or(0)) else {
+            let (Some(file), (index, named)) = (lines.next(), face(lines.next().unwrap_or_default())) else {
                 continue;
             };
             // Outlines only (no bitmap fonts), each file once.
@@ -614,14 +621,18 @@ pub(crate) fn fonts(ctx: &egui::Context) {
                 continue;
             }
             let Ok(bytes) = std::fs::read(file) else { continue };
-            out.push((name.to_owned(), Vec::leak(bytes), index));
+            out.push((name.to_owned(), Vec::leak(bytes), index, named));
         }
         out
     });
     let mut defs = egui::FontDefinitions::default();
-    for (name, bytes, index) in found {
+    for (name, bytes, index, named) in found {
         let mut data = egui::FontData::from_static(bytes);
         data.index = *index;
+        // By itself Noto's variable CJK font is at its thinnest.
+        if *named {
+            data.tweak.coords.push("wght", 400.0);
+        }
         defs.font_data.insert(name.clone(), data.into());
         defs.families.entry(egui::FontFamily::Proportional).or_default().push(name.clone());
         defs.families.entry(egui::FontFamily::Monospace).or_default().push(name.clone());
@@ -1711,3 +1722,13 @@ impl wayland_client::Dispatch<ZwpInputMethodV2, ()> for Osk {
     }
 }
 delegate_noop!(Osk: ZwpVirtualKeyboardV1);
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_variable_font_s_style_is_not_its_face() {
+        assert_eq!(super::face("1"), (1, false));
+        assert_eq!(super::face("262145"), (1, true));
+        assert_eq!(super::face(""), (0, false));
+    }
+}

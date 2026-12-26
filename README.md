@@ -41,6 +41,24 @@ what will change before anything does. The system is brought up to date on the w
 
 To take it back: `pad-shell-setup --remove`, then `sudo pacman -Rs pad-shell`.
 
+### NixOS
+
+There is a flake with a module. In your own `flake.nix`:
+
+```nix
+inputs.pad-shell.url = "github:sendement/pad-shell";
+inputs.pad-shell.inputs.nixpkgs.follows = "nixpkgs";
+# … and among the modules of the system:
+pad-shell.nixosModules.default
+{ programs.pad-shell = { enable = true; user = "alice"; }; }
+```
+
+It brings Hyprland, SDDM with the pad-shell session, NetworkManager, sound and the
+companions. More: `autoLogin`, `apps`, `gamepadCode`, `power`, `steamNotifications`,
+`allyFingerprint` (see `nix/module.nix`). `~/.config/hypr/hyprland.lua` is written
+only where there is none. Updates and memory compression are the system's own
+business there, so the shell leaves them alone.
+
 ## Build
 
 ```sh
@@ -77,6 +95,12 @@ curl -fsSL https://github.com/sendement/pad-shell/releases/latest/download/get.s
 увидеть, что изменится, до начала работы. По пути обновится вся система
 (`pacman -Syu`). Вернуть как было: `pad-shell-setup --remove`, затем
 `sudo pacman -Rs pad-shell`.
+
+Для NixOS есть flake с модулем: добавьте в свой `flake.nix`
+`inputs.pad-shell.url = "github:sendement/pad-shell"`, модуль
+`pad-shell.nixosModules.default` и строку
+`programs.pad-shell = { enable = true; user = "alice"; };`. Остальные настройки
+описаны в `nix/module.nix`.
 
 ## Licence
 

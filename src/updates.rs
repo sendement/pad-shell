@@ -65,6 +65,12 @@ pub fn has(bin: &str) -> bool {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|d| d.join(bin).is_file())
 }
 
+/// Is this a system whose updates we know how to do (pacman's)? Others (NixOS)
+/// have their own way, and the page is not shown there.
+pub fn here() -> bool {
+    has("pacman")
+}
+
 /// A tool's lines, or none when it failed. Some say "nothing" by a code.
 fn lines(cmd: &str, args: &[&str], fine: &[i32]) -> Option<Vec<String>> {
     let o = Command::new(cmd).args(args).output().ok()?;
@@ -103,6 +109,9 @@ fn note(n: usize) {
 /// The checks, in the shell: a while after the start, then every few hours
 /// or when asked.
 pub fn spawn() {
+    if !here() {
+        return;
+    }
     std::thread::Builder::new()
         .name("updates".into())
         .spawn(|| {

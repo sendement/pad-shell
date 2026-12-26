@@ -560,7 +560,7 @@ impl TouchHandler for Win {
     fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
         (self.finger, self.pressed) = (None, None);
         if let Some(s) = &mut self.shown {
-            s.view.held = None;
+            (s.view.held, s.view.touched) = (None, false);
         }
     }
 }

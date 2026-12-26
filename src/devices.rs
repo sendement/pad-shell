@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 /// A gamepad is plugged in or paired (and on).
 pub fn pad() -> bool {
-    // The Steam Controller of 2026 is read past the kernel (hidraw).
-    cached(0, || real("ID_INPUT_JOYSTICK") || crate::steampad::here())
+    // The Steam Controller of 2026 is read past the kernel (hidraw). Tests
+    // make a pad by hand.
+    cached(0, || real("ID_INPUT_JOYSTICK") || crate::steampad::here() || std::env::var_os("PAD_SHELL_TRY_PAD").is_some())
 }
 
 /// The machine has a touchscreen.

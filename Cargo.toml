@@ -3,7 +3,7 @@ members = ["helper", "code", "system", "steam", "rec", "installer"]
 
 [package]
 name = "pad-shell"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 
 [dependencies]

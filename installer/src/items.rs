@@ -71,9 +71,9 @@ const KINDS: &[Kind] = &[
     Kind { id: "steamfix", group: Group::System, name: ("Steam as a usual window", "Обычное окно Steam"),
         about: ("This Steam always starts in Steam Deck mode, and on the desktop shows no window. With this it does so only in its own game session.", "Этот Steam всегда запускается в режиме Steam Deck и на рабочем столе не показывает окно. С этим пунктом режим останется только в его игровом сеансе."),
         does: ("/usr/local/bin/steam", "/usr/local/bin/steam") },
-    Kind { id: "network", group: Group::System, name: ("NetworkManager too", "Включить NetworkManager"),
-        about: ("Something else runs the network here; Wi-Fi in the panel works through NetworkManager. Two at once may quarrel, so it is off unless you know what you do.", "Сетью здесь управляет другая программа, а Wi-Fi в панели работает через NetworkManager. Вдвоём они могут мешать друг другу, поэтому пункт выключен."),
-        does: ("service NetworkManager", "служба NetworkManager") },
+    Kind { id: "network", group: Group::System, name: ("Network by NetworkManager", "Сеть через NetworkManager"),
+        about: ("Something else runs the network here, and Wi-Fi in the panel works through NetworkManager. It takes over at the restart, with the Wi-Fi networks saved in iwd. Off where the network was set up by hand.", "Сетью здесь управляет другая программа, а Wi-Fi в панели работает через NetworkManager. Он примет сеть при перезагрузке вместе с сетями Wi-Fi из iwd. Если сеть настроена вручную, пункт выключен."),
+        does: ("takes over at the restart", "займётся сетью после перезагрузки") },
 ];
 
 pub struct Item {

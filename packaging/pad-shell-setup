@@ -29,6 +29,66 @@ login_conf() {
 }
 ours() { [ -f "$1" ] && cmp -s "$1" "$2"; }
 
+# iwd's saved networks for NetworkManager. Both write a password the same way
+# (GKeyFile's escapes), so it is not touched. Not those with a login (802.1X).
+iwd_networks() {
+    local f name ssid key out n=0 to=/etc/NetworkManager/system-connections
+    install -d -m 700 $to
+    for f in /var/lib/iwd/*.psk /var/lib/iwd/*.open; do
+        [ -f "$f" ] || continue
+        name=${f##*/} name=${name%.*}
+        case "$name" in
+        =*) ssid=${name#=} ;;
+        *) ssid=$(printf '%s' "$name" | od -An -v -tx1 | tr -d ' \n') ;;
+        esac
+        [[ $ssid =~ ^([0-9a-f]{2})+$ ]] || continue
+        key=
+        case "$f" in
+        *.psk)
+            key=$(sed -n 's/^Passphrase=//p' "$f" | head -1)
+            [ -n "$key" ] || key=$(sed -n 's/^PreSharedKey=//p' "$f" | head -1)
+            [ -n "$key" ] || continue
+            ;;
+        esac
+        n=$((n + 1)) out=$to/pad-shell-iwd-$ssid.nmconnection
+        [ ! -e "$out" ] || continue
+        (
+            umask 077
+            {
+                printf '[connection]\nid=%s\ntype=wifi\n' "$(printf '%s' "$name" | sed 's/^=.*/Wi-Fi '$n'/')"
+                ! grep -qi '^AutoConnect=false' "$f" || echo autoconnect=false
+                printf '\n[wifi]\nmode=infrastructure\nssid=%s\n' "$(printf '%s' "$ssid" | sed 's/../0x&\n/g' | while read -r x; do printf '%d;' "$x"; done)"
+                ! grep -qi '^Hidden=true' "$f" || echo hidden=true
+                [ -z "$key" ] || printf '\n[wifi-security]\nkey-mgmt=wpa-psk\npsk=%s\n' "$key"
+                printf '\n[ipv4]\nmethod=auto\n\n[ipv6]\nmethod=auto\n'
+            } > "$out"
+        )
+    done
+}
+
+# At the next start: what is up now stays so, there may be a download on it.
+net_move() {
+    local s
+    iwd_networks
+    for s in iwd systemd-networkd; do
+        if systemctl is-enabled --quiet $s.service 2>/dev/null; then
+            echo $s >> $state/network.was
+            systemctl disable $s.service
+        fi
+    done
+    systemctl enable NetworkManager.service
+}
+
+net_back() {
+    local s
+    [ -e $state/network.was ] || return 0
+    systemctl disable NetworkManager.service
+    for s in $(sort -u $state/network.was); do
+        case "$s" in iwd | systemd-networkd) systemctl enable $s.service ;; esac
+    done
+    rm -f $state/network.was /etc/NetworkManager/system-connections/pad-shell-iwd-*.nmconnection
+}
+
 as_root() {
     local user=$1 item conf
     shift
@@ -38,6 +98,7 @@ as_root() {
         case "$item" in
         group:*) usermod -aG "${item#group:}" "$user" ;;
         enable:*) systemctl enable "${item#enable:}" ;;
+        netmove) net_move ;;
         power) systemctl enable --now pad-shell-power.socket ;;
         code) sh $lib/install-code.sh ;;
         nofinger)
@@ -58,6 +119,13 @@ as_root() {
         dm:*)
             systemctl enable "${item#dm:}.service"
             systemctl set-default graphical.target
+            # A new SDDM offers the first session by the alphabet. Not where
+            # somebody has logged in by it before.
+            if [ "${item#dm:}" = sddm ] && [ ! -s /var/lib/sddm/state.conf ] && id sddm >/dev/null 2>&1; then
+                install -d -o sddm -g sddm -m 750 /var/lib/sddm
+                printf '[Last]\nSession=/usr/share/wayland-sessions/pad-shell-select.desktop\nUser=%s\n' "$user" > /var/lib/sddm/state.conf
+                chown sddm:sddm /var/lib/sddm/state.conf
+            fi
             ;;
         gamemode)
             [ -e /usr/local/bin/steamos-session-select ] || install -Dm755 $lib/steamos-session-select /usr/local/bin/steamos-session-select ;;
@@ -82,6 +150,7 @@ root_remove() {
     sh $lib/install-code.sh --remove || true
     sh $lib/fprint/install-fprint.sh --remove || true
     rm -f "$(login_conf sddm)" "$(login_conf plasmalogin)"
+    net_back || true
     ! ours /usr/local/bin/steamos-session-select $lib/steamos-session-select || rm -f /usr/local/bin/steamos-session-select
     ! ours /usr/local/bin/steam $lib/steam-desktop || rm -f /usr/local/bin/steam
     [ ! -e $state/inputplumber.masked ] || systemctl unmask inputplumber.service || true
@@ -273,9 +342,21 @@ if has networkmanager && ! on NetworkManager.service; then
         todo+=(enable:NetworkManager.service)
     else
         say "The network is run by $other; Wi-Fi in the panel needs NetworkManager." "Сетью управляет $other, а Wi-Fi в панели работает через NetworkManager."
-        say "To move over: sudo systemctl disable $other && sudo systemctl enable NetworkManager, then restart and enter the Wi-Fi password anew." \
-            "Чтобы перейти: sudo systemctl disable $other && sudo systemctl enable NetworkManager, затем перезагрузиться и заново ввести пароль Wi-Fi."
-        ! ask network n "Turn NetworkManager on beside it?" "Включить NetworkManager рядом с ним?" || todo+=(enable:NetworkManager.service)
+        # Those with more to them than "ask for an address" are their owner's
+        # to move. Wi-Fi of iwd's goes along (as_root).
+        move=n
+        case "$other" in
+        iwd | systemd-networkd)
+            if [ -r /etc/systemd/network ] && ! grep -rqsiE '^[[:space:]]*(\[(Address|Route|RoutingPolicyRule|Bridge|Bond|NetDev|VLAN|WireGuard.*)\]|(Address|Gateway|DNS|Bridge|Bond|VLAN|VRF|MACVLAN|Tunnel)[[:space:]]*=)' /etc/systemd/network; then move=y; fi
+            [ $move = y ] || warn "The network is set up by hand in /etc/systemd/network: that does not go over to NetworkManager by itself." "Сеть настроена вручную в /etc/systemd/network, сама в NetworkManager она не перейдёт."
+            say "It takes over at the next restart, with the Wi-Fi networks saved in iwd. pad-shell-setup --remove gives it back." "Он примет сеть при следующей перезагрузке, вместе с сетями Wi-Fi, сохранёнными в iwd. pad-shell-setup --remove вернёт как было."
+            ! ask network $move "Hand the network over to NetworkManager?" "Передать сеть NetworkManager?" || todo+=(netmove)
+            ;;
+        *)
+            say "To move over: sudo systemctl disable $other && sudo systemctl enable NetworkManager, then restart and enter the Wi-Fi password anew." \
+                "Чтобы перейти: sudo systemctl disable $other && sudo systemctl enable NetworkManager, затем перезагрузиться и заново ввести пароль Wi-Fi."
+            ;;
+        esac
     fi
 fi
 

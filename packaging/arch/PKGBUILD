@@ -1,7 +1,7 @@
 # Maintainer: Sendem <18467008+sendement@users.noreply.github.com>
 # Built by packaging/installer/build.sh, which puts the sources beside this.
 pkgname=pad-shell
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Gamepad-first shell for Hyprland: panel, docks, switcher, on-screen keyboard, lock"
 arch=('x86_64')

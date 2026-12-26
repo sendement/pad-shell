@@ -176,6 +176,8 @@ struct View {
     tried: Vec<bool>,
     moved: Vec<bool>,
     at: usize,
+    /// A finger (or the mouse) is down on the page.
+    touched: bool,
     /// The finger is on its stick.
     finger: bool,
     done: [bool; 3],
@@ -212,6 +214,7 @@ impl View {
             tried: Vec::new(),
             moved: Vec::new(),
             at: 0,
+            touched: false,
             finger: false,
             done: [false; 3],
             held: None,
@@ -306,7 +309,7 @@ impl View {
         }
         let left = self.page == Page::Finger;
         self.page = Page::ALL[n as usize];
-        (self.at, self.held, self.hover) = (0, None, None);
+        (self.at, self.held, self.hover, self.touched) = (0, None, None, false);
         self.back = by < 0;
         self.since = Instant::now();
         // The finger is for its own page.
@@ -431,14 +434,16 @@ impl View {
         if self.page != Page::Finger || self.keys {
             return;
         }
-        let ball = pos2(self.ball_at(), TRACK.2);
-        self.held = if let Some(i) = (0..2).find(|i| View::place(*i).contains(at)) {
-            Some((i, Instant::now(), 0.0))
-        } else if !self.done[2] && ball.distance(at) < 34.0 {
-            Some((2, Instant::now(), at.x - ball.x))
-        } else {
-            None
-        };
+        self.touched = true;
+        self.held = (0..2).find(|i| View::place(*i).contains(at)).map(|i| (i, Instant::now(), 0.0)).or_else(|| self.grab(at));
+    }
+
+    /// The ball, taken by a finger near it: a stick (and a small screen)
+    /// does not aim well, so its whole end of the track will do. From
+    /// further off it comes under the finger.
+    fn grab(&self, at: Pos2) -> Option<(usize, Instant, f32)> {
+        let by = at - pos2(self.ball_at(), TRACK.2);
+        (!self.done[2] && by.y.abs() < 56.0 && (-70.0..130.0).contains(&by.x)).then(|| (2, Instant::now(), by.x.clamp(-22.0, 22.0)))
     }
 
     fn drag(&mut self, at: Pos2) {
@@ -452,11 +457,14 @@ impl View {
                 }
             }
             Some((i, ..)) if !View::place(i).contains(at) => self.held = None,
+            // Came to the ball with the finger down.
+            None if self.touched => self.held = self.grab(at),
             _ => {}
         }
     }
 
     fn up(&mut self) {
+        self.touched = false;
         match self.held.take() {
             Some((0, since, _)) if since.elapsed() < HELD => self.good(0),
             // Let go of halfway: from the start again.
@@ -1077,7 +1085,16 @@ mod tests {
         assert!(!v.done[2] && v.ball > 0.4);
         v.up();
         assert_eq!(v.ball, 0.0);
-        v.down(pos2(TRACK.0, TRACK.2));
+        // Taken from beside it, and by coming to it with the finger down;
+        // not by a pointer that only passes.
+        v.down(pos2(TRACK.0 + 60.0, TRACK.2 - 40.0));
+        assert!(v.held.is_some());
+        v.up();
+        v.drag(pos2(TRACK.0, TRACK.2));
+        assert!(v.held.is_none());
+        v.down(pos2(TRACK.0 + 20.0, TRACK.2 + 90.0));
+        assert!(v.held.is_none());
+        v.drag(pos2(TRACK.0, TRACK.2));
         v.drag(pos2(TRACK.1 + 30.0, TRACK.2));
         assert_eq!(v.done, [true, false, true]);
         // Held long enough.

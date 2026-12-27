@@ -1,5 +1,6 @@
 mod actions;
 mod apps;
+mod arrow;
 mod askpass;
 mod autostart;
 mod awake;

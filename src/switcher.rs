@@ -332,6 +332,7 @@ struct Ui {
     seats: SeatState,
     touch: Option<wl_touch::WlTouch>,
     pointer: Option<wl_pointer::WlPointer>,
+    arrow: crate::arrow::Arrow,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     shift: bool,
     /// Where the mouse is on the overlay.
@@ -419,6 +420,7 @@ fn run(
         seats: SeatState::new(&globals, &qh),
         touch: None,
         pointer: None,
+        arrow: crate::arrow::Arrow::new(&globals, &qh),
         keyboard: None,
         shift: false,
         mouse: (0.0, 0.0),
@@ -1589,7 +1591,8 @@ impl KeyboardHandler for Ui {
 }
 
 impl PointerHandler for Ui {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, pointer: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        self.arrow.show(qh, pointer, events);
         self.pointed(events);
     }
 }

@@ -108,6 +108,7 @@ struct Edges {
     pool: Option<SlotPool>,
     touch: Option<wl_touch::WlTouch>,
     pointer: Option<wl_pointer::WlPointer>,
+    arrow: crate::arrow::Arrow,
     strips: Vec<Strip>,
     tracks: HashMap<i32, Track>,
     tx: UnboundedSender<Gesture>,
@@ -130,6 +131,7 @@ fn run(tx: UnboundedSender<Gesture>, ok: &std::sync::mpsc::Sender<anyhow::Result
         pool: None,
         touch: None,
         pointer: None,
+        arrow: crate::arrow::Arrow::new(&globals, &qh),
         strips: Vec::new(),
         tracks: HashMap::new(),
         tx,
@@ -306,7 +308,8 @@ impl Edges {
 }
 
 impl PointerHandler for Edges {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, pointer: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        self.arrow.show(qh, pointer, events);
         use crate::dash::Touch;
         const LEFT: u32 = 0x110;
         for e in events {

@@ -215,6 +215,7 @@ struct Joints {
     pool: Option<SlotPool>,
     touch: Option<wl_touch::WlTouch>,
     pointer: Option<wl_pointer::WlPointer>,
+    arrow: crate::arrow::Arrow,
     strips: Vec<Strip>,
     drag: Option<Drag>,
     /// The pointer as last told here, and till when it is ours (put on
@@ -243,6 +244,7 @@ fn run(ok: &std::sync::mpsc::Sender<anyhow::Result<()>>) -> anyhow::Result<()> {
         pool: None,
         touch: None,
         pointer: None,
+        arrow: crate::arrow::Arrow::new(&globals, &qh),
         strips: Vec::new(),
         drag: None,
         pointer_at: None,
@@ -507,7 +509,8 @@ impl TouchHandler for Joints {
 }
 
 impl PointerHandler for Joints {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, pointer: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        self.arrow.show(qh, pointer, events);
         for e in events {
             // Only the mouse moving here lets it through: not the pointer a
             // drag left on the joint (else the strip stays open under it and

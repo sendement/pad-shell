@@ -1089,6 +1089,7 @@ struct Dash {
     seats: SeatState,
     touch: Option<wl_touch::WlTouch>,
     pointer: Option<wl_pointer::WlPointer>,
+    arrow: crate::arrow::Arrow,
     /// The surface the finger is on.
     finger: Option<wl_surface::WlSurface>,
     shm: Shm,
@@ -1141,6 +1142,7 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
         seats: SeatState::new(&globals, &qh),
         touch: None,
         pointer: None,
+        arrow: crate::arrow::Arrow::new(&globals, &qh),
         finger: None,
         compositor: CompositorState::bind(&globals, &qh)?,
         layer_shell: LayerShell::bind(&globals, &qh)?,
@@ -2408,7 +2410,8 @@ impl TouchHandler for Dash {
 }
 
 impl PointerHandler for Dash {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, pointer: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        self.arrow.show(qh, pointer, events);
         self.pointed(events);
     }
 }

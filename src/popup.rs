@@ -447,6 +447,7 @@ struct Popup {
     seats: SeatState,
     touch: Option<wl_touch::WlTouch>,
     pointer: Option<wl_pointer::WlPointer>,
+    arrow: crate::arrow::Arrow,
     compositor: CompositorState,
     layer_shell: LayerShell,
     fractional: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
@@ -527,6 +528,7 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
         seats: SeatState::new(&globals, &qh),
         touch: None,
         pointer: None,
+        arrow: crate::arrow::Arrow::new(&globals, &qh),
         compositor: CompositorState::bind(&globals, &qh)?,
         layer_shell: LayerShell::bind(&globals, &qh)?,
         fractional: globals.bind(&qh, 1..=1, ()).ok(),
@@ -1955,7 +1957,8 @@ impl Popup {
 }
 
 impl PointerHandler for Popup {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, pointer: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        self.arrow.show(qh, pointer, events);
         self.pointed(events);
     }
 }

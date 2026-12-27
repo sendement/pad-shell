@@ -425,6 +425,7 @@ struct Window {
     seats: SeatState,
     touch: Option<wl_touch::WlTouch>,
     pointer: Option<wl_pointer::WlPointer>,
+    arrow: crate::arrow::Arrow,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     _compositor: CompositorState,
     _fractional: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
@@ -493,6 +494,7 @@ fn window(
         seats: SeatState::new(&globals, &qh),
         touch: None,
         pointer: None,
+        arrow: crate::arrow::Arrow::new(&globals, &qh),
         keyboard: None,
         _compositor: compositor,
         _fractional: fractional,
@@ -986,7 +988,8 @@ impl KeyboardHandler for Window {
 }
 
 impl PointerHandler for Window {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, pointer: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        self.arrow.show(qh, pointer, events);
         const BTN_LEFT: u32 = 0x110;
         for e in events {
             if let PointerEventKind::Release { button: BTN_LEFT, .. } = e.kind

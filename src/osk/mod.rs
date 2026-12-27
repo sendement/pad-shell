@@ -481,6 +481,7 @@ struct Osk {
     field: Field,
     touch_dev: Option<wl_touch::WlTouch>,
     pointer: Option<wl_pointer::WlPointer>,
+    arrow: crate::arrow::Arrow,
     gl: Gl,
     painter: Option<egui_glow::Painter>,
     ctx: egui::Context,
@@ -521,6 +522,7 @@ fn run(
         field: Field { pending: false, on: false, since: Instant::now(), asked: true, held_off: false },
         touch_dev: None,
         pointer: None,
+        arrow: crate::arrow::Arrow::new(&globals, &qh),
         gl,
         painter,
         ctx,
@@ -1541,7 +1543,8 @@ impl TouchHandler for Osk {
 }
 
 impl PointerHandler for Osk {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, pointer: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        self.arrow.show(qh, pointer, events);
         const BTN_LEFT: u32 = 0x110;
         for e in events {
             if self.layer.as_ref().is_none_or(|l| *l.wl_surface() != e.surface) {

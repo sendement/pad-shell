@@ -469,6 +469,7 @@ struct Panel {
     seats: SeatState,
     touch: Option<wl_touch::WlTouch>,
     pointer: Option<wl_pointer::WlPointer>,
+    arrow: crate::arrow::Arrow,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     mods: Modifiers,
     /// The minute the clock was drawn at.
@@ -580,6 +581,7 @@ fn run(
         seats: SeatState::new(&globals, &qh),
         touch: None,
         pointer: None,
+        arrow: crate::arrow::Arrow::new(&globals, &qh),
         keyboard: None,
         compositor: CompositorState::bind(&globals, &qh)?,
         layer_shell: LayerShell::bind(&globals, &qh)?,
@@ -5373,7 +5375,8 @@ impl TouchHandler for Panel {
 }
 
 impl PointerHandler for Panel {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, pointer: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        self.arrow.show(qh, pointer, events);
         self.pointed(events);
     }
 }

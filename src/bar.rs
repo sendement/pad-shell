@@ -1144,6 +1144,7 @@ struct Bar {
     seats: SeatState,
     touch: Option<wl_touch::WlTouch>,
     pointer: Option<wl_pointer::WlPointer>,
+    arrow: crate::arrow::Arrow,
     /// The icon the mouse is on.
     over: Option<Which>,
     /// The wheel turned over the workspaces' dots, not yet a step.
@@ -1179,6 +1180,7 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
         seats: SeatState::new(&globals, &qh),
         touch: None,
         pointer: None,
+        arrow: crate::arrow::Arrow::new(&globals, &qh),
         over: None,
         wheeled: 0.0,
         drag: None,
@@ -2602,7 +2604,8 @@ impl TouchHandler for Bar {
 }
 
 impl PointerHandler for Bar {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, pointer: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        self.arrow.show(qh, pointer, events);
         self.pointed(events);
     }
 }

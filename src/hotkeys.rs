@@ -321,7 +321,13 @@ pub struct Section {
 }
 
 pub fn sheet() -> Vec<Section> {
-    sections(&Config::load(), &binds())
+    let cfg = Config::load();
+    let mut all = sections(&cfg, &binds());
+    let rows = crate::swipes::sheet(&cfg);
+    if !rows.is_empty() {
+        all.push(Section { title: "Тачпад".into(), rows });
+    }
+    all
 }
 
 /// Four chords that differ by the way alone are one: the keys for left,

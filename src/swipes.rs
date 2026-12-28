@@ -1,0 +1,197 @@
+//! Gestures on the touchpad: what three and four fingers do. Hyprland tells
+//! them apart (hypr/shell/swipes.lua); here is what is chosen for each.
+
+use crate::config::{self, Config};
+use crate::hotkeys::name;
+use crate::hypr::{lua_str, request_blocking};
+use crate::lenta::Lang;
+use serde_json::{Value, json};
+
+pub const PAGE: &str = "swipes";
+
+/// A gesture: id, fingers, its names, what it does from the start.
+type Slot = (&'static str, u8, &'static str, &'static str, &'static str);
+#[rustfmt::skip]
+const SLOTS: [Slot; 8] = [
+    ("4h", 4, "Left and right", "Влево и вправо", "desks"),
+    ("4up", 4, "Up", "Вверх", "switcher"),
+    ("4down", 4, "Down", "Вниз", "show_desktop"),
+    ("4in", 4, "Pinch", "Щипок", "start"),
+    ("4out", 4, "Spread", "Развести пальцы", "none"),
+    ("3h", 3, "Left and right", "Влево и вправо", "focus"),
+    ("3up", 3, "Up", "Вверх", "maximize"),
+    ("3down", 3, "Down", "Вниз", "panel"),
+];
+
+/// Of the ones both ways: id, names; the actions leftwards and rightwards;
+/// by steps while the fingers go.
+type Pair = (&'static str, &'static str, &'static str, &'static str, &'static str, bool);
+#[rustfmt::skip]
+const PAIRS: [Pair; 7] = [
+    ("desks", "Between workspaces, along with the fingers", "Рабочие столы, вслед за пальцами", "", "", false),
+    ("focus", "To the window at that side", "К окну с этой стороны", "focus_left", "focus_right", false),
+    ("move", "The window a place that way", "Переставить окно", "move_left", "move_right", false),
+    ("send", "The window to the workspace beside", "Окно на соседний стол", "move_prev", "move_next", false),
+    ("monitor", "To the other screen", "На другой экран", "other_monitor", "other_monitor", false),
+    ("track", "The track before or the next", "Предыдущий или следующий трек", "track_prev", "track_next", false),
+    ("volume", "Volume, along with the fingers", "Громкость, вслед за пальцами", "volume_down", "volume_up", true),
+];
+
+/// To choose from for the rest.
+const ONES: [&str; 20] = [
+    "switcher", "show_desktop", "start", "home", "panel", "notes", "player", "help", "maximize", "fullscreen", "float", "close", "last_window", "previous", "hidden", "hide",
+    "keyboard", "screenshot", "play", "lock",
+];
+
+/// Where the desktop is ours they are there from the start.
+pub fn on(cfg: &Config) -> bool {
+    cfg.touchpad_swipes.unwrap_or_else(crate::parts::desktop)
+}
+
+fn set_to<'a>(cfg: &'a Config, s: &Slot) -> &'a str {
+    cfg.touchpad_does.get(s.0).map_or(s.4, String::as_str)
+}
+
+/// Is there one to speak of?
+pub fn touchpad() -> bool {
+    let all: Value = request_blocking("j/devices").ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    all["mice"].as_array().into_iter().flatten().any(|m| m["name"].as_str().is_some_and(|n| n.contains("touchpad") || n.contains("trackpad")))
+}
+
+fn lua(cfg: &Config, me: &str) -> String {
+    let mut o = format!("if padshell and padshell.gestures then padshell.gestures({}, {{\n", lua_str(&format!("{me} do ")));
+    if on(cfg) {
+        for s in &SLOTS {
+            let does = set_to(cfg, s);
+            let act = |a: &str| crate::hotkeys::action(a).map(|_| lua_str(a));
+            let (fingers, way) = (s.1, &s.0[1..]);
+            let line = match way {
+                "h" => PAIRS.iter().find(|p| p.0 == does).map(|p| match p.0 {
+                    "desks" => "direction = \"horizontal\", live = true".to_owned(),
+                    _ => format!("direction = \"horizontal\", back = {}, on = {}, steps = {}", lua_str(p.3), lua_str(p.4), p.5),
+                }),
+                "up" => act(does).map(|a| format!("direction = \"up\", back = {a}")),
+                "down" => act(does).map(|a| format!("direction = \"down\", on = {a}")),
+                // Both ways in one: Hyprland's own names for them are the
+                // other way about (0.57).
+                "in" => {
+                    let out = SLOTS.iter().find(|o| o.1 == fingers && o.0.ends_with("out")).and_then(|o| act(set_to(cfg, o)));
+                    let (a, b) = (act(does), out);
+                    (a.is_some() || b.is_some()).then(|| format!("direction = \"pinch\", back = {}, on = {}", a.unwrap_or("nil".into()), b.unwrap_or("nil".into())))
+                }
+                _ => None,
+            };
+            if let Some(l) = line {
+                o += &format!("    {{ fingers = {fingers}, {l} }},\n");
+            }
+        }
+    }
+    o + "}) end"
+}
+
+pub fn apply() -> anyhow::Result<()> {
+    let me = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "pad-shell".into());
+    crate::parts::save("gestures", &lua(&Config::load(), me.trim_end_matches(" (deleted)")));
+    let a = request_blocking(&format!("eval {}", crate::parts::load("gestures")))?;
+    anyhow::ensure!(a.trim() == "ok", "{}", a.trim());
+    Ok(())
+}
+
+pub fn page(l: &Lang) -> Value {
+    let cfg = Config::load();
+    let on = on(&cfg);
+    let mut items = vec![json!({ "type": "toggle", "id": "touchpad_swipes", "label": l.t("Gestures on the touchpad", "Жесты на тачпаде"), "value": on,
+        "hint": l.t("Your own in pad-shell/user/input.lua go first", "Свои жесты из pad-shell/user/input.lua важнее") })];
+    let mut fingers = 0;
+    for s in &SLOTS {
+        if s.1 != fingers {
+            fingers = s.1;
+            items.push(json!({ "type": "header", "text": if fingers == 4 { l.t("Four fingers", "Четыре пальца") } else { l.t("Three fingers", "Три пальца") } }));
+        }
+        let mut options = vec![json!({ "value": "none", "label": l.t("Nothing", "Ничего") })];
+        if s.0.ends_with('h') {
+            options.extend(PAIRS.iter().map(|p| json!({ "value": p.0, "label": l.t(p.1, p.2) })));
+        } else {
+            options.extend(ONES.iter().map(|a| json!({ "value": a, "label": name(&cfg, a) })));
+        }
+        items.push(json!({ "type": "choice", "id": format!("swipe:{}", s.0), "label": l.t(s.2, s.3), "value": set_to(&cfg, s), "options": options, "disabled": !on }));
+    }
+    json!({ "title": l.t("Touchpad gestures", "Жесты тачпада"), "items": items })
+}
+
+pub fn set(l: &Lang, id: &str, v: &Value) -> Value {
+    let r = match (id.strip_prefix("swipe:").and_then(|i| SLOTS.iter().find(|s| s.0 == i)), v.as_str()) {
+        (Some(s), Some(to)) => {
+            let mut all = Config::load().touchpad_does;
+            if to == s.4 { all.remove(s.0) } else { all.insert(s.0.into(), to.into()) };
+            let t: toml_edit::InlineTable = all.iter().map(|(k, v)| (k.as_str(), toml_edit::Value::from(v.as_str()))).collect();
+            config::set("touchpad_does", toml_edit::value(t))
+        }
+        _ if id == "touchpad_swipes" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))),
+        _ => Ok(()),
+    };
+    match r.and_then(|_| apply()) {
+        Ok(()) => page(l),
+        Err(e) => json!({ "error": format!("{e:#}") }),
+    }
+}
+
+/// For the screen with the hotkeys: the fingers, what they do.
+pub fn sheet(cfg: &Config) -> Vec<(Vec<String>, String)> {
+    if !on(cfg) || !touchpad() {
+        return Vec::new();
+    }
+    rows(cfg)
+}
+
+fn rows(cfg: &Config) -> Vec<(Vec<String>, String)> {
+    let mut out = Vec::new();
+    for s in &SLOTS {
+        let does = set_to(cfg, s);
+        let words = match PAIRS.iter().find(|p| p.0 == does && s.0.ends_with('h')) {
+            Some(p) => p.2.split(", ").next().unwrap_or_default().to_owned(),
+            None if crate::hotkeys::action(does).is_some() => name(cfg, does).split([',', '(']).next().unwrap_or_default().trim().to_owned(),
+            None => continue,
+        };
+        let way = match &s.0[1..] {
+            "h" => "← →",
+            "up" => "↑",
+            "down" => "↓",
+            "in" => "щипок",
+            _ => "развести",
+        };
+        out.push((vec![if s.1 == 4 { "4 пальца" } else { "3 пальца" }.to_owned(), way.to_owned()], words));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_do_something() {
+        for p in PAIRS.iter().filter(|p| p.0 != "desks") {
+            assert!(crate::hotkeys::action(p.3).is_some() && crate::hotkeys::action(p.4).is_some(), "{}", p.0);
+        }
+        assert!(ONES.iter().all(|a| crate::hotkeys::action(a).is_some()));
+        for s in SLOTS.iter().filter(|s| s.4 != "none") {
+            assert!(if s.0.ends_with('h') { PAIRS.iter().any(|p| p.0 == s.4) } else { ONES.contains(&s.4) }, "{}", s.0);
+        }
+    }
+
+    #[test]
+    fn as_lua() {
+        let mut cfg = Config::default();
+        assert!(!lua(&cfg, "/ps").contains("fingers"));
+        cfg.touchpad_swipes = Some(true);
+        cfg.touchpad_does.insert("3h".into(), "volume".into());
+        cfg.touchpad_does.insert("4up".into(), "none".into());
+        let t = lua(&cfg, "/ps");
+        assert!(t.contains("\"/ps do \"") && t.contains("{ fingers = 4, direction = \"horizontal\", live = true }"));
+        assert!(t.contains("{ fingers = 3, direction = \"horizontal\", back = \"volume_down\", on = \"volume_up\", steps = true }"));
+        assert!(t.contains("{ fingers = 4, direction = \"pinch\", back = \"start\", on = nil }") && t.contains("{ fingers = 3, direction = \"down\", on = \"panel\" }"));
+        assert!(!t.contains("\"up\", back = \"switcher\""));
+        assert_eq!(rows(&cfg).len(), 6);
+    }
+}

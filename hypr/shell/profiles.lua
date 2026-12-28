@@ -521,6 +521,9 @@ function P.look()
             dim_inactive = dim > 0, dim_strength = dim > 0 and dim or 0.5,
         },
     })
+    -- Four fingers past the last workspace: a new one, but not among apps
+    -- that have one each.
+    if P.swipes and #P.swipes > 0 then hl.config({ gestures = { workspace_swipe_create_new = any_pc } }) end
     P.rules = P.rules or {}
     for _, m in ipairs(hl.get_monitors()) do
         local game, rule = is_game(m), P.rules[m.name]

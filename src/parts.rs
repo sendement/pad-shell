@@ -9,10 +9,11 @@ use crate::hypr::lua_str;
 use std::path::{Path, PathBuf};
 
 /// Shipped as they are.
-const OURS: [(&str, &str); 4] = [
+const OURS: [(&str, &str); 5] = [
     ("shell/base.lua", include_str!("../hypr/shell/base.lua")),
     ("shell/rules.lua", include_str!("../hypr/shell/rules.lua")),
     ("shell/profiles.lua", include_str!("../hypr/shell/profiles.lua")),
+    ("shell/swipes.lua", include_str!("../hypr/shell/swipes.lua")),
     // Last: Hyprland looks at this one and reads the rest when it changes.
     ("init.lua", include_str!("../hypr/init.lua")),
 ];
@@ -105,7 +106,8 @@ pub fn command(layout: Option<&str>) -> anyhow::Result<()> {
 /// Write one of the parts made from the settings.
 pub fn save(part: &str, body: &str) -> bool {
     let path = dir().join("shell").join(format!("{part}.lua"));
-    let text = format!("-- Written by pad-shell from its settings: changes here are lost.\n-- Yours go to ../user/{part}.lua, which is read later.\n\n{}\n", body.trim_end());
+    let theirs = if part == "gestures" { "input" } else { part };
+    let text = format!("-- Written by pad-shell from its settings: changes here are lost.\n-- Yours go to ../user/{theirs}.lua, which is read later.\n\n{}\n", body.trim_end());
     put(&path, &text).unwrap_or_else(|e| {
         log::warn!("{}: {e}", path.display());
         false

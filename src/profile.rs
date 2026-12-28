@@ -22,6 +22,11 @@ pub async fn install(h: &mut Hypr) {
             log::info!("profiles loaded, now: {}", current());
             // The chords were kept beside the profiles before.
             let _ = std::fs::remove_file(state_dir().join("keys.lua"));
+            match tokio::task::spawn_blocking(crate::swipes::apply).await {
+                Ok(Err(e)) => log::warn!("touchpad gestures: {e:#}"),
+                Err(e) => log::warn!("touchpad gestures: {e}"),
+                _ => {}
+            }
             match tokio::task::spawn_blocking(crate::hotkeys::apply).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => log::warn!("hotkeys: {e:#}"),

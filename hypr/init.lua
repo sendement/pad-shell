@@ -96,6 +96,10 @@ local function eared(file)
         P.chords[plain(chord)] = file
         return hl.unbind(chord)
     end
+    ours.gesture = function(spec)
+        if P.their_swipe and type(spec) == "table" then P.their_swipe(spec) end
+        return hl.gesture(spec)
+    end
     return setmetatable({ hl = setmetatable(ours, { __index = hl }) }, { __index = _G, __newindex = _G })
 end
 
@@ -155,7 +159,7 @@ local function tell()
     end
 end
 
-for _, part in ipairs({ "base", "env", "screens", "input", "rules", "profiles", "look", "keys" }) do run("shell/" .. part) end
+for _, part in ipairs({ "base", "env", "screens", "input", "rules", "profiles", "look", "keys", "swipes", "gestures" }) do run("shell/" .. part) end
 if P.user_read == nil then
     P.user_read = user_text()
     for _, n in ipairs(USER) do run("user/" .. n, eared(n .. ".lua")) end

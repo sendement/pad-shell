@@ -129,6 +129,7 @@ pub async fn serve() -> Result<()> {
         "set" if crate::presets::ours(page) => crate::presets::set(&l, page, id, &req["value"]),
         "press" if crate::presets::ours(page) => crate::presets::press(page, id),
         "set" if crate::hotkeys::ours(page) => crate::hotkeys::set(&l, page, id, &req["value"]),
+        "set" if page == crate::swipes::PAGE => crate::swipes::set(&l, id, &req["value"]),
         "press" if crate::autostart::ours(page) => crate::autostart::press(&l, page, id),
         "set" if page == crate::record::PAGE => crate::record::set(&l, id, &req["value"]),
         "press" if page == crate::updates::PAGE => crate::updates::press(&l, id),
@@ -241,6 +242,7 @@ async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
             p if crate::hud::ours(p) => crate::hud::page(l, p),
             "keyboard" => keyboard_page(l),
             "input" => input_page(l),
+            crate::swipes::PAGE => crate::swipes::page(l),
             crate::storage::PAGE => crate::storage::page(l),
             p if crate::remap::ours(p) => crate::remap::page(l, p),
             p if crate::presets::ours(p) => crate::presets::page(l, p),
@@ -260,7 +262,9 @@ async fn page_named(h: &mut Hypr, l: &Lang, page: &str) -> Value {
 }
 
 /// Pages reached from a section's page, and the section.
-const SUBPAGES: [(&str, &str); 24] = [
+const SUBPAGES: [(&str, &str); 26] = [
+    (crate::swipes::PAGE, "input"),
+    ("hotkey_sets", crate::hotkeys::PAGE),
     (tune::CORES, "power"),
     (crate::updates::LOG, crate::updates::PAGE),
     (crate::presets::PAGE, "finger"),
@@ -850,7 +854,7 @@ fn input_page(l: &Lang) -> Value {
         j["bool"].as_bool().or_else(|| j["int"].as_i64().map(|n| n != 0)).unwrap_or(false)
     };
     let speed = cfg.mouse_speed_hl.unwrap_or_else(|| num("input:sensitivity"));
-    json!({ "title": l.t("Mouse, touchpad and keys", "Мышь, тачпад и клавиши"), "items": [
+    let mut items = json!([
         { "type": "text", "text": l.t(
             "For those plugged in. Until changed here they are as hyprland.lua sets them. The sticks' mouse keeps its own speed.",
             "Для подключённых устройств. Пока не изменены здесь, действует hyprland.lua. Мышь на стиках сохраняет свою скорость.") },
@@ -866,7 +870,15 @@ fn input_page(l: &Lang) -> Value {
           "min": 150, "max": 1000, "step": 50, "unit": l.t(" ms", " мс") },
         { "type": "slider", "id": "key_rate", "label": l.t("Repeats a second", "Повторов в секунду"), "value": cfg.key_rate.unwrap_or_else(|| num("input:repeat_rate") as i64),
           "min": 5, "max": 60, "step": 5, "unit": "" },
-    ] })
+    ]);
+    if let Some(all) = items.as_array_mut()
+        && let Some(at) = all.iter().position(|i| i["id"] == "touchpad_tap").filter(|_| crate::swipes::touchpad())
+    {
+        all.insert(at + 1, json!({ "type": "link", "page": crate::swipes::PAGE, "label": l.t("Gestures", "Жесты"),
+            "hint": l.t("Three and four fingers: workspaces, windows, the shell", "Три и четыре пальца: столы, окна, шелл"),
+            "value": if crate::swipes::on(&cfg) { l.t("on", "вкл") } else { "" } }));
+    }
+    json!({ "title": l.t("Mouse, touchpad and keys", "Мышь, тачпад и клавиши"), "items": items })
 }
 
 fn keyboard_page(l: &Lang) -> Value {

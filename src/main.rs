@@ -98,6 +98,7 @@ mod steamnotes;
 mod stick;
 mod steampad;
 mod storage;
+mod swipes;
 mod switcher;
 mod thumbs;
 mod tune;
@@ -1319,7 +1320,8 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
                 Out::Release => input.pass().await,
-                Out::Do(Action::Menu) if ui_open => {
+                // Fingers down on the touchpad, the switcher up: it goes.
+                Out::Do(Action::Menu | Action::ShowDesktop) if ui_open => {
                     let _ = ui.send(Cmd::Cancel);
                 }
                 Out::Do(Action::QuickSettings) if panel_open => {

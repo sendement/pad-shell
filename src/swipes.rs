@@ -18,7 +18,7 @@ const SLOTS: [Slot; 8] = [
     ("4down", 4, "Down", "Вниз", "show_desktop"),
     ("4in", 4, "Pinch", "Щипок", "start"),
     ("4out", 4, "Spread", "Развести пальцы", "none"),
-    ("3h", 3, "Left and right", "Влево и вправо", "focus"),
+    ("3h", 3, "Left and right", "Влево и вправо", "side"),
     ("3up", 3, "Up", "Вверх", "maximize"),
     ("3down", 3, "Down", "Вниз", "panel"),
 ];
@@ -27,8 +27,9 @@ const SLOTS: [Slot; 8] = [
 /// by steps while the fingers go.
 type Pair = (&'static str, &'static str, &'static str, &'static str, &'static str, bool);
 #[rustfmt::skip]
-const PAIRS: [Pair; 7] = [
+const PAIRS: [Pair; 8] = [
     ("desks", "Between workspaces, along with the fingers", "Рабочие столы, вслед за пальцами", "", "", false),
+    ("side", "The control panel from its side, along with the fingers", "Боковая панель со своего края, вслед за пальцами", "", "", false),
     ("focus", "To the window at that side", "К окну с этой стороны", "focus_left", "focus_right", false),
     ("move", "The window a place that way", "Переставить окно", "move_left", "move_right", false),
     ("send", "The window to the workspace beside", "Окно на соседний стол", "move_prev", "move_next", false),
@@ -68,6 +69,7 @@ fn lua(cfg: &Config, me: &str) -> String {
             let line = match way {
                 "h" => PAIRS.iter().find(|p| p.0 == does).map(|p| match p.0 {
                     "desks" => "direction = \"horizontal\", live = true".to_owned(),
+                    "side" => "direction = \"horizontal\", side = true".to_owned(),
                     _ => format!("direction = \"horizontal\", back = {}, on = {}, steps = {}", lua_str(p.3), lua_str(p.4), p.5),
                 }),
                 "up" => act(does).map(|a| format!("direction = \"up\", back = {a}")),
@@ -97,28 +99,52 @@ pub fn apply() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What the fingers do while the switcher is up, by Hyprland's event socket.
-fn told(line: &str) -> Option<crate::switcher::Fingers> {
+/// What the fingers do to the panel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Panel {
+    /// So much further to the right, px of the touchpad.
+    Pull(f32),
+    PullEnd,
+    /// So far apart, of what they were at first.
+    Pinch(f32),
+    PinchEnd,
+}
+
+#[derive(Debug, PartialEq)]
+enum Told {
+    Switcher(crate::switcher::Fingers),
+    Panel(Panel),
+}
+
+/// What the fingers do, by Hyprland's event socket.
+fn told(line: &str) -> Option<Told> {
     use crate::switcher::Fingers;
     let (what, n) = line.strip_prefix("custom>>pad-shell-swipe ")?.split_once(' ')?;
     let n: f32 = n.trim().parse().ok()?;
     match what {
-        "by" => Some(Fingers::By(n)),
-        "end" => Some(Fingers::End),
-        "step" => Some(Fingers::Step(n > 0.0)),
+        "by" => Some(Told::Switcher(Fingers::By(n))),
+        "end" => Some(Told::Switcher(Fingers::End)),
+        "step" => Some(Told::Switcher(Fingers::Step(n > 0.0))),
+        "pull" => Some(Told::Panel(Panel::Pull(n))),
+        "pull_end" => Some(Told::Panel(Panel::PullEnd)),
+        "pinch" => Some(Told::Panel(Panel::Pinch(n))),
+        "pinch_end" => Some(Told::Panel(Panel::PinchEnd)),
         _ => None,
     }
 }
 
-pub fn listen(ui: smithay_client_toolkit::reexports::calloop::channel::Sender<crate::switcher::Cmd>) {
+pub fn listen(ui: smithay_client_toolkit::reexports::calloop::channel::Sender<crate::switcher::Cmd>, panel: tokio::sync::mpsc::UnboundedSender<Panel>) {
     use std::io::BufRead;
     let run = move || {
         loop {
             if let Ok(s) = crate::hypr::event_socket().and_then(|p| Ok(std::os::unix::net::UnixStream::connect(p)?)) {
                 for l in std::io::BufReader::new(s).lines().map_while(Result::ok) {
-                    if let Some(f) = told(&l)
-                        && ui.send(crate::switcher::Cmd::Fingers(f)).is_err()
-                    {
+                    let gone = match told(&l) {
+                        Some(Told::Switcher(f)) => ui.send(crate::switcher::Cmd::Fingers(f)).is_err(),
+                        Some(Told::Panel(p)) => panel.send(p).is_err(),
+                        None => false,
+                    };
+                    if gone {
                         return;
                     }
                 }
@@ -205,7 +231,7 @@ mod tests {
 
     #[test]
     fn all_do_something() {
-        for p in PAIRS.iter().filter(|p| p.0 != "desks") {
+        for p in PAIRS.iter().filter(|p| !matches!(p.0, "desks" | "side")) {
             assert!(crate::hotkeys::action(p.3).is_some() && crate::hotkeys::action(p.4).is_some(), "{}", p.0);
         }
         assert!(ONES.iter().all(|a| crate::hotkeys::action(a).is_some()));
@@ -217,9 +243,11 @@ mod tests {
     #[test]
     fn for_the_switcher() {
         use crate::switcher::Fingers;
-        assert_eq!(told("custom>>pad-shell-swipe by -3.25"), Some(Fingers::By(-3.25)));
-        assert_eq!(told("custom>>pad-shell-swipe end 0"), Some(Fingers::End));
-        assert_eq!(told("custom>>pad-shell-swipe step -1"), Some(Fingers::Step(false)));
+        assert_eq!(told("custom>>pad-shell-swipe by -3.25"), Some(Told::Switcher(Fingers::By(-3.25))));
+        assert_eq!(told("custom>>pad-shell-swipe end 0"), Some(Told::Switcher(Fingers::End)));
+        assert_eq!(told("custom>>pad-shell-swipe step -1"), Some(Told::Switcher(Fingers::Step(false))));
+        assert_eq!(told("custom>>pad-shell-swipe pull 4.5"), Some(Told::Panel(Panel::Pull(4.5))));
+        assert_eq!(told("custom>>pad-shell-swipe pinch_end 0"), Some(Told::Panel(Panel::PinchEnd)));
         assert_eq!(told("workspace>>2"), None);
     }
 
@@ -228,6 +256,7 @@ mod tests {
         let mut cfg = Config::default();
         assert!(!lua(&cfg, "/ps").contains("fingers"));
         cfg.touchpad_swipes = Some(true);
+        assert!(lua(&cfg, "/ps").contains("{ fingers = 3, direction = \"horizontal\", side = true }"));
         cfg.touchpad_does.insert("3h".into(), "volume".into());
         cfg.touchpad_does.insert("4up".into(), "none".into());
         let t = lua(&cfg, "/ps");

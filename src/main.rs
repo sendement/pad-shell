@@ -407,7 +407,10 @@ async fn main() -> anyhow::Result<()> {
 
     let (reply_tx, mut replies) = mpsc::unbounded_channel();
     let ui = switcher::spawn(reply_tx)?;
-    swipes::listen(ui.clone());
+    let (pull_tx, mut pulls) = mpsc::unbounded_channel();
+    swipes::listen(ui.clone(), pull_tx);
+    // So far already, before the panel is there; and it is on its way.
+    let (mut pulled, mut pulling) = (0.0f32, None);
 
     if let Err(e) = wall::spawn() {
         log::warn!("wallpaper: {e:#}");
@@ -1168,6 +1171,26 @@ async fn main() -> anyhow::Result<()> {
                 let _ = intro.send(intro::Cmd::Finger(fingers_on));
                 continue;
             }
+            p = pulls.recv() => {
+                let Some(p) = p else { break };
+                if panel_open {
+                    let _ = panel.send(panel::Cmd::Fingers(p));
+                    pulled = 0.0;
+                    continue;
+                }
+                match p {
+                    swipes::Panel::Pull(dx) if !locked && !ui_open && !auth_open => pulled += dx,
+                    _ => pulled = 0.0,
+                }
+                // Towards the middle from its side, and meant.
+                let on = if config::Config::load().panel_side == "left" { pulled } else { -pulled };
+                if on < 12.0 {
+                    continue;
+                }
+                pulled = 0.0;
+                pulling = Some(on);
+                vec![Out::Do(Action::QuickSettings)]
+            }
             r = help_closed.recv() => {
                 if r.is_none() {
                     break;
@@ -1360,7 +1383,7 @@ async fn main() -> anyhow::Result<()> {
                             _ => None,
                         };
                         let win = a == Action::Settings;
-                        panel_open = panel.send(panel::Cmd::Open(panel::Open { output: s.output, ui: s.ui, left, at, win })).is_ok();
+                        panel_open = panel.send(panel::Cmd::Open(panel::Open { output: s.output, ui: s.ui, left, at, win, pull: pulling.take() })).is_ok();
                         if panel_open {
                             // It would lie over the panel, its buttons taken.
                             if osk_open {
@@ -1844,7 +1867,7 @@ async fn panel_demo() -> anyhow::Result<()> {
     let left = config::Config::load().panel_side == "left";
     let (ktx, mut typed) = mpsc::unbounded_channel();
     let keys = osk::spawn(ktx)?;
-    p.send(panel::Cmd::Open(panel::Open { output: s.output.clone(), ui: s.ui, left, at: None, win: false }))?;
+    p.send(panel::Cmd::Open(panel::Open { output: s.output.clone(), ui: s.ui, left, at: None, win: false, pull: None }))?;
     for step in steps.split(',') {
         // The daemon's part between the panel and the keyboard.
         while let Ok(r) = replies.try_recv() {

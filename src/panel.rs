@@ -65,6 +65,55 @@ pub struct Open {
     pub at: Option<&'static str>,
     /// As the window at once.
     pub win: bool,
+    /// Pulled out by fingers on the touchpad, so far already (px).
+    pub pull: Option<f32>,
+}
+
+/// So far on the touchpad (px) for all of the sheet.
+const PULL: f32 = 260.0;
+/// Let go, it goes on for as long as this at the same speed (s).
+const FLICK: f32 = 0.15;
+/// So much of the way, and it goes the rest by itself.
+const ENOUGH: f32 = 0.3;
+
+/// Fingers on the touchpad move the sheet: how much of it was out, and since.
+struct Pulled {
+    from: f32,
+    by: f32,
+    v: f32,
+    last: Instant,
+}
+
+impl Pulled {
+    fn new(from: f32, by: f32) -> Pulled {
+        Pulled { from, by, v: 0.0, last: Instant::now() }
+    }
+
+    fn go(&mut self, d: f32) {
+        // No further than it goes, or the way back would begin late.
+        self.by = (self.by + d).clamp(-self.from, 1.0 - self.from);
+        let dt = self.last.elapsed().as_secs_f32();
+        self.last = Instant::now();
+        if dt > 0.0005 {
+            self.v += (d / dt - self.v) * (dt / 0.05).min(1.0);
+        }
+    }
+
+    fn at(&self) -> f32 {
+        (self.from + self.by).clamp(0.0, 1.0)
+    }
+
+    /// Let go now: does it stay out?
+    fn stays(&self) -> bool {
+        let v = if self.last.elapsed() > Duration::from_millis(80) { 0.0 } else { self.v };
+        let by = self.by + v * FLICK;
+        if self.from >= 0.5 { by > -ENOUGH } else { by > ENOUGH }
+    }
+}
+
+/// How much of a window, the fingers `scale` as far apart as at first.
+fn spread(from: f32, scale: f32) -> f32 {
+    if from < 0.5 { ((scale - 1.0) / 0.8).clamp(0.0, 1.0) } else { (1.0 - (1.0 - scale) / 0.45).clamp(0.0, 1.0) }
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +126,8 @@ pub enum Cmd {
     /// The same, but put away if it is there already; "": the window.
     Again(&'static str),
     Close,
+    /// Fingers on the touchpad.
+    Fingers(crate::swipes::Panel),
     Input(Btn, bool),
     News(News),
     Page(Answer),
@@ -344,6 +395,12 @@ struct Shown {
     pad: bool,
     since: Instant,
     closing: Option<(Instant, Option<Action>)>,
+    /// Fingers on the touchpad hold it; how much was out when it was let go.
+    pull: Option<Pulled>,
+    out_from: f32,
+    /// They spread it or fold it: from the sheet (0) or the window (1), and
+    /// how much of a window it is now.
+    pinch: Option<(f32, f32)>,
     /// The unfolded list, since when, and whether it is folding up.
     list: Option<(List, Instant, bool)>,
     /// What can be chosen, as last drawn.
@@ -660,6 +717,8 @@ impl Shown {
     fn moving(&self) -> bool {
         self.since.elapsed().as_secs_f32() < SLIDE + 0.05
             || self.closing.is_some()
+            || self.pull.is_some()
+            || self.pinch.is_some()
             || self.list.is_some_and(|(_, t, _)| t.elapsed().as_secs_f32() < UNFOLD + 0.05)
             || (self.scroll - self.scroll_to).abs() > 0.5
             || (self.nav - self.nav_to).abs() > 0.5
@@ -668,8 +727,20 @@ impl Shown {
             || self.editor.as_ref().is_some_and(Editor::moving)
     }
 
+    /// How much of the sheet is out.
+    fn out(&self) -> f32 {
+        match (&self.closing, &self.pull) {
+            (Some((t, _)), _) => self.out_from * (1.0 - ease(t.elapsed().as_secs_f32() / self.slide())),
+            (None, Some(p)) if !self.win => p.at(),
+            _ => self.out_from + (1.0 - self.out_from) * ease(self.since.elapsed().as_secs_f32() / SLIDE),
+        }
+    }
+
     /// How much of a window it is: 0 the sheet, 1 the window.
     fn morph(&self) -> f32 {
+        if let Some((_, m)) = self.pinch {
+            return m;
+        }
         let to = if self.win { 1.0 } else { 0.0 };
         let t = (self.win_since.elapsed().as_secs_f32() / MORPH).clamp(0.0, 1.0);
         // Slow at both ends: it goes a long way.
@@ -797,6 +868,7 @@ impl Panel {
                 }
             }
             Cmd::Close => self.close(None),
+            Cmd::Fingers(f) => self.fingers(f),
             Cmd::Input(b, down) => {
                 if let Some(s) = &mut self.shown {
                     s.keys = false;
@@ -929,6 +1001,9 @@ impl Panel {
             pad: false,
             since: Instant::now(),
             closing: None,
+            pull: o.pull.map(|d| Pulled::new(0.0, d / PULL)),
+            out_from: 0.0,
+            pinch: None,
             list: None,
             hits: Vec::new(),
             view: None,
@@ -998,8 +1073,11 @@ impl Panel {
         if let Some(s) = &mut self.shown
             && s.closing.is_none()
         {
+            s.out_from = s.out();
+            s.pull = None;
             // A window goes by the side it came from.
             s.turn(false);
+            s.pinch = None;
             s.edit = None;
             s.closing = Some((Instant::now(), then));
             s.board = false;
@@ -1575,6 +1653,63 @@ impl Panel {
     }
 
     // ------------------------------------------------ the window
+
+    /// Fingers on the touchpad: the sheet goes with them, or grows into the
+    /// window and folds back.
+    fn fingers(&mut self, f: crate::swipes::Panel) {
+        use crate::swipes::Panel as F;
+        let Some(s) = &mut self.shown else { return };
+        if s.closing.is_some() || s.editor.is_some() {
+            (s.pull, s.pinch) = (None, None);
+            return;
+        }
+        match f {
+            F::Pull(dx) if s.pinch.is_none() => {
+                let from = s.out();
+                let d = if s.left { dx } else { -dx } / PULL;
+                let p = s.pull.get_or_insert_with(|| Pulled::new(from, 0.0));
+                p.go(d);
+                // The window does not follow: far enough, it goes.
+                if s.win && p.by < -ENOUGH {
+                    self.close(None);
+                }
+            }
+            F::PullEnd => {
+                let at = s.out();
+                let Some(p) = s.pull.take() else { return };
+                if s.win {
+                    return;
+                }
+                (s.out_from, s.since) = (at, Instant::now());
+                if !p.stays() {
+                    // From where it is, not a jump back out.
+                    self.close(None);
+                }
+            }
+            F::Pinch(scale) if s.pull.is_none() && s.out() >= 1.0 => {
+                let from = s.pinch.map_or(s.morph().round(), |p| p.0);
+                let m = spread(from, scale);
+                s.pinch = Some((from, m));
+                // Halfway neither is seen: there one gives way to the other.
+                if s.win != (m >= 0.5) {
+                    self.window(m >= 0.5);
+                }
+            }
+            F::PinchEnd => {
+                let Some((from, m)) = s.pinch else { return };
+                let win = if from < 0.5 { m >= ENOUGH } else { m > 1.0 - ENOUGH };
+                if s.win == win {
+                    (s.win_from, s.win_since) = (m, Instant::now());
+                } else {
+                    self.window(win);
+                }
+                if let Some(s) = &mut self.shown {
+                    s.pinch = None;
+                }
+            }
+            _ => {}
+        }
+    }
 
     /// To the middle of the screen, or back to the side.
     fn window(&mut self, win: bool) {
@@ -3092,10 +3227,7 @@ struct All<'a> {
 }
 
 fn draw(ui: &mut egui::Ui, s: &mut Shown, all: &All, size: (u32, u32), pics: &mut Textures) {
-    let k = match &s.closing {
-        Some((t, _)) => 1.0 - ease(t.elapsed().as_secs_f32() / s.slide()),
-        None => ease(s.since.elapsed().as_secs_f32() / SLIDE),
-    };
+    let k = s.out();
     if s.editor.is_some() {
         return placing(ui, s, size, k);
     }
@@ -5539,6 +5671,23 @@ delegate_registry!(Panel);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pulled_and_spread() {
+        let still = |mut p: Pulled| {
+            p.last = Instant::now() - Duration::from_millis(200);
+            p.stays()
+        };
+        assert!(still(Pulled::new(0.0, 0.4)) && !still(Pulled::new(0.0, 0.2)));
+        assert!(still(Pulled::new(1.0, -0.2)) && !still(Pulled::new(1.0, -0.4)));
+        let mut p = Pulled::new(1.0, 0.0);
+        p.go(3.0);
+        p.go(-0.5);
+        assert!((p.at() - 0.5).abs() < 0.001);
+        assert_eq!((spread(0.0, 1.0), spread(0.0, 0.5), spread(0.0, 2.0)), (0.0, 0.0, 1.0));
+        assert_eq!((spread(1.0, 1.0), spread(1.0, 1.5), spread(1.0, 0.5)), (1.0, 1.0, 0.0));
+    }
+
 
     #[test]
     fn the_sheet_meets_the_apps_dock() {

@@ -6,6 +6,8 @@ local P = padshell
 -- Ours in force, and the user's own: { fingers, direction }.
 P.swipes = P.swipes or {}
 P.their_swipes = P.their_swipes or {}
+-- The panel's while it is up: { fingers, direction }.
+P.pinches = P.pinches or {}
 
 -- Which ways a direction covers.
 local COVERS = {
@@ -22,15 +24,27 @@ local function clash(a, b)
     return false
 end
 
-local function drop(s) pcall(hl.gesture, { fingers = s.fingers, direction = s.direction, action = "unset" }) end
+-- Once only: Hyprland shows an error for one that is not there.
+local function drop(s)
+    if s.gone then return end
+    s.gone = true
+    pcall(hl.gesture, { fingers = s.fingers, direction = s.direction, action = "unset" })
+end
+local function put(s, action)
+    if not pcall(hl.gesture, { fingers = s.fingers, direction = s.direction, action = action }) then return false end
+    s.gone = nil
+    return true
+end
 
 -- The user's: ours on these fingers makes way.
 function P.their_swipe(spec)
     if spec.mods and spec.mods ~= "" then return end
-    for i = #P.swipes, 1, -1 do
-        if clash(P.swipes[i], spec) then
-            drop(P.swipes[i])
-            table.remove(P.swipes, i)
+    for _, ours in ipairs({ P.swipes, P.pinches }) do
+        for i = #ours, 1, -1 do
+            if clash(ours[i], spec) then
+                drop(ours[i])
+                table.remove(ours, i)
+            end
         end
     end
     P.their_swipes[#P.their_swipes + 1] = { fingers = spec.fingers, direction = spec.direction }
@@ -56,6 +70,35 @@ end
 local function through()
     local function go(e) tell(string.format("by %.2f", e.delta.x)) end
     return { start = go, update = go, finish = function() tell("end 0") end }
+end
+
+-- The panel is pulled from its side and pushed back; in the switcher they go
+-- from window to window.
+local function side()
+    local x, was = 0, 0
+    local function go(e)
+        if not P.desks_held then return tell(string.format("pull %.2f", e.delta.x)) end
+        x = x + e.delta.x
+        while math.abs(x - was) >= WINDOW do
+            local way = x > was and 1 or -1
+            was = was + way * WINDOW
+            tell("step " .. way)
+        end
+    end
+    return {
+        start = function(e)
+            x, was = 0, 0
+            go(e)
+        end,
+        update = go,
+        finish = function() tell("pull_end 0") end,
+    }
+end
+
+-- The panel grows into its window and folds back.
+local function spread()
+    local function go(e) if e.type == "pinch" then tell(string.format("pinch %.3f", e.scale or 1)) end end
+    return { start = go, update = go, finish = function() tell("pinch_end 0") end }
 end
 
 -- `back`, `on`: what is done towards the left (up, inwards) and the other
@@ -95,25 +138,59 @@ local function done(run, back, on, steps)
     }
 end
 
+-- The panel came up or went: every pinch is its, or as it was.
+local PANEL = "pad-shell-panel"
+local function free_of_theirs(s)
+    for _, t in ipairs(P.their_swipes) do
+        if clash(t, s) then return false end
+    end
+    return true
+end
+function P.hold_panel(on)
+    P.panel_held = on or nil
+    for _, s in ipairs(P.pinches) do drop(s) end
+    P.pinches = {}
+    if on and #P.swipes == 0 then return end
+    for _, s in ipairs(P.swipes) do
+        if s.direction == "pinch" then
+            if on then drop(s) elseif s.gone then put(s, s.action) end
+        end
+    end
+    if not on then return end
+    for n = 2, 4 do
+        local s = { fingers = n, direction = "pinch" }
+        if free_of_theirs(s) and put(s, spread()) then
+            P.pinches[#P.pinches + 1] = s
+        end
+    end
+end
+hl.on("layer.opened", function(l) if l and l.namespace == PANEL then P.hold_panel(true) end end)
+hl.on("layer.closed", function(l) if l and l.namespace == PANEL then P.hold_panel(false) end end)
+
 -- All of ours anew. `list`: { fingers, direction, back, on, steps }, or with
--- `live`: the workspaces go with the fingers.
+-- `live`: the workspaces go with the fingers, `side`: the panel does.
 function P.gestures(run, list)
+    for _, s in ipairs(P.pinches) do drop(s) end
+    P.pinches = {}
     for _, s in ipairs(P.swipes) do drop(s) end
     P.swipes = {}
     for _, g in ipairs(list) do
         local s = { fingers = g.fingers, direction = g.direction }
-        local free = true
-        for _, t in ipairs(P.their_swipes) do free = free and not clash(t, s) end
+        local free = free_of_theirs(s)
         -- One of hyprland.lua on these fingers was there before: it stays.
-        local action = done(run, g.back, g.on, g.steps)
+        local action = g.side and side() or done(run, g.back, g.on, g.steps)
+        s.action = action
         if g.live then
             s.live = true
             action = P.desks_held and through() or "workspace"
         end
-        if free and pcall(hl.gesture, { fingers = g.fingers, direction = g.direction, action = action }) then
+        if free and put(s, action) then
             P.swipes[#P.swipes + 1] = s
         end
     end
+    -- Chosen in the panel itself, or read anew under it.
+    local ok, up = pcall(hl.get_layers, { namespace = PANEL })
+    if ok and up and #up > 0 then P.hold_panel(true) end
 end
 
 -- The switcher came up or went: the workspaces' fingers go to it, or back.
@@ -121,7 +198,7 @@ function P.swipes_held()
     for _, s in ipairs(P.swipes) do
         if s.live then
             drop(s)
-            pcall(hl.gesture, { fingers = s.fingers, direction = s.direction, action = P.desks_held and through() or "workspace" })
+            put(s, P.desks_held and through() or "workspace")
         end
     end
 end

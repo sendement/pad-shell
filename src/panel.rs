@@ -10,6 +10,7 @@
 //! Drawn here (egui, its own thread and Wayland connection); what it shows
 //! and does is in `quick.rs`, the shell's actions are done by the daemon.
 
+use crate::swipes::{ENOUGH, Hold};
 use crate::bar::{self, PadMode};
 use crate::dash::{self, Foot, Side};
 use crate::dockedit::{self, Editor};
@@ -71,45 +72,6 @@ pub struct Open {
 
 /// So far on the touchpad (px) for all of the sheet.
 const PULL: f32 = 260.0;
-/// Let go, it goes on for as long as this at the same speed (s).
-const FLICK: f32 = 0.15;
-/// So much of the way, and it goes the rest by itself.
-const ENOUGH: f32 = 0.3;
-
-/// Fingers on the touchpad move the sheet: how much of it was out, and since.
-struct Pulled {
-    from: f32,
-    by: f32,
-    v: f32,
-    last: Instant,
-}
-
-impl Pulled {
-    fn new(from: f32, by: f32) -> Pulled {
-        Pulled { from, by, v: 0.0, last: Instant::now() }
-    }
-
-    fn go(&mut self, d: f32) {
-        // No further than it goes, or the way back would begin late.
-        self.by = (self.by + d).clamp(-self.from, 1.0 - self.from);
-        let dt = self.last.elapsed().as_secs_f32();
-        self.last = Instant::now();
-        if dt > 0.0005 {
-            self.v += (d / dt - self.v) * (dt / 0.05).min(1.0);
-        }
-    }
-
-    fn at(&self) -> f32 {
-        (self.from + self.by).clamp(0.0, 1.0)
-    }
-
-    /// Let go now: does it stay out?
-    fn stays(&self) -> bool {
-        let v = if self.last.elapsed() > Duration::from_millis(80) { 0.0 } else { self.v };
-        let by = self.by + v * FLICK;
-        if self.from >= 0.5 { by > -ENOUGH } else { by > ENOUGH }
-    }
-}
 
 /// How much of a window, the fingers `scale` as far apart as at first.
 fn spread(from: f32, scale: f32) -> f32 {
@@ -396,7 +358,7 @@ struct Shown {
     since: Instant,
     closing: Option<(Instant, Option<Action>)>,
     /// Fingers on the touchpad hold it; how much was out when it was let go.
-    pull: Option<Pulled>,
+    pull: Option<Hold>,
     out_from: f32,
     /// They spread it or fold it: from the sheet (0) or the window (1), and
     /// how much of a window it is now.
@@ -1001,7 +963,7 @@ impl Panel {
             pad: false,
             since: Instant::now(),
             closing: None,
-            pull: o.pull.map(|d| Pulled::new(0.0, d / PULL)),
+            pull: o.pull.map(|d| Hold::new(0.0, d / PULL)),
             out_from: 0.0,
             pinch: None,
             list: None,
@@ -1667,7 +1629,7 @@ impl Panel {
             F::Pull(dx) if s.pinch.is_none() => {
                 let from = s.out();
                 let d = if s.left { dx } else { -dx } / PULL;
-                let p = s.pull.get_or_insert_with(|| Pulled::new(from, 0.0));
+                let p = s.pull.get_or_insert_with(|| Hold::new(from, 0.0));
                 p.go(d);
                 // The window does not follow: far enough, it goes.
                 if s.win && p.by < -ENOUGH {
@@ -5674,13 +5636,13 @@ mod tests {
 
     #[test]
     fn pulled_and_spread() {
-        let still = |mut p: Pulled| {
+        let still = |mut p: Hold| {
             p.last = Instant::now() - Duration::from_millis(200);
             p.stays()
         };
-        assert!(still(Pulled::new(0.0, 0.4)) && !still(Pulled::new(0.0, 0.2)));
-        assert!(still(Pulled::new(1.0, -0.2)) && !still(Pulled::new(1.0, -0.4)));
-        let mut p = Pulled::new(1.0, 0.0);
+        assert!(still(Hold::new(0.0, 0.4)) && !still(Hold::new(0.0, 0.2)));
+        assert!(still(Hold::new(1.0, -0.2)) && !still(Hold::new(1.0, -0.4)));
+        let mut p = Hold::new(1.0, 0.0);
         p.go(3.0);
         p.go(-0.5);
         assert!((p.at() - 0.5).abs() < 0.001);

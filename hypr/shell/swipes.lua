@@ -101,20 +101,48 @@ local function spread()
     return { start = go, update = go, finish = function() tell("pinch_end 0") end }
 end
 
+-- These two grow out along with the fingers: the shell is told how much more
+-- of the whole way they went, and that they are off.
+local GROWS = { switcher = true, start = true }
+local WAY, INWARDS, OUTWARDS = 240, 0.45, 0.8
+local function growing(what, sign, alone)
+    local name, was = what, 0
+    -- Fingers down with the switcher up: it folds.
+    local folds = P.desks_held and what == "show_desktop"
+    if folds then name = "switcher" elseif not GROWS[what] or (P.desks_held and what == "start") then return nil end
+    return {
+        go = function(far)
+            local p = far * sign
+            if folds or not alone then p = math.max(p, 0) end
+            if p ~= was then tell(string.format("%s %.4f", name, folds and was - p or p - was)) end
+            was = p
+        end,
+        finish = function() tell(name .. "_end 0") end,
+    }
+end
+
 -- `back`, `on`: what is done towards the left (up, inwards) and the other
 -- way; once, or by steps.
 local function done(run, back, on, steps)
     local x, y, was, told = 0, 0, 0, false
+    local less, more
+    local function once(what)
+        if told then return end
+        told = true
+        act(run, what)
+    end
     local function go(e)
         if e.type == "pinch" then
             local s = e.scale or 1
-            if not told and (s < 0.8 or s > 1.25) then
-                told = true
-                act(run, s < 1 and back or on)
-            end
+            local far = s < 1 and (s - 1) / INWARDS or (s - 1) / OUTWARDS
+            if less then less.go(far) elseif s < 0.8 then once(back) end
+            if more then more.go(far) elseif s > 1.25 then once(on) end
             return
         end
         x, y = x + e.delta.x, y + e.delta.y
+        if less then less.go(y / WAY) end
+        if more then more.go(y / WAY) end
+        if less or more then return end
         local far = math.abs(x) > math.abs(y) and x or y
         local step = steps and STEP or (P.desks_held and back == "focus_left" and WINDOW)
         if step then
@@ -123,18 +151,21 @@ local function done(run, back, on, steps)
                 was = was + way * step
                 act(run, way > 0 and on or back)
             end
-        elseif not told and math.abs(far) >= MEANT then
-            told = true
-            act(run, far < 0 and back or on)
+        elseif math.abs(far) >= MEANT then
+            once(far < 0 and back or on)
         end
     end
     return {
         start = function(e)
             x, y, was, told = 0, 0, 0, false
+            less, more = growing(back, -1, not on), growing(on, 1, not back)
             go(e)
         end,
         update = go,
-        finish = function() end,
+        finish = function()
+            if less then less.finish() end
+            if more then more.finish() end
+        end,
     }
 end
 

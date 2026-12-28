@@ -3,6 +3,7 @@
 //! menus (`STYLES`): it is for the mouse and the keyboard, so it takes the
 //! keyboard while open, and a click away closes it.
 
+use crate::swipes::{ENOUGH, Hold};
 use crate::apps::{self, App, KINDS};
 use crate::icons::Textures;
 use crate::stick::{Around, At, Seat};
@@ -57,6 +58,9 @@ pub enum Cmd {
     /// Open on this monitor, or close if open.
     Toggle(Open),
     Close,
+    /// Fingers on the touchpad bring it out or fold it back: so much more of
+    /// the way; none: off.
+    Grow(Option<f32>),
     /// From the shell's keyboard, up for the field.
     Typed(crate::osk::Typed),
     /// That keyboard went.
@@ -186,6 +190,11 @@ struct Shown {
     counts: HashMap<String, (u32, u64)>,
     since: Instant,
     closing: Option<Instant>,
+    /// Fingers on the touchpad hold it, and how far they went past the end;
+    /// how far out it is drawn, and was when let go.
+    grow: Option<(Hold, f32)>,
+    k_now: f32,
+    k_from: f32,
     hits: Vec<(Rect, Key)>,
     /// The menu itself: a click outside closes it.
     body: Rect,
@@ -203,6 +212,19 @@ struct Shown {
     pop: Option<Pop>,
     fling: f32,
     stepped: Instant,
+}
+
+impl Shown {
+    /// How much of it is out, 1 = all.
+    fn k(&self) -> f32 {
+        let part = |t: Instant| (t.elapsed().as_secs_f32() / SLIDE).min(1.0);
+        let ease = |x: f32| 1.0 - (1.0 - x).powi(3);
+        match (self.closing, &self.grow) {
+            (Some(t), _) => self.k_from * ease(1.0 - part(t)),
+            (None, Some(_)) => self.k_now,
+            (None, None) => self.k_from + (1.0 - self.k_from) * ease(part(self.since)),
+        }
+    }
 }
 
 /// What can be done with a program: by the right button, a finger held on
@@ -341,6 +363,7 @@ impl Start {
             Cmd::Toggle(_) if self.shown.as_ref().is_some_and(|s| s.closing.is_none()) => self.close(),
             Cmd::Toggle(o) => self.open(o, qh),
             Cmd::Close => self.close(),
+            Cmd::Grow(d) => self.grow(d),
             Cmd::Typed(t) => self.typed(t),
             Cmd::Input(b, true) => self.button(b),
             Cmd::Input(..) | Cmd::Redraw => {}
@@ -397,6 +420,9 @@ impl Start {
             counts: apps::counts(),
             since: Instant::now(),
             closing: None,
+            grow: None,
+            k_now: 0.0,
+            k_from: 0.0,
             hits: Vec::new(),
             body: Rect::NOTHING,
             list: Rect::NOTHING,
@@ -479,6 +505,8 @@ impl Start {
         if let Some(s) = &mut self.shown
             && s.closing.is_none()
         {
+            s.k_from = s.k();
+            s.grow = None;
             s.closing = Some(Instant::now());
             OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
             let _ = self.to.send(Reply::Open(false));
@@ -493,6 +521,34 @@ impl Start {
             }
         }
         self.dirty = true;
+    }
+
+    /// Fingers on the touchpad bring it out or fold it back.
+    fn grow(&mut self, d: Option<f32>) {
+        let Some(s) = &mut self.shown else { return };
+        if s.closing.is_some() {
+            return;
+        }
+        let Some(d) = d else {
+            let k = s.k();
+            let Some((h, _)) = s.grow.take() else { return };
+            (s.k_from, s.since) = (k, Instant::now());
+            if !h.stays() {
+                self.close();
+            }
+            return;
+        };
+        let from = s.k();
+        if s.grow.is_none() {
+            s.k_now = from;
+        }
+        let (h, past) = s.grow.get_or_insert_with(|| (Hold::new(from, 0.0), 0.0));
+        h.go(d);
+        *past += d;
+        // Out already, and once more the same way: it goes, as by its key.
+        if h.from >= 1.0 && *past > ENOUGH {
+            self.close();
+        }
     }
 
     fn drop_surf(&mut self) {
@@ -563,7 +619,7 @@ impl Start {
     }
 
     fn moving(&self) -> bool {
-        self.shown.as_ref().is_some_and(|s| s.closing.is_some() || s.since.elapsed().as_secs_f32() < SLIDE || s.fling != 0.0)
+        self.shown.as_ref().is_some_and(|s| s.closing.is_some() || s.grow.is_some() || s.since.elapsed().as_secs_f32() < SLIDE || s.fling != 0.0)
     }
 
     fn step(&mut self) {
@@ -578,6 +634,9 @@ impl Start {
         if let Some(s) = &mut self.shown {
             let dt = s.stepped.elapsed().as_secs_f32().min(0.05);
             s.stepped = Instant::now();
+            if let Some((h, _)) = &s.grow {
+                s.k_now += (h.at() - s.k_now) * (1.0 - (-dt * 30.0).exp());
+            }
             if s.fling != 0.0 {
                 let before = s.scroll;
                 s.scroll += s.fling * dt;
@@ -1296,11 +1355,7 @@ fn user() -> String {
 }
 
 fn draw(p: &Painter, pics: &mut Textures, s: &mut Shown, apps: &[App], usual: &[String], screen: Rect) {
-    let k = match s.closing {
-        Some(t) => 1.0 - (t.elapsed().as_secs_f32() / SLIDE).min(1.0),
-        None => (s.since.elapsed().as_secs_f32() / SLIDE).min(1.0),
-    };
-    let k = 1.0 - (1.0 - k).powi(3);
+    let k = s.k();
     let theme = crate::theme::get();
     let mut around = Around::of(&s.output, screen.size() * s.ui, s.ui);
     // The apps dock that takes no place of its own (it hides otherwise).

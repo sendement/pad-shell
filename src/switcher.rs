@@ -8,6 +8,7 @@
 //! Runs on its own thread with its own Wayland connection; driven by
 //! [`Cmd`]s from the daemon, answers with [`Reply`]s.
 
+use crate::swipes::{ENOUGH, Hold};
 use crate::capture::{Capture, Rgba};
 use crate::chord::Btn;
 use crate::feed::Feed;
@@ -143,6 +144,8 @@ pub enum Cmd {
     Input(Btn, bool),
     /// Three or four of them on the touchpad (src/swipes.rs).
     Fingers(Fingers),
+    /// They bring it out or fold it back: so much more of the way; none: off.
+    Grow(Option<f32>),
     /// Like B: back to the app that was on screen.
     Cancel,
     /// The windows' places now: one was closed or moved, others grew.
@@ -249,6 +252,10 @@ fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
     Opening(Instant),
+    /// As far out as the fingers on the touchpad have it.
+    Grown,
+    /// Opening undone: back to the screen as it is.
+    Undoing(Instant),
     Browsing,
     /// Growing card `.1` to full screen; `.2`: it is a cancel.
     Zooming(Instant, usize, bool),
@@ -301,6 +308,11 @@ struct Shown {
     drag: Option<Drag>,
     /// Fingers on the touchpad.
     pull: Option<Pull>,
+    /// They bring it out or fold it, and how far they went past the end;
+    /// how far out it is drawn, and was when let go.
+    grow: Option<(Hold, f32)>,
+    k_now: f32,
+    k_from: f32,
     /// A card pulled up by a finger: which, and how far (of the screen height).
     lift: Option<(usize, f32)>,
     /// Where a thrown card started from (of the screen height).
@@ -560,6 +572,42 @@ fn run(
     }
 }
 
+impl Shown {
+    /// How much of it is out, 1 = all.
+    fn k(&self) -> f32 {
+        match self.phase {
+            Phase::Opening(_) if !self.drawn => self.k_from,
+            Phase::Opening(t) => self.k_from + (1.0 - self.k_from) * ease(t.elapsed().as_secs_f32() / OPEN),
+            Phase::Grown => self.k_now,
+            Phase::Undoing(t) => self.k_from * (1.0 - ease(t.elapsed().as_secs_f32() / OPEN)),
+            _ => 1.0,
+        }
+    }
+
+    /// On the way out of the screen as it is, or back into it.
+    fn coming(&self) -> bool {
+        matches!(self.phase, Phase::Opening(_) | Phase::Grown | Phase::Undoing(_))
+    }
+
+    /// The wallpaper over the screen as it is: soon all of it, or the windows
+    /// would be seen twice, there and on their way.
+    fn hides(&self) -> f32 {
+        (self.k() * 5.0).min(1.0)
+    }
+
+    fn leaving(&self) -> bool {
+        matches!(self.phase, Phase::Zooming(..) | Phase::Held(_) | Phase::Undoing(_))
+    }
+
+    /// Shows what the screen under it does: can fold back into it.
+    fn foldable(&self) -> bool {
+        match &self.grid {
+            Some(g) => g.view == g.cur && g.carry.is_none() && g.pan.is_none(),
+            None => self.current.is_some(),
+        }
+    }
+}
+
 impl Ui {
     fn command(&mut self, cmd: Cmd, qh: &QueueHandle<Ui>) {
         match cmd {
@@ -567,6 +615,7 @@ impl Ui {
             Cmd::Open(o) => self.open(o, qh),
             Cmd::Fingers(f) if self.is_grid() => self.grid_fingers(f),
             Cmd::Fingers(f) => self.row_fingers(f),
+            Cmd::Grow(d) => self.grow(d),
             Cmd::Input(b, down) if self.is_grid() => {
                 self.by(By::Pad);
                 self.grid_input(b, down)
@@ -657,6 +706,9 @@ impl Ui {
             held: None,
             drag: None,
             pull: None,
+            grow: None,
+            k_now: 0.0,
+            k_from: 0.0,
             lift: None,
             throw_from: 0.0,
             to_capture: 2,
@@ -751,6 +803,7 @@ impl Ui {
             end: match s.phase {
                 Phase::Zooming(_, _, back) => Some(back),
                 Phase::Held(_) => Some(false),
+                Phase::Undoing(_) => Some(true),
                 _ => None,
             },
         });
@@ -835,10 +888,63 @@ impl Ui {
         self.input(b, down);
     }
 
+    /// Fingers on the touchpad bring it out or fold it back.
+    fn grow(&mut self, d: Option<f32>) {
+        let Some(s) = &mut self.shown else { return };
+        if s.leaving() || s.drag.is_some() || s.throw.is_some() {
+            s.grow = None;
+            return;
+        }
+        let Some(d) = d else {
+            let Some((h, _)) = s.grow.take() else { return };
+            if s.phase == Phase::Grown {
+                s.k_from = s.k_now;
+                s.phase = Phase::Opening(Instant::now());
+                if !h.stays() {
+                    self.undo();
+                }
+            }
+            return;
+        };
+        let (from, foldable) = (s.k(), s.foldable());
+        let (h, past) = s.grow.get_or_insert_with(|| (Hold::new(from, 0.0), 0.0));
+        h.go(d);
+        *past += d;
+        let whole = h.from >= 1.0;
+        // Out already, and once more the same way: it goes, as by its keys.
+        // From another desk it cannot fold into the screen as it is.
+        if whole && (*past > ENOUGH || (!foldable && *past < -ENOUGH)) {
+            s.grow = None;
+            if s.phase == Phase::Grown {
+                s.phase = Phase::Browsing;
+            }
+            return if self.is_grid() { self.grid_cancel() } else { self.cancel() };
+        }
+        if s.phase != Phase::Grown && (!whole || (foldable && h.at() < 1.0)) {
+            s.k_now = from;
+            s.held = None;
+            s.phase = Phase::Grown;
+        }
+    }
+
+    /// Back to the screen as it is, from as far out as it got.
+    fn undo(&mut self) {
+        let Some(s) = &mut self.shown else { return };
+        s.k_from = s.k();
+        s.phase = Phase::Undoing(Instant::now());
+        (s.grow, s.pull, s.held) = (None, None, None);
+        s.board = false;
+        // Hyprland gives no window the focus till it lets go.
+        self.let_go();
+    }
+
     fn cancel(&mut self) {
         let Some(s) = &self.shown else { return };
-        if matches!(s.phase, Phase::Zooming(..) | Phase::Held(_)) {
+        if s.leaving() {
             return;
+        }
+        if s.coming() && s.foldable() {
+            return self.undo();
         }
         self.finish_throw();
         let Some(s) = &mut self.shown else { return };
@@ -864,7 +970,7 @@ impl Ui {
             }
             return;
         }
-        if matches!(s.phase, Phase::Zooming(..) | Phase::Held(_)) {
+        if s.leaving() || (s.phase == Phase::Grown && b != Btn::B) {
             return;
         }
         match b {
@@ -884,7 +990,7 @@ impl Ui {
     /// Fingers on the touchpad: the row goes with them.
     fn row_fingers(&mut self, f: Fingers) {
         let Some(s) = &mut self.shown else { return };
-        if matches!(s.phase, Phase::Zooming(..) | Phase::Held(_)) || s.drag.is_some() || s.throw.is_some() {
+        if s.leaving() || s.phase == Phase::Grown || s.drag.is_some() || s.throw.is_some() {
             s.pull = None;
             return;
         }
@@ -921,6 +1027,17 @@ impl Ui {
         if let Some(s) = self.shown.as_mut().filter(|s| !s.drawn) {
             s.last = Instant::now();
             return;
+        }
+        if let Some(s) = &mut self.shown {
+            if let (Phase::Grown, Some((h, _))) = (s.phase, &s.grow) {
+                // Smoothly: it was not there yet when they began.
+                s.k_now += (h.at() - s.k_now) * (1.0 - (-s.last.elapsed().as_secs_f32().min(0.05) * 30.0).exp());
+            }
+            if matches!(s.phase, Phase::Undoing(t) if t.elapsed().as_secs_f32() >= OPEN) {
+                self.hide();
+                let _ = self.reply.send(Reply::Cancelled);
+                return;
+            }
         }
         if self.is_grid() {
             return self.grid_step();
@@ -1111,7 +1228,7 @@ impl Ui {
     fn feed_step(&mut self) {
         let (Some(s), Some(feed), Some(painter)) = (&mut self.shown, &mut self.feed, &mut self.painter) else { return };
         let mut gaps: HashMap<u64, Duration> = HashMap::new();
-        if s.live > 0 && s.drawn && !matches!(s.phase, Phase::Opening(_)) {
+        if s.live > 0 && s.drawn && !s.coming() {
             // A bit less: the screen's own frames are to divide it.
             let gap = Duration::from_secs_f32(0.9 / s.live as f32);
             for (i, f) in s.fed.iter().enumerate() {
@@ -1222,7 +1339,7 @@ impl Ui {
             return;
         }
         // After it has opened, not to hold that up; one card a frame.
-        if matches!(s.phase, Phase::Opening(_)) {
+        if s.coming() {
             return;
         }
         let next = (0..s.cards.len()).find(|&i| s.pics[i].is_empty() && s.fed[i].is_empty() && !s.tried.contains(&s.cards[i].address));
@@ -1303,12 +1420,12 @@ impl Ui {
         self.gl.swap(surf, None);
         // How smoothly it went, to the log once a second and as it opens.
         let Some(s) = &mut self.shown else { return };
+        let opening = s.coming();
         let (n, worst, since, last) = &mut s.pace;
         let now = Instant::now();
         *worst = (*worst).max(now - *last);
         *last = now;
         *n += 1;
-        let opening = matches!(s.phase, Phase::Opening(_));
         if now - *since >= Duration::from_secs(1) || (s.was_opening && !opening) {
             log::debug!("switcher: {} frames in {:?}, the longest {worst:?}", *n, now - *since);
             s.pace = (0, Duration::ZERO, now, now);
@@ -1477,14 +1594,14 @@ fn draw(
     };
     // 0 = full-screen picture of the app, 1 = cards.
     let (k, zoom) = match s.phase {
-        Phase::Opening(t) => (ease(t.elapsed().as_secs_f32() / OPEN), None),
+        Phase::Opening(_) | Phase::Grown | Phase::Undoing(_) => (s.k(), None),
         Phase::Browsing => (1.0, None),
         Phase::Zooming(t, i, _) => (1.0, Some((i, ease(t.elapsed().as_secs_f32() / ZOOM)))),
         Phase::Held(i) => (1.0, Some((i, 1.0))),
     };
     // Gone when the picture of the app is all there is.
     let soft = k * (1.0 - zoom.map_or(0.0, |(_, z)| z));
-    backdrop(ui, screen, walls, k, k, soft);
+    backdrop(ui, screen, walls, if s.coming() { s.hides() } else { k }, k, soft);
     let p = ui.painter().clone();
     let strip = crate::bar::strip();
     let others = k * (1.0 - zoom.map_or(0.0, |(_, z)| z));
@@ -1493,7 +1610,7 @@ fn draw(
         let mut alpha = others;
         let mut round = 18.0;
         let mut ground = alpha;
-        if Some(i) == s.current && matches!(s.phase, Phase::Opening(_)) {
+        if Some(i) == s.current && s.coming() {
             r = lerp_rect(screen, r, k);
             alpha = 1.0;
             // Between windows the real screen shows until the backdrop is in.
@@ -1597,7 +1714,7 @@ fn draw(
     // app it comes out of the islands and goes back into them.
     let fs = |i: Option<usize>| i.and_then(|i| s.cards.get(i)).is_some_and(|c| c.fullscreen);
     let full = match (s.phase, zoom) {
-        (Phase::Opening(_), _) if fs(s.current) => k,
+        _ if s.coming() && fs(s.current) => k,
         (_, Some((i, z))) if fs(Some(i)) => 1.0 - z,
         _ => 1.0,
     };

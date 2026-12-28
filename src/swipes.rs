@@ -6,6 +6,7 @@ use crate::hotkeys::name;
 use crate::hypr::{lua_str, request_blocking};
 use crate::lenta::Lang;
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 
 pub const PAGE: &str = "swipes";
 
@@ -110,10 +111,59 @@ pub enum Panel {
     PinchEnd,
 }
 
+/// What the main loop is told of.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Touch {
+    Panel(Panel),
+    /// So much more of the whole way (1); none: the fingers are off.
+    Switcher(Option<f32>),
+    Start(Option<f32>),
+}
+
 #[derive(Debug, PartialEq)]
 enum Told {
     Switcher(crate::switcher::Fingers),
-    Panel(Panel),
+    Main(Touch),
+}
+
+/// Let go, it goes on for as long as this at the same speed (s).
+const FLICK: f32 = 0.15;
+/// So much of the way, and it goes the rest by itself.
+pub const ENOUGH: f32 = 0.3;
+
+/// Fingers on the touchpad hold something: how much of it was out, and since.
+pub struct Hold {
+    pub from: f32,
+    pub by: f32,
+    v: f32,
+    pub last: Instant,
+}
+
+impl Hold {
+    pub fn new(from: f32, by: f32) -> Hold {
+        Hold { from, by, v: 0.0, last: Instant::now() }
+    }
+
+    pub fn go(&mut self, d: f32) {
+        // No further than it goes, or the way back would begin late.
+        self.by = (self.by + d).clamp(-self.from, 1.0 - self.from);
+        let dt = self.last.elapsed().as_secs_f32();
+        self.last = Instant::now();
+        if dt > 0.0005 {
+            self.v += (d / dt - self.v) * (dt / 0.05).min(1.0);
+        }
+    }
+
+    pub fn at(&self) -> f32 {
+        (self.from + self.by).clamp(0.0, 1.0)
+    }
+
+    /// Let go now: does it stay out?
+    pub fn stays(&self) -> bool {
+        let v = if self.last.elapsed() > Duration::from_millis(80) { 0.0 } else { self.v };
+        let by = self.by + v * FLICK;
+        if self.from >= 0.5 { by > -ENOUGH } else { by > ENOUGH }
+    }
 }
 
 /// What the fingers do, by Hyprland's event socket.
@@ -125,15 +175,19 @@ fn told(line: &str) -> Option<Told> {
         "by" => Some(Told::Switcher(Fingers::By(n))),
         "end" => Some(Told::Switcher(Fingers::End)),
         "step" => Some(Told::Switcher(Fingers::Step(n > 0.0))),
-        "pull" => Some(Told::Panel(Panel::Pull(n))),
-        "pull_end" => Some(Told::Panel(Panel::PullEnd)),
-        "pinch" => Some(Told::Panel(Panel::Pinch(n))),
-        "pinch_end" => Some(Told::Panel(Panel::PinchEnd)),
+        "pull" => Some(Told::Main(Touch::Panel(Panel::Pull(n)))),
+        "pull_end" => Some(Told::Main(Touch::Panel(Panel::PullEnd))),
+        "pinch" => Some(Told::Main(Touch::Panel(Panel::Pinch(n)))),
+        "pinch_end" => Some(Told::Main(Touch::Panel(Panel::PinchEnd))),
+        "switcher" => Some(Told::Main(Touch::Switcher(Some(n)))),
+        "switcher_end" => Some(Told::Main(Touch::Switcher(None))),
+        "start" => Some(Told::Main(Touch::Start(Some(n)))),
+        "start_end" => Some(Told::Main(Touch::Start(None))),
         _ => None,
     }
 }
 
-pub fn listen(ui: smithay_client_toolkit::reexports::calloop::channel::Sender<crate::switcher::Cmd>, panel: tokio::sync::mpsc::UnboundedSender<Panel>) {
+pub fn listen(ui: smithay_client_toolkit::reexports::calloop::channel::Sender<crate::switcher::Cmd>, main: tokio::sync::mpsc::UnboundedSender<Touch>) {
     use std::io::BufRead;
     let run = move || {
         loop {
@@ -141,7 +195,7 @@ pub fn listen(ui: smithay_client_toolkit::reexports::calloop::channel::Sender<cr
                 for l in std::io::BufReader::new(s).lines().map_while(Result::ok) {
                     let gone = match told(&l) {
                         Some(Told::Switcher(f)) => ui.send(crate::switcher::Cmd::Fingers(f)).is_err(),
-                        Some(Told::Panel(p)) => panel.send(p).is_err(),
+                        Some(Told::Main(t)) => main.send(t).is_err(),
                         None => false,
                     };
                     if gone {
@@ -149,7 +203,7 @@ pub fn listen(ui: smithay_client_toolkit::reexports::calloop::channel::Sender<cr
                     }
                 }
             }
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            std::thread::sleep(Duration::from_secs(2));
         }
     };
     if let Err(e) = std::thread::Builder::new().name("swipes".into()).spawn(run) {
@@ -246,8 +300,10 @@ mod tests {
         assert_eq!(told("custom>>pad-shell-swipe by -3.25"), Some(Told::Switcher(Fingers::By(-3.25))));
         assert_eq!(told("custom>>pad-shell-swipe end 0"), Some(Told::Switcher(Fingers::End)));
         assert_eq!(told("custom>>pad-shell-swipe step -1"), Some(Told::Switcher(Fingers::Step(false))));
-        assert_eq!(told("custom>>pad-shell-swipe pull 4.5"), Some(Told::Panel(Panel::Pull(4.5))));
-        assert_eq!(told("custom>>pad-shell-swipe pinch_end 0"), Some(Told::Panel(Panel::PinchEnd)));
+        assert_eq!(told("custom>>pad-shell-swipe pull 4.5"), Some(Told::Main(Touch::Panel(Panel::Pull(4.5)))));
+        assert_eq!(told("custom>>pad-shell-swipe pinch_end 0"), Some(Told::Main(Touch::Panel(Panel::PinchEnd))));
+        assert_eq!(told("custom>>pad-shell-swipe switcher -0.05"), Some(Told::Main(Touch::Switcher(Some(-0.05)))));
+        assert_eq!(told("custom>>pad-shell-swipe start_end 0"), Some(Told::Main(Touch::Start(None))));
         assert_eq!(told("workspace>>2"), None);
     }
 

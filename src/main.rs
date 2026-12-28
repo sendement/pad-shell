@@ -411,6 +411,9 @@ async fn main() -> anyhow::Result<()> {
     swipes::listen(ui.clone(), pull_tx);
     // So far already, before the panel is there; and it is on its way.
     let (mut pulled, mut pulling) = (0.0f32, None);
+    // The switcher and the apps menu the same: so far of the way, and
+    // whether these fingers have had what they wanted.
+    let (mut grown, mut spent, mut growing) = (0.0f32, false, None);
 
     if let Err(e) = wall::spawn() {
         log::warn!("wallpaper: {e:#}");
@@ -1172,24 +1175,63 @@ async fn main() -> anyhow::Result<()> {
                 continue;
             }
             p = pulls.recv() => {
-                let Some(p) = p else { break };
-                if panel_open {
-                    let _ = panel.send(panel::Cmd::Fingers(p));
-                    pulled = 0.0;
-                    continue;
-                }
+                let p = match p {
+                    None => break,
+                    Some(swipes::Touch::Panel(p)) => Ok(p),
+                    Some(swipes::Touch::Switcher(d) | swipes::Touch::Start(d)) if d.is_none() || locked || auth_open => {
+                        // Whichever it is: the other does not mind.
+                        let _ = ui.send(Cmd::Grow(None));
+                        let _ = start.send(start::Cmd::Grow(None));
+                        (grown, spent, growing) = (0.0, false, None);
+                        continue;
+                    }
+                    Some(swipes::Touch::Switcher(d)) if ui_open => {
+                        let _ = ui.send(Cmd::Grow(d));
+                        spent = true;
+                        continue;
+                    }
+                    Some(swipes::Touch::Start(d)) if spent || start::open() => {
+                        // (Asked for a moment ago, it may not be up yet.)
+                        let _ = start.send(start::Cmd::Grow(d));
+                        spent = true;
+                        continue;
+                    }
+                    Some(t @ (swipes::Touch::Switcher(Some(d)) | swipes::Touch::Start(Some(d)))) => {
+                        grown += d;
+                        // The panel in its place only goes: that is not
+                        // done by a touch.
+                        let switcher = matches!(t, swipes::Touch::Switcher(_));
+                        if spent || grown < if switcher && panel_open { 0.2 } else { 0.05 } {
+                            continue;
+                        }
+                        spent = true;
+                        growing = (!(switcher && panel_open)).then_some(grown);
+                        Err(if switcher { Action::Menu } else { Action::StartMenu })
+                    }
+                    Some(_) => continue,
+                };
                 match p {
-                    swipes::Panel::Pull(dx) if !locked && !ui_open && !auth_open => pulled += dx,
-                    _ => pulled = 0.0,
+                    Err(a) => vec![Out::Do(a)],
+                    Ok(p) => {
+                        if panel_open {
+                            let _ = panel.send(panel::Cmd::Fingers(p));
+                            pulled = 0.0;
+                            continue;
+                        }
+                        match p {
+                            swipes::Panel::Pull(dx) if !locked && !ui_open && !auth_open => pulled += dx,
+                            _ => pulled = 0.0,
+                        }
+                        // Towards the middle from its side, and meant.
+                        let on = if config::Config::load().panel_side == "left" { pulled } else { -pulled };
+                        if on < 12.0 {
+                            continue;
+                        }
+                        pulled = 0.0;
+                        pulling = Some(on);
+                        vec![Out::Do(Action::QuickSettings)]
+                    }
                 }
-                // Towards the middle from its side, and meant.
-                let on = if config::Config::load().panel_side == "left" { pulled } else { -pulled };
-                if on < 12.0 {
-                    continue;
-                }
-                pulled = 0.0;
-                pulling = Some(on);
-                vec![Out::Do(Action::QuickSettings)]
             }
             r = help_closed.recv() => {
                 if r.is_none() {
@@ -1402,6 +1444,9 @@ async fn main() -> anyhow::Result<()> {
                 Out::Do(Action::StartMenu) => match actions::finger_setup(&mut hypr).await {
                     Ok(s) => {
                         let _ = start.send(start::Cmd::Toggle(start::Open { output: s.output, ui: s.ui }));
+                        if let Some(d) = growing.take() {
+                            let _ = start.send(start::Cmd::Grow(Some(d)));
+                        }
                     }
                     Err(e) => log::warn!("apps menu: {e:#}"),
                 },
@@ -1415,6 +1460,9 @@ async fn main() -> anyhow::Result<()> {
                         // Their numbers stay as told till it goes.
                         let _ = hypr.eval("padshell.hold_desks(true)").await;
                         let _ = ui.send(Cmd::Open(open));
+                        if let Some(d) = growing.take() {
+                            let _ = ui.send(Cmd::Grow(Some(d)));
+                        }
                         input.ui(true);
                     }
                     Err(e) => {

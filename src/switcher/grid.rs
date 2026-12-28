@@ -390,7 +390,7 @@ impl Ui {
     pub(super) fn grid_fingers(&mut self, f: Fingers) {
         let Some(s) = &mut self.shown else { return };
         let Some(g) = &mut s.grid else { return };
-        if matches!(s.phase, Phase::Zooming(..) | Phase::Held(_)) || g.drag.is_some() || s.throw.is_some() {
+        if matches!(s.phase, Phase::Zooming(..) | Phase::Held(_) | Phase::Grown | Phase::Undoing(_)) || g.drag.is_some() || s.throw.is_some() {
             (s.pull, g.pan) = (None, None);
             return;
         }
@@ -505,6 +505,15 @@ impl Ui {
                 return;
             }
         }
+        // The windows as far from their places as the fingers have them.
+        if matches!(s.phase, Phase::Grown | Phase::Undoing(_)) {
+            let k = s.k();
+            let shown = l.cards.iter().map(|(i, r)| (s.cards[*i].address.clone(), place(&s.cards[*i]).map_or(*r, |p| lerp_rect(p, *r, k)))).collect();
+            let g = s.grid.as_mut().expect("grid");
+            g.shown = shown;
+            g.born.clear();
+            return;
+        }
         let g = s.grid.as_mut().expect("grid");
         // The mouse over a desk shows it; over a card selects it.
         if g.mouse_moved && g.drag.is_none() && s.phase == Phase::Browsing {
@@ -597,8 +606,11 @@ impl Ui {
 
     pub(super) fn grid_cancel(&mut self) {
         let Some(s) = &mut self.shown else { return };
-        if matches!(s.phase, Phase::Zooming(..) | Phase::Held(_)) {
+        if s.leaving() {
             return;
+        }
+        if s.coming() && s.foldable() {
+            return self.undo();
         }
         self.finish_throw();
         let Some(s) = &mut self.shown else { return };
@@ -652,7 +664,7 @@ impl Ui {
             }
             return;
         }
-        if matches!(s.phase, Phase::Zooming(..) | Phase::Held(_)) {
+        if s.leaving() || (s.phase == Phase::Grown && b != Btn::B) {
             return;
         }
         if matches!(b, Btn::Left | Btn::Right | Btn::Up | Btn::Down | Btn::L1 | Btn::R1) {
@@ -979,7 +991,7 @@ pub(super) fn draw(
     let l = lay(s, g);
     // 0 = the screen as it was, 1 = the view.
     let (k, leave) = match s.phase {
-        Phase::Opening(t) => (ease(t.elapsed().as_secs_f32() / OPEN), None),
+        Phase::Opening(_) | Phase::Grown | Phase::Undoing(_) => (s.k(), None),
         Phase::Browsing => (1.0, None),
         Phase::Zooming(t, ..) => {
             let q = ease_both(t.elapsed().as_secs_f32() / ZOOM);
@@ -993,7 +1005,7 @@ pub(super) fn draw(
     let elsewhere = matches!(s.phase, Phase::Zooming(_, _, false) | Phase::Held(_))
         && g.leave.as_ref().is_some_and(|(_, ws, _)| *ws != g.cur && g.mon_of(*ws) == 0);
     let wall = walls.sharp;
-    backdrop(ui, screen, walls, if elsewhere { 1.0 } else { k }, k, k);
+    backdrop(ui, screen, walls, if elsewhere { 1.0 } else if s.coming() { s.hides() } else { k }, k, k);
     let p = ui.painter().clone();
     let accent = Color32::from_rgb(150, 190, 255);
     let (_, sh) = s.screen_size;
@@ -1220,7 +1232,7 @@ pub(super) fn draw(
     // The bar over it all, hints at the bottom.
     let fs = s.current.and_then(|i| s.cards.get(i)).is_some_and(|c| c.fullscreen);
     let full = match (s.phase, leave) {
-        (Phase::Opening(_), _) if fs => k,
+        _ if s.coming() && fs => k,
         (_, Some(q)) if chosen.and_then(|i| s.cards.get(i)).is_some_and(|c| c.fullscreen) => 1.0 - q,
         _ => 1.0,
     };

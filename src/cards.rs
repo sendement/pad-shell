@@ -452,7 +452,7 @@ fn layouts() -> Vec<Line> {
             kind: Kind::Act { depth: 0, mark: Some(i == k.on), more: None },
         })
         .collect();
-    out.push(line("keys", "Следующая", Kind::Info("Super + Space".into())));
+    out.push(line("keys", "Следующая", Kind::Info(crate::hotkeys::words("layout").unwrap_or_else(|| "—".into()))));
     out
 }
 

@@ -69,7 +69,8 @@ They live in `~/.config/hypr/pad-shell/`:
   takes the place of the shell's one. Saved, they are applied at once.
 
 A mistake in one of your files is told of with its line, and the rest keeps working.
-Super + \` shows all the hotkeys in force.
+Super + \` shows all the hotkeys in force; whole sets of them (as in Windows, tiling, for the
+left hand) are in Settings → Hotkeys.
 
 ## Build
 

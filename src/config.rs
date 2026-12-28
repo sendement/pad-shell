@@ -313,6 +313,8 @@ pub struct Config {
     /// Super + n and Super + Alt + n are the workspaces'; own commands.
     pub pad_keys: std::collections::BTreeMap<String, String>,
     pub hotkeys: std::collections::BTreeMap<String, String>,
+    /// Which set of the keyboard's chords is under them (src/keysets.rs).
+    pub keys_set: String,
     pub keys_desks: bool,
     /// The terminal for its chord; "" the first found.
     pub terminal: String,
@@ -637,6 +639,7 @@ impl Default for Config {
             panel_side: "right".into(),
             pad_keys: Default::default(),
             hotkeys: Default::default(),
+            keys_set: String::new(),
             keys_desks: true,
             terminal: String::new(),
             keys_send: true,

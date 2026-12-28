@@ -40,6 +40,7 @@ mod joints;
 mod hypr;
 mod help;
 mod intro;
+mod keysets;
 mod hud;
 mod glass;
 mod lock;
@@ -1237,7 +1238,7 @@ async fn main() -> anyhow::Result<()> {
             }
             // Whatever else opens, the apps menu makes way.
             if let Out::Do(
-                Action::Menu | Action::QuickSettings | Action::PowerMenu | Action::Panel(_) | Action::Settings | Action::Home | Action::WsPrev | Action::WsNext,
+                Action::Menu | Action::QuickSettings | Action::PowerMenu | Action::Panel(_) | Action::Settings | Action::Home | Action::ShowDesktop | Action::WsPrev | Action::WsNext,
             ) = &o
             {
                 let _ = start.send(start::Cmd::Close);

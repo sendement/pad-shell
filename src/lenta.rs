@@ -1336,9 +1336,9 @@ fn panel_look_page(l: &Lang) -> Value {
         l.t("Where the sheet meets the screen's edges, and the list of sections in the window", "У панели на стыке с краями экрана, в окне — у списка разделов")));
     items.push(json!({ "type": "choice", "id": "panel_side", "label": l.t("Comes from", "Выезжает"), "value": cfg.panel_side,
         "hint": if crate::devices::ally() {
-            l.t("The right ASUS button, Xbox + Menu or a swipe down from the top", "Правая кнопка ASUS, Xbox + Menu или свайп сверху вниз")
+            l.t("The right ASUS button, Xbox + Menu or a swipe down from the top", "Правая кнопка ASUS, Xbox + Menu или свайп сверху вниз").to_owned()
         } else {
-            l.t("Super + A or Xbox + Menu", "Super + A или Xbox + Menu")
+            crate::hotkeys::hint(l, l.t("Super + A or Xbox + Menu", "Super + A или Xbox + Menu"), "Super + A", "panel")
         },
         "options": [
             { "value": "right", "label": l.t("The right", "Справа") },

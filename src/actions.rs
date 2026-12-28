@@ -86,6 +86,16 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
             sfx::play(Sound::Tab);
             h.dispatch("hl.dsp.focus({ workspace = 1 })").await
         }
+        Action::ShowDesktop => {
+            // In the game profile it is the launcher's.
+            if crate::profile::current() != "pc" {
+                return Box::pin(run(h, Action::Home)).await;
+            }
+            let _ = h.eval("padshell.hidden(false)").await;
+            let bare = h.json("activeworkspace").await?["windows"].as_i64() == Some(0);
+            sfx::play(Sound::Tab);
+            h.dispatch(&format!("hl.dsp.focus({{ workspace = \"{}\" }})", if bare { "previous_per_monitor" } else { "emptym" })).await
+        }
         Action::WsPrev => cycle(h, -1).await,
         Action::Sleep => {
             if let Err(e) = crate::off::sleep().await {

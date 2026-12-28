@@ -5,6 +5,7 @@
 
 use crate::chord::{Action, Btn, Dir, chord};
 use crate::config::{self, Config, Script};
+use crate::keysets;
 use crate::hypr::{lua_str, request_blocking};
 use crate::lenta::Lang;
 use crate::quick::Level;
@@ -14,6 +15,8 @@ use std::path::PathBuf;
 
 pub const PAGE: &str = "hotkeys";
 const GROUP: &str = "hotkeys:";
+const SETS: &str = "hotkey_sets";
+const SET: &str = "hotkey_set:";
 const APPS: &str = "hotkey_apps";
 const OWN: &str = "hotkey_own";
 
@@ -35,6 +38,7 @@ const ACTS: &[(&str, &str, &str, &str, Action)] = &[
     ("start", "shell", "Apps menu (the game profile: app switcher)", "Меню приложений (в консольном режиме — ряд приложений)", Action::StartMenu),
     ("dock", "shell", "Walk the docks by keyboard", "Ходить по докам с клавиатуры", Action::Dock),
     ("home", "shell", "Launcher", "Лаунчер", Action::Home),
+    ("show_desktop", "desks", "Show the desktop, or back", "Показать рабочий стол или вернуться", Action::ShowDesktop),
     ("previous", "shell", "The app before", "Предыдущее приложение", Action::Previous),
     ("keyboard", "shell", "Screen keyboard", "Экранная клавиатура", Action::Osk),
     ("layout", "shell", "Next keyboard layout", "Следующая раскладка", Action::Layout),
@@ -84,60 +88,6 @@ const ACTS: &[(&str, &str, &str, &str, Action)] = &[
     ("files", "apps", "Files", "Файлы", Action::Open("files")),
     ("move_next", "desks", "The window a workspace on", "Окно на стол вперёд", Action::MoveNext),
 ];
-
-/// The chords a keyboard has from the start; those of hyprland.lua give way.
-const KEYS_SET: [(&str, &str); 45] = [
-    ("SUPER + Tab", "switcher"),
-    ("SUPER + SPACE", "layout"),
-    ("SUPER + A", "panel"),
-    ("SUPER + N", "notes"),
-    ("SUPER + B", "dock"),
-    ("SUPER + H", "home"),
-    ("SUPER + ALT + P", "profile"),
-    ("SUPER + grave", "help"),
-    ("SUPER + I", "settings"),
-    ("SUPER + X", "power"),
-    ("SUPER + L", "lock"),
-    ("Print", "screenshot"),
-    ("SUPER + ALT + R", "record"),
-    ("XF86AudioPlay", "play"),
-    ("XF86AudioNext", "track_next"),
-    ("XF86AudioPrev", "track_prev"),
-    ("SUPER + Q", "close"),
-    ("SUPER + M", "maximize"),
-    ("ALT + Tab", "last_window"),
-    ("SUPER + left", "focus_left"),
-    ("SUPER + right", "focus_right"),
-    ("SUPER + up", "focus_up"),
-    ("SUPER + down", "focus_down"),
-    ("SUPER + SHIFT + left", "move_left"),
-    ("SUPER + SHIFT + right", "move_right"),
-    ("SUPER + SHIFT + up", "move_up"),
-    ("SUPER + SHIFT + down", "move_down"),
-    ("SUPER + ALT + left", "resize_left"),
-    ("SUPER + ALT + right", "resize_right"),
-    ("SUPER + ALT + up", "resize_up"),
-    ("SUPER + ALT + down", "resize_down"),
-    ("SUPER + CTRL + left", "ws_prev"),
-    ("SUPER + CTRL + right", "ws_next"),
-    ("SUPER + CTRL + SHIFT + left", "move_prev"),
-    ("SUPER + CTRL + SHIFT + right", "move_next"),
-    ("SUPER + O", "other_monitor"),
-    ("SUPER + SHIFT + O", "send_monitor"),
-    ("XF86AudioMicMute", "mic"),
-    ("XF86MonBrightnessUp", "light_up"),
-    ("XF86MonBrightnessDown", "light_down"),
-    ("SUPER + ALT + T", "terminal"),
-    ("SUPER + W", "browser"),
-    ("SUPER + S", "hidden"),
-    ("SUPER + ALT + S", "hide"),
-    ("SUPER + G", "hud"),
-];
-
-/// Where the whole desktop is the shell's: a config of the user's own has
-/// these its own way.
-const KEYS_DESKTOP: [(&str, &str); 5] =
-    [("SUPER + E", "files"), ("SUPER + V", "float"), ("SUPER + F", "fullscreen"), ("XF86AudioRaiseVolume", "volume_up"), ("XF86AudioLowerVolume", "volume_down")];
 
 /// Terminals looked for, in this order.
 const TERMINALS: [&str; 12] =
@@ -230,7 +180,7 @@ pub fn combo_of(cfg: &Config, target: &str) -> Option<Combo> {
         return Some(Combo { mods: vec!["Super".into()], key: String::new(), lit: Vec::new() });
     }
     let all = keys(cfg);
-    let c = key_set(target).filter(|k| all.get(*k).is_some_and(|t| t == target)).map(str::to_owned);
+    let c = key_set(cfg, target).into_iter().find(|k| all.get(*k).is_some_and(|t| t == target)).map(str::to_owned);
     let c = c.or_else(|| all.iter().find(|(_, t)| *t == target).map(|(k, _)| k.clone()))?;
     let (mods, key) = c.rsplit_once(" + ").unwrap_or(("", c.as_str()));
     let mods: Vec<&str> = mods.split(" + ").filter(|m| !m.is_empty()).collect();
@@ -374,6 +324,49 @@ pub fn sheet() -> Vec<Section> {
     sections(&Config::load(), &binds())
 }
 
+/// Four chords that differ by the way alone are one: the keys for left,
+/// right, up, down, and how they are called together.
+const WAYS: [([&str; 4], &str); 3] = [(["left", "right", "up", "down"], "← ↑ ↓ →"), (["H", "L", "K", "J"], "H J K L"), (["A", "D", "W", "S"], "W A S D")];
+
+/// All four ways of it, in words.
+fn ways_words(kind: &str) -> &'static str {
+    match kind {
+        "focus" => "К окну в эту сторону",
+        "move" => "Переставить окно",
+        _ => "Граница окон",
+    }
+}
+
+/// What these actions do and by which chord, a line each; `all`: chords and
+/// their actions.
+fn in_rows(cfg: &Config, targets: &[String], all: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut told: Vec<usize> = Vec::new();
+    let split = |c: &str| c.rsplit_once(" + ").map_or((String::new(), c.to_owned()), |(m, k)| (m.to_owned(), k.to_owned()));
+    for t in targets {
+        if let Some((kind, "left")) = t.rsplit_once('_') {
+            let words = ways_words(kind);
+            for (mods, first) in all.iter().filter(|a| a.1 == *t).map(|a| split(&a.0)) {
+                let Some((ways, label)) = WAYS.iter().find(|w| w.0[0].eq_ignore_ascii_case(&first)) else { continue };
+                let four: Vec<usize> = ways.iter().zip(["left", "right", "up", "down"]).filter_map(|(key, way)| {
+                    all.iter().position(|a| a.1 == format!("{kind}_{way}") && split(&a.0).0 == mods && split(&a.0).1.eq_ignore_ascii_case(key))
+                }).collect();
+                if four.len() == 4 {
+                    told.extend(four);
+                    out.push((words.to_owned(), format!("{} + {label}", combo_label(&mods))));
+                }
+            }
+        }
+        // Of a long name its beginning is enough here.
+        let mut words = name(cfg, t);
+        if words.chars().count() > 34 && let Some(at) = [", ", " ("].iter().filter_map(|c| words.find(c)).min() {
+            words.truncate(at);
+        }
+        out.extend(all.iter().enumerate().filter(|(i, a)| a.1 == *t && !told.contains(i)).map(|(_, a)| (words.clone(), combo_label(&a.0))));
+    }
+    out
+}
+
 /// By what Hyprland has in force, not by what was asked for: a chord of the
 /// user's file is there, the one it took the place of is not.
 fn sections(cfg: &Config, binds: &Value) -> Vec<Section> {
@@ -413,32 +406,12 @@ fn sections(cfg: &Config, binds: &Value) -> Vec<Section> {
                 }
             }
         }
-        for t in group(cfg, id) {
-            // Four arrows of one kind are one row.
-            if let Some((kind, dir)) = t.rsplit_once('_').filter(|k| matches!(k.0, "focus" | "move" | "resize") && matches!(k.1, "left" | "right" | "up" | "down")) {
-                let of = |d: &str| ours.iter().find(|o| o.0 == format!("{kind}_{d}") && o.2.eq_ignore_ascii_case(d)).map(|o| o.1);
-                let mask = of("left");
-                if mask.is_some() && ["right", "up", "down"].iter().all(|d| of(d) == mask) {
-                    if dir == "left" {
-                        let words = match kind {
-                            "focus" => "К окну в эту сторону",
-                            "move" => "Переставить окно",
-                            _ => "Граница окон",
-                        };
-                        rows.push((caps(mask.unwrap_or(0), "← ↑ ↓ →"), words.into()));
-                    }
-                    continue;
-                }
-            }
-            for o in ours.iter().filter(|o| o.0 == t) {
-                let key = if t == "start" && o.2.eq_ignore_ascii_case("SUPER_L") { "" } else { &o.2 };
-                // Of a long name its beginning is enough here.
-                let mut words = name(cfg, &t);
-                if words.chars().count() > 34 && let Some(at) = [", ", " ("].iter().filter_map(|c| words.find(c)).min() {
-                    words.truncate(at);
-                }
-                rows.push((caps(o.1, key), words));
-            }
+        let all: Vec<(String, String)> = ours.iter().map(|(t, mask, key)| {
+            let key = if t == "start" && key.eq_ignore_ascii_case("SUPER_L") { "" } else { key };
+            (MODS.iter().filter(|m| mask & m.1 != 0).map(|m| m.0).chain([key]).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" + "), t.clone())
+        }).collect();
+        for (words, chord) in in_rows(cfg, &group(cfg, id), &all) {
+            rows.push((chord.split(" + ").map(str::to_owned).collect(), words));
         }
         if !rows.is_empty() {
             out.push(Section { title: ru.to_owned(), rows });
@@ -478,15 +451,29 @@ fn save_over(all: &[String]) -> anyhow::Result<()> {
 /// The keyboard's chords in force: ours from the start, then the user's
 /// ("none": let go of).
 fn keys(cfg: &Config) -> BTreeMap<String, String> {
-    let whole: &[(&str, &str)] = if crate::parts::desktop() { &KEYS_DESKTOP } else { &[] };
-    let mut all: BTreeMap<String, String> = KEYS_SET.iter().chain(whole).map(|(k, t)| (k.to_string(), t.to_string())).collect();
+    let mut all: BTreeMap<String, String> = keysets::chords(&cfg.keys_set).into_iter().map(|(k, t)| (k.to_owned(), t.to_owned())).collect();
     all.extend(cfg.hotkeys.clone());
     all.retain(|_, t| t != "none");
     all
 }
 
-fn key_set(target: &str) -> Option<&'static str> {
-    KEYS_SET.iter().find(|k| k.1 == target).map(|k| k.0)
+/// The target's own in the set that is on.
+fn key_set(cfg: &Config, target: &str) -> Vec<&'static str> {
+    keysets::chords(&cfg.keys_set).into_iter().filter(|k| k.1 == target).map(|k| k.0).collect()
+}
+
+/// Its chord in words, for a hint; the first of them if it has several.
+pub fn words(target: &str) -> Option<String> {
+    let cfg = Config::load();
+    let (all, own) = (keys(&cfg), key_set(&cfg, target));
+    let k = own.into_iter().find(|k| all.get(*k).is_some_and(|t| t == target));
+    k.or_else(|| all.iter().find(|(_, t)| *t == target).map(|(k, _)| k.as_str())).map(combo_label)
+}
+
+/// A hint that names the chord as it is from the start, with the one in
+/// force in its place.
+pub fn hint(l: &Lang, text: &str, set: &str, target: &str) -> String {
+    text.replace(set, &words(target).unwrap_or_else(|| l.t("a chord from \"Hotkeys\"", "сочетание из «Горячих клавиш»").to_owned()))
 }
 
 pub fn terminals() -> Vec<&'static str> {
@@ -495,7 +482,7 @@ pub fn terminals() -> Vec<&'static str> {
     TERMINALS.into_iter().filter(|t| dirs.iter().any(|d| d.join(t).is_file())).collect()
 }
 
-/// Super + n and Super + Alt + n, unless the chord is something else's.
+/// Super + n and Super + Alt (or Shift, by the set) + n, unless the chord is something else's.
 fn desks(cfg: &Config) -> Vec<(String, String, u32)> {
     let mut out = Vec::new();
     for n in 1..=9 {
@@ -503,7 +490,7 @@ fn desks(cfg: &Config) -> Vec<(String, String, u32)> {
             out.push((format!("SUPER + {n}"), "desk".to_owned(), n));
         }
         if cfg.keys_send {
-            out.push((format!("SUPER + ALT + {n}"), "send".to_owned(), n));
+            out.push((format!("{} + {n}", keysets::of(&cfg.keys_set).send), "send".to_owned(), n));
         }
     }
     let set = keys(cfg);
@@ -616,9 +603,12 @@ fn save_pad(map: &BTreeMap<String, String>) -> anyhow::Result<()> {
     config::set("pad_keys", toml_edit::value(t))
 }
 
+fn table(map: &BTreeMap<String, String>) -> toml_edit::InlineTable {
+    map.iter().map(|(k, v)| (k.as_str(), toml_edit::Value::from(v.as_str()))).collect()
+}
+
 fn save_keys(map: &BTreeMap<String, String>) -> anyhow::Result<()> {
-    let t: toml_edit::InlineTable = map.iter().map(|(k, v)| (k.as_str(), toml_edit::Value::from(v.as_str()))).collect();
-    config::set("hotkeys", toml_edit::value(t))
+    config::set("hotkeys", toml_edit::value(table(map)))
 }
 
 fn save_scripts(all: &[Script]) -> anyhow::Result<()> {
@@ -666,16 +656,15 @@ fn give_pad(cfg: &Config, target: &str, id: &str) -> anyhow::Result<()> {
 fn rekeyed(cfg: &Config, target: &str, combo: Option<&str>) -> BTreeMap<String, String> {
     let mut map = cfg.hotkeys.clone();
     map.retain(|_, t| t != target);
-    match key_set(target) {
-        Some(k) if combo == Some(k) => {
-            map.remove(k);
-            return map;
-        }
-        // Another's by now, or ours to let go of.
-        Some(k) => {
-            map.entry(k.to_owned()).or_insert_with(|| "none".into());
-        }
-        None => {}
+    let own = key_set(cfg, target);
+    // Its own again, with the others the set has for it.
+    if let Some(c) = combo.filter(|c| own.contains(c)) {
+        map.retain(|k, t| k != c && !(t == "none" && own.contains(&k.as_str())));
+        return map;
+    }
+    // Another's by now, or the set's to let go of.
+    for k in own {
+        map.entry(k.to_owned()).or_insert_with(|| "none".into());
     }
     if let Some(c) = combo {
         map.insert(c.to_owned(), target.to_owned());
@@ -749,13 +738,15 @@ fn link(cfg: &Config, target: &str) -> Value {
 
 /// Is this page one of these?
 pub fn ours(page: &str) -> bool {
-    page == PAGE || page == APPS || page == OWN || page.starts_with("hotkey:") || page.starts_with(GROUP)
+    page == PAGE || page == SETS || page.starts_with(SET) || page == APPS || page == OWN || page.starts_with("hotkey:") || page.starts_with(GROUP)
 }
 
 pub fn page(l: &Lang, page: &str) -> Value {
     match page {
         APPS => apps_page(l),
         OWN => own_page(l),
+        SETS => sets_page(l),
+        _ if page.starts_with(SET) => set_page(l, &page[SET.len()..]),
         _ => match page.strip_prefix("hotkey:") {
             Some(t) => target_page(l, t, None),
             None => match page.strip_prefix(GROUP) {
@@ -793,6 +784,9 @@ fn main_page(l: &Lang) -> Value {
     let mut items = vec![json!({ "type": "text", "text": l.t(
         "Choose an action and press its chord: Xbox and a button of the pad, a paddle, or keys.",
         "Выберите действие и нажмите для него сочетание: Xbox и кнопку геймпада, лепесток или клавиши.") })];
+    let on = keysets::of(&cfg.keys_set);
+    items.push(json!({ "type": "link", "page": SETS, "label": l.t("Set of keys", "Набор клавиш"), "value": l.t(on.en, on.ru),
+        "hint": l.t("As in Windows, as in tiling managers, for the left hand", "Как в Windows, как в тайлинге, под левую руку") }));
     for (id, en, ru) in GROUPS {
         let all = group(&cfg, id);
         let set = all.iter().filter(|t| !pads_of(&cfg, t).is_empty() || !keys_of(&cfg, t).is_empty()).count();
@@ -812,6 +806,94 @@ fn main_page(l: &Lang) -> Value {
     json!({ "title": l.t("Hotkeys", "Горячие клавиши"), "items": items })
 }
 
+fn sets_page(l: &Lang) -> Value {
+    let cfg = Config::load();
+    let mut items = vec![json!({ "type": "text", "text": l.t(
+        "A set changes the keyboard's chords of the shell all at once. Those you gave yourself stay. Open one to see what it changes.",
+        "Набор меняет сразу все сочетания шелла на клавиатуре. Назначенные вами остаются. Откройте набор, чтобы увидеть, что изменится.") })];
+    for s in &keysets::ALL {
+        items.push(json!({ "type": "link", "page": format!("{SET}{}", s.id), "label": l.t(s.en, s.ru), "hint": l.t(s.hint_en, s.hint_ru),
+            "value": if s.id == keysets::of(&cfg.keys_set).id { l.t("on", "включён") } else { "" } }));
+    }
+    json!({ "title": l.t("Set of keys", "Набор клавиш"), "items": items })
+}
+
+/// All the actions' ids, in the groups' order.
+fn everything(cfg: &Config) -> Vec<String> {
+    GROUPS.iter().flat_map(|g| group(cfg, g.0)).collect()
+}
+
+/// The chords in lines, one for an action: what it does, all its chords.
+fn told(cfg: &Config) -> Vec<(String, String)> {
+    let mut all: Vec<(String, String)> = keys(cfg).into_iter().filter(|(k, _)| !k.starts_with("XF86")).collect();
+    // A set's own order: its first chord goes first.
+    let order: Vec<&str> = keysets::chords(&cfg.keys_set).into_iter().map(|c| c.0).collect();
+    all.sort_by_key(|(k, _)| order.iter().position(|o| o == k).unwrap_or(usize::MAX));
+    let mut out = vec![(name(cfg, "start").split(" (").next().unwrap_or_default().to_owned(), "Super".to_owned())];
+    let send = keysets::of(&cfg.keys_set).send;
+    let desks = cfg.keys_send.then(|| ("Окно на рабочий стол".to_owned(), format!("{} + 1–9", combo_label(send))));
+    for (what, chord) in in_rows(cfg, &everything(cfg), &all).into_iter().chain(desks) {
+        match out.iter_mut().find(|o| o.0 == what) {
+            Some(o) => o.1 += &format!("  ·  {chord}"),
+            None => out.push((what, chord)),
+        }
+    }
+    out
+}
+
+/// The settings with this set on.
+fn with_set(cfg: &Config, id: &str) -> Config {
+    let mut new = cfg.clone();
+    new.hotkeys = keysets::switched(&cfg.hotkeys, &keysets::chords(&cfg.keys_set), &keysets::chords(id));
+    new.keys_set = keysets::of(id).id.into();
+    new
+}
+
+/// What a set changes: action, chord now, chord then.
+fn changes(cfg: &Config, id: &str) -> Vec<(String, String, String)> {
+    let (now, then) = (told(cfg), told(&with_set(cfg, id)));
+    let row = |v: &[(String, String)], w: &str| v.iter().find(|x| x.0 == w).map(|x| x.1.clone());
+    // One line for the four ways there may be four, or two, here.
+    let kinds = ["focus", "move", "resize"].map(|k| (ways_words(k), ["left", "right", "up", "down"].map(|d| name(cfg, &format!("{k}_{d}")))));
+    let of = |v: &[(String, String)], w: &str| {
+        let other = || match kinds.iter().find(|k| k.0 == w) {
+            Some((_, each)) => Some(each.iter().filter_map(|n| row(v, n)).collect::<Vec<_>>().join("  ·  ")).filter(|x| !x.is_empty()),
+            None => kinds.iter().find(|k| k.1.iter().any(|n| n == w)).and_then(|k| row(v, k.0)),
+        };
+        row(v, w).or_else(other).unwrap_or_else(|| "не назначено".to_owned())
+    };
+    let mut all: Vec<&String> = then.iter().map(|x| &x.0).collect();
+    all.extend(now.iter().map(|x| &x.0).filter(|w| !then.iter().any(|t| t.0 == **w)));
+    all.into_iter().map(|w| (w.clone(), of(&now, w), of(&then, w))).filter(|x| x.1 != x.2).collect()
+}
+
+fn set_page(l: &Lang, id: &str) -> Value {
+    let cfg = Config::load();
+    let s = keysets::of(id);
+    let mut items = vec![json!({ "type": "text", "text": l.t(s.hint_en, s.hint_ru) })];
+    let info = |a: &str, b: &str| json!({ "type": "info", "label": a, "value": b });
+    if keysets::of(&cfg.keys_set).id == s.id {
+        items.push(json!({ "type": "header", "text": l.t("On now", "Включён сейчас") }));
+        items.extend(told(&cfg).iter().map(|(a, b)| info(a, b)));
+    } else {
+        items.push(json!({ "type": "button", "id": "set_on", "label": l.t("Use this set", "Перейти на этот набор"), "text": l.t("Turn on", "Включить") }));
+        items.push(json!({ "type": "header", "text": l.t("What changes", "Что изменится") }));
+        items.extend(changes(&cfg, id).iter().map(|(a, b, c)| json!({ "type": "info", "label": a, "value": c, "hint": format!("{} {b}", l.t("Now:", "Сейчас:")) })));
+    }
+    let own: Vec<_> = cfg.hotkeys.iter().filter(|(_, t)| *t != "none").collect();
+    if !own.is_empty() {
+        items.push(json!({ "type": "header", "text": l.t("Given by you, these stay", "Назначены вами, остаются") }));
+        items.extend(own.into_iter().map(|(k, t)| info(&name(&cfg, t), &combo_label(k))));
+    }
+    json!({ "title": l.t(s.en, s.ru), "items": items })
+}
+
+fn take_set(cfg: &Config, id: &str) -> anyhow::Result<()> {
+    let new = with_set(cfg, id);
+    config::set_all([("keys_set".to_owned(), toml_edit::value(new.keys_set.as_str())), ("hotkeys".to_owned(), toml_edit::value(table(&new.hotkeys)))])?;
+    apply()
+}
+
 fn group_page(l: &Lang, id: &str) -> Value {
     let Some((_, en, ru)) = GROUPS.iter().find(|g| g.0 == id) else { return main_page(l) };
     let cfg = Config::load();
@@ -820,7 +902,7 @@ fn group_page(l: &Lang, id: &str) -> Value {
         let own = foreign_now();
         items.push(json!({ "type": "toggle", "id": "keys_desks", "label": l.t("Super + 1–9: to the workspace", "Super + 1–9: на рабочий стол"), "value": cfg.keys_desks,
             "hint": if own.iter().any(|f| f.0 == "SUPER + 1") { l.t("Set in hyprland.lua already: those work", "Уже заданы в hyprland.lua: работают они") } else { "" } }));
-        items.push(json!({ "type": "toggle", "id": "keys_send", "label": l.t("Super + Alt + 1–9: the window there", "Super + Alt + 1–9: окно на рабочий стол"), "value": cfg.keys_send,
+        items.push(json!({ "type": "toggle", "id": "keys_send", "label": format!("{} + 1–9: {}", combo_label(keysets::of(&cfg.keys_set).send), l.t("the window there", "окно на рабочий стол")), "value": cfg.keys_send,
             "hint": l.t("The window in focus goes, you stay", "Окно в фокусе уходит туда, вы остаётесь") }));
     }
     items.extend(group(&cfg, id).iter().map(|t| link(&cfg, t)));
@@ -914,7 +996,7 @@ fn target_page(l: &Lang, target: &str, ask: Option<(&str, &str)>) -> Value {
         let label = built_in.iter().map(|b| pad_label(b)).collect::<Vec<_>>().join(", ");
         items.push(json!({ "type": "button", "id": "default", "label": format!("{} {label}", l.t("As built in:", "Как было:")), "text": l.t("Bring back", "Вернуть") }));
     }
-    if let Some(k) = key_set(target).filter(|k| keys(&cfg).get(*k).is_none_or(|t| t != target)) {
+    if let Some(k) = key_set(&cfg, target).into_iter().next().filter(|k| keys(&cfg).get(*k).is_none_or(|t| t != target)) {
         items.push(json!({ "type": "button", "id": "default_key", "label": format!("{} {}", l.t("As built in:", "Как было:"), combo_label(k)), "text": l.t("Bring back", "Вернуть") }));
     }
     json!({ "title": name(&cfg, target), "items": items })
@@ -970,11 +1052,14 @@ pub fn press(l: &Lang, page: &str, id: &str) -> Value {
         all.push(Script { id: n, ..Default::default() });
         return done(save_scripts(&all), || json!({ "open": format!("hotkey:run:{n}") }));
     }
+    if id == "set_on" && let Some(set) = page.strip_prefix(SET) {
+        return done(take_set(&cfg, set), || set_page(l, set));
+    }
     let Some(target) = page.strip_prefix("hotkey:") else { return json!({}) };
     let again = || target_page(l, target, None);
     match id {
         "clear_key" => done(give_key(&cfg, target, None), again),
-        "default_key" => done(give_key(&cfg, target, key_set(target)), again),
+        "default_key" => done(give_key(&cfg, target, key_set(&cfg, target).first().copied()), again),
         "clear_pad" => done(clear_pad(&cfg, target), again),
         "default" => {
             let mut map = cfg.pad_keys.clone();
@@ -1103,6 +1188,41 @@ mod tests {
         assert_eq!((keys_of(&cfg, "screen_off"), keys_of(&cfg, "close").len()), (vec!["Super + Q".to_owned()], 0));
         cfg.hotkeys = rekeyed(&cfg, "close", Some("SUPER + Q"));
         assert!(cfg.hotkeys.is_empty());
+    }
+
+    #[test]
+    fn sets() {
+        for s in &keysets::ALL {
+            let all = keysets::chords(s.id);
+            for (i, (k, t)) in all.iter().enumerate() {
+                assert!(action(t).is_some(), "{}: {t}", s.id);
+                let (mods, key) = k.rsplit_once(" + ").unwrap_or(("", k));
+                assert!(key.starts_with("XF86") || KEYS.iter().any(|x| x.1.eq_ignore_ascii_case(key)), "{}: {k}", s.id);
+                assert!(mods.split(" + ").all(|m| m.is_empty() || MODS.iter().any(|x| x.0 == m)), "{}: {k}", s.id);
+                // Written as the settings write them, or giving one away misses it.
+                let order: Vec<_> = MODS.iter().map(|m| m.0).filter(|m| mods.split(" + ").any(|x| x == *m)).collect();
+                assert_eq!(order.join(" + "), mods, "{}: {k}", s.id);
+                assert!(!all[..i].iter().any(|x| x.0.eq_ignore_ascii_case(k)), "{}: {k} twice", s.id);
+            }
+            // Nobody is left without these.
+            for t in ["switcher", "close", "help", "settings", "panel", "power", "lock", "terminal", "maximize", "layout", "focus_left", "ws_next", "screenshot", "home"] {
+                assert!(all.iter().any(|x| x.1 == t), "{}: no {t}", s.id);
+            }
+        }
+        let mut cfg = Config::default();
+        cfg.hotkeys = rekeyed(&cfg, "browser", Some("SUPER + Z"));
+        let win = with_set(&cfg, "windows");
+        assert_eq!((keys_of(&win, "close"), keys_of(&win, "browser")), (vec!["Alt + F4".to_owned()], vec!["Super + Z".to_owned()]));
+        let row = changes(&cfg, "windows").into_iter().find(|c| c.0 == "Закрыть окно");
+        assert_eq!(row, Some(("Закрыть окно".into(), "Super + Q".into(), "Alt + F4".into())));
+        assert!(changes(&cfg, "").is_empty());
+        // Four in one line now, two then.
+        let left = changes(&cfg, "windows").into_iter().find(|c| c.0 == "Окно на место левее");
+        assert_eq!(left.map(|c| (c.1, c.2)), Some(("Super + Shift + ← ↑ ↓ →".into(), "Super + ←".into())));
+        let tiling = with_set(&win, "tiling");
+        assert_eq!(told(&tiling).iter().find(|t| t.0 == "К окну в эту сторону").map(|t| t.1.as_str()), Some("Super + H J K L  ·  Super + ← ↑ ↓ →"));
+        // There and back: as it was.
+        assert_eq!(with_set(&tiling, "").hotkeys, cfg.hotkeys);
     }
 
     #[test]

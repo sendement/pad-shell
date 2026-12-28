@@ -273,9 +273,9 @@ pub fn by_window(cfg: &Config, game: bool) -> bool {
 pub fn page(l: &Lang) -> Value {
     let cfg = Config::load();
     let items = json!([
-        { "type": "text", "text": l.t(
+        { "type": "text", "text": crate::hotkeys::hint(l, l.t(
             "Start and stop: the tile in the control panel, Super + Alt + R, or a button of your choice in \"Hotkeys\". A press on the red mark on the dock stops it too. While the screen is locked it is paused.",
-            "Начать и остановить: плитка в панели управления, Super + Alt + R или любая кнопка, выбранная в «Горячих клавишах». Нажатие на красный значок на доке тоже останавливает. Пока экран заблокирован, запись на паузе.") },
+            "Начать и остановить: плитка в панели управления, Super + Alt + R или любая кнопка, выбранная в «Горячих клавишах». Нажатие на красный значок на доке тоже останавливает. Пока экран заблокирован, запись на паузе."), "Super + Alt + R", "record") },
         { "type": "choice", "id": "rec_what", "label": l.t("Record", "Что записывать"), "value": cfg.rec_what, "options": [
             { "value": "auto", "label": l.t("In a game its window, else the screen", "В игре — её окно, иначе экран") },
             { "value": "screen", "label": l.t("The whole screen", "Весь экран") },

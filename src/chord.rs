@@ -137,6 +137,8 @@ pub enum Action {
     RecordPause,
     /// PC layout on or off: the pad as keyboard and mouse.
     Desk,
+    /// An empty workspace, or back from it.
+    ShowDesktop,
     /// Back to the workspace before (the app used last).
     Previous,
     /// The next keyboard layout, on all the keyboards alike.

@@ -142,7 +142,7 @@ fn main_page(l: &Lang, all: &Config, w: &Whose) -> Value {
     let off = !cfg.hud;
     let mut items = vec![
         json!({ "type": "toggle", "id": "hud", "label": l.t("Numbers over games", "Показатели поверх игр"), "value": cfg.hud,
-                "hint": l.t("Changes show at once: over the game, or as an example. Also Super + G, and a tile in the control panel while a game runs", "Изменения видны сразу: поверх игры или на примере. Ещё есть Super + G и плитка в панели управления, пока идёт игра") }),
+                "hint": crate::hotkeys::hint(l, l.t("Changes show at once: over the game, or as an example. Also Super + G, and a tile in the control panel while a game runs", "Изменения видны сразу: поверх игры или на примере. Ещё есть Super + G и плитка в панели управления, пока идёт игра"), "Super + G", "hud") }),
         json!({ "type": "text", "text": l.t("For games on Vulkan (DXVK and Proton too). Turned on for a game on its page in Lenta: the \"Shell\" tab.", "Для игр на Vulkan, в том числе через DXVK и Proton. Для каждой игры включается на её странице в Lenta, вкладка «Шелл».") }),
     ];
     let here = super::recent();

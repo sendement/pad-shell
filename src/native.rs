@@ -142,9 +142,9 @@ fn view(l: &Lang, now: Choice, game: &Value) -> Value {
     let mut items = vec![json!({
         "type": "toggle", "id": "hud", "label": l.t("Numbers and the frame limit", "Показатели и ограничение кадров"), "value": now.hud, "disabled": !ready && !now.hud,
         "hint": match (ready, pending) {
-            (false, _) => l.t("The Vulkan layer that counts frames is not installed here", "Здесь не установлен слой Vulkan, который считает кадры"),
-            (_, true) => l.t("Works after Steam is restarted", "Заработает после перезапуска Steam"),
-            _ => l.t("From the game's next start. Numbers: Super + G, the limit: “Performance” in the shell's settings", "Со следующего запуска игры. Показатели — Super + G, ограничение — «Производительность» в настройках шелла"),
+            (false, _) => l.t("The Vulkan layer that counts frames is not installed here", "Здесь не установлен слой Vulkan, который считает кадры").to_owned(),
+            (_, true) => l.t("Works after Steam is restarted", "Заработает после перезапуска Steam").to_owned(),
+            _ => crate::hotkeys::hint(l, l.t("From the game's next start. Numbers: Super + G, the limit: “Performance” in the shell's settings", "Со следующего запуска игры. Показатели — Super + G, ограничение — «Производительность» в настройках шелла"), "Super + G", "hud"),
         }
     }), json!({
         "type": "toggle", "id": "old", "label": l.t("DirectX 8 through Vulkan", "DirectX 8 через Vulkan"), "value": now.old,

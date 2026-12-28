@@ -161,6 +161,10 @@ fn section(p: &Painter, s: &Section, at: Pos2, z: f32, accent: Color32) {
             p.galley(r.center() - g.size() / 2.0, g, FG);
             x = r.left() - if n > 0 { 5.0 * z } else { 14.0 * z };
         }
+        // One more chord of the same.
+        if i > 0 && s.rows[i - 1].1 == *what {
+            continue;
+        }
         let mut job = egui::text::LayoutJob::simple_singleline(what.clone(), FontId::proportional(14.5 * z), FG);
         job.wrap = egui::text::TextWrapping::truncate_at_width((x - at.x).max(40.0 * z));
         let g = p.layout_job(job);

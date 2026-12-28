@@ -54,6 +54,10 @@ fn held(diag: Option<f64>) -> f32 {
     (1.5 - 0.5 * (d - 8.0) / 5.0).clamp(1.0, 1.5) as f32
 }
 
+/// How much bigger the shell is in the game profile, by itself: looked at
+/// from further away than a desk.
+const GAME: f32 = 1.25;
+
 /// The screen's size in mm as its EDID has it by the mode; Hyprland's is in
 /// whole centimetres, and some makers round them badly.
 fn exact(name: &str, told: (f64, f64)) -> (f64, f64) {
@@ -97,6 +101,8 @@ pub struct Mon {
     at: (f64, f64),
     transform: i64,
     pub focused: bool,
+    /// In the game profile.
+    pub game: bool,
 }
 
 /// The maker's first word and the model, as far as it tells; else the port.
@@ -121,15 +127,16 @@ impl Mon {
         Some(Mon {
             rates: rates(modes.filter_map(|m| m.strip_prefix(&at)?.trim_end_matches("Hz").parse().ok())),
             title: title(m),
-            id,
             px: (px.0 > 0 && px.1 > 0).then_some(px)?,
             mm: exact(&name, (m["physicalWidth"].as_f64().unwrap_or(0.0), m["physicalHeight"].as_f64().unwrap_or(0.0))),
             hz: m["refreshRate"].as_f64().unwrap_or(60.0),
             scale: m["scale"].as_f64().unwrap_or(1.0),
             at: (m["x"].as_f64().unwrap_or(0.0), m["y"].as_f64().unwrap_or(0.0)),
             transform: m["transform"].as_i64().unwrap_or(0),
+            game: crate::profile::of(&id) != "pc",
             name,
             focused: m["focused"].as_bool() == Some(true),
+            id,
         })
     }
 
@@ -140,8 +147,23 @@ impl Mon {
 
     /// The size of the shell's menus on it, before what suits it.
     pub fn menu_zoom(&self, cfg: &Config) -> f32 {
+        self.menu_zoom_in(cfg, self.game)
+    }
+
+    /// The same in the game or the PC profile.
+    pub fn menu_zoom_in(&self, cfg: &Config, game: bool) -> f32 {
         let own = if self.built_in() { cfg.ui_zoom.unwrap_or_else(|| held(self.diag())) } else { 1.0 };
-        cfg.menu_zoom.get(&self.id).map_or(own, |z| *z as f32)
+        let pc = cfg.menu_zoom.get(&self.id).map_or(own, |z| *z as f32);
+        if !game {
+            return pc;
+        }
+        cfg.menu_zoom_game.get(&self.id).map_or((pc * self.grown(true)).min(2.0).max(pc), |z| *z as f32)
+    }
+
+    /// How much bigger all of the shell is for the game profile. A handheld
+    /// is held as close in both, and has its own (`held`).
+    fn grown(&self, game: bool) -> f32 {
+        if game && !(self.built_in() && held(self.diag()) > 1.0) { GAME } else { 1.0 }
     }
 
     /// The shell's zoom for its panel, apps menu and windows here.
@@ -157,16 +179,23 @@ impl Mon {
     pub fn ui(&self, cfg: &Config, part: &str) -> f32 {
         if cfg.as_screen(part) { self.menu(cfg) } else {
             let zoom = cfg.ui_zoom.unwrap_or_else(|| if self.built_in() { held(self.diag()) } else { 1.0 });
-            cfg.scale_by(zoom, crate::config::LEAST, (self.px.0 as f64, self.px.1 as f64), self.scale, self.mm)
+            cfg.scale_by(zoom * self.grown(self.game), crate::config::LEAST, (self.px.0 as f64, self.px.1 as f64), self.scale, self.mm)
         }
     }
 
     /// The keyboard here: its width, middle and gap below, of the screen.
     pub fn osk(&self, cfg: &Config) -> [f32; 3] {
-        if let Some(v) = cfg.osk_on.get(&self.id) {
-            return v.map(|x| x as f32);
-        }
-        if self.built_in() { [cfg.osk_width, cfg.osk_x, cfg.osk_y] } else { self.osk_default() }
+        let [w, x, y] = match cfg.osk_on.get(&self.id) {
+            Some(v) => v.map(|x| x as f32),
+            None if self.built_in() => [cfg.osk_width, cfg.osk_x, cfg.osk_y],
+            None => return self.osk_default(),
+        };
+        [self.osk_grown(w), x, y]
+    }
+
+    /// Kept as wide as in the PC profile.
+    fn osk_grown(&self, w: f32) -> f32 {
+        (w * self.grown(self.game)).min(1.0).max(w)
     }
 
     /// As wide as a handheld's whole screen: on a big one a part of it.
@@ -174,10 +203,16 @@ impl Mon {
         let d = Config::default();
         let ui = d.scale_by(1.0, crate::config::LEAST, (self.px.0 as f64, self.px.1 as f64), self.scale, self.mm);
         let w = 1100.0 * ui / self.logical().0.max(1.0) as f32;
-        [if self.built_in() { d.osk_width } else { w.clamp(0.3, d.osk_width) }, d.osk_x, d.osk_y]
+        [self.osk_grown(if self.built_in() { d.osk_width } else { w.clamp(0.3, d.osk_width) }), d.osk_x, d.osk_y]
     }
 
-    pub fn set_osk(&self, at: [f32; 3]) -> anyhow::Result<()> {
+    pub fn set_osk(&self, [w, x, y]: [f32; 3]) -> anyhow::Result<()> {
+        // As it was in the PC profile, if it only moved (at the screen's
+        // width it cannot be told back from what is seen).
+        let cfg = Config::load();
+        let kept = cfg.osk_on.get(&self.id).map_or(cfg.osk_width, |v| v[0] as f32);
+        let w = if (self.osk_grown(kept) - w).abs() < 0.002 { kept } else { w / self.grown(self.game) };
+        let at = [w, x, y];
         if !self.built_in() || Config::load().osk_on.contains_key(&self.id) {
             return crate::config::set_osk_on(&self.id, at.map(|x| x as f64));
         }
@@ -521,7 +556,7 @@ fn follow(rx: &Receiver<Why>, resized: &tokio::sync::mpsc::UnboundedSender<()>) 
         }
         // As they are now, whoever changed them, and which is looked at:
         // the fingers go there too.
-        let now: Vec<_> = monitors().into_iter().map(|m| (m.name, m.px, m.scale, m.focused)).collect();
+        let now: Vec<_> = monitors().into_iter().map(|m| (m.menu(&cfg), m.name, m.px, m.scale, m.focused)).collect();
         if now != sizes {
             sizes = now;
             let _ = resized.send(());
@@ -554,6 +589,7 @@ mod tests {
             at: (0.0, 0.0),
             transform: 0,
             focused: true,
+            game: false,
         }
     }
 
@@ -650,6 +686,36 @@ mod tests {
         }
         // As chosen by hand.
         assert_eq!(ally.menu_zoom(&Config { ui_zoom: Some(1.0), ..Config::default() }), 1.0);
+    }
+
+    #[test]
+    fn bigger_in_the_game_profile() {
+        let mut m = mon("DP-2", (3440, 1440), (810.0, 350.0));
+        let mut cfg = Config { own_size: vec!["dash_size".into()], ..Config::default() };
+        let all = |m: &Mon, c: &Config| [m.menu(c), m.ui(c, "panel_size"), m.ui(c, "dash_size"), m.osk(c)[0]];
+        let pc = all(&m, &cfg);
+        m.game = true;
+        for (g, p) in all(&m, &cfg).into_iter().zip(pc) {
+            assert!((g / p - 1.25).abs() < 0.01, "{g} {p}");
+        }
+        assert_eq!((m.menu_zoom_in(&cfg, true), m.menu_zoom_in(&cfg, false)), (1.25, 1.0));
+        // By the PC's until it is chosen, then each its own.
+        cfg.menu_zoom.insert("a".into(), 0.8);
+        assert_eq!(m.menu_zoom(&cfg), 1.0);
+        cfg.menu_zoom_game.insert("a".into(), 1.5);
+        assert_eq!((m.menu_zoom_in(&cfg, true), m.menu_zoom_in(&cfg, false)), (1.5, 0.8));
+        // Not past what can be set, nor a keyboard wider than the screen.
+        cfg.menu_zoom_game.clear();
+        cfg.menu_zoom.insert("a".into(), 1.9);
+        cfg.osk_on.insert("a".into(), [0.9, 0.5, 0.0]);
+        assert_eq!((m.menu_zoom(&cfg), m.osk(&cfg)[0]), (2.0, 1.0));
+        // A laptop's own screen too; a handheld's is as big as it was.
+        let c = Config::default();
+        for (mm, zoom) in [((340.0, 220.0), 1.25), ((150.0, 90.0), 1.5)] {
+            let mut own = mon("eDP-1", (1920, 1080), mm);
+            own.game = true;
+            assert_eq!(own.menu_zoom(&c), zoom);
+        }
     }
 
     #[test]

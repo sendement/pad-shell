@@ -36,6 +36,9 @@ pub struct Config {
     /// One not here: `ui_zoom` and `osk_*` on the device's own screen, what
     /// suits it on another.
     pub menu_zoom: std::collections::BTreeMap<String, f64>,
+    /// The same in the game profile. One not here: a quarter bigger than in
+    /// the PC one (screen::GAME).
+    pub menu_zoom_game: std::collections::BTreeMap<String, f64>,
     pub osk_on: std::collections::BTreeMap<String, [f64; 3]>,
     /// Parts of the shell with a size of their own (the settings' names:
     /// SIZED); the rest are as big as the screen's `menu_zoom` says.
@@ -483,6 +486,7 @@ impl Default for Config {
             scale_pc: Default::default(),
             ui_zoom: None,
             menu_zoom: Default::default(),
+            menu_zoom_game: Default::default(),
             own_size: Vec::new(),
             osk_on: Default::default(),
             stick_right: None,
@@ -1252,12 +1256,13 @@ pub fn set_hz(id: &str, hz: Option<f64>) -> anyhow::Result<()> {
     set("hz", toml_edit::value(table))
 }
 
-/// The size of the shell's menus on a monitor.
-pub fn set_menu_zoom(id: &str, zoom: f64) -> anyhow::Result<()> {
-    let mut map = Config::load().menu_zoom;
+/// The size of the shell's menus on a monitor in a profile.
+pub fn set_menu_zoom(game: bool, id: &str, zoom: f64) -> anyhow::Result<()> {
+    let cfg = Config::load();
+    let mut map = if game { cfg.menu_zoom_game } else { cfg.menu_zoom };
     map.insert(id.to_owned(), (zoom * 100.0).round() / 100.0);
     let table: toml_edit::InlineTable = map.iter().map(|(k, v)| (k.as_str(), toml_edit::Value::from(*v))).collect();
-    set("menu_zoom", toml_edit::value(table))
+    set(if game { "menu_zoom_game" } else { "menu_zoom" }, toml_edit::value(table))
 }
 
 /// A part of the shell is as big as the screen's setting says, or has its own size.

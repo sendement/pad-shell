@@ -378,10 +378,10 @@ async fn scale_items(h: &mut Hypr, l: &Lang) -> Vec<Value> {
     vec![
         json!({ "type": "header", "text": l.t("Size", "Размер") }),
         json!({
-            "type": "slider", "id": format!("menu_zoom:{}", m.id),
-            "label": l.t("Shell's size", "Масштаб шелла"),
+            "type": "slider", "id": format!("{}:{}", if m.game { "menu_zoom_game" } else { "menu_zoom" }, m.id),
+            "label": if m.game { l.t("Shell's size in the game profile", "Масштаб шелла в игровом профиле") } else { l.t("Shell's size in the PC profile", "Масштаб шелла в профиле ПК") },
             "value": (m.menu_zoom(&cfg) * 100.0).round(), "min": 50, "max": 200, "step": 5, "unit": "%",
-            "hint": l.t("On this screen; the others' are in \"Screen\"", "На этом экране, остальные — в разделе «Экран»")
+            "hint": l.t("On this screen; the other profile's and screens' are in \"Screen\"", "На этом экране. Для другого профиля и других экранов — в разделе «Экран»")
         }),
         json!({
             "type": "info",
@@ -540,7 +540,10 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
                 None => Ok(()),
             }
         }
-        id if id.starts_with("menu_zoom:") => config::set_menu_zoom(&id["menu_zoom:".len()..], v.as_f64().unwrap_or(100.0) / 100.0),
+        id if id.starts_with("menu_zoom:") || id.starts_with("menu_zoom_game:") => {
+            let (key, mon) = id.split_once(':').unwrap_or_default();
+            config::set_menu_zoom(key == "menu_zoom_game", mon, v.as_f64().unwrap_or(100.0) / 100.0)
+        }
         "osk_theme" => {
             let r = config::set("osk_theme", toml_edit::value(v.as_str().unwrap_or("dark")));
             crate::theme::apply_hypr();
@@ -1068,9 +1071,15 @@ fn screen_page(l: &Lang) -> Value {
             let value = m.chosen(&cfg, pc).map_or("auto".into(), |_| format!("{:.4}", m.wanted(&cfg, pc)));
             own.push(json!({ "type": "choice", "id": format!("{key}:{}", m.id), "label": label, "value": value, "options": options }));
         }
-        own.push(json!({ "type": "slider", "id": format!("menu_zoom:{}", m.id), "label": l.t("Shell's size", "Масштаб шелла"),
-            "value": (m.menu_zoom(&cfg) * 100.0).round(), "min": 50, "max": 200, "step": 5, "unit": "%",
-            "hint": l.t("The docks, menus, notifications: all but what has its own size. What is open now, when opened again", "Доки, меню, уведомления — всё, у чего не задан свой размер. Открытое сейчас изменится при новом открытии") }));
+        for (key, game, label, hint) in [
+            ("menu_zoom_game", true, l.t("Shell's size in the game profile", "Масштаб шелла в игровом профиле"),
+             l.t("Until you change it, it follows the PC profile's, bigger on a monitor", "Пока не изменишь сам, идёт за масштабом ПК, на мониторе — крупнее него")),
+            ("menu_zoom", false, l.t("Shell's size in the PC profile", "Масштаб шелла в профиле ПК"),
+             l.t("The docks, menus, notifications: all but what has its own size. What is open now, when opened again", "Доки, меню, уведомления — всё, у чего не задан свой размер. Открытое сейчас изменится при новом открытии")),
+        ] {
+            own.push(json!({ "type": "slider", "id": format!("{key}:{}", m.id), "label": label,
+                "value": (m.menu_zoom_in(&cfg, game) * 100.0).round(), "min": 50, "max": 200, "step": 5, "unit": "%", "hint": hint }));
+        }
         own.push(json!({ "type": "slider", "id": format!("osk_width:{}", m.name), "label": l.t("Screen keyboard", "Экранная клавиатура"),
             "value": (m.osk(&cfg)[0] * 100.0).round(), "min": 30, "max": 100, "step": 5, "unit": "%",
             "hint": l.t("Of the screen's width", "От ширины экрана") }));

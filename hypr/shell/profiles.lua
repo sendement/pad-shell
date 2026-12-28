@@ -810,6 +810,7 @@ P.tidy_soon = tidy_soon
 -- The task view is up: it knows the workspaces by their numbers.
 function P.hold_desks(on)
     P.desks_held = on or nil
+    if P.swipes_held then P.swipes_held() end
     if not on then tidy_soon() end
 end
 

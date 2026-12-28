@@ -407,6 +407,7 @@ async fn main() -> anyhow::Result<()> {
 
     let (reply_tx, mut replies) = mpsc::unbounded_channel();
     let ui = switcher::spawn(reply_tx)?;
+    swipes::listen(ui.clone());
 
     if let Err(e) = wall::spawn() {
         log::warn!("wallpaper: {e:#}");

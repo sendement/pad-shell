@@ -33,6 +33,9 @@ pub(super) struct Grid {
     /// The desk whose windows are in the grid.
     pub view: i64,
     pub focus: Spot,
+    /// Going from desk to desk with the fingers on the touchpad: where it
+    /// stands among the desks, and where it comes to rest once they are off.
+    pub pan: Option<(f32, Option<usize>)>,
     /// Each card as drawn (logical px), by window address.
     pub shown: HashMap<String, Rect>,
     /// Cards that came in after opening, since when (they fade in).
@@ -90,6 +93,7 @@ impl Grid {
             tidy,
             view: cur,
             focus: Spot::New(0),
+            pan: None,
             shown: HashMap::new(),
             born: HashMap::new(),
             carry: None,
@@ -213,6 +217,23 @@ impl Grid {
         }
     }
 
+    /// Desk number `d` of the row is the one shown now.
+    fn pass(&mut self, cards: &[Card], d: usize) {
+        if let Some(&ws) = self.desks.get(d.min(self.desks.len().saturating_sub(1)))
+            && ws != self.view
+        {
+            self.look(ws);
+            self.focus = self.first_of(cards, ws);
+        }
+    }
+
+    /// The desks on screen while going from one to another, and how far each
+    /// is from its place (in screens).
+    fn passing(&self, at: f32) -> Vec<(i64, f32)> {
+        let near = self.desks.iter().enumerate().map(|(d, ws)| (*ws, d as f32 - at));
+        near.filter(|d| d.1.abs() < 1.0).collect()
+    }
+
     /// Show desk `ws` in the grid.
     fn look(&mut self, ws: i64) {
         if self.view != ws {
@@ -243,6 +264,11 @@ pub(super) struct Lay {
 }
 
 pub(super) fn lay(s: &Shown, g: &Grid) -> Lay {
+    lay_of(s, g, g.view)
+}
+
+/// With the windows of desk `view`.
+fn lay_of(s: &Shown, g: &Grid, view: i64) -> Lay {
     let (sw, sh) = s.screen_size;
     let z = s.ui.max(0.1);
     let strip = crate::bar::strip();
@@ -279,9 +305,8 @@ pub(super) fn lay(s: &Shown, g: &Grid) -> Lay {
     }
     let title = (ICON + 12.0) * z;
     let area = Rect::from_min_max(pos2(sw * 0.05, strip.0 + 14.0 * z), pos2(sw * 0.95, row_top - if many { 40.0 } else { 26.0 } * z));
-    let list: Vec<usize> = g
-        .in_view(&s.cards)
-        .into_iter()
+    let list: Vec<usize> = (0..s.cards.len())
+        .filter(|&i| s.cards[i].ws == view)
         .filter(|&i| g.carry != Some(i) && s.throw.is_none_or(|(t, _)| t != i))
         .filter(|&i| !matches!(g.drag.as_ref().map(|d| d.kind), Some(GKind::Carry(c, _)) if c == i))
         .collect();
@@ -361,6 +386,72 @@ impl Ui {
         Some((s, l))
     }
 
+    /// Fingers on the touchpad: the desks go with them.
+    pub(super) fn grid_fingers(&mut self, f: Fingers) {
+        let Some(s) = &mut self.shown else { return };
+        let Some(g) = &mut s.grid else { return };
+        if matches!(s.phase, Phase::Zooming(..) | Phase::Held(_)) || g.drag.is_some() || s.throw.is_some() {
+            (s.pull, g.pan) = (None, None);
+            return;
+        }
+        g.hover = None;
+        let n = g.desks.len();
+        // A window is being carried: from desk to desk in the row.
+        if g.carry.is_some() {
+            let turn = match f {
+                Fingers::By(dx) => {
+                    let p = s.pull.get_or_insert_with(|| Pull::new(0.0));
+                    p.go(dx);
+                    let on = p.by > 0.0;
+                    (p.by.abs() >= 0.5).then(|| {
+                        p.by = 0.0;
+                        on
+                    })
+                }
+                Fingers::Step(on) => Some(on),
+                Fingers::End => {
+                    s.pull = None;
+                    None
+                }
+            };
+            if let Some(on) = turn {
+                self.grid_press(if on { Btn::Right } else { Btn::Left });
+            }
+            return;
+        }
+        match f {
+            Fingers::By(dx) => {
+                // Caught on its way, it goes on from there.
+                let from = g.pan.map_or(g.desk_index(g.view) as f32, |p| p.0);
+                let p = s.pull.get_or_insert_with(|| Pull::new(from));
+                p.go(dx);
+                let at = p.at(n);
+                g.pan = Some((at, None));
+                g.pass(&s.cards, at.round().max(0.0) as usize);
+            }
+            Fingers::End => {
+                let Some(p) = s.pull.take() else { return };
+                let to = p.rest(n);
+                g.pan = Some((p.at(n), Some(to)));
+                g.pass(&s.cards, to);
+            }
+            Fingers::Step(on) => {
+                // Only among the windows: the desks are the four fingers'.
+                let Some((s, l)) = self.grid_mut() else { return };
+                let g = s.grid.as_mut().expect("grid");
+                let at = l.cards.iter().position(|c| g.focus == Spot::Win(c.0));
+                let to = match at {
+                    Some(i) if on => (i + 1).min(l.cards.len() - 1),
+                    Some(i) => i.saturating_sub(1),
+                    None => 0,
+                };
+                if let Some(c) = l.cards.get(to) {
+                    g.focus = Spot::Win(c.0);
+                }
+            }
+        }
+    }
+
     /// Time passing: cards to their places, the end of going away.
     pub(super) fn grid_step(&mut self) {
         let Some(s) = &mut self.shown else { return };
@@ -379,6 +470,41 @@ impl Ui {
         }
         let Some((s, l)) = self.grid_mut() else { return };
         let z = s.ui.max(0.1);
+        // Between desks: both, side by side, moving together.
+        if let Some(g) = &s.grid
+            && let Some((at, to)) = g.pan
+        {
+            let mut at = at;
+            if let Some(to) = to {
+                at += (to as f32 - at) * (1.0 - (-dt * 14.0).exp());
+            }
+            // Something else was asked for meanwhile, or it is there.
+            let over = g.leave.is_some() || g.carry.is_some() || g.drag.is_some() || to.is_some_and(|t| g.desk_index(g.view) != t || (t as f32 - at).abs() < 0.002);
+            let width = s.screen_size.0;
+            let mut shown = HashMap::new();
+            if !over {
+                for (ws, off) in g.passing(at) {
+                    for (i, r) in lay_of(s, g, ws).cards {
+                        shown.insert(s.cards[i].address.clone(), r.translate(vec2(off * width, 0.0)));
+                    }
+                }
+            }
+            let g = s.grid.as_mut().expect("grid");
+            g.pan = (!over).then_some((at, to));
+            if !over {
+                g.born.retain(|a, _| !shown.contains_key(a));
+                g.shown = shown;
+                s.sel = match g.focus {
+                    Spot::Win(i) => i,
+                    Spot::Desk(d) => 1000 + d,
+                    Spot::New(m) => 2000 + m,
+                };
+                if matches!(s.phase, Phase::Opening(t) if t.elapsed().as_secs_f32() >= OPEN) {
+                    s.phase = Phase::Browsing;
+                }
+                return;
+            }
+        }
         let g = s.grid.as_mut().expect("grid");
         // The mouse over a desk shows it; over a card selects it.
         if g.mouse_moved && g.drag.is_none() && s.phase == Phase::Browsing {
@@ -958,7 +1084,10 @@ pub(super) fn draw(
     }
 
     // The grid's cards: those settled first, a thrown one, a carried one on top.
-    let view: Vec<usize> = g.in_view(&s.cards);
+    let view: Vec<usize> = match g.pan {
+        Some(_) => (0..s.cards.len()).filter(|&i| g.shown.contains_key(&s.cards[i].address)).collect(),
+        None => g.in_view(&s.cards),
+    };
     let mut order: Vec<usize> = view.clone();
     if let Some(c) = g.carry
         && !order.contains(&c)
@@ -981,9 +1110,14 @@ pub(super) fn draw(
         order.retain(|&i| i != c);
         order.push(c);
     }
-    if view.is_empty() && g.carry.is_none() && leave.is_none() {
+    let bare: Vec<f32> = match g.pan {
+        Some((at, _)) => g.passing(at).into_iter().filter(|d| !s.cards.iter().any(|c| c.ws == d.0)).map(|d| d.1).collect(),
+        None if view.is_empty() => vec![0.0],
+        None => Vec::new(),
+    };
+    for off in bare.into_iter().filter(|_| g.carry.is_none() && leave.is_none()) {
         p.text(
-            pt(l.area, z).center(),
+            pt(l.area, z).center() + vec2(off * screen.width(), 0.0),
             egui::Align2::CENTER_CENTER,
             "Пустой стол",
             FontId::proportional(20.0),

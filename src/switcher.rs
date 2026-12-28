@@ -141,12 +141,66 @@ pub enum Cmd {
     Hover(crate::hover::Hover),
     Open(Open),
     Input(Btn, bool),
+    /// Three or four of them on the touchpad (src/swipes.rs).
+    Fingers(Fingers),
     /// Like B: back to the app that was on screen.
     Cancel,
     /// The windows' places now: one was closed or moved, others grew.
     Places(Vec<Card>),
     /// The daemon switched the workspace under us: go away now.
     Hide,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Fingers {
+    /// So much further to the right, px of the touchpad.
+    By(f32),
+    End,
+    /// To the next window, or the one before.
+    Step(bool),
+}
+
+/// So far for a whole desk, as Hyprland's own (`workspace_swipe_distance`).
+const DESK_WAY: f32 = 300.0;
+/// Let go, it goes on for as long as this at the same speed.
+const FLICK: f32 = 0.15;
+
+/// The fingers on the touchpad now; all in cards (or desks), on is right.
+struct Pull {
+    from: f32,
+    by: f32,
+    v: f32,
+    last: Instant,
+}
+
+impl Pull {
+    fn new(from: f32) -> Pull {
+        Pull { from, by: 0.0, v: 0.0, last: Instant::now() }
+    }
+
+    fn go(&mut self, dx: f32) {
+        // What is on screen goes with the fingers: leftwards comes the next.
+        let d = -dx / DESK_WAY;
+        self.by += d;
+        let dt = self.last.elapsed().as_secs_f32();
+        self.last = Instant::now();
+        if dt > 0.0005 {
+            self.v += (d / dt - self.v) * (dt / 0.05).min(1.0);
+        }
+    }
+
+    /// Where it stands among `n`; past the ends it gives, but less.
+    fn at(&self, n: usize) -> f32 {
+        let (at, end) = (self.from + self.by, n.saturating_sub(1) as f32);
+        if at < 0.0 { at / 3.0 } else if at > end { end + (at - end) / 3.0 } else { at }
+    }
+
+    /// Where it is to come to rest.
+    fn rest(&self, n: usize) -> usize {
+        // Held still before they were lifted: no speed is left.
+        let v = if self.last.elapsed() > Duration::from_millis(80) { 0.0 } else { self.v };
+        ((self.from + self.by + v * FLICK).round().max(0.0) as usize).min(n.saturating_sub(1))
+    }
 }
 
 #[derive(Debug)]
@@ -245,6 +299,8 @@ struct Shown {
     held: Option<(Btn, Instant)>,
     /// A finger (or the mouse) on the cards.
     drag: Option<Drag>,
+    /// Fingers on the touchpad.
+    pull: Option<Pull>,
     /// A card pulled up by a finger: which, and how far (of the screen height).
     lift: Option<(usize, f32)>,
     /// Where a thrown card started from (of the screen height).
@@ -509,6 +565,8 @@ impl Ui {
         match cmd {
             Cmd::Hover(h) => self.hovered(h),
             Cmd::Open(o) => self.open(o, qh),
+            Cmd::Fingers(f) if self.is_grid() => self.grid_fingers(f),
+            Cmd::Fingers(f) => self.row_fingers(f),
             Cmd::Input(b, down) if self.is_grid() => {
                 self.by(By::Pad);
                 self.grid_input(b, down)
@@ -598,6 +656,7 @@ impl Ui {
             slide: None,
             held: None,
             drag: None,
+            pull: None,
             lift: None,
             throw_from: 0.0,
             to_capture: 2,
@@ -822,6 +881,31 @@ impl Ui {
         }
     }
 
+    /// Fingers on the touchpad: the row goes with them.
+    fn row_fingers(&mut self, f: Fingers) {
+        let Some(s) = &mut self.shown else { return };
+        if matches!(s.phase, Phase::Zooming(..) | Phase::Held(_)) || s.drag.is_some() || s.throw.is_some() {
+            s.pull = None;
+            return;
+        }
+        let n = s.cards.len();
+        match f {
+            Fingers::By(dx) => {
+                let from = s.scroll;
+                let p = s.pull.get_or_insert_with(|| Pull::new(from));
+                p.go(dx);
+                s.scroll = p.at(n);
+                s.sel = (s.scroll.round().max(0.0) as usize).min(n.saturating_sub(1));
+            }
+            Fingers::End => {
+                if let Some(p) = s.pull.take() {
+                    s.sel = p.rest(n);
+                }
+            }
+            Fingers::Step(on) => s.nudge(if on { Btn::Right } else { Btn::Left }),
+        }
+    }
+
     fn by(&mut self, by: By) {
         if let Some(s) = &mut self.shown {
             s.by = by;
@@ -851,7 +935,7 @@ impl Ui {
             s.held = Some((b, now + REPEAT));
             s.nudge(b);
         }
-        if s.drag.as_ref().is_none_or(|d| d.kind != DragKind::Scroll) {
+        if s.pull.is_none() && s.drag.as_ref().is_none_or(|d| d.kind != DragKind::Scroll) {
             s.scroll += (s.sel as f32 - s.scroll) * (1.0 - (-dt * 16.0).exp());
         }
         if s.drag.as_ref().is_none_or(|d| !matches!(d.kind, DragKind::Lift(_)))
@@ -1823,4 +1907,25 @@ pub(crate) fn init_egl(conn: &Connection) -> Result<Gl, String> {
     e.make_current(display, None, None, Some(context)).map_err(|err| err.to_string())?;
     let gl = unsafe { glow::Context::from_loader_function(|s| e.get_proc_address(s).map_or(std::ptr::null(), |f| f as *const _)) };
     Ok(Gl { egl: e, display, config, context, gl: Arc::new(gl) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingers_pull() {
+        let mut p = Pull::new(1.0);
+        p.go(-150.0);
+        assert!((p.at(4) - 1.5).abs() < 0.001);
+        p.go(-900.0);
+        // Past the last it gives a little, and comes back to it.
+        assert!(p.at(4) > 3.0 && p.at(4) < 4.0);
+        assert_eq!(p.rest(4), 3);
+        let mut p = Pull::new(1.0);
+        p.go(60.0);
+        p.last = Instant::now() - Duration::from_millis(200);
+        assert_eq!(p.rest(4), 1);
+        assert_eq!(Pull::new(0.0).rest(0), 0);
+    }
 }

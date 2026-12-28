@@ -97,6 +97,40 @@ pub fn apply() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What the fingers do while the switcher is up, by Hyprland's event socket.
+fn told(line: &str) -> Option<crate::switcher::Fingers> {
+    use crate::switcher::Fingers;
+    let (what, n) = line.strip_prefix("custom>>pad-shell-swipe ")?.split_once(' ')?;
+    let n: f32 = n.trim().parse().ok()?;
+    match what {
+        "by" => Some(Fingers::By(n)),
+        "end" => Some(Fingers::End),
+        "step" => Some(Fingers::Step(n > 0.0)),
+        _ => None,
+    }
+}
+
+pub fn listen(ui: smithay_client_toolkit::reexports::calloop::channel::Sender<crate::switcher::Cmd>) {
+    use std::io::BufRead;
+    let run = move || {
+        loop {
+            if let Ok(s) = crate::hypr::event_socket().and_then(|p| Ok(std::os::unix::net::UnixStream::connect(p)?)) {
+                for l in std::io::BufReader::new(s).lines().map_while(Result::ok) {
+                    if let Some(f) = told(&l)
+                        && ui.send(crate::switcher::Cmd::Fingers(f)).is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("swipes".into()).spawn(run) {
+        log::warn!("touchpad gestures: {e}");
+    }
+}
+
 pub fn page(l: &Lang) -> Value {
     let cfg = Config::load();
     let on = on(&cfg);
@@ -178,6 +212,15 @@ mod tests {
         for s in SLOTS.iter().filter(|s| s.4 != "none") {
             assert!(if s.0.ends_with('h') { PAIRS.iter().any(|p| p.0 == s.4) } else { ONES.contains(&s.4) }, "{}", s.0);
         }
+    }
+
+    #[test]
+    fn for_the_switcher() {
+        use crate::switcher::Fingers;
+        assert_eq!(told("custom>>pad-shell-swipe by -3.25"), Some(Fingers::By(-3.25)));
+        assert_eq!(told("custom>>pad-shell-swipe end 0"), Some(Fingers::End));
+        assert_eq!(told("custom>>pad-shell-swipe step -1"), Some(Fingers::Step(false)));
+        assert_eq!(told("workspace>>2"), None);
     }
 
     #[test]

@@ -212,6 +212,13 @@ struct Heard {
     end: Option<bool>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum By {
+    Pad,
+    Keys,
+    Mouse,
+}
+
 struct Shown {
     cards: Vec<Card>,
     screen_size: (f32, f32),
@@ -255,8 +262,8 @@ struct Shown {
     last: Instant,
     /// The keyboard is ours till we go.
     board: bool,
-    /// The last thing done was by a keyboard.
-    keys: bool,
+    /// What the last thing was done by: the hints speak of it.
+    by: By,
     grid: Option<grid::Grid>,
 }
 
@@ -336,6 +343,8 @@ struct Ui {
     pointer: Option<wl_pointer::WlPointer>,
     arrow: crate::arrow::Arrow,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    /// The wheel over the row, not yet a card.
+    wheeled: f64,
     shift: bool,
     /// Where the mouse is on the overlay.
     mouse: (f32, f32),
@@ -424,6 +433,7 @@ fn run(
         pointer: None,
         arrow: crate::arrow::Arrow::new(&globals, &qh),
         keyboard: None,
+        wheeled: 0.0,
         shift: false,
         mouse: (0.0, 0.0),
         compositor,
@@ -500,9 +510,7 @@ impl Ui {
             Cmd::Hover(h) => self.hovered(h),
             Cmd::Open(o) => self.open(o, qh),
             Cmd::Input(b, down) if self.is_grid() => {
-                if let Some(s) = &mut self.shown {
-                    s.keys = false;
-                }
+                self.by(By::Pad);
                 self.grid_input(b, down)
             }
             Cmd::Input(b, down) => self.input(b, down),
@@ -599,7 +607,7 @@ impl Ui {
             first,
             last: Instant::now(),
             board: false,
-            keys: false,
+            by: By::Pad,
         });
         self.find_icons();
         let output = self
@@ -763,7 +771,7 @@ impl Ui {
             _ => return,
         };
         if let Some(s) = &mut self.shown {
-            s.keys = true;
+            s.by = By::Keys;
         }
         self.input(b, down);
     }
@@ -811,6 +819,12 @@ impl Ui {
             // Y, or up (d-pad, left stick flicked up): throw the card away.
             Btn::Y | Btn::Up if s.throw.is_none() && s.cards.get(s.sel).is_some_and(|c| !c.launcher) => s.throw = Some((s.sel, Instant::now())),
             _ => {}
+        }
+    }
+
+    fn by(&mut self, by: By) {
+        if let Some(s) = &mut self.shown {
+            s.by = by;
         }
     }
 
@@ -1508,7 +1522,11 @@ fn draw(
         p.text(
             pos2(sw / 2.0, sh - 14.0 - below),
             egui::Align2::CENTER_BOTTOM,
-            if s.keys { "←→ листать    Enter открыть    Del закрыть    Esc назад" } else { "A открыть    B назад    Y закрыть    касание: листать, открыть, смахнуть вверх" },
+            match s.by {
+                By::Keys => "←→ листать    Enter открыть    Del закрыть    Esc назад",
+                By::Mouse => "колесо: листать    щелчок: открыть, мимо — назад    средняя кнопка: закрыть",
+                By::Pad => "A открыть    B назад    Y закрыть    касание: листать, открыть, смахнуть вверх",
+            },
             FontId::proportional(13.0),
             Color32::from_white_alpha((150.0 * k) as u8),
         );
@@ -1630,6 +1648,9 @@ impl KeyboardHandler for Ui {
 impl PointerHandler for Ui {
     fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, pointer: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         self.arrow.show(qh, pointer, events);
+        if events.iter().any(|e| matches!(e.kind, PointerEventKind::Motion { .. } | PointerEventKind::Axis { .. } | PointerEventKind::Press { .. })) {
+            self.by(By::Mouse);
+        }
         self.pointed(events);
     }
 }
@@ -1644,6 +1665,7 @@ impl Ui {
 
     fn pointed(&mut self, events: &[PointerEvent]) {
         const BTN_LEFT: u32 = 0x110;
+        const BTN_MIDDLE: u32 = 0x112;
         for e in events {
             if self.layer.as_ref().is_none_or(|l| *l.wl_surface() != e.surface) {
                 continue;
@@ -1652,9 +1674,42 @@ impl Ui {
             self.mouse = (x, y);
             if let Some(g) = self.shown.as_mut().and_then(|s| s.grid.as_mut()) {
                 g.mouse = if matches!(e.kind, PointerEventKind::Leave { .. }) { None } else { Some((x, y)) };
-                g.mouse_moved = true;
+                g.mouse_moved |= !matches!(e.kind, PointerEventKind::Axis { .. });
             }
             match e.kind {
+                // The wheel goes along the row, in the grid from desk to
+                // desk; the middle button throws a card away.
+                PointerEventKind::Axis { vertical, horizontal, .. } => {
+                    let by = |a: &smithay_client_toolkit::seat::pointer::AxisScroll| match (a.value120, a.discrete) {
+                        (0, 0) => a.absolute,
+                        (0, d) => d as f64 * 10.0,
+                        (v, _) => v as f64 / 12.0,
+                    };
+                    self.wheeled += by(&vertical) + by(&horizontal);
+                    if self.wheeled.abs() >= 10.0 {
+                        let on = std::mem::take(&mut self.wheeled) > 0.0;
+                        if self.is_grid() {
+                            let b = if on { Btn::R1 } else { Btn::L1 };
+                            self.grid_input(b, true);
+                            self.grid_input(b, false);
+                        } else {
+                            let b = if on { Btn::Right } else { Btn::Left };
+                            self.input(b, true);
+                            self.input(b, false);
+                        }
+                    }
+                }
+                PointerEventKind::Press { button: BTN_MIDDLE, .. } if self.is_grid() => self.grid_middle(x, y),
+                PointerEventKind::Press { button: BTN_MIDDLE, .. } => {
+                    let on = self.card_at(x, y);
+                    if let (Some(i), Some(s)) = (on, &mut self.shown)
+                        && s.throw.is_none()
+                        && matches!(s.phase, Phase::Opening(_) | Phase::Browsing)
+                    {
+                        s.sel = i;
+                        self.input(Btn::Y, true);
+                    }
+                }
                 PointerEventKind::Press { button: BTN_LEFT, .. } => self.touch_down(MOUSE, x, y),
                 PointerEventKind::Motion { .. } => self.touch_move(MOUSE, x, y),
                 PointerEventKind::Release { button: BTN_LEFT, .. } => self.touch_up(MOUSE),

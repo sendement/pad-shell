@@ -438,6 +438,8 @@ pub struct Config {
     pub pad_click_way: f32,
     /// Swipes from the bottom and top edges.
     pub gestures: bool,
+    /// By the mouse too, with its left button held.
+    pub gestures_mouse: bool,
     /// How tall the edges that take swipes are (logical px). They take every
     /// touch and click there, so thin.
     pub gesture_edge: f32,
@@ -705,6 +707,7 @@ impl Default for Config {
             pad_click_release: 50.0,
             pad_click_way: 7.0,
             gestures: true,
+            gestures_mouse: true,
             gesture_edge: 6.0,
             osk_layouts: vec!["EN".into(), "RU".into()],
             osk_width: 0.7,

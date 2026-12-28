@@ -538,7 +538,7 @@ impl Ui {
     /// A key of a real keyboard.
     pub(super) fn grid_key(&mut self, k: Keysym, down: bool) {
         if let Some(s) = &mut self.shown {
-            s.keys = true;
+            s.by = By::Keys;
         }
         let b = match k {
             Keysym::Up => Btn::Up,
@@ -684,6 +684,18 @@ impl Ui {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The mouse's middle button: the window under it closes.
+    pub(super) fn grid_middle(&mut self, x: f32, y: f32) {
+        let Some((s, l)) = self.grid_mut() else { return };
+        if s.phase == Phase::Browsing
+            && s.grid.as_ref().is_some_and(|g| g.drag.is_none() && g.carry.is_none())
+            && let Some(Spot::Win(i)) = spot_in(&l, x, y)
+            && !s.cards[i].launcher
+        {
+            self.grid_throw(i);
         }
     }
 
@@ -1081,8 +1093,10 @@ pub(super) fn draw(
     crate::bar::paint_over(ui, z, full, walls.under_dock(screen, full, k));
     if k > 0.0 {
         let hint = if g.carry.is_some() {
-            if s.keys { "←→ стол    Enter положить сюда    Esc отмена" } else { "←→ стол    A положить сюда    B отмена" }
-        } else if s.keys {
+            if s.by == By::Keys { "←→ стол    Enter положить сюда    Esc отмена" } else { "←→ стол    A положить сюда    B отмена" }
+        } else if s.by == By::Mouse {
+            "щелчок: открыть, мимо — назад    средняя кнопка: закрыть    колесо: столы    тащить: на другой стол"
+        } else if s.by == By::Keys {
             "Enter открыть    Esc назад    Tab следующее    Del закрыть    Пробел перенести на стол    PgUp PgDn столы"
         } else {
             "A открыть    B назад    Y закрыть    X перенести на стол    LB RB столы    касание: открыть, перетащить на стол, вверх — закрыть"

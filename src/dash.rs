@@ -852,6 +852,8 @@ pub enum Touch {
     Release,
     /// A finger there and away.
     Tap(f32),
+    /// The press was a swipe's.
+    Cancel,
 }
 
 static EDGE: std::sync::OnceLock<std::sync::Mutex<channel::Sender<Cmd>>> = std::sync::OnceLock::new();
@@ -1756,6 +1758,12 @@ impl Dash {
             }
             Touch::Press => self.down(i, map.at(self.surfs[i].at, 1.0), false),
             Touch::Release => self.up(i),
+            Touch::Cancel => {
+                if let Some(p) = &mut self.surfs[i].press {
+                    p.spent = true;
+                }
+                self.up(i);
+            }
             Touch::Tap(x) if there => {
                 self.down(i, map.at(x, 1.0), true);
                 self.up(i);

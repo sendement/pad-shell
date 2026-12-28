@@ -391,7 +391,7 @@ async fn scale_items(h: &mut Hypr, l: &Lang) -> Vec<Value> {
     ]
 }
 
-fn touch_items(l: &Lang, cfg: &Config) -> [Value; 2] {
+fn touch_items(l: &Lang, cfg: &Config) -> [Value; 3] {
     [
         json!({
             "type": "toggle", "id": "gestures",
@@ -399,6 +399,13 @@ fn touch_items(l: &Lang, cfg: &Config) -> [Value; 2] {
             "value": cfg.gestures,
             "hint": l.t("Up from the bottom: launcher, up and hold: apps, down from the top: quick settings. Over games, twice.",
                         "Снизу вверх — лаунчер, вверх и задержать — приложения, сверху вниз — быстрые настройки. Поверх игр — дважды.")
+        }),
+        json!({
+            "type": "toggle", "id": "gestures_mouse",
+            "label": l.t("By the mouse too", "Жесты и мышью"),
+            "value": cfg.gestures_mouse,
+            "disabled": !cfg.gestures,
+            "hint": l.t("Hold the left button at the very edge and pull into the screen", "Нажмите левую кнопку у самого края и тяните внутрь экрана")
         }),
         json!({
             "type": "slider", "id": "gesture_edge",
@@ -529,7 +536,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
             split.and_then(|()| config::set_as_screen(part, v.as_bool() != Some(false)))
         }
         "gesture_edge" => config::set("gesture_edge", toml_edit::value(v.as_f64().unwrap_or(6.0).round())),
-        "gestures" => config::set("gestures", toml_edit::value(v.as_bool().unwrap_or(true))),
+        "gestures" | "gestures_mouse" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))),
         id if id == "osk_width" || id.starts_with("osk_width:") => {
             let of = id.strip_prefix("osk_width:").unwrap_or_default();
             match crate::screen::named(of) {
@@ -1743,12 +1750,11 @@ fn finger_page(l: &Lang) -> Value {
     if touch && !pad {
         items.clear();
     }
-    if touch || !pad {
-        if !items.is_empty() {
-            items.push(json!({ "type": "header", "text": l.t("Touch screen", "Касания экрана") }));
-        }
-        items.extend(touch_items(l, &cfg));
+    // The mouse does the edges' swipes too: they are always here.
+    if !items.is_empty() {
+        items.push(json!({ "type": "header", "text": l.t("Screen edges", "Края экрана") }));
     }
+    items.extend(touch_items(l, &cfg));
     json!({ "title": l.t("Sticks and touch", "Стики и касания"), "items": items })
 }
 

@@ -65,6 +65,8 @@ pub enum Cmd {
     Cover(Option<String>),
     /// The keyboard walks the dock of this monitor (src/docks.rs).
     Walk(Option<String>),
+    /// On the gestures' strip (src/edges.rs) over its outermost pixels.
+    Edge(String, crate::dash::Touch),
 }
 
 /// The bar's items: id, words (for settings).
@@ -922,6 +924,13 @@ pub fn here(output: &str) -> bool {
     g.as_ref().is_some_and(|(d, _)| d.on && d.monitors.iter().any(|m| m.name == output && !m.fullscreen))
 }
 
+pub fn at_edge(output: &str, bottom: bool, t: crate::dash::Touch) {
+    let ours = NOW.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(d, _)| d.bottom == bottom);
+    if let Some(c) = COVER.get().filter(|_| ours && here(output)) {
+        let _ = c.lock().unwrap_or_else(|e| e.into_inner()).1.send(Cmd::Edge(output.to_owned(), t));
+    }
+}
+
 pub fn walk(output: Option<String>) {
     if let Some(c) = COVER.get() {
         let _ = c.lock().unwrap_or_else(|e| e.into_inner()).1.send(Cmd::Walk(output));
@@ -1205,6 +1214,8 @@ struct Bar {
     over: Option<Which>,
     /// The wheel turned over the workspaces' dots, not yet a step.
     wheeled: f64,
+    /// Where the pointer is on the strip over it.
+    edge_x: f64,
     drag: Option<Drag>,
     /// A track was changed: one flick of the wheel is one.
     track_at: Instant,
@@ -1242,6 +1253,7 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
         arrow: crate::arrow::Arrow::new(&globals, &qh),
         over: None,
         wheeled: 0.0,
+        edge_x: 0.0,
         drag: None,
         track_at: Instant::now(),
         compositor: CompositorState::bind(&globals, &qh)?,
@@ -1275,6 +1287,7 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
                     }
                     Cmd::Own => b.dirty_all(),
                     Cmd::Walk(o) => b.walked(o),
+                    Cmd::Edge(o, t) => b.edge(&o, t),
                     Cmd::Cover(o) => {
                         for s in &mut b.surfs {
                             s.bare.go(if o.as_ref() == Some(&s.output) { 0.0 } else { 1.0 });
@@ -2684,6 +2697,32 @@ impl Bar {
         if let Some(surface) = self.surfs.iter().find(|s| s.output == h.at.output).map(|s| s.layer.wl_surface().clone()) {
             self.pointed(&[h.event(&surface)]);
         }
+    }
+
+    /// The strip has the lowest or the topmost pixels, and the dock is as wide:
+    /// what is done there is done to the item under it.
+    fn edge(&mut self, output: &str, t: crate::dash::Touch) {
+        use crate::dash::Touch;
+        const LEFT: u32 = 0x110;
+        let Some(surface) = self.surfs.iter().find(|s| s.output == output).map(|s| s.layer.wl_surface().clone()) else { return };
+        let kind = match t {
+            Touch::At(x) => {
+                self.edge_x = x as f64;
+                PointerEventKind::Motion { time: 0 }
+            }
+            Touch::Left => PointerEventKind::Leave { serial: 0 },
+            Touch::Press => PointerEventKind::Press { time: 0, button: LEFT, serial: 0 },
+            Touch::Release => PointerEventKind::Release { time: 0, button: LEFT, serial: 0 },
+            Touch::Tap(x) => {
+                self.pressed(Some(i32::MIN), &surface, x as f64);
+                return self.released(Some(i32::MIN));
+            }
+            Touch::Cancel => {
+                self.drag = None;
+                return;
+            }
+        };
+        self.pointed(&[PointerEvent { surface, position: (self.edge_x, 0.0), kind }]);
     }
 
     /// The keyboard comes to the dock of this monitor, or goes.

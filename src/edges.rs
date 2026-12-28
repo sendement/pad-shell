@@ -1,7 +1,8 @@
 //! Swipes from the screen's edges, as on phones: thin invisible strips
 //! along the bottom and top take the touches that start there (a real
-//! touch screen's or a virtual finger's); everything else reaches the
-//! windows as before.
+//! touch screen's or a virtual finger's) and the mouse pulled from there
+//! with its button held; everything else reaches the windows as before. A
+//! click or a pull along the edge is for the dock under the strip.
 //!
 //! - up from the bottom: the launcher; up and hold: the app switcher;
 //! - down from the top: quick settings.
@@ -59,6 +60,11 @@ const HOLD_AT: f32 = 0.10;
 const HOLD: Duration = Duration::from_millis(220);
 /// Moving less than this (logical px) is standing still.
 const STILL: f32 = 6.0;
+/// The mouse pulled so far (logical px): into the screen it is a swipe, along
+/// the edge it is the dock's.
+const PULL: f32 = 24.0;
+/// The mouse among the touches.
+const MOUSE: i32 = i32::MIN;
 
 pub fn spawn(tx: UnboundedSender<Gesture>) -> anyhow::Result<()> {
     let (ok_tx, ok_rx) = std::sync::mpsc::channel();
@@ -96,6 +102,23 @@ struct Track {
     x: f32,
     since: Instant,
     output: wl_output::WlOutput,
+    /// The mouse's: what it turned out to be.
+    pull: Option<Pull>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Pull {
+    Swipe,
+    Along,
+}
+
+/// What a pull by so much along the edge and into the screen is.
+fn pull(along: f32, into: f32) -> Option<Pull> {
+    if into >= PULL && into > along.abs() {
+        Some(Pull::Swipe)
+    } else {
+        (along.abs() >= PULL).then_some(Pull::Along)
+    }
 }
 
 struct Edges {
@@ -113,6 +136,8 @@ struct Edges {
     tracks: HashMap<i32, Track>,
     tx: UnboundedSender<Gesture>,
     on: bool,
+    /// By the mouse too.
+    mouse: bool,
     /// config.toml when last read.
     seen: Option<SystemTime>,
 }
@@ -136,6 +161,7 @@ fn run(tx: UnboundedSender<Gesture>, ok: &std::sync::mpsc::Sender<anyhow::Result
         tracks: HashMap::new(),
         tx,
         on: false,
+        mouse: false,
         seen: None,
     };
     let mut event_loop = EventLoop::<Edges>::try_new()?;
@@ -165,6 +191,7 @@ impl Edges {
         }
         self.seen = mtime.or(Some(SystemTime::UNIX_EPOCH));
         let cfg = Config::load();
+        self.mouse = cfg.gestures_mouse;
         let size = cfg.gesture_edge.clamp(2.0, 60.0);
         let changed = self.strips.first().is_some_and(|s| (s.height - self.edge_px(&s.output, size)).abs() > 0.5);
         if cfg.gestures != self.on || changed {
@@ -215,6 +242,7 @@ impl Edges {
         for t in self.tracks.values_mut() {
             if t.edge == Edge::Bottom
                 && !t.fired
+                && t.pull != Some(Pull::Along)
                 && t.d - t.d0 >= t.screen_h * HOLD_AT
                 && t.still_since.elapsed() >= HOLD
             {
@@ -245,7 +273,33 @@ impl TouchHandler for Edges {
         id: i32,
         position: (f64, f64),
     ) {
-        let Some(s) = self.strips.iter().find(|s| *s.layer.wl_surface() == surface) else { return };
+        self.began(id, &surface, position);
+    }
+
+    fn up(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, _: u32, id: i32) {
+        let Some(t) = self.tracks.remove(&id) else { return };
+        if !t.fired && (t.d - t.d0).abs() < STILL * 2.0 && t.since.elapsed() < Duration::from_millis(400) {
+            self.dock(&t.output, t.edge, crate::dash::Touch::Tap(t.x));
+            return;
+        }
+        self.ended(&t);
+    }
+
+    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, id: i32, position: (f64, f64)) {
+        self.went(id, position);
+    }
+
+    fn shape(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64, _: f64) {}
+    fn orientation(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64) {}
+
+    fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
+        self.tracks.retain(|id, _| *id == MOUSE);
+    }
+}
+
+impl Edges {
+    fn began(&mut self, id: i32, surface: &wl_surface::WlSurface, position: (f64, f64)) {
+        let Some(s) = self.strips.iter().find(|s| s.layer.wl_surface() == surface) else { return };
         let d = Self::depth(s.edge, s.height, position.1);
         self.tracks.insert(
             id,
@@ -261,16 +315,13 @@ impl TouchHandler for Edges {
                 x: position.0 as f32,
                 since: Instant::now(),
                 output: s.output.clone(),
+                pull: None,
             },
         );
     }
 
-    fn up(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, _: u32, id: i32) {
-        let Some(t) = self.tracks.remove(&id) else { return };
-        if !t.fired && (t.d - t.d0).abs() < STILL * 2.0 && t.since.elapsed() < Duration::from_millis(400) {
-            self.dock(&t.output, t.edge, crate::dash::Touch::Tap(t.x));
-            return;
-        }
+    /// Let go of: far enough, it is done.
+    fn ended(&self, t: &Track) {
         if t.fired || t.d - t.d0 < t.screen_h * SWIPE {
             return;
         }
@@ -281,7 +332,7 @@ impl TouchHandler for Edges {
         let _ = self.tx.send(g);
     }
 
-    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, id: i32, position: (f64, f64)) {
+    fn went(&mut self, id: i32, position: (f64, f64)) {
         let Some(t) = self.tracks.get_mut(&id) else { return };
         t.d = Self::depth(t.edge, t.height, position.1);
         if (t.d - t.still_d).abs() > STILL {
@@ -290,19 +341,11 @@ impl TouchHandler for Edges {
         }
     }
 
-    fn shape(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64, _: f64) {}
-    fn orientation(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64) {}
-
-    fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
-        self.tracks.clear();
-    }
-}
-
-impl Edges {
-    /// Tell the apps dock what goes on over its outermost pixels.
+    /// Tell the docks what goes on over their outermost pixels.
     fn dock(&self, output: &wl_output::WlOutput, edge: Edge, t: crate::dash::Touch) {
         if let Some(name) = self.outputs.info(output).and_then(|i| i.name) {
             crate::dash::at_edge(&name, edge == Edge::Bottom, t);
+            crate::bar::at_edge(&name, edge == Edge::Bottom, t);
         }
     }
 }
@@ -314,6 +357,33 @@ impl PointerHandler for Edges {
         const LEFT: u32 = 0x110;
         for e in events {
             let Some(s) = self.strips.iter().find(|s| *s.layer.wl_surface() == e.surface) else { continue };
+            let (output, edge) = (s.output.clone(), s.edge);
+            match e.kind {
+                PointerEventKind::Press { button: LEFT, .. } if self.mouse => self.began(MOUSE, &e.surface, e.position),
+                PointerEventKind::Motion { .. } if self.tracks.contains_key(&MOUSE) => {
+                    self.went(MOUSE, e.position);
+                    let Some(t) = self.tracks.get_mut(&MOUSE) else { continue };
+                    if t.pull.is_none() {
+                        t.pull = pull(e.position.0 as f32 - t.x, t.d - t.d0);
+                        if t.pull == Some(Pull::Swipe) {
+                            // Not a click on what it began over.
+                            self.dock(&output, edge, Touch::Cancel);
+                            continue;
+                        }
+                    }
+                    if t.pull == Some(Pull::Swipe) {
+                        continue;
+                    }
+                }
+                PointerEventKind::Release { button: LEFT, .. } => {
+                    if let Some(t) = self.tracks.remove(&MOUSE).filter(|t| t.pull == Some(Pull::Swipe)) {
+                        self.ended(&t);
+                        self.dock(&output, edge, Touch::Left);
+                        continue;
+                    }
+                }
+                _ => {}
+            }
             let t = match e.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => Touch::At(e.position.0 as f32),
                 PointerEventKind::Leave { .. } => Touch::Left,
@@ -321,7 +391,7 @@ impl PointerHandler for Edges {
                 PointerEventKind::Release { button: LEFT, .. } => Touch::Release,
                 _ => continue,
             };
-            self.dock(&s.output, s.edge, t);
+            self.dock(&output, edge, t);
         }
     }
 }
@@ -350,6 +420,7 @@ impl SeatHandler for Edges {
             && let Some(p) = self.pointer.take()
         {
             p.release();
+            self.tracks.remove(&MOUSE);
         }
     }
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
@@ -433,3 +504,15 @@ delegate_pointer!(Edges);
 delegate_layer!(Edges);
 delegate_shm!(Edges);
 delegate_registry!(Edges);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn into_the_screen_or_along_the_edge() {
+        assert_eq!(pull(3.0, 5.0), None);
+        assert_eq!(pull(10.0, 30.0), Some(Pull::Swipe));
+        assert_eq!((pull(30.0, 10.0), pull(-40.0, 30.0)), (Some(Pull::Along), Some(Pull::Along)));
+    }
+}

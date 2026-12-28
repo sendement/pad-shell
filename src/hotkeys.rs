@@ -46,6 +46,7 @@ const ACTS: &[(&str, &str, &str, &str, Action)] = &[
     ("desk", "shell", "Pad as keyboard and mouse", "Геймпад как клавиатура и мышь", Action::Desk),
     ("power", "shell", "Power menu", "Меню питания", Action::PowerMenu),
     ("intro", "shell", "Introduction to the shell", "Знакомство с оболочкой", Action::Intro),
+    ("help", "shell", "The hotkeys at a glance", "Подсказка по горячим клавишам", Action::Help),
     ("lock", "shell", "Lock", "Заблокировать", Action::Lock),
     ("screen_off", "shell", "Screen off", "Погасить экран", Action::ScreenOff),
     ("mic", "shell", "Microphone off or on", "Выключить или включить микрофон", Action::MicMute),
@@ -80,11 +81,12 @@ const ACTS: &[(&str, &str, &str, &str, Action)] = &[
     ("hide", "desks", "The window to the hidden workspace, or back", "Окно на скрытый стол или обратно", Action::HideWindow),
     ("terminal", "apps", "Terminal", "Терминал", Action::Open("terminal")),
     ("browser", "apps", "Browser", "Браузер", Action::Open("browser")),
+    ("files", "apps", "Files", "Файлы", Action::Open("files")),
     ("move_next", "desks", "The window a workspace on", "Окно на стол вперёд", Action::MoveNext),
 ];
 
 /// The chords a keyboard has from the start; those of hyprland.lua give way.
-const KEYS_SET: [(&str, &str); 44] = [
+const KEYS_SET: [(&str, &str); 45] = [
     ("SUPER + Tab", "switcher"),
     ("SUPER + SPACE", "layout"),
     ("SUPER + A", "panel"),
@@ -92,6 +94,7 @@ const KEYS_SET: [(&str, &str); 44] = [
     ("SUPER + B", "dock"),
     ("SUPER + H", "home"),
     ("SUPER + ALT + P", "profile"),
+    ("SUPER + grave", "help"),
     ("SUPER + I", "settings"),
     ("SUPER + X", "power"),
     ("SUPER + L", "lock"),
@@ -130,6 +133,11 @@ const KEYS_SET: [(&str, &str); 44] = [
     ("SUPER + ALT + S", "hide"),
     ("SUPER + G", "hud"),
 ];
+
+/// Where the whole desktop is the shell's: a config of the user's own has
+/// these its own way.
+const KEYS_DESKTOP: [(&str, &str); 5] =
+    [("SUPER + E", "files"), ("SUPER + V", "float"), ("SUPER + F", "fullscreen"), ("XF86AudioRaiseVolume", "volume_up"), ("XF86AudioLowerVolume", "volume_down")];
 
 /// Terminals looked for, in this order.
 const TERMINALS: [&str; 12] =
@@ -310,20 +318,27 @@ fn combo_label(c: &str) -> String {
     c.split(" + ").map(one).collect::<Vec<_>>().join(" + ")
 }
 
-/// Binds that are not the shell's (from hyprland.lua): chord, what it does.
-fn foreign(binds: &Value) -> Vec<(String, String)> {
+/// How init.lua marks those of pad-shell/user/keys.lua.
+const USER: &str = "user: ";
+
+/// Binds that are not the shell's: chord, what it does. From hyprland.lua, or
+/// `users`: from the user's file of our folder, which win over ours.
+fn foreign(binds: &Value, users: bool) -> Vec<(String, String)> {
     binds
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|b| b["submap"] == "" && !b["description"].as_str().unwrap_or_default().starts_with("pad-shell: "))
+        .filter(|b| b["submap"] == "" && {
+            let d = b["description"].as_str().unwrap_or_default();
+            !d.starts_with("pad-shell: ") && d.starts_with(USER) == users
+        })
         .filter_map(|b| {
             let key = b["key"].as_str().filter(|k| !k.is_empty() && !k.starts_with("mouse"))?;
             let mask = b["modmask"].as_u64()?;
             let key = KEYS.iter().find(|k| k.1.eq_ignore_ascii_case(key)).map_or(key, |k| k.1);
             let chord = MODS.iter().filter(|m| mask & m.1 != 0).map(|m| m.0).chain([key]).collect::<Vec<_>>().join(" + ");
             // Without a word of its own, by the kind of the dispatcher.
-            let what = match b["description"].as_str().filter(|d| !d.is_empty()) {
+            let what = match b["description"].as_str().map(|d| d.strip_prefix(USER).unwrap_or(d)).filter(|d| !d.is_empty()) {
                 Some(d) => d.to_owned(),
                 None => match b["dispatcher"].as_str().unwrap_or_default().trim_start_matches("HL.Dispatcher(").trim_end_matches(')') {
                     "exec_cmd" | "exec" | "exec_raw" => "запуск команды".into(),
@@ -340,8 +355,109 @@ fn foreign(binds: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
+fn binds() -> Value {
+    request_blocking("j/binds").ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
 fn foreign_now() -> Vec<(String, String)> {
-    request_blocking("j/binds").ok().and_then(|t| serde_json::from_str(&t).ok()).map(|v: Value| foreign(&v)).unwrap_or_default()
+    foreign(&binds(), false)
+}
+
+/// Of the screen with all the chords (src/help.rs): its keys, what they do.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Section {
+    pub title: String,
+    pub rows: Vec<(Vec<String>, String)>,
+}
+
+pub fn sheet() -> Vec<Section> {
+    sections(&Config::load(), &binds())
+}
+
+/// By what Hyprland has in force, not by what was asked for: a chord of the
+/// user's file is there, the one it took the place of is not.
+fn sections(cfg: &Config, binds: &Value) -> Vec<Section> {
+    let mut ours: Vec<(String, u64, String)> = Vec::new();
+    for b in binds.as_array().into_iter().flatten().filter(|b| b["submap"] == "") {
+        let (Some(what), Some(key), Some(mask)) =
+            (b["description"].as_str().and_then(|d| d.strip_prefix("pad-shell: ")), b["key"].as_str(), b["modmask"].as_u64())
+        else {
+            continue;
+        };
+        // The keys with a picture of what they do need no telling.
+        if !key.starts_with("XF86") {
+            ours.push((what.to_owned(), mask, key.to_owned()));
+        }
+    }
+    let caps = |mask: u64, key: &str| -> Vec<String> {
+        let mods = MODS.iter().filter(|m| mask & m.1 != 0).map(|m| m.2.to_owned());
+        mods.chain((!key.is_empty()).then(|| combo_label(&KEYS.iter().find(|k| k.1.eq_ignore_ascii_case(key)).map_or(key.to_owned(), |k| k.1.to_owned())))).collect()
+    };
+    let mut out = Vec::new();
+    for (id, _, ru) in GROUPS {
+        let mut rows = Vec::new();
+        if id == "windows" {
+            for (what, words) in [("drag", "Двигать окно мышью"), ("size", "Менять размер мышью")] {
+                if let Some(o) = ours.iter().find(|o| o.0 == what) {
+                    let mut c = caps(o.1, "");
+                    c.push(if what == "drag" { "левая кнопка" } else { "правая кнопка" }.into());
+                    rows.push((c, words.into()));
+                }
+            }
+        }
+        if id == "desks" {
+            for (what, words) in [("desk:", "На рабочий стол"), ("send:", "Окно на рабочий стол")] {
+                let all: Vec<_> = ours.iter().filter(|o| o.0.starts_with(what)).collect();
+                if let (Some(a), Some(z)) = (all.first(), all.last()) {
+                    rows.push((caps(a.1, &if a.2 == z.2 { a.2.clone() } else { format!("{} – {}", a.2, z.2) }), words.into()));
+                }
+            }
+        }
+        for t in group(cfg, id) {
+            // Four arrows of one kind are one row.
+            if let Some((kind, dir)) = t.rsplit_once('_').filter(|k| matches!(k.0, "focus" | "move" | "resize") && matches!(k.1, "left" | "right" | "up" | "down")) {
+                let of = |d: &str| ours.iter().find(|o| o.0 == format!("{kind}_{d}") && o.2.eq_ignore_ascii_case(d)).map(|o| o.1);
+                let mask = of("left");
+                if mask.is_some() && ["right", "up", "down"].iter().all(|d| of(d) == mask) {
+                    if dir == "left" {
+                        let words = match kind {
+                            "focus" => "К окну в эту сторону",
+                            "move" => "Переставить окно",
+                            _ => "Граница окон",
+                        };
+                        rows.push((caps(mask.unwrap_or(0), "← ↑ ↓ →"), words.into()));
+                    }
+                    continue;
+                }
+            }
+            for o in ours.iter().filter(|o| o.0 == t) {
+                let key = if t == "start" && o.2.eq_ignore_ascii_case("SUPER_L") { "" } else { &o.2 };
+                // Of a long name its beginning is enough here.
+                let mut words = name(cfg, &t);
+                if words.chars().count() > 34 && let Some(at) = [", ", " ("].iter().filter_map(|c| words.find(c)).min() {
+                    words.truncate(at);
+                }
+                rows.push((caps(o.1, key), words));
+            }
+        }
+        if !rows.is_empty() {
+            out.push(Section { title: ru.to_owned(), rows });
+        }
+    }
+    for (users, title) in [(true, "Ваши: user/keys.lua"), (false, "Ваши: hyprland.lua")] {
+        let rows: Vec<_> = foreign(binds, users)
+            .into_iter()
+            .filter(|f| !f.0.contains("XF86"))
+            .map(|(chord, what)| {
+                let mut w = what.chars();
+                (chord.split(" + ").map(combo_label).collect(), w.next().map_or(String::new(), |c| c.to_uppercase().chain(w).collect()))
+            })
+            .collect();
+        if !rows.is_empty() {
+            out.push(Section { title: title.into(), rows });
+        }
+    }
+    out
 }
 
 /// The chords of `hyprland.lua` ours took the place of, one a line: let go,
@@ -362,7 +478,8 @@ fn save_over(all: &[String]) -> anyhow::Result<()> {
 /// The keyboard's chords in force: ours from the start, then the user's
 /// ("none": let go of).
 fn keys(cfg: &Config) -> BTreeMap<String, String> {
-    let mut all: BTreeMap<String, String> = KEYS_SET.iter().map(|(k, t)| (k.to_string(), t.to_string())).collect();
+    let whole: &[(&str, &str)] = if crate::parts::desktop() { &KEYS_DESKTOP } else { &[] };
+    let mut all: BTreeMap<String, String> = KEYS_SET.iter().chain(whole).map(|(k, t)| (k.to_string(), t.to_string())).collect();
     all.extend(cfg.hotkeys.clone());
     all.retain(|_, t| t != "none");
     all
@@ -399,8 +516,8 @@ pub fn command(cfg: &Config, target: &str) -> Option<String> {
     if target == "terminal" {
         return Some(cfg.terminal.clone()).filter(|t| !t.is_empty()).or_else(|| terminals().first().map(|t| t.to_string()));
     }
-    if target == "browser" {
-        let id = crate::lenta_net::run("xdg-mime", &["query", "default", "x-scheme-handler/https"]);
+    if let Some(kind) = [("browser", "x-scheme-handler/https"), ("files", "inode/directory")].iter().find(|k| k.0 == target).map(|k| k.1) {
+        let id = crate::lenta_net::run("xdg-mime", &["query", "default", kind]);
         return command(cfg, &format!("app:{}", id.trim().strip_suffix(".desktop")?));
     }
     if let Some(id) = target.strip_prefix("app:") {
@@ -417,11 +534,13 @@ const START: &str = "SUPER + SUPER_L";
 /// The binds as Lua. `me`: our program; `theirs`: the chords of others.
 fn lua(cfg: &Config, me: &str, over: &[String], theirs: &[String]) -> String {
     let mut o = String::from(
-        "-- The shell's keyboard chords, written by pad-shell: changes here are lost.\n\
-         for _, b in ipairs(PS_KEYS or {}) do pcall(function() b:remove() end) end\n\
+        "for _, b in ipairs(PS_KEYS or {}) do pcall(function() b:remove() end) end\n\
          PS_KEYS = {}\n\
          if PS_START_BIND then pcall(function() PS_START_BIND:remove() end) PS_START_BIND = nil end\n\
+         local function theirs(keys) return padshell and padshell.theirs and padshell.theirs(keys) end\n\
+         local function free(keys) if not theirs(keys) then pcall(hl.unbind, keys) end end\n\
          local function add(keys, what, d, o)\n\
+         \x20   if theirs(keys) then return end\n\
          \x20   o = o or {}\n\
          \x20   o.description = \"pad-shell: \" .. what\n\
          \x20   local ok, b = pcall(hl.bind, keys, d, o)\n\
@@ -430,7 +549,7 @@ fn lua(cfg: &Config, me: &str, over: &[String], theirs: &[String]) -> String {
     );
     let run = |cmd: &str| format!("hl.dsp.exec_cmd({})", lua_str(cmd));
     for k in over {
-        o += &format!("pcall(hl.unbind, {})\n", lua_str(k));
+        o += &format!("free({})\n", lua_str(k));
     }
     // Super alone: the apps menu, in the game profile the switcher.
     o += &format!("add({}, \"start\", {}, {{ release = true }})\n", lua_str(START), run(&format!("{me} do start")));
@@ -483,10 +602,8 @@ pub fn apply() -> anyhow::Result<()> {
         save_over(&now)?;
     }
     let text = lua(&cfg, me.trim_end_matches(" (deleted)"), &now, &theirs);
-    let path = crate::profile::state_dir().join("keys.lua");
-    std::fs::create_dir_all(crate::profile::state_dir())?;
-    std::fs::write(&path, text)?;
-    let ask = if reload { "reload".to_owned() } else { format!("eval dofile({})", lua_str(&path.to_string_lossy())) };
+    crate::parts::save("keys", &text);
+    let ask = if reload { "reload".to_owned() } else { format!("eval {}", crate::parts::load("keys")) };
     let a = request_blocking(&ask)?;
     anyhow::ensure!(a.trim() == "ok", "{}", a.trim());
     Ok(())
@@ -584,7 +701,9 @@ fn taken(cfg: &Config, target: &str, what: &str) -> Option<String> {
     if let Some((_, w, n)) = desks(cfg).into_iter().find(|d| d.0 == c) {
         return Some(if w == "desk" { format!("Стол {n}") } else { format!("Окно на стол {n}") });
     }
-    foreign_now().into_iter().find(|f| f.0.eq_ignore_ascii_case(&c)).map(|f| format!("{} (из hyprland.lua)", f.1))
+    let b = binds();
+    let has = |users, from: &str| foreign(&b, users).into_iter().find(|f| f.0.eq_ignore_ascii_case(c)).map(|f| format!("{} (из {from})", f.1));
+    has(true, "user/keys.lua").or_else(|| has(false, "hyprland.lua"))
 }
 
 // ----------------------------------------------------------------- pages
@@ -669,7 +788,8 @@ fn group(cfg: &Config, of: &str) -> Vec<String> {
 
 fn main_page(l: &Lang) -> Value {
     let cfg = Config::load();
-    let own = foreign_now();
+    let b = binds();
+    let own = [foreign(&b, true), foreign(&b, false)].concat();
     let mut items = vec![json!({ "type": "text", "text": l.t(
         "Choose an action and press its chord: Xbox and a button of the pad, a paddle, or keys.",
         "Выберите действие и нажмите для него сочетание: Xbox и кнопку геймпада, лепесток или клавиши.") })];
@@ -687,7 +807,7 @@ fn main_page(l: &Lang) -> Value {
             "value": if all.is_empty() { String::new() } else { format!("{set} {} {}", l.t("of", "из"), all.len()) } }));
     }
     if !own.is_empty() {
-        items.push(json!({ "type": "link", "page": OWN, "label": l.t("Chords of hyprland.lua", "Сочетания из hyprland.lua"), "value": own.len().to_string() }));
+        items.push(json!({ "type": "link", "page": OWN, "label": l.t("Chords of your own", "Сочетания из ваших файлов"), "value": own.len().to_string() }));
     }
     json!({ "title": l.t("Hotkeys", "Горячие клавиши"), "items": items })
 }
@@ -714,10 +834,17 @@ fn group_page(l: &Lang, id: &str) -> Value {
 
 fn own_page(l: &Lang) -> Value {
     let mut items = vec![json!({ "type": "text", "text": l.t(
-        "Set in Hyprland's own config: the shell leaves the file alone. A chord given to something here takes the place of theirs.",
-        "Заданы в конфиге Hyprland, сам файл шелл не меняет. Если назначить такое сочетание в шелле, сработает назначенное здесь.") })];
-    items.extend(foreign_now().into_iter().map(|(k, what)| json!({ "type": "info", "label": combo_label(&k), "value": what })));
-    json!({ "title": l.t("Chords of hyprland.lua", "Сочетания из hyprland.lua"), "items": items })
+        "Set in Hyprland's config, the shell leaves these files alone. pad-shell/user/keys.lua wins over the shell; to a chord of hyprland.lua the shell's own is preferred.",
+        "Заданы в конфиге Hyprland, эти файлы шелл не меняет. Сочетания из pad-shell/user/keys.lua важнее назначенных в шелле, а сочетаниям из hyprland.lua шелл предпочитает свои.") })];
+    let b = binds();
+    for (users, from) in [(true, "user/keys.lua"), (false, "hyprland.lua")] {
+        let all = foreign(&b, users);
+        if !all.is_empty() {
+            items.push(json!({ "type": "header", "text": from }));
+        }
+        items.extend(all.into_iter().map(|(k, what)| json!({ "type": "info", "label": combo_label(&k), "value": what })));
+    }
+    json!({ "title": l.t("Chords of your own", "Сочетания из ваших файлов"), "items": items })
 }
 
 fn apps_page(l: &Lang) -> Value {
@@ -913,6 +1040,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn at_a_glance() {
+        let b = |m: u64, k: &str, d: &str| json!({ "submap": "", "modmask": m, "key": k, "description": d, "dispatcher": "HL.Dispatcher(exec_cmd)" });
+        let all = json!([
+            b(64, "SUPER_L", "pad-shell: start"), b(64, "Q", "pad-shell: close"), b(0, "XF86AudioPlay", "pad-shell: play"),
+            b(64, "left", "pad-shell: focus_left"), b(64, "right", "pad-shell: focus_right"), b(64, "up", "pad-shell: focus_up"), b(64, "down", "pad-shell: focus_down"),
+            b(64, "1", "pad-shell: desk:1"), b(64, "9", "pad-shell: desk:9"), b(64, "C", "user: Editor"),
+        ]);
+        let s = sections(&Config::default(), &all);
+        let row = |t: &str, w: &str| s.iter().find(|x| x.title == t).and_then(|x| x.rows.iter().find(|r| r.1 == w)).map(|r| r.0.join("+"));
+        assert_eq!(row("Окна", "Закрыть окно").as_deref(), Some("Super+Q"));
+        assert_eq!(row("Окна", "К окну в эту сторону").as_deref(), Some("Super+← ↑ ↓ →"));
+        assert_eq!(row("Рабочие столы", "На рабочий стол").as_deref(), Some("Super+1 – 9"));
+        assert_eq!(row("Ваши: user/keys.lua", "Editor").as_deref(), Some("Super+C"));
+        assert_eq!(s.iter().map(|x| x.rows.len()).sum::<usize>(), 5);
+    }
+
+    #[test]
     fn combos() {
         assert_eq!(combo(&[125, 56], 49).as_deref(), Ok("SUPER + ALT + N"));
         assert_eq!(combo(&[54, 126], 2).as_deref(), Ok("SUPER + SHIFT + 1"));
@@ -980,7 +1124,7 @@ mod tests {
             { "submap": "", "modmask": 64, "key": "mouse:272", "description": "", "dispatcher": "HL.Dispatcher(drag)" },
             { "submap": "x", "modmask": 64, "key": "A", "description": "", "dispatcher": "HL.Dispatcher(drag)" },
         ]);
-        let f = foreign(&b);
+        let f = foreign(&b, false);
         assert_eq!(f.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["SUPER + Q", "SUPER + SHIFT + 1"]);
     }
 
@@ -992,7 +1136,7 @@ mod tests {
             cfg.hotkeys.insert(k.into(), t.into());
         }
         let t = lua(&cfg, "/bin/ps", &["SUPER + G".into()], &["SUPER + 1".into()]);
-        assert!(t.contains("pcall(hl.unbind, \"SUPER + G\")"));
+        assert!(t.contains("free(\"SUPER + G\")"));
         assert!(t.contains("add(\"SUPER + G\", \"run:1\", hl.dsp.exec_cmd(\"echo \\\"hi\\\"\"))"));
         assert!(t.contains("add(\"SUPER + 2\", \"panel\", hl.dsp.exec_cmd(\"/bin/ps do panel\"))"));
         // Theirs stays theirs, ours is the desk's no more, an empty one is none.

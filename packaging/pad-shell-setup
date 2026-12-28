@@ -11,7 +11,7 @@
 # It can be run again: what is done already stays as it is.
 set -euo pipefail
 export PATH=/usr/bin:/usr/local/bin
-lib=/usr/lib/pad-shell share=/usr/share/pad-shell state=/var/lib/pad-shell-setup
+lib=/usr/lib/pad-shell state=/var/lib/pad-shell-setup
 
 case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in ru*) ru=1 ;; *) ru= ;; esac
 t() { if [ -n "$ru" ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
@@ -371,10 +371,8 @@ fi
 keep() { [ ! -e "$1" ] || cp -p "$1" "$1.before-pad-shell-$(date +%Y%m%d-%H%M%S)"; }
 case "$how" in
 new)
-    mkdir -p "$hypr"
     keep "$cfg"
-    sed "s/@LAYOUT@/$layout/" $share/hyprland.lua > "$cfg.new"
-    mv "$cfg.new" "$cfg"
+    /usr/bin/pad-shell hypr-config "$layout"
     ;;
 add)
     keep "$cfg"
@@ -390,6 +388,6 @@ L
     ;;
 esac
 # The shell writes this itself, but Hyprland reads it before the shell's first start.
-[ -e "$hypr/pad-shell.lua" ] || { mkdir -p "$hypr"; cp $share/pad-shell.lua "$hypr/pad-shell.lua"; }
+/usr/bin/pad-shell hypr-config
 say "Done. Restart the computer." "Готово. Перезагрузите компьютер."
 say "The Xbox (PS, Steam) button opens the menu of windows; everything else is in the settings." "Кнопка Xbox (PS, Steam) открывает меню окон, остальное есть в настройках."

@@ -146,6 +146,7 @@ pub async fn serve() -> Result<()> {
         _ if page == crate::native::PAGE => crate::native::page(&l, &req["game"]),
         _ => page_named(&mut h, &l, page).await,
     };
+    theirs(&l, &mut answer);
     // Every page brings the panel along: its values change. Not a game's tab.
     if page != crate::native::PAGE
         && (op == "page" || answer.get("items").is_some())
@@ -155,6 +156,39 @@ pub async fn serve() -> Result<()> {
     }
     println!("{}", serde_json::to_string(&answer)?);
     Ok(())
+}
+
+/// Settings and the options of Hyprland they are for.
+const OPTIONS: [(&str, &str); 14] = [
+    ("pc_gaps_in", "general.gaps_in"),
+    ("pc_gaps_out", "general.gaps_out"),
+    ("pc_border", "general.border_size"),
+    ("pc_resize", "general.resize_on_border"),
+    ("theme_round", "decoration.rounding"),
+    ("pc_glow", "decoration.shadow"),
+    ("pc_inactive", "decoration.inactive_opacity"),
+    ("pc_dim", "decoration.dim_inactive"),
+    ("anim", "animations.enabled"),
+    ("mouse_speed_hl", "input.sensitivity"),
+    ("mouse_natural", "input.natural_scroll"),
+    ("touchpad_natural", "input.touchpad.natural_scroll"),
+    ("key_delay", "input.repeat_delay"),
+    ("key_rate", "input.repeat_rate"),
+];
+
+/// Settings an option in the user's files has the last word on: said so.
+fn theirs(l: &Lang, page: &mut Value) {
+    for i in page["items"].as_array_mut().into_iter().flatten() {
+        let Some(id) = i["id"].as_str() else { continue };
+        let monitor = id.split_once(':').filter(|(k, _)| matches!(*k, "hz" | "scale_pc" | "scale_game"));
+        let file = match monitor {
+            Some((_, m)) => crate::parts::set_by(&format!("monitor.desc:{m}")).or_else(|| crate::parts::set_by(&format!("monitor.{m}"))),
+            None => OPTIONS.iter().find(|o| o.0 == id).and_then(|o| crate::parts::set_by(o.1)),
+        };
+        if let Some(file) = file {
+            i["hint"] = format!("{} pad-shell/user/{file}", l.t("Set in your own file, which goes first:", "Задано в вашем файле, действует он:")).into();
+        }
+    }
 }
 
 /// A page by its name.
@@ -510,7 +544,7 @@ fn windows_page(l: &Lang) -> Value {
 
 /// The PC profile's gaps as they are: between windows (Hyprland's
 /// `gaps_in`, half the space seen) and to the edges.
-fn gaps() -> (i64, i64) {
+pub fn gaps() -> (i64, i64) {
     let cfg = Config::load();
     let of = |key: &str| -> i64 {
         let j: Option<Value> = crate::hypr::request_blocking(&format!("j/getoption general:{key}"))

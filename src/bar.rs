@@ -217,6 +217,8 @@ pub struct Data {
     /// One bubble off the edges by `margin` points, not a strip.
     pub bubble: bool,
     pub margin: f32,
+    /// What the windows keep off it by themselves (the PC profile), logical px.
+    pub gap: f32,
     /// The workspaces' dots, times their size.
     pub spaces_size: f32,
     /// How they look, of `desks::STYLES`.
@@ -807,6 +809,7 @@ fn gather(devices: Vec<Device>) -> Data {
         round: cfg.edge_round.clamp(0.0, 60.0),
         bubble: cfg.bar_style == "bubble",
         margin: cfg.theme_margin.clamp(0.0, 60.0),
+        gap: crate::theme::gap(&cfg),
         spaces_size: cfg.bar_spaces_size.clamp(0.5, 2.5),
         spaces_style: cfg.bar_spaces_style.clone(),
         zones: [&cfg.bar_zone_left, &cfg.bar_zone_mid, &cfg.bar_zone_right].map(Clone::clone),
@@ -982,6 +985,11 @@ pub fn nudge() {
 /// Calls `f` whenever a file in one of the folders was written, while it
 /// says so.
 pub fn watch(dirs: impl Iterator<Item = std::path::PathBuf>, f: impl Fn() -> bool) -> std::io::Result<()> {
+    watch_for(libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO, dirs, f)
+}
+
+/// The same for these inotify events.
+pub fn watch_for(what: u32, dirs: impl Iterator<Item = std::path::PathBuf>, f: impl Fn() -> bool) -> std::io::Result<()> {
     use std::io::Read;
     use std::os::fd::FromRawFd;
     use std::os::unix::ffi::OsStrExt;
@@ -993,7 +1001,7 @@ pub fn watch(dirs: impl Iterator<Item = std::path::PathBuf>, f: impl Fn() -> boo
     for d in dirs {
         std::fs::create_dir_all(&d)?;
         let path = std::ffi::CString::new(d.as_os_str().as_bytes())?;
-        if unsafe { libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO) } < 0 {
+        if unsafe { libc::inotify_add_watch(fd, path.as_ptr(), what) } < 0 {
             return Err(std::io::Error::last_os_error());
         }
     }
@@ -1374,6 +1382,13 @@ fn height(d: &Data, ui: f32) -> u32 {
     high(d, ui).round() as u32
 }
 
+/// What it takes from the windows. A bubble's margin on their side is their
+/// own gap, not one more beside it; only what that gap lacks is added.
+fn taken(d: &Data, ui: f32) -> u32 {
+    let spare = if d.game_profile { 0.0 } else { (d.off() * ui * d.side().size).min(d.gap) };
+    (high(d, ui) - spare).round() as u32
+}
+
 /// The same as it is drawn: what lies against it leaves no gap.
 fn high(d: &Data, ui: f32) -> f32 {
     let s = d.side();
@@ -1429,7 +1444,7 @@ impl Bar {
             }
             // Windows move to their new place by themselves, in their own
             // time: told once, not at every step.
-            let zone = if stays { height(&d.at(m), m.ui) } else { 0 };
+            let zone = if stays { taken(&d.at(m), m.ui) } else { 0 };
             let tall = room(m.ui, m.scale, s.zoom.now().max(own.size), s.pad.now().max(own.pad), d);
             if zone != s.zone || tall > s.tall {
                 s.zone = zone;
@@ -1463,7 +1478,7 @@ impl Bar {
             let edge = if self.data.bottom { Anchor::BOTTOM } else { Anchor::TOP };
             layer.set_anchor(edge | Anchor::LEFT | Anchor::RIGHT);
             let own = &self.data.sides[m.game as usize];
-            let (zone, tall) = (height(&self.data.at(m), m.ui), room(m.ui, m.scale, own.size, own.pad, &self.data));
+            let (zone, tall) = (taken(&self.data.at(m), m.ui), room(m.ui, m.scale, own.size, own.pad, &self.data));
             layer.set_size(0, tall);
             // Windows keep clear of the bar, also while it is islands: its
             // place stays taken, or they would be resized there and back.

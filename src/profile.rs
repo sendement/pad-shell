@@ -1,40 +1,38 @@
-//! The game / PC profiles live in Hyprland as a Lua module (hypr/pad-shell.lua),
-//! shipped inside the binary: written to the Hyprland config folder on start
-//! and loaded into the running session.
+//! The game / PC profiles live in Hyprland as a Lua module (hypr/shell/profiles.lua),
+//! written with the rest of our part of its config (src/parts.rs) on start and
+//! loaded into the running session.
 
 use crate::hypr::{Hypr, lua_str};
 use std::path::PathBuf;
 
-const MODULE: &str = include_str!("../hypr/pad-shell.lua");
-
-fn config_dir() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
-}
-
-/// Write the module if it changed and load it into Hyprland.
+/// Write our part of Hyprland's config and load it into the session.
 pub async fn install(h: &mut Hypr) {
-    let dir = config_dir().join("hypr");
-    let path = dir.join("pad-shell.lua");
-    if std::fs::read_to_string(&path).ok().as_deref() != Some(MODULE)
-        && let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, MODULE))
-    {
-        log::warn!("{}: {e}", path.display());
+    if let Err(e) = tokio::task::spawn_blocking(|| crate::parts::write(&crate::parts::hypr_dir())).await.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
+        log::warn!("{}: {e}", crate::parts::dir().display());
         return;
     }
     // Loaded by the config (from whichever of its files): Hyprland knows.
     if h.eval("if package.loaded[\"pad-shell\"] == nil then error(\"not loaded\") end").await.is_err() {
         log::warn!("Hyprland's config does not load pad-shell (add: pcall(require, \"pad-shell\")): profiles are lost on Hyprland restart");
     }
-    match h.eval(&format!("dofile({})", lua_str(&path.to_string_lossy()))).await {
+    let dir = crate::parts::dir();
+    let run = format!("padshell = padshell or {{}}; padshell.dir = {}; dofile(padshell.dir .. \"/init.lua\")", lua_str(&dir.to_string_lossy()));
+    match h.eval(&run).await {
         Ok(()) => {
             log::info!("profiles loaded, now: {}", current());
+            // The chords were kept beside the profiles before.
+            let _ = std::fs::remove_file(state_dir().join("keys.lua"));
             match tokio::task::spawn_blocking(crate::hotkeys::apply).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => log::warn!("hotkeys: {e:#}"),
                 Err(e) => log::warn!("hotkeys: {e}"),
             }
+            // Changed while the shell was not there to see it.
+            if h.eval("if padshell.user_changed() then error(\"changed\") end").await.is_err() {
+                let _ = h.request("reload").await;
+            }
+            tokio::task::spawn_blocking(crate::parts::tell_errors);
+            crate::parts::follow();
             starting_profile(h).await;
             // Not in a PC profile that keeps it closed.
             let lua = "if padshell.any_game() or not padshell.pc_close_launcher then padshell.ensure_launcher(true) end";
@@ -42,7 +40,7 @@ pub async fn install(h: &mut Hypr) {
                 log::warn!("launcher: {e:#}");
             }
         }
-        Err(e) => log::warn!("loading {}: {e:#}", path.display()),
+        Err(e) => log::warn!("loading {}: {e:#}", dir.display()),
     }
 }
 

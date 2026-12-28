@@ -93,7 +93,6 @@ rustPlatform.buildRustPackage {
     install -Dm644 pad-shell-{code,power,steam}.{service,socket} pad-shell-steam-guard.service -t $out/lib/systemd/system
     install -Dm644 pad-shell.service pad-shell-rescue.service -t $out/lib/systemd/user
     install -Dm644 *.rules -t $out/lib/udev/rules.d
-    install -Dm644 hyprland.lua ../hypr/pad-shell.lua -t $out/share/pad-shell
     install -Dm644 ../LICENSE -t $out/share/licenses/pad-shell
     cd ..
   '';

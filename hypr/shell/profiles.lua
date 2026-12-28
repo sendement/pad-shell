@@ -1,8 +1,5 @@
--- pad-shell: game and PC profiles for Hyprland.
---
--- Loaded by hyprland.lua with `require("pad-shell")`; pad-shell writes this
--- file on start and reloads it with dofile(), so it must be safe to run
--- again on a live session (old hooks are removed first).
+-- The game and PC profiles, the workspaces, the hidden desk, the launcher's
+-- place. Run again on a live session: old hooks are removed first.
 --
 -- Game profile: one app = one workspace, filling it (no gaps, borders,
 -- rounding); dialogs float over their app where it puts them; workspace 1 belongs to
@@ -536,6 +533,8 @@ function P.look()
             })
         end
     end
+    -- What user/ says of them goes.
+    if P.again then P.again("config") end
 end
 
 -- Game profile on a desktop that was tiled: every extra tiled window gets
@@ -884,28 +883,6 @@ P.subs = {
     hl.on("monitor.removed", function() check_own_in(50) end),
 }
 
--- The finger circles, magnifiers and the radial menu come and go and move:
--- no fading in (a magnifier would show through itself while it fades).
-if P.finger_rule then P.finger_rule:set_enabled(false) end
-P.finger_rule = hl.layer_rule({
-    name = "pad-shell-fingers",
-    match = { namespace = "pad-shell-((finger|lens|radial)[0-9]+|switcher|panel|bar|dash|note|list|start|hint)" },
-    no_anim = true,
-})
-
--- The dock shares a layer with them and stays under them all, also after it
--- was moved there anew.
-if P.bar_rule then P.bar_rule:set_enabled(false) end
-P.bar_rule = hl.layer_rule({
-    name = "pad-shell-dock",
-    match = { namespace = "pad-shell-bar" },
-    order = 10,
-})
-
--- X11 programs (Steam, games) in the monitor's own pixels: by default they
--- are drawn small and stretched to the nearest pixel, all steps and ripples.
-hl.config({ xwayland = { force_zero_scaling = true, use_nearest_neighbor = false } })
-
 P.profile = P.profile or read_profile()
 P.profiles = P.profiles or read_profiles()
 assign()
@@ -916,5 +893,3 @@ save()
 P.desks_held = nil
 tidy_soon()
 bind_touch()
--- The keyboard's chords, as the shell wrote them last (src/hotkeys.rs).
-pcall(dofile, (state_file:gsub("profile$", "keys.lua")))

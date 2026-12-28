@@ -288,6 +288,20 @@ pub fn begin() {
     apply_hypr();
 }
 
+/// Hyprland read its config again: our part has it all but what is over the
+/// docks now.
+pub fn again() {
+    if OVER.load(std::sync::atomic::Ordering::Relaxed) {
+        begin();
+    }
+}
+
+/// How far the windows keep off the edges and the docks (the PC profile).
+pub fn gap(cfg: &Config) -> f32 {
+    let g = if cfg.pc_gaps_out >= 0 && crate::parts::set_by("general.gaps_out").is_none() { cfg.pc_gaps_out } else { crate::lenta::gaps().1 };
+    g.clamp(0, 200) as f32
+}
+
 /// What the drawing has to know of the blurs. The settings' pages are a
 /// process of their own: the shell itself learns it when the file changes.
 pub fn blurs_known(cfg: &Config) {
@@ -348,8 +362,7 @@ pub fn apply_hypr() {
     // Those that begin as a picture of the screen (`PS_STILL`) come at once:
     // the compositor would slide that picture in like a sheet.
     let lua = format!(
-        "if {full} then PS_OVER = true end; \
-         if PS_BLUR then PS_BLUR:set_enabled(false) end; \
+        "if PS_BLUR then PS_BLUR:set_enabled(false) end; \
          PS_BLUR = hl.layer_rule({{ name = \"pad-shell-blur\", match = {{ namespace = \"pad-shell-({own})\" }}, blur = true, xray = {light}, ignore_alpha = {own_alpha} }}); \
          PS_BLUR:set_enabled({blur}); \
          if PS_BLUR_KEYS then PS_BLUR_KEYS:set_enabled(false) end; \
@@ -378,9 +391,7 @@ pub fn apply_hypr() {
          padshell.pc_look.rounding = {rounding}; padshell.pc_look.border_size = {border_size}; padshell.pc_look.shadow = {shadow}; \
          padshell.pc_look.inactive_opacity = {inactive}; padshell.pc_look.dim = {dim}; \
          {gaps}if padshell.look then padshell.look() end end; \
-         hl.config({{ general = {{ resize_on_border = {resize} }}, animations = {{ enabled = {anim} }} }}); \
-         {input}",
-        input = input_lua(&cfg),
+         hl.config({{ general = {{ resize_on_border = {resize} }}, animations = {{ enabled = {anim} }} }})",
         border_size = cfg.pc_border.clamp(0, 5),
         inactive = cfg.pc_inactive.clamp(0.5, 1.0),
         dim = cfg.pc_dim.clamp(0.0, 0.6),
@@ -397,13 +408,16 @@ pub fn apply_hypr() {
             .collect::<String>(),
         blur = t.blur,
         glass = glass,
-        // Only the shell knows; the settings' process leaves it as it is.
-        full = OVER.load(std::sync::atomic::Ordering::Relaxed),
         panel_any = panel || backdrop,
     );
+    crate::parts::save("look", &lua.replace("; ", "\n"));
+    crate::parts::save("input", &input_lua(&cfg));
+    // Only the shell knows it; the settings' process leaves it as it is.
+    let over = if OVER.load(std::sync::atomic::Ordering::Relaxed) { "PS_OVER = true; " } else { "" };
+    let lua = format!("eval {over}{}; {}", crate::parts::load("input"), crate::parts::load("look"));
     // Hyprland may be busy a moment (loading the shell's module at start).
     for left in (0..6).rev() {
-        match crate::hypr::request_blocking(&format!("eval {lua}")) {
+        match crate::hypr::request_blocking(&lua) {
             Ok(r) if r.trim() == "ok" => return,
             Ok(r) if left == 0 => log::warn!("theme: hyprland: {}", r.trim()),
             Err(e) if left == 0 => log::warn!("theme: hyprland: {e:#}"),

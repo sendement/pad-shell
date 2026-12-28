@@ -332,6 +332,20 @@ impl Mon {
         }
     }
 
+    /// As Hyprland's config has it: by what it is, not by its port.
+    fn known(&self) -> String {
+        lua_str(&if self.id == self.name { self.name.clone() } else { format!("desc:{}", self.id) })
+    }
+
+    fn saved(&self, scale: f64, hz: Option<f64>, position: &str) -> String {
+        let mode = hz.map_or("preferred".into(), |hz| format!("{}x{}@{hz:.3}", self.px.0, self.px.1));
+        format!(
+            "hl.monitor({{ output = {}, mode = \"{mode}\", position = \"{position}\", scale = {scale:.6}, transform = {} }})",
+            self.known(),
+            self.transform
+        )
+    }
+
     /// The rest stays as it is now.
     fn rule(&self, scale: f64, hz: f64, position: &str) -> String {
         format!(
@@ -421,6 +435,32 @@ fn eval(lua: &str) {
     }
 }
 
+/// The monitors as set, into Hyprland's config: right from the login on, not
+/// only once the shell is up. Those not here now stay in it.
+fn keep(cfg: &Config, mons: &[Mon], base: Option<&Mon>, pc: impl Fn(&Mon) -> bool) {
+    let whole = crate::parts::desktop();
+    let old = std::fs::read_to_string(crate::parts::dir().join("shell/screens.lua")).unwrap_or_default();
+    let now: Vec<(String, Option<String>)> = mons
+        .iter()
+        .map(|m| {
+            let to = m.position(cfg, base.is_some_and(|b| b.name == m.name), mons.len() == 1);
+            let rate = cfg.hz.contains_key(&m.id).then(|| m.rate(cfg, false, false)).flatten();
+            // In a config of the user's own the rest is theirs to say.
+            (m.known(), (rate.is_some() || whole).then(|| m.saved(m.wanted(cfg, pc(m)), rate, to)))
+        })
+        .collect();
+    crate::parts::save("screens", &merged(&old, &now));
+}
+
+/// Lines of the file: those of the monitors here anew, the others' as they were.
+fn merged(old: &str, now: &[(String, Option<String>)]) -> String {
+    let named = |l: &str, of: &str| l.starts_with(&format!("hl.monitor({{ output = {of},"));
+    let mut all: Vec<&str> = old.lines().filter(|l| l.starts_with("hl.monitor(") && !now.iter().any(|n| named(l, &n.0))).collect();
+    all.extend(now.iter().filter_map(|n| n.1.as_deref()));
+    all.sort_unstable();
+    all.join("\n")
+}
+
 enum Why {
     /// Our settings or the profile.
     Ours,
@@ -469,6 +509,10 @@ fn events(tx: &Sender<Why>) {
                     && let Err(e) = crate::hotkeys::apply()
                 {
                     log::warn!("hotkeys: {e:#}");
+                }
+                if line.starts_with("configreloaded") {
+                    crate::theme::again();
+                    crate::parts::tell_errors();
                 }
                 let why = match line.split(">>").next().unwrap_or_default() {
                     "configreloaded" | "monitoraddedv2" | "monitorremovedv2" => Why::Anew,
@@ -547,8 +591,9 @@ fn follow(rx: &Receiver<Why>, resized: &tokio::sync::mpsc::UnboundedSender<()>) 
                 ours.insert(m.name.clone());
             }
             asked.insert(m.name.clone(), (want, hz, to));
-            eval(&m.rule(want, hz, to));
+            eval(&format!("{}; if padshell and padshell.again then padshell.again(\"monitor\") end", m.rule(want, hz, to)));
         }
+        keep(&cfg, &mons, base.as_ref(), pc);
         // The mouse stayed where the monitor was, and took the focus to
         // another: back, once they have moved.
         if moved && let Some(m) = mons.iter().find(|m| m.focused) {
@@ -607,6 +652,16 @@ mod tests {
         // A rate the screen no longer has.
         c.hz.insert("a".into(), 144.0);
         assert_eq!(m.rate(&c, false, false), None);
+    }
+
+    #[test]
+    fn kept_in_the_config() {
+        let m = mon("DP-1", (2560, 1440), (0.0, 0.0));
+        let l = m.saved(1.25, Some(144.0), "0x0");
+        assert_eq!(l, "hl.monitor({ output = \"desc:a\", mode = \"2560x1440@144.000\", position = \"0x0\", scale = 1.250000, transform = 0 })");
+        let old = "-- x\nhl.monitor({ output = \"desc:a\", mode = \"old\" })\nhl.monitor({ output = \"desc:b\", mode = \"b\" })";
+        assert_eq!(merged(old, &[(m.known(), Some(l.clone()))]), format!("{l}\nhl.monitor({{ output = \"desc:b\", mode = \"b\" }})"));
+        assert_eq!(merged(old, &[(m.known(), None)]), "hl.monitor({ output = \"desc:b\", mode = \"b\" })");
     }
 
     #[test]

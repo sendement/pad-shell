@@ -38,6 +38,7 @@ mod hotkeys;
 mod hover;
 mod joints;
 mod hypr;
+mod help;
 mod intro;
 mod hud;
 mod glass;
@@ -67,6 +68,7 @@ mod pad;
 mod peek;
 mod plumber;
 mod panel;
+mod parts;
 mod popup;
 mod polkit;
 mod power;
@@ -130,6 +132,9 @@ async fn main() -> anyhow::Result<()> {
         return updating::run().await;
     }
     // The login session: which shell (see select.rs).
+    if std::env::args().nth(1).as_deref() == Some("hypr-config") {
+        return parts::command(std::env::args().nth(2).as_deref());
+    }
     if std::env::args().nth(1).as_deref() == Some("do") {
         return actions::tell(&std::env::args().nth(2).unwrap_or_default());
     }
@@ -434,6 +439,8 @@ async fn main() -> anyhow::Result<()> {
 
     let (intro_tx, mut intro_replies) = mpsc::unbounded_channel();
     let intro = intro::spawn(intro_tx)?;
+    let (help_tx, mut help_closed) = mpsc::unbounded_channel();
+    let help = help::spawn(help_tx)?;
     // The finger was put on its stick for the introduction.
     let mut intro_finger = false;
 
@@ -779,6 +786,13 @@ async fn main() -> anyhow::Result<()> {
                     continue;
                 }
                 pad_at = Instant::now();
+                // The hotkeys' screen: up and down go through it, all else ends it.
+                if help::open() && !auth_open && b != Btn::Guide && !chords.guide_held() {
+                    if pressed {
+                        let _ = help.send(help::Cmd::Input(b));
+                    }
+                    continue;
+                }
                 // The introduction: chords go on below, and are only tried.
                 if intro::open() && !auth_open && b != Btn::Guide && !chords.guide_held() {
                     if pressed {
@@ -1151,6 +1165,16 @@ async fn main() -> anyhow::Result<()> {
                 let _ = intro.send(intro::Cmd::Finger(fingers_on));
                 continue;
             }
+            r = help_closed.recv() => {
+                if r.is_none() {
+                    break;
+                }
+                if !locked && !ui_open && !osk_open && !panel_open && !start_open && !auth_open {
+                    input.ui(false);
+                    input.pass().await;
+                }
+                continue;
+            }
             c = radial_rx.recv() => {
                 let Some(c) = c else { continue };
                 log::info!("radial menu: {}", c.action);
@@ -1162,7 +1186,7 @@ async fn main() -> anyhow::Result<()> {
             g = gestures.recv() => {
                 let Some(g) = g else { continue };
                 log::debug!("swipe {g:?}");
-                if ui_open || auth_open || intro::open() {
+                if ui_open || auth_open || intro::open() || help::open() {
                     continue;
                 }
                 if actions::guarded(&mut hypr).await
@@ -1204,6 +1228,13 @@ async fn main() -> anyhow::Result<()> {
             {
                 docks::leave();
             }
+            // Whatever else is asked for, the hotkeys' screen makes way.
+            if let Out::Do(a) = &o
+                && help::open()
+                && !matches!(a, Action::Help | Action::Level(..) | Action::Media(_) | Action::MicMute | Action::Layout | Action::Screenshot | Action::Record | Action::RecordPause)
+            {
+                let _ = help.send(help::Cmd::Close);
+            }
             // Whatever else opens, the apps menu makes way.
             if let Out::Do(
                 Action::Menu | Action::QuickSettings | Action::PowerMenu | Action::Panel(_) | Action::Settings | Action::Home | Action::WsPrev | Action::WsNext,
@@ -1219,6 +1250,26 @@ async fn main() -> anyhow::Result<()> {
                 Out::Do(a) if intro::open() && !auth_open && !intro::lets(a) => {
                     let _ = intro.send(intro::Cmd::Act(a));
                 }
+                Out::Do(Action::Help) if help::open() => {
+                    let _ = help.send(help::Cmd::Close);
+                }
+                Out::Do(Action::Help) if auth_open || ui_open => {}
+                Out::Do(Action::Help) => match actions::finger_setup(&mut hypr).await {
+                    Ok(s) => {
+                        let _ = start.send(start::Cmd::Close);
+                        if panel_open {
+                            let _ = panel.send(panel::Cmd::Close);
+                        }
+                        if osk_open {
+                            let _ = osk.send(osk::Cmd::Close);
+                        }
+                        if help.send(help::Cmd::Show { output: s.output, ui: s.ui }).is_ok() {
+                            input.hold();
+                            input.ui(true);
+                        }
+                    }
+                    Err(e) => log::warn!("hotkeys' screen: {e:#}"),
+                },
                 Out::Do(Action::Intro) if auth_open => {}
                 Out::Do(Action::Intro) => match actions::finger_setup(&mut hypr).await {
                     Ok(s) => {
@@ -1655,7 +1706,7 @@ impl Input {
     /// The shell's screen is up or gone (fingers work over it).
     fn ui(&self, open: bool) {
         if let Input::Own(h) = self {
-            h.ui(open || intro::open());
+            h.ui(open || intro::open() || help::open());
         }
     }
 
@@ -1668,8 +1719,9 @@ impl Input {
 
     /// Programs get the pad again.
     async fn pass(&self) {
-        // Whatever else has closed, the introduction still has it.
-        if intro::open() {
+        // Whatever else has closed, the introduction or the hotkeys' screen
+        // still has it.
+        if intro::open() || help::open() {
             return self.hold();
         }
         match self {

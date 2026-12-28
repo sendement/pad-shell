@@ -56,8 +56,20 @@ pad-shell.nixosModules.default
 It brings Hyprland, SDDM with the pad-shell session, NetworkManager, sound and the
 companions. More: `autoLogin`, `apps`, `gamepadCode`, `power`, `steamNotifications`,
 `allyFingerprint` (see `nix/module.nix`). `~/.config/hypr/hyprland.lua` is written
-only where there is none. Updates and memory compression are the system's own
+only where there is none; your own settings go to `pad-shell/user/` beside it. Updates and memory compression are the system's own
 business there, so the shell leaves them alone.
+
+## Your own Hyprland settings
+
+They live in `~/.config/hypr/pad-shell/`:
+
+- `shell/` is the shell's: written anew by it, not to be edited.
+- `user/` is yours: `keys.lua`, `look.lua`, `input.lua`, `screens.lua`, `rules.lua`,
+  `env.lua`. They are read after the shell's and win over it; a chord you bind
+  takes the place of the shell's one. Saved, they are applied at once.
+
+A mistake in one of your files is told of with its line, and the rest keeps working.
+Super + \` shows all the hotkeys in force.
 
 ## Build
 

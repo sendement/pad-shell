@@ -62,7 +62,6 @@ package() {
   install -Dm644 pad-shell-steam.sysusers "$pkgdir/usr/lib/sysusers.d/pad-shell-steam.conf"
   install -Dm644 -t "$pkgdir/usr/lib/udev/rules.d" 60-pad-shell.rules 71-pad-shell-ally.rules
   install -Dm644 pad-shell.modules "$pkgdir/usr/lib/modules-load.d/pad-shell.conf"
-  install -Dm644 -t "$pkgdir/usr/share/pad-shell" hyprland.lua ../hypr/pad-shell.lua
   install -Dm755 fprint/install-fprint.sh "$lib/fprint/install-fprint.sh"
   install -Dm755 fprint/libfprint-2.so.2 "$lib/fprint/libfprint-2.so.2"
   install -Dm644 -t "$pkgdir/usr/share/doc/pad-shell/libfprint" fprint/build.sh fprint/sdcp-keys.patch

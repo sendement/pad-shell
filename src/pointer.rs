@@ -63,9 +63,12 @@ pub fn apply(cfg: &Config) {
     let gs = |key: &str, v: &str| std::process::Command::new("gsettings").args(["set", "org.gnome.desktop.interface", key, v]).status().map(|s| s.success()).unwrap_or(false);
     let theme = if theme.is_empty() { gsettings("cursor-theme").unwrap_or_else(|| "Adwaita".into()) } else { theme };
     let size = if size > 0 { size } else { gsettings("cursor-size").and_then(|s| s.parse().ok()).unwrap_or(24) };
-    let lua = format!(
-        "hl.env(\"XCURSOR_THEME\", {t}); hl.env(\"XCURSOR_SIZE\", \"{size}\"); hl.env(\"HYPRCURSOR_SIZE\", \"{size}\")",
-        t = crate::hypr::lua_str(&theme)
+    crate::parts::save(
+        "env",
+        &format!(
+            "hl.env(\"XCURSOR_THEME\", {t})\nhl.env(\"HYPRCURSOR_THEME\", {t})\nhl.env(\"XCURSOR_SIZE\", \"{size}\")\nhl.env(\"HYPRCURSOR_SIZE\", \"{size}\")",
+            t = crate::hypr::lua_str(&theme)
+        ),
     );
     // Hyprland may not be up yet at the shell's start: tried again next time.
     match crate::hypr::request_blocking(&format!("setcursor {theme} {size}")) {
@@ -74,7 +77,7 @@ pub fn apply(cfg: &Config) {
         Err(e) => return log::warn!("pointer: {e:#}"),
     }
     drop(done);
-    crate::hypr::request_blocking(&format!("eval {lua}")).ok();
+    crate::hypr::request_blocking(&format!("eval {}", crate::parts::load("env"))).ok();
     let gtk = gs("cursor-theme", &theme) && gs("cursor-size", &size.to_string());
     log::info!("pointer: {theme}, {size}{}", if gtk { "" } else { " (gsettings failed)" });
 }

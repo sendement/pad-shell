@@ -4,9 +4,6 @@ let
   cfg = config.programs.pad-shell;
   inherit (lib) mkDefault mkIf mkMerge mkOption mkEnableOption types;
   layout = config.services.xserver.xkb.layout;
-  hyprland = pkgs.runCommand "pad-shell-hyprland.lua" { } ''
-    substitute ${cfg.package}/share/pad-shell/hyprland.lua $out --replace-fail @LAYOUT@ ${lib.escapeShellArg layout}
-  '';
   # The desktop's settings (icon theme, cursor, dark mode), for gsettings and
   # the programs that ask by it: NixOS keeps each package's schemas apart.
   schemas = pkgs.runCommand "pad-shell-schemas" { } ''
@@ -123,9 +120,11 @@ in
         unitConfig.ConditionUser = "!@system";
         serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
         script = ''
-          d="$HOME/.config/hypr"; mkdir -p "$d"
-          [ -e "$d/hyprland.lua" ] || install -m644 ${hyprland} "$d/hyprland.lua"
-          [ -e "$d/pad-shell.lua" ] || install -m644 ${cfg.package}/share/pad-shell/pad-shell.lua "$d/pad-shell.lua"
+          if [ -e "$HOME/.config/hypr/hyprland.lua" ]; then
+            ${cfg.package}/bin/pad-shell hypr-config
+          else
+            ${cfg.package}/bin/pad-shell hypr-config ${lib.escapeShellArg layout}
+          fi
         '';
       };
     }

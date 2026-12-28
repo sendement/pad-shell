@@ -112,6 +112,8 @@ struct Mon {
     strip: (f32, f32),
     /// Its profile has the dock.
     on: bool,
+    /// What the windows keep off it by themselves, logical px.
+    gap: f32,
     /// Nothing open on the workspace shown.
     empty: bool,
     /// Our room was taken before the dock bar's, which had to move over.
@@ -414,6 +416,7 @@ fn gather(k: &mut Known) -> Option<Data> {
     let size = cfg.size_of("dash_size").clamp(0.5, 2.0);
     let grow = cfg.dash_grow.clamp(1.0, 2.5);
     let mut px = 32.0f64;
+    let gap = crate::theme::gap(&cfg);
     let mons: Vec<Mon> = mons
         .as_array()?
         .iter()
@@ -421,7 +424,8 @@ fn gather(k: &mut Known) -> Option<Data> {
             let f = |k: &str| m[k].as_f64().unwrap_or(0.0);
             let scale = f("scale").max(0.1);
             let ui = crate::screen::ui(m, &cfg, "dash_size");
-            let on = if crate::profile::of_monitor(m) == "pc" { cfg.dash_pc } else { cfg.dash_game };
+            let pc = crate::profile::of_monitor(m) == "pc";
+            let on = if pc { cfg.dash_pc } else { cfg.dash_game };
             if on {
                 px = px.max((ICON * ui * size * grow) as f64 * scale);
             }
@@ -439,6 +443,7 @@ fn gather(k: &mut Known) -> Option<Data> {
                 scale: scale as f32,
                 strip: crate::bar::strip_on(m["name"].as_str().unwrap_or_default()),
                 on,
+                gap: if pc { gap } else { 0.0 },
                 empty: !open.iter().any(|w| w.ws == ws),
                 shoved: {
                     let whole = (f(if turned { "height" } else { "width" }) / scale).round();
@@ -1311,7 +1316,10 @@ impl Dash {
         let side = self.data.side;
         self.surfs.retain_mut(|s| (s.side == side && mons.iter().any(|m| m.on && m.name == s.output)) || drop_egl(gl, s));
         for m in self.data.mons.iter().filter(|m| m.on) {
-            let zone = if self.data.hides { 0 } else { self.data.high(m.ui).round() as i32 };
+            // As the dock bar (`bar::taken`): the margin towards the windows is
+            // their own gap.
+            let spare = (self.data.off() * m.ui * self.data.size).min(m.gap);
+            let zone = if self.data.hides { 0 } else { (self.data.high(m.ui) - spare).round() as i32 };
             let tall = self.data.room(m.ui, m.scale);
             if let Some(s) = self.surfs.iter_mut().find(|s| s.output == m.name) {
                 s.ui = m.ui;

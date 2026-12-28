@@ -1,5 +1,5 @@
 //! Copies of the shell's settings (System → Backup): everything in
-//! ~/.config/pad-shell, the apps dock and the apps' use counts, and a
+//! ~/.config/pad-shell and hypr/pad-shell/user, the apps dock and the apps' use counts, and a
 //! wallpaper of the shell's own folder. A copy is a plain folder in
 //! ~/Documents/pad-shell, to look into, carry to another device, give back.
 
@@ -77,6 +77,7 @@ pub fn save(root: &Path, after: &str) -> anyhow::Result<String> {
     let n = copy_files(&config_dir(), &to.join("config"), None)?;
     anyhow::ensure!(n > 0, "настроек пока нет");
     copy_files(&crate::profile::state_dir(), &to.join("state"), Some(&STATE))?;
+    copy_files(&crate::parts::user_dir(), &to.join("hypr"), None)?;
     // The wallpaper too when it is one of the shell's own.
     if let Some(w) = crate::config::Config::load().wallpaper.as_deref().map(PathBuf::from)
         && w.starts_with(walls())
@@ -98,6 +99,7 @@ pub fn restore(root: &Path, name: &str) -> anyhow::Result<()> {
     copy_files(&from.join("config"), &config_dir(), None)?;
     copy_files(&from.join("state"), &crate::profile::state_dir(), Some(&STATE))?;
     copy_files(&from.join("walls"), &walls(), None)?;
+    copy_files(&from.join("hypr"), &crate::parts::user_dir(), None)?;
     log::info!("backup: restored {name}");
     crate::hotkeys::run("sh -c 'sleep 1; systemctl --user restart pad-shell'")
 }

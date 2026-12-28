@@ -32,7 +32,8 @@ const ACTS: &[(&str, &str, &str, &str, Action)] = &[
     ("track_next", "shell", "The next track", "Следующий трек", Action::Media("next")),
     ("track_prev", "shell", "The track before", "Предыдущий трек", Action::Media("prev")),
     ("preset", "shell", "Next stick preset", "Следующий пресет стиков", Action::PresetNext),
-    ("start", "shell", "Apps menu (PC profile)", "Меню приложений (в профиле ПК)", Action::StartMenu),
+    ("start", "shell", "Apps menu (the game profile: app switcher)", "Меню приложений (в консольном режиме — ряд приложений)", Action::StartMenu),
+    ("dock", "shell", "Walk the docks by keyboard", "Ходить по докам с клавиатуры", Action::Dock),
     ("home", "shell", "Launcher", "Лаунчер", Action::Home),
     ("previous", "shell", "The app before", "Предыдущее приложение", Action::Previous),
     ("keyboard", "shell", "Screen keyboard", "Экранная клавиатура", Action::Osk),
@@ -83,11 +84,14 @@ const ACTS: &[(&str, &str, &str, &str, Action)] = &[
 ];
 
 /// The chords a keyboard has from the start; those of hyprland.lua give way.
-const KEYS_SET: [(&str, &str); 41] = [
+const KEYS_SET: [(&str, &str); 44] = [
     ("SUPER + Tab", "switcher"),
     ("SUPER + SPACE", "layout"),
     ("SUPER + A", "panel"),
     ("SUPER + N", "notes"),
+    ("SUPER + B", "dock"),
+    ("SUPER + H", "home"),
+    ("SUPER + ALT + P", "profile"),
     ("SUPER + I", "settings"),
     ("SUPER + X", "power"),
     ("SUPER + L", "lock"),
@@ -428,7 +432,7 @@ fn lua(cfg: &Config, me: &str, over: &[String], theirs: &[String]) -> String {
     for k in over {
         o += &format!("pcall(hl.unbind, {})\n", lua_str(k));
     }
-    // Super alone: the apps menu (the shell keeps it to the PC profile).
+    // Super alone: the apps menu, in the game profile the switcher.
     o += &format!("add({}, \"start\", {}, {{ release = true }})\n", lua_str(START), run(&format!("{me} do start")));
     for (keys, what, n) in desks(cfg) {
         if theirs.iter().any(|t| t.eq_ignore_ascii_case(&keys)) {

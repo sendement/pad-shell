@@ -466,10 +466,7 @@ impl Ui {
         g.leave = Some((g.shown.clone(), ws, window));
         s.phase = Phase::Zooming(Instant::now(), window.unwrap_or(usize::MAX), back);
         // Hyprland gives no window the focus till it lets go.
-        if let Some(l) = &self.layer {
-            l.set_keyboard_interactivity(KeyboardInteractivity::None);
-            l.commit();
-        }
+        self.let_go();
     }
 
     pub(super) fn grid_cancel(&mut self) {
@@ -540,9 +537,6 @@ impl Ui {
 
     /// A key of a real keyboard.
     pub(super) fn grid_key(&mut self, k: Keysym, down: bool) {
-        if !self.is_grid() {
-            return;
-        }
         if let Some(s) = &mut self.shown {
             s.keys = true;
         }

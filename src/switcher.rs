@@ -253,6 +253,8 @@ struct Shown {
     /// Cards' pictures taken on opening.
     first: Vec<(usize, Vec<Placed>)>,
     last: Instant,
+    /// The keyboard is ours till we go.
+    board: bool,
     /// The last thing done was by a keyboard.
     keys: bool,
     grid: Option<grid::Grid>,
@@ -596,6 +598,7 @@ impl Ui {
             was_opening: false,
             first,
             last: Instant::now(),
+            board: false,
             keys: false,
         });
         self.find_icons();
@@ -610,7 +613,7 @@ impl Ui {
         layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
         layer.set_exclusive_zone(-1);
         // The task view is the desk's, and a desk has a keyboard.
-        let board = self.is_grid();
+        let board = self.is_grid() || crate::docks::takes_keys();
         layer.set_keyboard_interactivity(if board { KeyboardInteractivity::Exclusive } else { KeyboardInteractivity::None });
         self.frac = self.fractional.as_ref().map(|f| f.get_fractional_scale(&surface, qh, ()));
         self.viewport = if self.frac.is_some() {
@@ -620,6 +623,9 @@ impl Ui {
         };
         layer.commit();
         self.layer = Some(layer);
+        if let Some(s) = &mut self.shown {
+            s.board = board;
+        }
         self.configured = false;
         self.frame_pending = false;
     }
@@ -734,6 +740,34 @@ impl Ui {
         }
     }
 
+    /// Hyprland gives no window the focus till it lets go.
+    fn let_go(&self) {
+        if let Some(l) = &self.layer {
+            l.set_keyboard_interactivity(KeyboardInteractivity::None);
+            l.commit();
+        }
+    }
+
+    /// A keyboard's key: the row's, or the task view's.
+    fn key(&mut self, k: Keysym, down: bool) {
+        if self.is_grid() {
+            return self.grid_key(k, down);
+        }
+        let b = match k {
+            Keysym::Left | Keysym::ISO_Left_Tab => Btn::Left,
+            Keysym::Tab if self.shift => Btn::Left,
+            Keysym::Right | Keysym::Tab => Btn::Right,
+            Keysym::Return | Keysym::KP_Enter | Keysym::space => Btn::A,
+            Keysym::Escape => Btn::B,
+            Keysym::Delete | Keysym::Up => Btn::Y,
+            _ => return,
+        };
+        if let Some(s) = &mut self.shown {
+            s.keys = true;
+        }
+        self.input(b, down);
+    }
+
     fn cancel(&mut self) {
         let Some(s) = &self.shown else { return };
         if matches!(s.phase, Phase::Zooming(..) | Phase::Held(_)) {
@@ -818,6 +852,9 @@ impl Ui {
         }
         if s.throw.is_some_and(|(_, t)| t.elapsed().as_secs_f32() >= THROW) {
             self.finish_throw();
+        }
+        if self.shown.as_mut().is_some_and(|s| matches!(s.phase, Phase::Zooming(..)) && std::mem::take(&mut s.board)) {
+            self.let_go();
         }
         let Some(s) = &mut self.shown else { return };
         match s.phase {
@@ -1471,7 +1508,7 @@ fn draw(
         p.text(
             pos2(sw / 2.0, sh - 14.0 - below),
             egui::Align2::CENTER_BOTTOM,
-            "A открыть    B назад    Y закрыть    касание: листать, открыть, смахнуть вверх",
+            if s.keys { "←→ листать    Enter открыть    Del закрыть    Esc назад" } else { "A открыть    B назад    Y закрыть    касание: листать, открыть, смахнуть вверх" },
             FontId::proportional(13.0),
             Color32::from_white_alpha((150.0 * k) as u8),
         );
@@ -1579,11 +1616,11 @@ impl KeyboardHandler for Ui {
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: KeyEvent) {
-        self.grid_key(e.keysym, true);
+        self.key(e.keysym, true);
     }
     fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: KeyEvent) {
-        self.grid_key(e.keysym, false);
+        self.key(e.keysym, false);
     }
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
         self.shift = m.shift;

@@ -26,6 +26,7 @@ mod edges;
 mod dash;
 mod edge;
 mod dockedit;
+mod docks;
 mod emoji;
 mod fans;
 mod feed;
@@ -1191,7 +1192,18 @@ async fn main() -> anyhow::Result<()> {
             _ = int.recv() => break,
             _ = hup.recv() => break,
         };
-        for o in outs {
+        for mut o in outs {
+            // The apps menu is the PC profile's. The button for it does in
+            // the game one what Xbox does, unless its dock was given one.
+            if o == Out::Do(Action::StartMenu) && profile::current() != "pc" && !config::Config::load().start_in_game() {
+                o = Out::Do(Action::Menu);
+            }
+            // The docks' keyboard is another's now.
+            if let Out::Do(a) = &o
+                && !matches!(a, Action::Dock | Action::Level(..) | Action::Media(_) | Action::MicMute | Action::Layout | Action::Screenshot | Action::Record | Action::RecordPause)
+            {
+                docks::leave();
+            }
             // Whatever else opens, the apps menu makes way.
             if let Out::Do(
                 Action::Menu | Action::QuickSettings | Action::PowerMenu | Action::Panel(_) | Action::Settings | Action::Home | Action::WsPrev | Action::WsNext,
@@ -1273,6 +1285,17 @@ async fn main() -> anyhow::Result<()> {
                 }
                 // The switcher has the screen.
                 Out::Do(Action::QuickSettings | Action::PowerMenu | Action::Panel(_) | Action::Settings) if ui_open => {}
+                Out::Do(Action::Dock) if auth_open || ui_open || panel_open || osk_open => {}
+                // Over a full-screen window there are none: the panel has it all.
+                Out::Do(Action::Dock) => match actions::finger_setup(&mut hypr).await {
+                    Ok(s) => {
+                        let _ = start.send(start::Cmd::Close);
+                        if !docks::toggle(&s.output) {
+                            actions::ask(Action::QuickSettings);
+                        }
+                    }
+                    Err(e) => log::warn!("docks: {e:#}"),
+                },
                 Out::Do(a @ (Action::QuickSettings | Action::PowerMenu | Action::Panel(_) | Action::Settings)) => match actions::finger_setup(&mut hypr).await {
                     Ok(s) => {
                         let left = config::Config::load().panel_side == "left";
@@ -1298,13 +1321,6 @@ async fn main() -> anyhow::Result<()> {
                     }
                 },
                 // Xbox with the panel up puts it away.
-                // The apps menu is the PC profile's: the game one has the
-                // launcher, unless its dock was given the button.
-                Out::Do(Action::StartMenu)
-                    if crate::profile::current() != "pc" && !config::Config::load().start_in_game() =>
-                {
-                    let _ = start.send(start::Cmd::Close);
-                }
                 Out::Do(Action::StartMenu) => match actions::finger_setup(&mut hypr).await {
                     Ok(s) => {
                         let _ = start.send(start::Cmd::Toggle(start::Open { output: s.output, ui: s.ui }));

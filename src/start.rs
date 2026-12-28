@@ -697,6 +697,9 @@ impl Start {
                 s.scroll = 0.0;
             }
             Keysym::Escape | Keysym::Super_L | Keysym::Super_R => self.close(),
+            // As the pad's View and the mouse's right button.
+            Keysym::Menu => self.button(crate::chord::Btn::Select),
+            Keysym::F10 if self.mods.shift => self.button(crate::chord::Btn::Select),
             Keysym::Return | Keysym::KP_Enter => {
                 if let Some(k) = s.focus.clone().or_else(|| first_found(s, &self.apps)) {
                     self.choose(k);

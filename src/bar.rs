@@ -26,11 +26,12 @@ use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure,
 };
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers};
 use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
 use smithay_client_toolkit::seat::touch::TouchHandler;
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::{
-    delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry, delegate_seat, delegate_touch,
+    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer, delegate_registry, delegate_seat, delegate_touch,
     registry_handlers,
 };
 use std::collections::HashMap;
@@ -38,7 +39,7 @@ use std::time::{Duration, Instant, SystemTime};
 use wayland_client::globals::registry_queue_init;
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
-use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
 use wayland_client::{Connection, Proxy, QueueHandle, Dispatch, delegate_noop};
 
 /// What the pad does now, for the bar.
@@ -62,6 +63,8 @@ pub enum Cmd {
     Own,
     /// The control panel draws the dock of this monitor (`cover`).
     Cover(Option<String>),
+    /// The keyboard walks the dock of this monitor (src/docks.rs).
+    Walk(Option<String>),
 }
 
 /// The bar's items: id, words (for settings).
@@ -913,6 +916,53 @@ pub fn cover(output: Option<&str>) {
     }
 }
 
+/// It is on this monitor, not under a full-screen window.
+pub fn here(output: &str) -> bool {
+    let g = NOW.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().is_some_and(|(d, _)| d.on && d.monitors.iter().any(|m| m.name == output && !m.fullscreen))
+}
+
+pub fn walk(output: Option<String>) {
+    if let Some(c) = COVER.get() {
+        let _ = c.lock().unwrap_or_else(|e| e.into_inner()).1.send(Cmd::Walk(output));
+    }
+}
+
+/// What the keyboard stops at, from left to right.
+fn stops(hits: &[(Hit, Rect)]) -> Vec<(Hit, Rect)> {
+    let dots = hits.iter().any(|h| matches!(h.0, Hit::Space(_)));
+    let mut all: Vec<_> = hits.iter().filter(|h| !matches!(h.0, Hit::Zone(_)) && !(dots && h.0 == Hit::Spaces)).copied().collect();
+    all.sort_by(|a, b| a.1.center().x.total_cmp(&b.1.center().x));
+    all
+}
+
+/// The page with all that this one's list has, for the keyboard.
+fn page_for(w: Which) -> &'static str {
+    match w {
+        Which::Tray | Which::App(_) => tray::PAGE,
+        Which::Notes => notes::PAGE,
+        Which::Card(Card::Clock) => crate::today::PAGE,
+        Which::Card(Card::Battery | Card::Tdp) => "power",
+        Which::Card(Card::Devices) => "bluetooth",
+        Which::Card(Card::Net) => "wifi",
+        Which::Card(Card::Layout) => "keyboard",
+        Which::Card(Card::Mode | Card::Desk(_)) => "finger",
+    }
+}
+
+/// What opens when it is pointed at.
+fn shows(h: Hit) -> Option<Which> {
+    match h {
+        Hit::Pop(w) => Some(w),
+        // A workspace's dot: what is open there.
+        Hit::Space(ws) if ws > 0 => Some(Which::Card(Card::Desk(ws))),
+        // A click goes on to the next; pointed at, the list.
+        Hit::Layout => Some(Which::Card(Card::Layout)),
+        Hit::Net => Some(Which::Card(Card::Net)),
+        _ => None,
+    }
+}
+
 /// Look at the monitors again now: one has another scale.
 pub fn nudge() {
     if let Some(n) = NUDGE.get() {
@@ -1111,6 +1161,8 @@ struct Surf {
     over: bool,
     zone: u32,
     tall: u32,
+    /// What the keyboard is on.
+    walk: Option<Hit>,
 }
 
 impl Surf {
@@ -1144,6 +1196,10 @@ struct Bar {
     seats: SeatState,
     touch: Option<wl_touch::WlTouch>,
     pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    mods: Modifiers,
+    /// The last key.
+    keyed: Instant,
     arrow: crate::arrow::Arrow,
     /// The icon the mouse is on.
     over: Option<Which>,
@@ -1180,6 +1236,9 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
         seats: SeatState::new(&globals, &qh),
         touch: None,
         pointer: None,
+        keyboard: None,
+        mods: Modifiers::default(),
+        keyed: Instant::now(),
         arrow: crate::arrow::Arrow::new(&globals, &qh),
         over: None,
         wheeled: 0.0,
@@ -1215,6 +1274,7 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
                         b.dirty_all();
                     }
                     Cmd::Own => b.dirty_all(),
+                    Cmd::Walk(o) => b.walked(o),
                     Cmd::Cover(o) => {
                         for s in &mut b.surfs {
                             s.bare.go(if o.as_ref() == Some(&s.output) { 0.0 } else { 1.0 });
@@ -1238,6 +1298,9 @@ fn run(rx: channel::Channel<Cmd>, ok: &std::sync::mpsc::Sender<anyhow::Result<()
         let wait = if b.flowing { Duration::from_millis(4) } else { Duration::from_secs_f64(to_next.clamp(0.01, 1.0) + 0.005) };
         event_loop.dispatch(Some(wait), &mut b)?;
         b.step(&qh);
+        if b.surfs.iter().any(|s| s.walk.is_some()) && b.keyed.elapsed() >= crate::docks::IDLE {
+            crate::docks::leave();
+        }
         let m = now_tick(b.data.clock_secs);
         if m != b.minute {
             b.minute = m;
@@ -1422,6 +1485,7 @@ impl Bar {
                 over,
                 zone,
                 tall,
+                walk: None,
             });
         }
     }
@@ -1505,7 +1569,11 @@ impl Bar {
                 let how = How { full, show, seen: Some(seen), free, blur: None };
                 let mut p = p.clone();
                 p.multiply_opacity(bare);
-                draw(&p, data, mode, &clock, lk, w as f32, edge, &how, &mut hits)
+                draw(&p, data, mode, &clock, lk, w as f32, edge, &how, &mut hits);
+                if let Some((_, r)) = s.walk.and_then(|w| hits.iter().find(|h| h.0 == w)) {
+                    let r = r.shrink2(vec2(1.0, r.height() * 0.12));
+                    p.rect_stroke(r, r.height() * 0.3, Stroke::new(2.0 * lk.ui, Color32::from_rgb(150, 190, 255)), egui::StrokeKind::Inside);
+                }
             }));
             crate::glass::put("bar", &s.output, 1.0, backs);
             self.flowing |= s.seen.values().any(|s| s.k.moving());
@@ -2618,9 +2686,84 @@ impl Bar {
         }
     }
 
+    /// The keyboard comes to the dock of this monitor, or goes.
+    fn walked(&mut self, to: Option<String>) {
+        self.keyed = Instant::now();
+        for s in &mut self.surfs {
+            let mine = to.as_ref() == Some(&s.output);
+            if !mine && s.walk.is_none() {
+                continue;
+            }
+            s.walk = stops(&s.hits).first().map(|h| h.0).filter(|_| mine);
+            s.dirty = true;
+            s.layer.set_keyboard_interactivity(if s.walk.is_some() { KeyboardInteractivity::Exclusive } else { KeyboardInteractivity::None });
+            s.layer.commit();
+        }
+        if to.is_none() {
+            popup::send(popup::Cmd::Hide);
+        }
+        self.peeped();
+    }
+
+    /// The card of what the keyboard is on, as under the mouse.
+    fn peeped(&mut self) {
+        let Some(s) = self.surfs.iter().find(|s| s.walk.is_some()) else { return };
+        let on = s.walk.and_then(|w| Some((shows(w)?, s.hits.iter().find(|h| h.0 == w)?.1)));
+        popup::send(match on {
+            Some((which, r)) => popup::Cmd::Dock {
+                which,
+                at: popup::Place { output: s.output.clone(), ui: s.ui, card: self.data.card(&s.output), x: r.center().x, bottom: s.bottom },
+                tap: false,
+            },
+            None => popup::Cmd::Hide,
+        });
+    }
+
+    fn key(&mut self, conn: &Connection, k: Keysym) {
+        let Some(i) = self.surfs.iter().position(|s| s.walk.is_some()) else { return };
+        self.keyed = Instant::now();
+        let s = &mut self.surfs[i];
+        let all = stops(&s.hits);
+        let at = all.iter().position(|h| Some(h.0) == s.walk).unwrap_or(0);
+        let to = match k {
+            Keysym::Left => crate::docks::step(at, all.len(), -1),
+            Keysym::Right => crate::docks::step(at, all.len(), 1),
+            Keysym::Home => 0,
+            Keysym::End => all.len().saturating_sub(1),
+            Keysym::Escape => return crate::docks::leave(),
+            Keysym::Tab | Keysym::ISO_Left_Tab => return crate::docks::other(),
+            Keysym::Return | Keysym::KP_Enter | Keysym::space | Keysym::Menu => {
+                let (Some((h, _)), output) = (all.get(at).copied(), s.output.clone()) else { return };
+                // Pressed once more, on to the next.
+                if h == Hit::Layout && k != Keysym::Menu {
+                    return self.click(h, &output);
+                }
+                // Hyprland gives nothing else the focus till it lets go.
+                self.walked(None);
+                crate::docks::leave();
+                let _ = conn.flush();
+                std::thread::sleep(Duration::from_millis(40));
+                return match h {
+                    Hit::Pop(w) => crate::actions::ask(crate::chord::Action::Panel(page_for(w))),
+                    Hit::Layout => crate::actions::ask(crate::chord::Action::Panel(page_for(Which::Card(Card::Layout)))),
+                    h => self.click(h, &output),
+                };
+            }
+            _ => return,
+        };
+        s.walk = all.get(to).map(|h| h.0);
+        s.dirty = true;
+        crate::sfx::play(crate::sfx::Sound::Navigate);
+        self.peeped();
+    }
+
     fn pointed(&mut self, events: &[PointerEvent]) {
         const LEFT: u32 = 0x110;
         for e in events {
+            // The mouse took over.
+            if matches!(e.kind, PointerEventKind::Motion { .. } | PointerEventKind::Press { .. }) && self.surfs.iter().any(|s| s.walk.is_some()) {
+                crate::docks::leave();
+            }
             let at = self.icon_at(&e.surface, e.position.0);
             match e.kind {
                 PointerEventKind::Press { button: LEFT, .. } => {
@@ -2653,15 +2796,7 @@ impl Bar {
             }
             let on = match e.kind {
                 PointerEventKind::Leave { .. } => None,
-                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => at.and_then(|(h, p)| match h {
-                    Hit::Pop(w) => Some((w, p)),
-                    // A workspace's dot: what is open there.
-                    Hit::Space(ws) if ws > 0 => Some((Which::Card(Card::Desk(ws)), p)),
-                    // A click goes on to the next; pointed at, the list.
-                    Hit::Layout => Some((Which::Card(Card::Layout), p)),
-                    Hit::Net => Some((Which::Card(Card::Net), p)),
-                    _ => None,
-                }),
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => at.and_then(|(h, p)| Some((shows(h)?, p))),
                 _ => continue,
             };
             let now = on.as_ref().map(|o| o.0);
@@ -2677,6 +2812,19 @@ impl Bar {
     }
 }
 
+impl KeyboardHandler for Bar {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
+    fn press_key(&mut self, conn: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: KeyEvent) {
+        self.key(conn, e.keysym);
+    }
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
+        self.mods = m;
+    }
+}
+
 impl SeatHandler for Bar {
     fn seat_state(&mut self) -> &mut SeatState {
         &mut self.seats
@@ -2689,6 +2837,9 @@ impl SeatHandler for Bar {
         if cap == Capability::Pointer && self.pointer.is_none() {
             self.pointer = self.seats.get_pointer(qh, &seat).ok();
         }
+        if cap == Capability::Keyboard && self.keyboard.is_none() {
+            self.keyboard = self.seats.get_keyboard(qh, &seat, None).ok();
+        }
     }
     fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
         if cap == Capability::Touch
@@ -2700,6 +2851,11 @@ impl SeatHandler for Bar {
             && let Some(p) = self.pointer.take()
         {
             p.release();
+        }
+        if cap == Capability::Keyboard
+            && let Some(k) = self.keyboard.take()
+        {
+            k.release();
         }
     }
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
@@ -2732,10 +2888,20 @@ delegate_registry!(Bar);
 delegate_seat!(Bar);
 delegate_touch!(Bar);
 delegate_pointer!(Bar);
+delegate_keyboard!(Bar);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_keyboard_stops_at_each_once() {
+        let at = |x: f32| Rect::from_min_size(pos2(x, 0.0), vec2(10.0, 10.0));
+        let h = [(Hit::Panel, at(90.0)), (Hit::Space(1), at(10.0)), (Hit::Space(2), at(20.0)), (Hit::Spaces, at(12.0)), (Hit::Start, at(0.0)), (Hit::Zone(0), at(5.0))];
+        assert_eq!(stops(&h).iter().map(|h| h.0).collect::<Vec<_>>(), [Hit::Start, Hit::Space(1), Hit::Space(2), Hit::Panel]);
+        // As a number alone, all of them are one.
+        assert_eq!(stops(&h[3..5]).len(), 2);
+    }
 
     #[test]
     fn the_clock_as_set() {

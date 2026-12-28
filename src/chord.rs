@@ -149,6 +149,8 @@ pub enum Action {
     Lock,
     /// The screen dark, all else going on; a button lights it again.
     ScreenOff,
+    /// The keyboard to the docks, or back (src/docks.rs).
+    Dock,
     /// The apps menu of the PC profile, open or shut.
     StartMenu,
     /// The first start's screens once more (src/intro.rs).

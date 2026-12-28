@@ -901,8 +901,8 @@ impl Panel {
         // closes it.
         layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
         layer.set_exclusive_zone(-1);
-        // At a desk the keyboard works it too; a game would lose the focus.
-        let board = crate::profile::current() == "pc";
+        // The keyboard works it too; a game would lose the focus.
+        let board = crate::docks::takes_keys();
         layer.set_keyboard_interactivity(if board { KeyboardInteractivity::Exclusive } else { KeyboardInteractivity::None });
         self.frac = self.fractional.as_ref().map(|f| f.get_fractional_scale(&surface, qh, ()));
         self.viewport = if self.frac.is_some() {
@@ -2231,7 +2231,7 @@ impl Panel {
             Keysym::Tab if !m.shift => Btn::R1,
             Keysym::Page_Down => Btn::R1,
             Keysym::Tab | Keysym::ISO_Left_Tab | Keysym::Page_Up => Btn::L1,
-            Keysym::Delete => Btn::X,
+            Keysym::Delete | Keysym::Menu => Btn::X,
             Keysym::F11 => Btn::Start,
             _ => {
                 // In the window letters look for a setting.

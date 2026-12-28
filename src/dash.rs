@@ -21,6 +21,7 @@ use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::{EventLoop, channel};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers};
 use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
 use smithay_client_toolkit::seat::touch::TouchHandler;
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
@@ -31,14 +32,14 @@ use smithay_client_toolkit::shell::wlr_layer::{
 use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{
-    delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry, delegate_seat, delegate_shm, delegate_touch,
+    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer, delegate_registry, delegate_seat, delegate_shm, delegate_touch,
     registry_handlers,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface, wl_touch};
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface, wl_touch};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
@@ -805,7 +806,7 @@ pub fn paint_beside(p: &egui::Painter, output: &str, z: f32, area: Rect, sheet: 
     let Some(r) = rest_on(output) else { return };
     let live: Vec<Live> = r.items.into_iter().map(|item| Live { item, k: Flow::at(1.0), gone: false, off: Flow::at(0.0), hops: None }).collect();
     let sheet = sheet.filter(|_| r.data.side.flat());
-    let v = View { ui: r.ui / z, show: 1.0, hot: 0.0, names: false, at: 0.0, press: None, sheet };
+    let v = View { ui: r.ui / z, show: 1.0, hot: 0.0, names: false, at: 0.0, press: None, walk: None, sheet };
     paint(p, &r.data, &live, &v, pics, area);
 }
 
@@ -835,6 +836,8 @@ enum Cmd {
     Data(Data),
     Redraw,
     Cover(Option<String>),
+    /// The keyboard walks the dock of this monitor (src/docks.rs).
+    Walk(Option<String>),
     /// On the strip at the bottom of the screen, or at the top.
     Edge(String, bool, Touch),
 }
@@ -856,6 +859,20 @@ static EDGE: std::sync::OnceLock<std::sync::Mutex<channel::Sender<Cmd>>> = std::
 pub fn at_edge(output: &str, bottom: bool, t: Touch) {
     if let Some(tx) = EDGE.get() {
         let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(Cmd::Edge(output.to_owned(), bottom, t));
+    }
+}
+
+/// The monitors that have it.
+static HERE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// It is on this monitor, not under a full-screen window.
+pub fn here(output: &str) -> bool {
+    HERE.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|o| o == output) && crate::bar::full_on(output) > 0.0
+}
+
+pub fn walk(output: Option<String>) {
+    if let Some(tx) = EDGE.get() {
+        let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(Cmd::Walk(output));
     }
 }
 
@@ -1034,6 +1051,9 @@ struct Surf {
     quiet: Option<String>,
     /// Only their pictures are new.
     fed: bool,
+    /// The item the keyboard is on, and the way there, in places.
+    walk: Option<String>,
+    pace: Flow,
 }
 
 impl Surf {
@@ -1075,7 +1095,7 @@ impl Surf {
     }
 
     fn moving(&self) -> bool {
-        self.hot.moving() || self.show.moving() || self.bare.moving() || self.menu.as_ref().is_some_and(|m| m.since.elapsed().as_secs_f32() < 0.2) || self.peek.as_ref().is_some_and(Peek::fading)
+        self.hot.moving() || self.pace.moving() || self.show.moving() || self.bare.moving() || self.menu.as_ref().is_some_and(|m| m.since.elapsed().as_secs_f32() < 0.2) || self.peek.as_ref().is_some_and(Peek::fading)
     }
 
     fn hit(&self, at: Pos2) -> Option<String> {
@@ -1089,6 +1109,10 @@ struct Dash {
     seats: SeatState,
     touch: Option<wl_touch::WlTouch>,
     pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    mods: Modifiers,
+    /// The last key.
+    keyed: Instant,
     arrow: crate::arrow::Arrow,
     /// The surface the finger is on.
     finger: Option<wl_surface::WlSurface>,
@@ -1142,6 +1166,9 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
         seats: SeatState::new(&globals, &qh),
         touch: None,
         pointer: None,
+        keyboard: None,
+        mods: Modifiers::default(),
+        keyed: Instant::now(),
         arrow: crate::arrow::Arrow::new(&globals, &qh),
         finger: None,
         compositor: CompositorState::bind(&globals, &qh)?,
@@ -1175,6 +1202,7 @@ fn run(rx: channel::Channel<Cmd>) -> anyhow::Result<()> {
                         s.dirty = true;
                     }
                 }
+                channel::Event::Msg(Cmd::Walk(o)) => d.walked(o),
                 channel::Event::Msg(Cmd::Edge(output, bottom, t)) => d.edge(&output, bottom, t),
                 channel::Event::Closed => {}
             }
@@ -1253,12 +1281,15 @@ impl Dash {
             return Some(Duration::from_millis(20));
         }
         // A long touch, a dock about to hide.
+        if self.surfs.iter().any(|s| s.walk.is_some()) {
+            return Some(Duration::from_millis(500));
+        }
         let soon = self.surfs.iter().any(|s| s.press.as_ref().is_some_and(|p| p.touch && !p.spent) || s.till.is_some() || self.leaving(s));
         soon.then(|| Duration::from_millis(40))
     }
 
     fn wanted(&self, s: &Surf) -> bool {
-        !self.data.hides || s.empty || s.on || s.on_edge || s.till.is_some() || s.menu.is_some() || s.press.is_some() || s.peek.is_some()
+        !self.data.hides || s.empty || s.on || s.on_edge || s.till.is_some() || s.menu.is_some() || s.press.is_some() || s.peek.is_some() || s.walk.is_some()
     }
 
     fn leaving(&self, s: &Surf) -> bool {
@@ -1369,6 +1400,8 @@ impl Dash {
                 want: None,
                 quiet: None,
                 fed: false,
+                walk: None,
+                pace: Flow::at(0.0),
             };
             s.margins();
             s.layer.commit();
@@ -1392,6 +1425,8 @@ impl Dash {
     }
 
     fn publish(&self) {
+        *HERE.lock().unwrap_or_else(|e| e.into_inner()) =
+            self.surfs.iter().filter(|_| !self.data.items.is_empty()).map(|s| s.output.clone()).collect();
         let all: HashMap<String, Rest> = self
             .surfs
             .iter()
@@ -1412,6 +1447,9 @@ impl Dash {
 
     fn step(&mut self) {
         self.live.retain(|l| !l.gone || l.k.moving());
+        if self.surfs.iter().any(|s| s.walk.is_some()) && self.keyed.elapsed() >= crate::docks::IDLE {
+            crate::docks::leave();
+        }
         for l in &mut self.live {
             // A hop begun is ended.
             if let Some((t, n)) = l.hops {
@@ -1661,6 +1699,9 @@ impl Dash {
             s.layer.commit();
             s.left = Instant::now();
             s.dirty = true;
+            if s.walk.is_some() {
+                s.hot.go(1.0);
+            }
         }
     }
 
@@ -1904,6 +1945,8 @@ struct View<'a> {
     names: bool,
     at: f32,
     press: Option<&'a Press>,
+    /// The keyboard's place among them, and the item it is on.
+    walk: Option<(f32, &'a str)>,
     sheet: Option<Sheet>,
 }
 
@@ -1971,7 +2014,7 @@ fn draw(p: &egui::Painter, d: &Data, live: &[Live], s: &mut Surf, pics: &mut Tex
     let u = s.ui * d.size;
     let show = s.show.now();
     let sheet = crate::stick::on_dock(&s.output).map(|(r, stands)| Sheet { left: r.min, right: r.max, stands });
-    let v = View { ui: s.ui, show, hot: s.hot.now(), names: s.hot.to > 0.0 && s.menu.is_none() && s.peek.is_none(), at: s.at, press: s.press.as_ref(), sheet };
+    let v = View { ui: s.ui, show, hot: s.hot.now(), names: s.hot.to > 0.0 && s.menu.is_none() && s.peek.is_none(), at: s.at, press: s.press.as_ref(), walk: s.walk.as_deref().map(|w| (s.pace.now(), w)), sheet };
     let map = s.map();
     let (body, hits) = paint(p, d, live, &v, pics, map.area);
     s.hits = hits;
@@ -2023,7 +2066,14 @@ fn paint(p: &egui::Painter, d: &Data, live: &[Live], s: &View, pics: &mut Textur
     let flare = if d.corners == Corners::Out && d.style != Style::Bubble { round } else { 0.0 };
     let map = Map { side: d.side, area, drop: (1.0 - show) * (thick + mg + flare) };
 
-    let mut slots = lay(&there, x0, icon, gap, grow, s.hot, s.at);
+    // The keyboard is where a pointer in the middle of its icon would be.
+    let at = s.walk.map_or(s.at, |(i, _)| {
+        let rest = lay(&there, x0, icon, gap, 1.0, 0.0, 0.0);
+        let x = |i: usize| rest.get(i).or(rest.last()).map_or(x0, |s| s.x);
+        let i = i.max(0.0);
+        x(i as usize) + (x(i as usize + 1) - x(i as usize)) * i.fract()
+    });
+    let mut slots = lay(&there, x0, icon, gap, grow, s.hot, at);
     // Never off the screen.
     if let (Some(a), Some(b)) = (slots.first().copied(), slots.last().copied()) {
         let (l, r) = (a.x - a.w / 2.0, b.x + b.w / 2.0);
@@ -2111,6 +2161,9 @@ fn paint(p: &egui::Painter, d: &Data, live: &[Live], s: &View, pics: &mut Textur
                 p.text(r.center(), egui::Align2::CENTER_CENTER, first, FontId::proportional((side * 0.5).max(1.0)), FG);
             }
         }
+        if s.walk.is_some_and(|w| w.1 == l.item.key) {
+            p.rect_stroke(r.expand(3.0 * u), r.width() * 0.26 + 3.0 * u, Stroke::new(2.0 * u, LIGHT), StrokeKind::Outside);
+        }
         // Its windows as dots, the program in front as a dash.
         let n = l.item.windows.len().min(4);
         if n > 0 {
@@ -2134,7 +2187,7 @@ fn paint(p: &egui::Painter, d: &Data, live: &[Live], s: &View, pics: &mut Textur
         }
         if !l.gone {
             let hit = map.rect(slot.x - slot.w / 2.0, slot.x + slot.w / 2.0, 0.0, (foot + slot.side).max(mg + thick));
-            if s.names && dragged.is_none() && l.item.key != APPS && (slot.x - slot.w / 2.0..slot.x + slot.w / 2.0).contains(&s.at) {
+            if s.names && dragged.is_none() && (l.item.key != APPS || s.walk.is_some()) && (slot.x - slot.w / 2.0..slot.x + slot.w / 2.0).contains(&at) {
                 name = Some((l.item.name.clone(), x, foot + slot.side));
             }
             hits.push((l.item.key.clone(), hit));
@@ -2424,6 +2477,98 @@ impl Dash {
         }
     }
 
+    /// The keyboard comes to the dock of this monitor, or goes.
+    fn walked(&mut self, to: Option<String>) {
+        self.keyed = Instant::now();
+        // From the program in front, else from the first.
+        let first = self.live.iter().filter(|l| !l.gone).position(|l| l.item.windows.iter().any(|w| w.used == 0)).unwrap_or(0);
+        let key = self.live.iter().filter(|l| !l.gone).nth(first).map(|l| l.item.key.clone());
+        for i in 0..self.surfs.len() {
+            let mine = to.as_ref() == Some(&self.surfs[i].output);
+            if !mine && self.surfs[i].walk.is_none() {
+                continue;
+            }
+            self.close_menu(i);
+            let s = &mut self.surfs[i];
+            s.walk = key.clone().filter(|_| mine);
+            s.pace = Flow::at(first as f32);
+            (s.peek, s.want, s.left, s.dirty) = (None, None, Instant::now(), true);
+            s.hot.go(if mine || s.on { 1.0 } else { 0.0 });
+            s.layer.set_keyboard_interactivity(if s.walk.is_some() { KeyboardInteractivity::Exclusive } else { KeyboardInteractivity::None });
+            s.layer.commit();
+        }
+    }
+
+    /// Off the dock, and what is chosen has the focus: Hyprland gives a
+    /// window none till the dock has let go of it.
+    fn unwalk(&mut self, conn: &Connection) {
+        self.walked(None);
+        crate::docks::leave();
+        let _ = conn.flush();
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    fn key(&mut self, conn: &Connection, k: Keysym) {
+        let Some(i) = self.surfs.iter().position(|s| s.walk.is_some()) else { return };
+        self.keyed = Instant::now();
+        let s = &mut self.surfs[i];
+        s.dirty = true;
+        let Some(key) = s.walk.clone() else { return };
+        // Along the dock; off it, to where the menu opens; back.
+        let (back, on, open, shut) = match s.side {
+            Side::Bottom => (Keysym::Left, Keysym::Right, Keysym::Up, Keysym::Down),
+            Side::Top => (Keysym::Left, Keysym::Right, Keysym::Down, Keysym::Up),
+            Side::Left => (Keysym::Up, Keysym::Down, Keysym::Right, Keysym::Left),
+            Side::Right => (Keysym::Up, Keysym::Down, Keysym::Left, Keysym::Right),
+        };
+        let enter = matches!(k, Keysym::Return | Keysym::KP_Enter | Keysym::space);
+        if let Some(m) = &mut s.menu {
+            let at = m.hover.unwrap_or(0);
+            let flat = s.side.flat();
+            match k {
+                Keysym::Up => m.hover = Some(crate::docks::step(at, m.rows.len(), -1)),
+                Keysym::Down | Keysym::Tab => m.hover = Some(crate::docks::step(at, m.rows.len(), 1)),
+                Keysym::Escape | Keysym::Menu => self.close_menu(i),
+                _ if k == shut && !flat => self.close_menu(i),
+                _ if enter => {
+                    let Some(a) = m.rows.get(at).map(|r| r.1.clone()) else { return };
+                    // One pinned stays in sight.
+                    if matches!(a, Act::Pin(_)) { self.close_menu(i) } else { self.unwalk(conn) }
+                    self.act(&key, a);
+                }
+                _ => {}
+            }
+            return;
+        }
+        let all: Vec<&str> = self.live.iter().filter(|l| !l.gone).map(|l| l.item.key.as_str()).collect();
+        let at = all.iter().position(|a| *a == key).unwrap_or(0);
+        let to = match k {
+            _ if k == back => crate::docks::step(at, all.len(), -1),
+            _ if k == on => crate::docks::step(at, all.len(), 1),
+            Keysym::Home => 0,
+            Keysym::End => all.len().saturating_sub(1),
+            Keysym::Escape => return crate::docks::leave(),
+            Keysym::Tab | Keysym::ISO_Left_Tab => return crate::docks::other(),
+            _ if k == open || k == Keysym::Menu || (k == Keysym::F10 && self.mods.shift) => {
+                self.open_menu(i, &key);
+                if let Some(m) = &mut self.surfs[i].menu {
+                    m.hover = Some(0);
+                }
+                return;
+            }
+            _ if enter => {
+                self.unwalk(conn);
+                return self.click(i, &key);
+            }
+            _ => return,
+        };
+        let key = all.get(to).map(|a| a.to_string());
+        let s = &mut self.surfs[i];
+        s.walk = key;
+        s.pace.go(to as f32);
+        crate::sfx::play(crate::sfx::Sound::Navigate);
+    }
+
     fn pointed(&mut self, events: &[PointerEvent]) {
         const LEFT: u32 = 0x110;
         const RIGHT: u32 = 0x111;
@@ -2431,6 +2576,10 @@ impl Dash {
         for e in events {
             let Some(i) = self.of(&e.surface) else { continue };
             let at = pos2(e.position.0 as f32, e.position.1 as f32);
+            // The mouse took over.
+            if self.surfs[i].walk.is_some() && matches!(e.kind, PointerEventKind::Motion { .. } | PointerEventKind::Press { .. }) {
+                crate::docks::leave();
+            }
             match e.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.surfs[i].on = true;
@@ -2487,6 +2636,19 @@ impl Dash {
     }
 }
 
+impl KeyboardHandler for Dash {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
+    fn press_key(&mut self, conn: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: KeyEvent) {
+        self.key(conn, e.keysym);
+    }
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
+        self.mods = m;
+    }
+}
+
 impl SeatHandler for Dash {
     fn seat_state(&mut self) -> &mut SeatState {
         &mut self.seats
@@ -2499,6 +2661,9 @@ impl SeatHandler for Dash {
         if cap == Capability::Pointer && self.pointer.is_none() {
             self.pointer = self.seats.get_pointer(qh, &seat).ok();
         }
+        if cap == Capability::Keyboard && self.keyboard.is_none() {
+            self.keyboard = self.seats.get_keyboard(qh, &seat, None).ok();
+        }
     }
     fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
         if cap == Capability::Touch
@@ -2510,6 +2675,11 @@ impl SeatHandler for Dash {
             && let Some(p) = self.pointer.take()
         {
             p.release();
+        }
+        if cap == Capability::Keyboard
+            && let Some(k) = self.keyboard.take()
+        {
+            k.release();
         }
     }
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
@@ -2552,6 +2722,7 @@ delegate_noop!(Dash: ignore wp_viewport::WpViewport);
 delegate_seat!(Dash);
 delegate_touch!(Dash);
 delegate_pointer!(Dash);
+delegate_keyboard!(Dash);
 delegate_compositor!(Dash);
 delegate_output!(Dash);
 delegate_layer!(Dash);

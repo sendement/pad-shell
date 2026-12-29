@@ -284,4 +284,16 @@ function K.beside(r, all, dx, dy)
 end
 
 if padshell then padshell.pack = K end
+-- Which edges of `r` are taken hold of from a point just outside it: { l, t,
+-- r, b }. Near a corner (px) both.
+function K.edges(r, x, y, corner)
+    local above, below, before, after = y < r.y, y > r.y + r.h, x < r.x, x > r.x + r.w
+    local cx = (above or below) and math.min(corner, r.w / 4) or 0
+    local cy = (before or after) and math.min(corner, r.h / 4) or 0
+    local e = {}
+    if x < r.x + cx then e.l = true elseif x > r.x + r.w - cx then e.r = true end
+    if y < r.y + cy then e.t = true elseif y > r.y + r.h - cy then e.b = true end
+    return e
+end
+
 return K

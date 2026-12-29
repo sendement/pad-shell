@@ -88,6 +88,19 @@ five[1].w = 1200
 out = K.island(five, 8, 4)
 assert(at(out, "d").x == 1864 and at(out, "d").y == 36 and at(out, "a").y == 1030, at(out, "d").x .. "," .. at(out, "d").y)
 
+-- By which edges: from the middle of each side, from by a corner, and from
+-- beyond it.
+local held = { x = 100, y = 100, w = 400, h = 300 }
+for _, c in ipairs({
+    { 300, 95, "t" }, { 300, 405, "b" }, { 95, 250, "l" }, { 505, 250, "r" },
+    { 110, 95, "lt" }, { 95, 110, "lt" }, { 95, 95, "lt" }, { 490, 95, "rt" }, { 505, 95, "rt" },
+    { 110, 405, "lb" }, { 95, 390, "lb" }, { 505, 405, "rb" }, { 505, 390, "rb" },
+}) do
+    local e = K.edges(held, c[1], c[2], 24)
+    local got = (e.l and "l" or "") .. (e.r and "r" or "") .. (e.t and "t" or "") .. (e.b and "b" or "")
+    assert(got == c[3], c[1] .. "," .. c[2] .. ": " .. got .. ", not " .. c[3])
+end
+
 -- Free: nobody moves; no room, the nearest there is.
 local x, y = K.spare({ x = 2000, y = 5, w = 300, h = 300 }, { a, b }, G)
 assert(x == 2000 and y == 5)

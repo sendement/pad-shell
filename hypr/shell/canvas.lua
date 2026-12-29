@@ -1317,9 +1317,7 @@ local function grab(by_super)
         -- In a window: a click for its program.
         if near < 0.5 then return end
         if p.x - m.x < o.x - o.g or p.y - m.y < o.y - o.g or p.x - m.x > o.x + o.w + o.g or p.y - m.y > o.y + o.h + o.g then return end
-        local cx, cy = math.min(CORNER, best.w / 4), math.min(CORNER, best.h / 4)
-        if x < best.x + (y < best.y or y > best.y + best.h and cx or 0) then e.l = true elseif x > best.x + best.w - ((y < best.y or y > best.y + best.h) and cx or 0) then e.r = true end
-        if y < best.y + ((x < best.x or x > best.x + best.w) and cy or 0) then e.t = true elseif y > best.y + best.h - ((x < best.x or x > best.x + best.w) and cy or 0) then e.b = true end
+        e = K.edges(best, x, y, CORNER)
         if not next(e) then return end
     end
     local g = { d = d, a = best.a, base = d.tiles, e = e, x = p.x, y = p.y, r = K.copy(best) }
@@ -1549,7 +1547,10 @@ end
 function C.set(on, sticky)
     C.on = on and true or false
     sticky = sticky and true or false
-    local pull = sticky and not C.sticky
+    -- (The first time after the config was read it is told how it was: they lie
+    -- as they are to.)
+    local pull = sticky and not C.sticky and C.told
+    C.told = true
     C.sticky = sticky
     C.look()
     if not pull or not C.on then return end

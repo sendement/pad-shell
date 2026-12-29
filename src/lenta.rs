@@ -1,8 +1,9 @@
-//! The shell's settings as a lenta module (see lenta's docs/modules.md):
-//! lenta runs `pad-shell lenta-module` once per question, a JSON line in,
-//! a JSON answer out, and draws the pages itself (pad, keyboard, mouse).
+//! The shell's settings: pages in JSON, as lenta's modules have them (see
+//! its docs/modules.md), drawn by the control panel (src/panel.rs).
 //!
-//! The shell puts the module in lenta's modules folder on start.
+//! In lenta itself the shell has only a tab on a game's page (src/native.rs):
+//! lenta runs `pad-shell lenta-module` once per question, a JSON line in, a
+//! JSON answer out. The shell puts the module in lenta's folder on start.
 
 use crate::config::{self, BarSide, Config};
 use crate::{bar, radial, tune};
@@ -30,12 +31,12 @@ pub fn install() {
     let manifest = json!({
         "id": ID,
         "name": { "en": "Shell", "ru": "Шелл" },
-        "description": { "en": "Gamepad shell settings and this device", "ru": "Настройки шелла и сведения об устройстве" },
+        "description": { "en": "How a game runs under the shell: a tab on its page. The shell's settings are in its own panel", "ru": "Как игра идёт под шеллом: вкладка на её странице. Настройки шелла — в его собственной панели" },
         "version": env!("CARGO_PKG_VERSION"),
         "exec": ["./pad-shell", "lenta-module"],
         "icon": "settings",
-        "pages": true,
-        "show": "section",
+        "pages": false,
+        "show": "menu",
         "game": crate::native::hook()
     });
     let text = serde_json::to_string_pretty(&manifest).unwrap_or_default() + "\n";

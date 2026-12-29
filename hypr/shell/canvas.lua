@@ -122,6 +122,17 @@ local function save()
             for _, a in ipairs(c.wins) do out[#out + 1] = string.format("win %d %d %d %s", id, c.x, c.y, a) end
             for i, r in pairs(c.r) do out[#out + 1] = string.format("part %d %d %d %d %.4f", id, c.x, c.y, i, r) end
         end
+        -- For the map (src/switcher/map.rs): the room of a cell, each tile's
+        -- place on the plane.
+        if d.area and d.sw then
+            local a = d.area
+            out[#out + 1] = string.format("area %d %.1f %.1f %.1f %.1f", id, a.x, a.y, a.w, a.h)
+            for _, c in ipairs(d.cells) do
+                for i, b in ipairs(C.tiles(c, a.w, a.h)) do
+                    out[#out + 1] = string.format("tile %d %d %d %.1f %.1f %.1f %.1f %s", id, c.x, c.y, a.x + c.x * d.sw + b.x, a.y + c.y * d.sh + b.y, b.w, b.h, c.wins[i])
+                end
+            end
+        end
         for a, p in pairs(d.parked) do out[#out + 1] = string.format("away %d %.1f %.1f %s", id, p.x, p.y, a) end
     end
     local f = io.open(file, "w")
@@ -129,6 +140,7 @@ local function save()
     f:write(table.concat(out, "\n"), "\n")
     f:close()
 end
+C.save = save
 local function save_soon()
     if C.saving then return end
     C.saving = hl.timer(function()
@@ -196,6 +208,8 @@ local function tiles(c, w, h)
     return out
 end
 
+C.tiles = tiles
+
 -- One that was tiled here, floated or was dragged, and is back: to the cell
 -- under the pointer that holds it, or under its middle.
 local function back_to(d, w, m, sw, sh)
@@ -203,6 +217,26 @@ local function back_to(d, w, m, sw, sh)
     local p = hl.get_cursor_pos()
     if p and p.x >= w.at.x and p.x < w.at.x + w.size.x and p.y >= w.at.y and p.y < w.at.y + w.size.y then x, y = p.x, p.y end
     return math.floor((x - m.x + d.cam.x) / sw), math.floor((y - m.y + d.cam.y) / sh)
+end
+
+-- While the map is up those out of sight wait in a corner of the screen,
+-- a bit of them on it: Hyprland gives no picture of one that is all beyond
+-- the edge. The corner is one where they are on no other monitor.
+local BIT = 2
+local function corner(m, w, h)
+    local sw, sh = size(m)
+    local l, r, t, b = m.x - w + BIT, m.x + sw - BIT, m.y - h + BIT, m.y + sh - BIT
+    for _, p in ipairs({ { r, b }, { l, b }, { r, t }, { l, t } }) do
+        local free = true
+        for _, o in ipairs(hl.get_monitors()) do
+            if o.name ~= m.name then
+                local ow, oh = size(o)
+                if p[1] < o.x + ow and p[1] + w > o.x and p[2] < o.y + oh and p[2] + h > o.y then free = false end
+            end
+        end
+        if free then return p[1], p[2] end
+    end
+    return r, b
 end
 
 local function lay(ctx)
@@ -219,6 +253,7 @@ local function lay(ctx)
     local sw, sh = a.w, a.h
     if m then sw, sh = size(m) end
     d.sw, d.sh = sw, sh
+    d.area = { x = m and a.x - m.x or 0, y = m and a.y - m.y or 0, w = a.w, h = a.h }
     local here = {}
     for _, t in ipairs(ctx.targets) do
         if t.window then here[t.window.address] = t end
@@ -239,7 +274,11 @@ local function lay(ctx)
     for _, t in ipairs(ctx.targets) do
         local w = t.window
         if w and not cell_of(d, w.address) then
-            if d.left[w.address] and m then
+            local want = d.want and d.want[w.address]
+            if want then
+                d.want[w.address] = nil
+                put_in(d, w.address, want.x, want.y)
+            elseif d.left[w.address] and m then
                 put_in(d, w.address, back_to(d, w, m, sw, sh))
             else
                 put_in(d, w.address, free_near(d, round(d.cam.x / sw), round(d.cam.y / sh)))
@@ -257,7 +296,11 @@ local function lay(ctx)
     for _, c in ipairs(d.cells) do
         for i, b in ipairs(tiles(c, a.w, a.h)) do
             local t = here[c.wins[i]]
-            if t then t:place({ x = a.x + c.x * sw - d.cam.x + b.x, y = a.y + c.y * sh - d.cam.y + b.y, w = b.w, h = b.h }) end
+            if t then
+                local x, y = a.x + c.x * sw - d.cam.x + b.x, a.y + c.y * sh - d.cam.y + b.y
+                if C.mapped and m and (x >= m.x + sw or y >= m.y + sh or x + b.w <= m.x or y + b.h <= m.y) then x, y = corner(m, b.w, b.h) end
+                t:place({ x = x, y = y, w = b.w, h = b.h })
+            end
         end
     end
 end
@@ -289,6 +332,17 @@ local function still(on)
     if C.quick and C.stiff ~= on then C.quick:set_enabled(on) end
     if on and not C.quick then C.quick = hl.window_rule({ name = "pad-shell-canvas", match = { class = ".*" }, no_anim = true }) end
     C.stiff = on
+end
+
+-- For what is done at once and not by the fingers. The rule is looked at with
+-- the next frame, not as a window is moved: it stays a little longer.
+local function still_a_bit()
+    still(true)
+    if C.easing then C.easing:set_enabled(false) end
+    C.easing = hl.timer(function()
+        C.easing = nil
+        if not C.riding then still(false) end
+    end, { timeout = 80, type = "oneshot" })
 end
 
 local function floats(ws)
@@ -343,17 +397,15 @@ end
 local function park(id)
     local ws = hl.get_workspace(id)
     local m = ws and ws.monitor
-    if not m or #hl.get_monitors() < 2 or C.riding or not C.desks[id] then return end
+    if not m or #hl.get_monitors() < 2 or C.riding or C.mapped or not C.desks[id] then return end
     local d = desk(id)
-    local was = C.stiff
-    still(true)
+    still_a_bit()
     for _, f in ipairs(lift(d, ws)) do
         if not f.away and not in_view(d, m, f, d.cam) then
             d.parked[f.address] = { x = f.x, y = f.y }
             move_to(f.address, AWAY, AWAY)
         end
     end
-    still(was or false)
     save_soon()
 end
 local function park_soon(id)
@@ -431,7 +483,7 @@ end
 show = function(address, sure)
     local w = find(address)
     local d, m, ws = here(w and w.workspace and w.workspace.monitor)
-    if not d or C.riding or w.workspace.id ~= ws.id or w.pinned then return end
+    if not d or C.riding or C.mapped or w.workspace.id ~= ws.id or w.pinned then return end
     lost(false)
     -- Hyprland puts the pointer on what it gives the focus to: beyond the
     -- edge that may be another monitor.
@@ -477,7 +529,7 @@ end
 -- Hyprland's reasons for a focus: the pointer came over it (1), a click (16):
 -- it is in sight, nothing moves. Keys and `focus` (2, 4): right to it.
 local function on_active(w, why)
-    if not C.on or not w or C.riding then return end
+    if not C.on or not w or C.riding or C.mapped then return end
     local ok, address = pcall(function() return w.address end)
     if not ok or not address or address == C.quiet then return end
     why = tonumber(why) or 0
@@ -497,6 +549,91 @@ local function on_active(w, why)
     end, { timeout = 1, type = "oneshot" })
 end
 
+---------------------------------------------------------------- the map (src/switcher/map.rs)
+
+-- The screen there at once, under the map that has flown there already.
+function C.leap(id, x, y)
+    local ws = hl.get_workspace(id)
+    local d, m, on = here(ws and ws.monitor)
+    if not d or on.id ~= id then return end
+    still_a_bit()
+    look(d, m, x, y, lift(d, on))
+    park_soon(id)
+end
+
+-- Lay out a workspace, also one that is not on screen: a tile made bigger by
+-- nothing does it.
+local function relay(id)
+    for _, w in ipairs(windows(id)) do
+        if not w.floating and w.mapped and (w.fullscreen or 0) == 0 then
+            return hl.dispatch(hl.dsp.window.resize({ x = 0, y = 0, relative = true, window = "address:" .. w.address }))
+        end
+    end
+end
+
+-- A window put down on it: into the cell, a floating one with its corner
+-- there (px of the plane, from the monitor's own).
+function C.put(address, id, x, y, fx, fy)
+    local w = find(address)
+    local d = w and desk(id)
+    if not d then return end
+    local there = w.workspace and w.workspace.id == id
+    if not w.floating then
+        if there then
+            take_out(d, address)
+            put_in(d, address, x, y)
+        else
+            d.want = d.want or {}
+            d.want[address] = { x = x, y = y }
+        end
+    end
+    if not there then hl.dispatch(hl.dsp.window.move({ workspace = id, window = "address:" .. address, follow = false })) end
+    if w.floating then
+        local ws = hl.get_workspace(id)
+        local m = ws and ws.monitor
+        if m then
+            d.parked[address] = nil
+            move_to(address, fx + m.x - d.cam.x, fy + m.y - d.cam.y)
+            park_soon(id)
+        end
+    end
+    relay(id)
+    if w.floating and C.mapped then C.map(true) end
+    save()
+end
+
+-- The map is up, or gone: see `corner`.
+function C.map(on)
+    if not on and not C.mapped then return end
+    C.mapped = on or nil
+    still_a_bit()
+    local alone = #hl.get_monitors() < 2
+    for id, d in pairs(C.desks) do
+        local ws = hl.get_workspace(id)
+        local m = ws and ws.monitor
+        if m and ws.tiled_layout == "lua:" .. LAYOUT then
+            relay(id)
+            for _, f in ipairs(lift(d, ws)) do
+                if not in_view(d, m, f, d.cam) then
+                    d.parked[f.address] = { x = f.x, y = f.y }
+                    if on then
+                        move_to(f.address, corner(m, f.w, f.h))
+                    elseif alone then
+                        d.parked[f.address] = nil
+                        move_to(f.address, f.x - d.cam.x, f.y - d.cam.y)
+                    else
+                        move_to(f.address, AWAY, AWAY)
+                    end
+                end
+            end
+        end
+    end
+    save_soon()
+    if on then return end
+    local d, m, ws = here()
+    if d then settle(d, m, ws) end
+end
+
 ---------------------------------------------------------------- the fingers
 
 local function bounds(d)
@@ -512,9 +649,13 @@ local function clamp(v, a, b) return math.max(a, math.min(b, v)) end
 
 -- Four fingers any way: the screen goes with them; let go while they move it
 -- goes on to the next cell, else it stays there.
+-- With the map up they go over it.
 function C.ride()
     local r
+    local over = false
+    local function tell(e) hl.dispatch(hl.dsp.event(string.format("pad-shell-swipe move %.2f %.2f", e.delta.x, e.delta.y))) end
     local function go(e)
+        if over then return tell(e) end
         if not r then return end
         local t = tonumber(e.time_ms) or (r.t + 8)
         local dt = clamp(t - r.t, 1, 100)
@@ -528,6 +669,8 @@ function C.ride()
     end
     return {
         start = function(e)
+            over = P.desks_held
+            if over then return tell(e) end
             local d, m, ws = here()
             r = nil
             if not d or #d.cells == 0 then return end
@@ -549,6 +692,10 @@ function C.ride()
         end,
         update = go,
         finish = function(e)
+            if over then
+                over = false
+                return hl.dispatch(hl.dsp.event("pad-shell-swipe end 0"))
+            end
             if not r then return end
             local d, m, ws, sw, sh = r.d, r.m, r.ws, r.sw, r.sh
             -- Held still before they came off.
@@ -615,6 +762,7 @@ end
 
 -- To the window that way. False: no canvas here.
 function C.focus(name)
+    if C.mapped then return true end
     local d, m, ws = here()
     if not d then return false end
     local way, sw, sh = WAYS[name], size(m)
@@ -654,6 +802,7 @@ end
 -- The window in focus a place that way: past the ones it shares the cell
 -- with, then to the cell beside, together with what is there.
 function C.carry(name)
+    if C.mapped then return true end
     local d, m = here()
     local now = d and hl.get_active_window()
     if not now or now.floating then return false end
@@ -676,6 +825,7 @@ end
 
 -- The border between the windows of a cell, px.
 function C.resize(dx, dy)
+    if C.mapped then return true end
     local d, m = here()
     local now = d and hl.get_active_window()
     if not now or now.floating then return false end
@@ -771,3 +921,5 @@ C.subs = {
     hl.on("input.keyboard.key", on_key),
 }
 C.look()
+-- The shell that had the map up is gone.
+C.map(false)

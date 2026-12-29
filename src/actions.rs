@@ -549,6 +549,7 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
         let desk_mons: Vec<crate::switcher::DeskMon> = order.iter().map(|m| desk_mon(m)).collect();
         let cfg = crate::config::Config::load();
         let (tidy, canvas) = (cfg.desks_tidy, cfg.pc_canvas);
+        let mut planes = if canvas { crate::hypr::canvas(h).await } else { Default::default() };
         // Those with nothing on them, by monitor as told: by ours.
         let empty: Vec<(i64, usize)> = crate::desks::list(&told, &mons, tidy)
             .iter()
@@ -562,6 +563,7 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
             .chain(desk_mons.iter().enumerate().map(|(i, m)| (m.active, i)))
             .filter(|(id, _)| *id != 0)
             .collect();
+        planes.retain(|ws, _| on.get(ws).is_some_and(|m| !desk_mons[*m].game));
         let at = |c: &serde_json::Value| crate::hypr::ws_id(&c["workspace"]).and_then(|ws| on.get(&ws).copied());
         let mut wins: Vec<&serde_json::Value> = clients
             .iter()
@@ -578,8 +580,20 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
             if active.as_deref() == Some(c["address"].as_str().unwrap_or_default()) {
                 current = cards.len();
             }
+            let ws = crate::hypr::ws_id(&c["workspace"]).unwrap_or(0);
+            let (mut place, mut size) = (((num(c, "at", 0) - mx) as f32, (num(c, "at", 1) - my) as f32), (num(c, "size", 0) as f32, num(c, "size", 1) as f32));
+            let (floating, full) = (c["floating"].as_bool() == Some(true), c["fullscreen"].as_i64().unwrap_or(0) > 0);
+            // On a canvas as it is there: what is out of sight may not have
+            // been told of it yet, or was put away.
+            if let Some(p) = planes.get(&ws).filter(|_| !full) {
+                if let Some(t) = p.tiles.get(&s("address")) {
+                    (place, size) = ((t.at.0 - p.cam.0, t.at.1 - p.cam.1), t.size);
+                } else if let Some(a) = p.away.get(&s("address")) {
+                    place = (a.0 - p.cam.0 - mx as f32, a.1 - p.cam.1 - my as f32);
+                }
+            }
             cards.push(Card {
-                ws: crate::hypr::ws_id(&c["workspace"]).unwrap_or(0),
+                ws,
                 address: s("address"),
                 launcher: is_launcher(c["class"].as_str().unwrap_or_default()),
                 class: s("class"),
@@ -587,17 +601,19 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
                 fullscreen: c["fullscreen"].as_i64() == Some(2),
                 windows: vec![Win {
                     stable_id: c["stableId"].as_str().map(str::to_owned).unwrap_or_else(|| c["stableId"].to_string()),
-                    at: ((num(c, "at", 0) - mx) as f32, (num(c, "at", 1) - my) as f32),
-                    size: (num(c, "size", 0) as f32, num(c, "size", 1) as f32),
+                    at: place,
+                    size,
                 }],
                 one: true,
+                floating,
+                top: floating || full,
             });
         }
         if current == usize::MAX {
             current = cards.iter().position(|c| c.ws == cur).unwrap_or(usize::MAX);
         }
         let ui = crate::screen::ui(mon, &crate::config::Config::load(), "");
-        return Ok(Open { output, screen, cards, current, ui, grid: Some(crate::switcher::GridOpen { cur, taken, mons: desk_mons, on, empty: empty.iter().map(|e| e.0).collect(), tidy, canvas }) });
+        return Ok(Open { output, screen, cards, current, ui, grid: Some(crate::switcher::GridOpen { cur, taken, mons: desk_mons, on, empty: empty.iter().map(|e| e.0).collect(), tidy, canvas, planes }) });
     }
     for w in wss {
         let ws = w["id"].as_i64().unwrap_or(0);
@@ -621,6 +637,8 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
             fullscreen: windows_fs,
             windows,
             one: false,
+            floating: false,
+            top: false,
         });
     }
     // Windows on the hidden desk, last: there is no other way to them here.
@@ -641,6 +659,8 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
                 size: (num("size", 0) as f32, num("size", 1) as f32),
             }],
             one: true,
+            floating: false,
+            top: false,
         });
     }
     let ui = crate::screen::ui(mon, &crate::config::Config::load(), "");

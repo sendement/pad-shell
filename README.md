@@ -14,7 +14,8 @@ work too. Written in Rust.
 - **Touchpad**: three and four fingers move between workspaces, open the switcher,
   the apps and the control panel, all along with the hand. Each can be changed.
 - **An endless canvas** (a trial, off by default, PC profile): windows lie beside
-  and below each other, the screen moves over them with four fingers.
+  and below each other, the screen moves over them with four fingers; pinched,
+  they show a map of it all, live, to go over, rearrange and dive back from.
 - **By keyboard or mouse alone** just as well; sets of hotkeys to choose from.
 - An on-screen keyboard, a control panel, docks, notifications, a lock opened by a
   code of gamepad buttons, a finger or the password, which sudo takes too.

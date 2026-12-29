@@ -109,6 +109,23 @@ impl Hypr {
     }
 }
 
+/// The canvases as they lie now (hypr/shell/canvas.lua writes them down).
+pub async fn canvas(h: &mut Hypr) -> std::collections::HashMap<i64, crate::switcher::map::Plane> {
+    let read = async {
+        h.eval("padshell.canvas.save()").await?;
+        let sig = find_socket()?.parent().and_then(|p| p.file_name()).context("no instance")?.to_string_lossy().into_owned();
+        let run = std::env::var("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR not set")?;
+        Ok::<_, anyhow::Error>(std::fs::read_to_string(PathBuf::from(run).join(format!("pad-shell-canvas-{sig}")))?)
+    };
+    match read.await {
+        Ok(t) => crate::switcher::map::read(&t),
+        Err(e) => {
+            log::warn!("canvas: {e:#}");
+            Default::default()
+        }
+    }
+}
+
 /// A workspace's number from Hyprland's JSON; a special one (the hidden
 /// desk) has a name only: -1 here. None: no workspace.
 pub fn ws_id(ws: &serde_json::Value) -> Option<i64> {

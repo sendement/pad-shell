@@ -52,6 +52,23 @@ pub(super) struct Grid {
     pub leave: Option<(HashMap<String, Rect>, i64, Option<usize>)>,
     /// A card's size when picked up by a finger.
     pub carried_size: Option<egui::Vec2>,
+    /// The desks that are canvases (map.rs): how they lie; what does not fit
+    /// goes along with this point.
+    pub planes: HashMap<i64, map::Plane>,
+    pub aim: HashMap<i64, egui::Pos2>,
+    /// Fingers over the map; with a window carried, so far to the next cell.
+    pub glide: Option<map::Glide>,
+    pub pace: Option<egui::Vec2>,
+    /// Fingers apart: so far down to the window.
+    pub spread: Option<map::Spread>,
+    /// The desk and where on it the screen will look once the map is gone.
+    pub dive: Option<(i64, f32, f32)>,
+    /// The cell a window is carried to.
+    pub target: Option<(i32, i32)>,
+    /// So much of the way was gone already as it left.
+    pub left_at: f32,
+    /// The screen looked at an empty place of the canvas from the first.
+    pub bare: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -60,6 +77,8 @@ pub(super) enum GKind {
     /// A window card follows the finger: `.0` the card, `.1` from its
     /// centre to the finger.
     Carry(usize, (f32, f32)),
+    /// The map goes with the finger.
+    Pull,
     /// Sideways over the grid: to the next or previous desk.
     Swipe,
     Nothing,
@@ -84,7 +103,7 @@ const HINT: f32 = 13.0;
 
 impl Grid {
     pub fn new(cards: &[Card], open: GridOpen, focus: Option<usize>) -> Grid {
-        let GridOpen { cur, taken, mons, on, empty, tidy, canvas } = open;
+        let GridOpen { cur, taken, mons, on, empty, tidy, canvas, planes } = open;
         let mut g = Grid {
             mons,
             on,
@@ -106,12 +125,25 @@ impl Grid {
             hover: None,
             leave: None,
             carried_size: None,
+            planes,
+            aim: HashMap::new(),
+            glide: None,
+            pace: None,
+            spread: None,
+            dive: None,
+            target: None,
+            left_at: 0.0,
+            bare: false,
         };
+        g.bare = g.nothing_there(cards);
         g.prune(cards);
         g.focus = match focus.filter(|&i| cards[i].ws == cur) {
             Some(i) => Spot::Win(i),
             None => g.first_of(cards, cur),
         };
+        if let Spot::Win(i) = g.focus {
+            g.aim_at(cards, i);
+        }
         // Out of their places on the screen.
         for i in g.in_view(cards) {
             if let Some(w) = cards[i].windows.first() {
@@ -180,13 +212,13 @@ impl Grid {
     }
 
     fn first_of(&self, cards: &[Card], ws: i64) -> Spot {
-        match cards.iter().position(|c| c.ws == ws) {
+        match self.looked_at(cards, ws).or_else(|| cards.iter().position(|c| c.ws == ws)) {
             Some(i) => Spot::Win(i),
             None => Spot::Desk(self.desks.iter().position(|&d| d == ws).unwrap_or(0)),
         }
     }
 
-    fn desk_index(&self, ws: i64) -> usize {
+    pub fn desk_index(&self, ws: i64) -> usize {
         self.desks.iter().position(|&d| d == ws).unwrap_or(0)
     }
 
@@ -220,6 +252,14 @@ impl Grid {
         }
     }
 
+    /// To desk number `d` of the row, sideways.
+    pub fn slide_to(&mut self, cards: &[Card], d: usize) {
+        let from = self.desk_index(self.view) as f32;
+        (self.glide, self.pace) = (None, None);
+        self.pass(cards, d);
+        self.pan = Some((from, Some(d)));
+    }
+
     /// Desk number `d` of the row is the one shown now.
     fn pass(&mut self, cards: &[Card], d: usize) {
         if let Some(&ws) = self.desks.get(d.min(self.desks.len().saturating_sub(1)))
@@ -241,6 +281,7 @@ impl Grid {
     fn look(&mut self, ws: i64) {
         if self.view != ws {
             self.view = ws;
+            self.glide = None;
         }
     }
 }
@@ -314,6 +355,9 @@ fn lay_of(s: &Shown, g: &Grid, view: i64) -> Lay {
         .filter(|&i| !matches!(g.drag.as_ref().map(|d| d.kind), Some(GKind::Carry(c, _)) if c == i))
         .collect();
     let sizes: Vec<(f32, f32)> = list.iter().map(|&i| s.cards[i].windows.first().map_or((sw, sh), |w| w.size)).collect();
+    if let Some(cards) = g.map_cards(&s.cards, view, &list, area) {
+        return Lay { area, row, heads, cards, hint_y, head: 0.0 };
+    }
     Lay { area, row, heads, cards: grid(&list, &sizes, area, title, 22.0 * z), hint_y, head: title }
 }
 
@@ -373,17 +417,20 @@ fn grid(list: &[usize], sizes: &[(f32, f32)], area: Rect, title: f32, gap: f32) 
 }
 
 /// The close button's place: in the card's title line, at its right end.
-fn close_box(r: Rect, z: f32) -> Rect {
+fn close_box(r: Rect, z: f32, map: bool) -> Rect {
     let d = 20.0 * z;
+    if map {
+        return Rect::from_center_size(r.right_top() + vec2(-16.0, 16.0) * z, vec2(d, d));
+    }
     Rect::from_center_size(pos2(r.right() - d / 2.0, r.top() - (9.0 + ICON / 2.0) * z), vec2(d, d))
 }
 
-fn place(card: &Card) -> Option<Rect> {
+pub(super) fn place(card: &Card) -> Option<Rect> {
     card.windows.first().map(|w| Rect::from_min_size(pos2(w.at.0, w.at.1), vec2(w.size.0, w.size.1)))
 }
 
 impl Ui {
-    fn grid_mut(&mut self) -> Option<(&mut Shown, Lay)> {
+    pub(super) fn grid_mut(&mut self) -> Option<(&mut Shown, Lay)> {
         let s = self.shown.as_mut()?;
         let l = lay(s, s.grid.as_ref()?);
         Some((s, l))
@@ -391,8 +438,25 @@ impl Ui {
 
     /// Fingers on the touchpad: the desks go with them.
     pub(super) fn grid_fingers(&mut self, f: Fingers) {
+        if f == Fingers::End && self.map_zoomed() {
+            return;
+        }
         let Some(s) = &mut self.shown else { return };
         let Some(g) = &mut s.grid else { return };
+        // On the map four go over it, three from desk to desk.
+        let f = match f {
+            Fingers::Zoom(z) => return self.map_zoom(z),
+            Fingers::Move(dx, dy) if g.is_map() => return self.map_fingers(dx, dy),
+            Fingers::Move(dx, _) => Fingers::By(dx),
+            Fingers::End if g.glide.is_some() || g.pace.is_some() => return self.map_rest(),
+            Fingers::Step(on) if g.is_map() => {
+                // As the four do: leftwards comes the next.
+                let b = if on { Btn::L1 } else { Btn::R1 };
+                self.grid_input(b, true);
+                return self.grid_input(b, false);
+            }
+            f => f,
+        };
         if matches!(s.phase, Phase::Zooming(..) | Phase::Held(_) | Phase::Grown | Phase::Undoing(_)) || g.drag.is_some() || s.throw.is_some() {
             (s.pull, g.pan) = (None, None);
             return;
@@ -416,6 +480,7 @@ impl Ui {
                     s.pull = None;
                     None
                 }
+                _ => None,
             };
             if let Some(on) = turn {
                 self.grid_press(if on { Btn::Right } else { Btn::Left });
@@ -452,6 +517,7 @@ impl Ui {
                     g.focus = Spot::Win(c.0);
                 }
             }
+            _ => {}
         }
     }
 
@@ -470,6 +536,9 @@ impl Ui {
         let Some(s) = &mut self.shown else { return };
         if s.throw.is_some_and(|(_, t)| t.elapsed().as_secs_f32() >= THROW) {
             self.finish_throw();
+        }
+        if self.shown.as_ref().and_then(|s| s.grid.as_ref()?.glide.as_ref()).is_some_and(map::Glide::over) {
+            self.map_rest();
         }
         let Some((s, l)) = self.grid_mut() else { return };
         let z = s.ui.max(0.1);
@@ -511,11 +580,27 @@ impl Ui {
         // The windows as far from their places as the fingers have them.
         if matches!(s.phase, Phase::Grown | Phase::Undoing(_)) {
             let k = s.k();
-            let shown = l.cards.iter().map(|(i, r)| (s.cards[*i].address.clone(), place(&s.cards[*i]).map_or(*r, |p| lerp_rect(p, *r, k)))).collect();
+            let shown = l.cards.iter().map(|(i, r)| (s.cards[*i].address.clone(), s.grid.as_ref().and_then(|g| g.place(&s.cards[*i])).map_or(*r, |p| lerp_rect(p, *r, k)))).collect();
             let g = s.grid.as_mut().expect("grid");
             g.shown = shown;
             g.born.clear();
             return;
+        }
+        // Down to the window with the fingers, or back up without them.
+        if s.phase == Phase::Browsing
+            && let Some(mut sp) = s.grid.as_ref().and_then(|g| g.spread)
+        {
+            let g = s.grid.as_mut().expect("grid");
+            if !sp.on {
+                sp.q *= (-dt * 16.0).exp();
+            }
+            if sp.q > 0.004 || sp.on {
+                g.spread = Some(sp);
+                let shown = l.cards.iter().map(|(i, r)| (s.cards[*i].address.clone(), g.place(&s.cards[*i]).map_or(*r, |p| lerp_rect(*r, p, sp.q)))).collect();
+                g.shown = shown;
+                return;
+            }
+            (g.spread, g.dive) = (None, None);
         }
         let g = s.grid.as_mut().expect("grid");
         // The mouse over a desk shows it; over a card selects it.
@@ -533,9 +618,12 @@ impl Ui {
             }
         }
         // Each card follows its place.
-        let k = 1.0 - (-dt * 15.0).exp();
+        let k = 1.0 - (-dt * if g.glide.is_some() { 45.0 } else { 15.0 }).exp();
         let mut want: Vec<(String, Rect)> = l.cards.iter().map(|(i, r)| (s.cards[*i].address.clone(), *r)).collect();
-        if let Some(c) = g.carry
+        let over = g.carry.and_then(|c| Some((c, g.carried_over(&s.cards, c, l.area)?)));
+        if let Some((c, r)) = over {
+            want.push((s.cards[c].address.clone(), r));
+        } else if let Some(c) = g.carry
             && let Some((_, t)) = l.row.iter().find(|(sp, _)| *sp == g.focus)
             && let Some(p) = place(&s.cards[c])
         {
@@ -552,9 +640,16 @@ impl Ui {
             let small = place(&s.cards[c]).map(|p| p.size() * (l.row[0].1.height() * 1.1 / p.height().max(1.0)));
             let sz = match small {
                 Some(small) if over_row => small,
+                // As big as the others on the map.
+                _ if g.is_map() => {
+                    let k = g.sight(&s.cards, g.view, l.area).map_or(1.0, |s| s.k);
+                    place(&s.cards[c]).map_or(r.size(), |p| p.size() * k)
+                }
                 _ => g.carried_size.unwrap_or(r.size()),
             };
-            want.push((s.cards[c].address.clone(), Rect::from_center_size(pos2(d.at.0 - off.0, d.at.1 - off.1), sz)));
+            // Held where it was taken, though it is smaller now.
+            let f = g.carried_size.map_or(1.0, |c| (sz.x / c.x.max(1.0)).min(1.0));
+            want.push((s.cards[c].address.clone(), Rect::from_center_size(pos2(d.at.0 - off.0 * f, d.at.1 - off.1 * f), sz)));
         }
         for (a, r) in &want {
             match g.shown.get_mut(a) {
@@ -584,7 +679,8 @@ impl Ui {
                     s.phase = Phase::Held(window.unwrap_or(usize::MAX));
                     let window = window.map(|i| s.cards[i].address.clone());
                     let monitor = (!g.taken.contains(&ws) || !g.desks.contains(&ws)).then(|| g.mons.get(g.mon_of(ws)).map(|m| m.name.clone())).flatten();
-                    let _ = self.reply.send(Reply::Choose { ws, window, monitor });
+                    let look = g.dive.filter(|d| d.0 == ws).map(|d| (d.1, d.2));
+                    let _ = self.reply.send(Reply::Choose { ws, window, monitor, look });
                 }
             }
             _ => {}
@@ -592,7 +688,7 @@ impl Ui {
     }
 
     /// Go away: into window `window` of desk `ws`, or `back` where we were.
-    fn grid_leave(&mut self, ws: i64, window: Option<usize>, back: bool) {
+    pub(super) fn grid_leave(&mut self, ws: i64, window: Option<usize>, back: bool) {
         let Some(s) = &mut self.shown else { return };
         let Some(g) = &mut s.grid else { return };
         g.carry = None;
@@ -601,6 +697,9 @@ impl Ui {
             g.view = ws;
             g.shown.clear();
         }
+        (g.glide, g.pace, g.target) = (None, None, None);
+        g.left_at = g.spread.take().map_or(0.0, |s| s.q);
+        g.dive = window.filter(|_| !back).and_then(|i| g.dive_to(&s.cards[i]));
         g.leave = Some((g.shown.clone(), ws, window));
         s.phase = Phase::Zooming(Instant::now(), window.unwrap_or(usize::MAX), back);
         // Hyprland gives no window the focus till it lets go.
@@ -623,6 +722,16 @@ impl Ui {
             self.hide();
             let _ = self.reply.send(Reply::Cancelled);
             return;
+        }
+        // What was on the screen was carried off: to where it is now.
+        if !g.bare && g.nothing_there(&s.cards) {
+            let on = match g.focus {
+                Spot::Win(i) if s.cards[i].ws == cur => Some(i),
+                _ => g.looked_at(&s.cards, cur),
+            };
+            if on.is_some() {
+                return self.grid_leave(cur, on, false);
+            }
         }
         self.grid_leave(cur, None, true);
     }
@@ -712,19 +821,39 @@ impl Ui {
             None => 0,
         };
         g.focus = Spot::Win(l.cards[to].0);
+        g.aim_at(&s.cards, l.cards[to].0);
     }
 
     fn grid_press(&mut self, b: Btn) {
         let Some((s, l)) = self.grid_mut() else { return };
         let g = s.grid.as_mut().expect("grid");
+        // Another thing is done now than what the fingers were at.
+        (g.glide, g.spread) = (None, None);
         if let Some(c) = g.carry {
+            let row = l.row.iter().position(|(sp, _)| *sp == g.focus).unwrap_or(0);
             match b {
+                // Over the map cell by cell, the shoulders from desk to desk.
+                Btn::Left if g.target.is_some() => g.carry_by(&s.cards, -1, 0),
+                Btn::Right if g.target.is_some() => g.carry_by(&s.cards, 1, 0),
+                Btn::Up if g.target.is_some() => g.carry_by(&s.cards, 0, -1),
+                Btn::Down if g.target.is_some() => g.carry_by(&s.cards, 0, 1),
+                Btn::L1 | Btn::R1 if !s.cards[c].launcher => {
+                    let to = if b == Btn::L1 { row.saturating_sub(1) } else { (row + 1).min(l.row.len() - 1) };
+                    match l.row[to].0 {
+                        Spot::Desk(d) => g.carry_to(&s.cards, d),
+                        sp => (g.focus, g.target) = (sp, None),
+                    }
+                }
+                Btn::A | Btn::X if g.target.is_some() => {
+                    let t = g.target.expect("just seen");
+                    self.map_put(c, t, None);
+                }
                 Btn::Left | Btn::Right => {
                     let k = l.row.iter().position(|(sp, _)| *sp == g.focus).unwrap_or(0);
                     let k = if b == Btn::Left { k.saturating_sub(1) } else { (k + 1).min(l.row.len() - 1) };
                     g.focus = l.row[k].0;
                     if let Spot::Desk(d) = g.focus {
-                        g.look(g.desks[d]);
+                        g.carry_to(&s.cards, d);
                     }
                 }
                 Btn::A | Btn::X => {
@@ -743,7 +872,7 @@ impl Ui {
                 }
                 Btn::B => {
                     g.view = s.cards[c].ws;
-                    g.carry = None;
+                    (g.carry, g.target) = (None, None);
                     g.focus = Spot::Win(c);
                 }
                 _ => {}
@@ -752,7 +881,7 @@ impl Ui {
         }
         match b {
             // Down from the grid: to the desk it shows.
-            Btn::Down if matches!(g.focus, Spot::Win(_)) => {
+            Btn::Down if matches!(g.focus, Spot::Win(_)) && !g.is_map() => {
                 g.focus = Spot::Desk(g.desk_index(g.view));
             }
             Btn::Left | Btn::Right | Btn::Up | Btn::Down => {
@@ -766,8 +895,10 @@ impl Ui {
                 };
                 let c = here.center();
                 let mut best: Option<(f32, Spot)> = None;
+                // The windows first, on the map too: the row is below them.
+                let far = |sp: Spot| if g.is_map() && matches!(g.focus, Spot::Win(_)) && !matches!(sp, Spot::Win(_)) { 1e6 } else { 0.0 };
                 let all = l.cards.iter().map(|(i, r)| (Spot::Win(*i), *r)).chain(l.row.iter().copied());
-                for (sp, r) in all {
+                for (sp, r) in all.filter(|a| b == Btn::Down || far(a.0) == 0.0) {
                     if sp == g.focus {
                         continue;
                     }
@@ -777,21 +908,27 @@ impl Ui {
                         continue;
                     }
                     let across = (vx * dy - vy * dx).abs();
-                    let score = along + across * 2.5;
+                    let score = along + across * 2.5 + far(sp);
                     if best.is_none_or(|(b, _)| score < b) {
                         best = Some((score, sp));
                     }
                 }
                 if let Some((_, sp)) = best {
                     g.focus = sp;
-                    if let Spot::Desk(d) = sp {
-                        g.look(g.desks[d]);
+                    match sp {
+                        Spot::Desk(d) => g.look(g.desks[d]),
+                        Spot::Win(i) => g.aim_at(&s.cards, i),
+                        Spot::New(_) => {}
                     }
                 }
             }
             Btn::L1 | Btn::R1 => {
                 let k = g.desk_index(g.view);
                 let k = if b == Btn::L1 { k.saturating_sub(1) } else { (k + 1).min(g.desks.len() - 1) };
+                if g.is_map() || g.planes.contains_key(&g.desks[k]) {
+                    g.slide_to(&s.cards, k);
+                    return;
+                }
                 let ws = g.desks[k];
                 g.look(ws);
                 g.focus = g.first_of(&s.cards, ws);
@@ -818,10 +955,10 @@ impl Ui {
             }
             Btn::X => {
                 if let Spot::Win(i) = g.focus
-                    && !s.cards[i].launcher
+                    && (!s.cards[i].launcher || g.is_map())
                 {
                     g.carry = Some(i);
-                    g.focus = Spot::Desk(g.desk_index(g.view));
+                    g.carry_to(&s.cards, g.desk_index(g.view));
                 }
             }
             _ => {}
@@ -863,7 +1000,12 @@ impl Ui {
             d.v.1 += ((y - d.at.1) / dt - d.v.1) * k;
         }
         d.last = now;
+        let by = (x - d.at.0, y - d.at.1);
         d.at = (x, y);
+        if d.kind == GKind::Pull {
+            return self.map_pull(by.0, by.1, false);
+        }
+        let map = g.planes.contains_key(&g.view);
         let (dx, dy) = (x - d.start.0, y - d.start.1);
         if d.kind == GKind::Undecided && dx.hypot(dy) > TAP {
             d.kind = match d.on {
@@ -874,6 +1016,7 @@ impl Ui {
                     g.focus = Spot::Win(i);
                     GKind::Carry(i, (d.start.0 - c.x, d.start.1 - c.y))
                 }
+                None if map => GKind::Pull,
                 None if dx.abs() > dy.abs() => GKind::Swipe,
                 _ => GKind::Nothing,
             };
@@ -891,7 +1034,7 @@ impl Ui {
                 let at = spot_in(&l, d.at.0, d.at.1);
                 match at {
                     Some(Spot::Win(i)) => {
-                        let on_x = g.shown.get(&s.cards[i].address).is_some_and(|r| close_box(*r, z).expand(4.0).contains(pos2(d.at.0, d.at.1)));
+                        let on_x = g.shown.get(&s.cards[i].address).is_some_and(|r| close_box(*r, z, g.is_map()).expand(4.0).contains(pos2(d.at.0, d.at.1)));
                         if on_x && d.id == MOUSE {
                             self.grid_throw(i);
                         } else {
@@ -928,10 +1071,12 @@ impl Ui {
                         let ws = g.new_on(m);
                         self.grid_move(i, ws, false);
                     }
+                    _ if self.map_drop(i, d.at) => {}
                     _ if d.at.1 < l.area.top() + 30.0 * z || (d.v.1 < -1400.0 && d.at.1 < d.start.1 - 60.0) => self.grid_throw(i),
                     _ => {}
                 }
             }
+            GKind::Pull => self.map_rest(),
             GKind::Swipe => {
                 let dx = d.at.0 - d.start.0;
                 if dx.abs() > sw * 0.12 || (dx.abs() > 40.0 && d.v.0.abs() > 900.0) {
@@ -956,7 +1101,9 @@ fn spot_in(l: &Lay, x: f32, y: f32) -> Option<Spot> {
     // A card with its title line.
     l.cards
         .iter()
-        .find(|(_, r)| Rect::from_min_max(pos2(r.left(), r.top() - l.head), r.max).expand(6.0).contains(p))
+        // On the map one may lie over another.
+        .rev()
+        .find(|(_, r)| Rect::from_min_max(pos2(r.left(), r.top() - l.head), r.max).expand(if l.head > 0.0 { 6.0 } else { 0.0 }).contains(p))
         .map(|(i, _)| Spot::Win(*i))
 }
 
@@ -995,10 +1142,10 @@ pub(super) fn draw(
     // 0 = the screen as it was, 1 = the view.
     let (k, leave) = match s.phase {
         Phase::Opening(_) | Phase::Grown | Phase::Undoing(_) => (s.k(), None),
-        Phase::Browsing => (1.0, None),
+        Phase::Browsing => (1.0 - g.spread.map_or(0.0, |s| s.q), None),
         Phase::Zooming(t, ..) => {
             let q = ease_both(t.elapsed().as_secs_f32() / ZOOM);
-            (1.0 - q, Some(q))
+            ((1.0 - q) * (1.0 - g.left_at), Some(q))
         }
         Phase::Held(_) => (0.0, Some(1.0)),
     };
@@ -1006,13 +1153,16 @@ pub(super) fn draw(
     // stays and only its dimming goes.
     // (One on another monitor changes nothing here.)
     let elsewhere = matches!(s.phase, Phase::Zooming(_, _, false) | Phase::Held(_))
-        && g.leave.as_ref().is_some_and(|(_, ws, _)| *ws != g.cur && g.mon_of(*ws) == 0);
+        && g.leave.as_ref().is_some_and(|(_, ws, _)| *ws != g.cur && g.mon_of(*ws) == 0)
+        || g.moves() && !s.coming()
+        || g.spread.is_some() && g.view != g.cur && g.mon_of(g.view) == 0;
     let wall = walls.sharp;
     backdrop(ui, screen, walls, if elsewhere { 1.0 } else if s.coming() { s.hides() } else { k }, k, k);
     let p = ui.painter().clone();
     let accent = Color32::from_rgb(150, 190, 255);
     let (_, sh) = s.screen_size;
     let browsing = s.phase == Phase::Browsing;
+    let map = g.is_map();
 
     // The desks.
     let slide = (1.0 - k) * sh * 0.25;
@@ -1107,9 +1257,9 @@ pub(super) fn draw(
         None => g.in_view(&s.cards),
     };
     let mut order: Vec<usize> = view.clone();
-    if let Some(c) = g.carry
-        && !order.contains(&c)
-    {
+    order.sort_by_key(|&i| map && s.cards[i].top);
+    if let Some(c) = g.carry {
+        order.retain(|&i| i != c);
         order.push(c);
     }
     if let Some(GKind::Carry(c, _)) = g.drag.as_ref().map(|d| d.kind) {
@@ -1142,6 +1292,35 @@ pub(super) fn draw(
             Color32::from_white_alpha((120.0 * k) as u8),
         );
     }
+    // What does not fit goes no further than the desks' row.
+    let whole = ui.clip_rect();
+    if map && k > 0.5 {
+        let over = l.row.first().map_or(screen.bottom(), |r| (r.1.top() - 24.0 * z) / z);
+        let end = screen.bottom() + (over - screen.bottom()) * (k * 2.0 - 1.0);
+        let on = Rect::from_min_max(screen.min, pos2(screen.right(), end));
+        if g.carry.is_none() && !g.drag.as_ref().is_some_and(|d| matches!(d.kind, GKind::Carry(..))) {
+            ui.set_clip_rect(whole.intersect(on));
+        }
+    }
+    if map {
+        // Where the screen looks now.
+        if let (Some(sight), Some(pl)) = (g.sight(&s.cards, g.view, l.area), g.plane(g.view))
+            && g.pan.is_none()
+            && leave.is_none()
+            && g.spread.is_none()
+        {
+            let (w, h) = g.mons.get(g.mon_of(g.view)).map_or(s.screen_size, |m| m.screen);
+            let there = sight.on(Rect::from_min_size(pos2(pl.cam.0, pl.cam.1), vec2(w, h)));
+            let r = if s.coming() { lerp_rect(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h)), there, k) } else { there };
+            ui.painter().rect_stroke(pt(r, z).expand(2.0), 12.0, Stroke::new(1.5, Color32::from_white_alpha((90.0 * k) as u8)), egui::StrokeKind::Outside);
+        }
+        if let Some(r) = g.landing_cell(&s.cards, l.area) {
+            let r = pt(r, z);
+            ui.painter().rect_filled(r, 10.0, Color32::from_rgba_unmultiplied(150, 190, 255, 40));
+            ui.painter().rect_stroke(r, 10.0, Stroke::new(1.5, accent), egui::StrokeKind::Inside);
+        }
+    }
+    let p = ui.painter().clone();
     for i in order {
         let card = &s.cards[i];
         let Some(mut r) = g.shown.get(&card.address).copied() else { continue };
@@ -1150,7 +1329,7 @@ pub(super) fn draw(
         let mut label = k;
         if let Some(q) = leave {
             // Back into their places.
-            if let (Some((from, ws, _)), Some(to)) = (&g.leave, place(card))
+            if let (Some((from, ws, _)), Some(to)) = (&g.leave, g.place(card))
                 && card.ws == *ws
                 && g.mon_of(*ws) == 0
             {
@@ -1202,8 +1381,16 @@ pub(super) fn draw(
         if focused || carried {
             p.rect_stroke(rp.expand(3.0), round + 3.0, Stroke::new(2.5, accent), egui::StrokeKind::Outside);
         }
+        if map && card.top && !focused && !carried {
+            // Else it melts into the one under it.
+            p.rect_stroke(rp, round, Stroke::new(1.0, Color32::from_white_alpha((70.0 * label * alpha) as u8)), egui::StrokeKind::Inside);
+        }
+        if map && !carried {
+            let icon = icons.get(&card.class).and_then(Option::as_ref);
+            map::label(ui, card, rp, icon, focused || g.hover == Some(Spot::Win(i)), label * alpha);
+        }
         // Title and icon above it.
-        if label > 0.0 && !carried {
+        if label > 0.0 && !carried && !map {
             let la = (label * alpha * 255.0) as u8;
             let name = if card.title.is_empty() { &card.class } else { &card.title };
             let icon = icons.get(&card.class).and_then(Option::as_ref);
@@ -1224,8 +1411,8 @@ pub(super) fn draw(
         }
         // The mouse over a card: its close button.
         if browsing && g.hover == Some(Spot::Win(i)) && g.drag.is_none() {
-            let b = pt(close_box(r, z), z);
-            let over = g.mouse.is_some_and(|(x, y)| close_box(r, z).contains(pos2(x, y)));
+            let b = pt(close_box(r, z, map), z);
+            let over = g.mouse.is_some_and(|(x, y)| close_box(r, z, map).contains(pos2(x, y)));
             p.circle_filled(b.center(), b.width() / 2.0, if over { Color32::from_rgb(210, 60, 60) } else { Color32::from_rgba_unmultiplied(20, 20, 26, 230) });
             let c = b.center();
             let d = b.width() * 0.2;
@@ -1234,6 +1421,9 @@ pub(super) fn draw(
             p.line_segment([c + vec2(-d, d), c + vec2(d, -d)], st);
         }
     }
+
+    ui.set_clip_rect(whole);
+    let p = ui.painter().clone();
 
     // The bar over it all, hints at the bottom.
     let fs = s.current.and_then(|i| s.cards.get(i)).is_some_and(|c| c.fullscreen);
@@ -1244,8 +1434,16 @@ pub(super) fn draw(
     };
     crate::bar::paint_over(ui, z, full, walls.under_dock(screen, full, k));
     if k > 0.0 {
-        let hint = if g.carry.is_some() {
+        let hint = if g.carry.is_some() && g.target.is_some() {
+            if s.by == By::Keys { "стрелки: куда    PgUp PgDn стол    Enter положить сюда    Esc отмена" } else { "крестовина: куда    LB RB стол    A положить сюда    B отмена" }
+        } else if g.carry.is_some() {
             if s.by == By::Keys { "←→ стол    Enter положить сюда    Esc отмена" } else { "←→ стол    A положить сюда    B отмена" }
+        } else if map && s.by == By::Mouse {
+            "щелчок: открыть, мимо — назад    тащить окно: на другое место или стол    два пальца: по карте, развести — к окну    средняя кнопка: закрыть"
+        } else if map && s.by == By::Keys {
+            "стрелки: по карте    Enter открыть    Esc назад    Del закрыть    Пробел переставить    PgUp PgDn столы"
+        } else if map {
+            "A открыть    B назад    Y закрыть    X переставить    LB RB столы    касание: открыть, перетащить"
         } else if s.by == By::Mouse {
             "щелчок: открыть, мимо — назад    средняя кнопка: закрыть    колесо: столы    тащить: на другой стол"
         } else if s.by == By::Keys {

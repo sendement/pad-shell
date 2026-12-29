@@ -473,8 +473,8 @@ fn windows_page(l: &Lang) -> Value {
     })];
     items.extend([
         json!({ "type": "toggle", "id": "pc_canvas", "label": l.t("Endless canvas (PC, a trial)", "Бесконечный холст (ПК, проба)"), "value": cfg.pc_canvas,
-                "hint": l.t("Each workspace goes on in all directions, a window a screen. Four fingers move over it, Super + arrows go from window to window, with Shift they carry one along",
-                            "Каждый стол продолжается во все стороны, окно — на весь экран. Четыре пальца двигают экран, Super + стрелки ведут от окна к окну, с Shift переносят окно") }),
+                "hint": l.t("Each workspace goes on in all directions, a window a screen. Four fingers move over it, pinched they show its map, Super + arrows go from window to window, with Shift they carry one along",
+                            "Каждый стол продолжается во все стороны, окно — на весь экран. Четыре пальца двигают экран, щипок показывает карту, Super + стрелки ведут от окна к окну, с Shift переносят окно") }),
         json!({ "type": "header", "text": l.t("Workspaces of the PC profile", "Рабочие столы в профиле ПК") }),
         json!({ "type": "toggle", "id": "desks_tidy", "label": l.t("Remove empty ones", "Удалять пустые столы"), "value": cfg.desks_tidy,
                 "hint": l.t("An empty one goes when you leave it, those after it move up. Off: each keeps its number",

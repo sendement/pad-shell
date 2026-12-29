@@ -197,6 +197,26 @@ local function done(run, back, on, steps, among)
     }
 end
 
+-- Fingers together and apart where the canvas is: out comes its map (the
+-- switcher), and apart with it up they go down to the window chosen there.
+local function over_map() return P.desks_held and P.canvas and P.canvas.wanted and P.canvas.wanted() end
+local function diving()
+    local function go(e) if e.type == "pinch" then tell(string.format("zoom %.3f", e.scale or 1)) end end
+    return { start = go, update = go, finish = function() tell("end 0") end }
+end
+local function to_map(run, g)
+    local plain, map, dive = done(run, g.back, g.on, g.steps), done(run, "switcher", g.on), diving()
+    local now = plain
+    return {
+        start = function(e)
+            now = over_map() and dive or (P.canvas and P.canvas.wanted and P.canvas.wanted()) and map or plain
+            now.start(e)
+        end,
+        update = function(e) now.update(e) end,
+        finish = function(e) now.finish(e) end,
+    }
+end
+
 -- The panel came up or went: every pinch is its, or as it was; so are three
 -- fingers up and down.
 local PANEL = "pad-shell-panel"
@@ -245,12 +265,15 @@ function P.gestures(run, list)
     for _, s in ipairs(P.swipes) do drop(s) end
     if P.canvas and P.canvas.its then drop(P.canvas.its) end
     P.swipes = {}
+    local pinch
+    for _, g in ipairs(list) do pinch = pinch or (g.fingers == 4 and g.direction == "pinch") end
+    if #list > 0 and not pinch then list[#list + 1] = { fingers = 4, direction = "pinch" } end
     for _, g in ipairs(list) do
         local s = { fingers = g.fingers, direction = g.direction }
         local free = free_of_theirs(s)
         -- One of hyprland.lua on these fingers was there before: it stays.
         local among = g.fingers == 3 and (g.direction == "up" or g.direction == "down") and sections() or nil
-        local action = g.side and side() or done(run, g.back, g.on, g.steps, among)
+        local action = g.side and side() or (g.fingers == 4 and g.direction == "pinch") and to_map(run, g) or done(run, g.back, g.on, g.steps, among)
         s.action = action
         if g.live then
             s.live = true
@@ -270,6 +293,17 @@ end
 -- The switcher came up or went: the workspaces' fingers go to it, or back.
 function P.swipes_held()
     P.canvas_fingers()
+    -- On the map two and three fingers apart do as four.
+    for _, s in ipairs(P.dives or {}) do drop(s) end
+    P.dives = {}
+    if over_map() and #P.swipes > 0 and not P.panel_held then
+        for n = 2, 3 do
+            local s = { fingers = n, direction = "pinch" }
+            local free = free_of_theirs(s)
+            for _, ours in ipairs(P.swipes) do free = free and not clash(ours, s) end
+            if free and put(s, diving()) then P.dives[#P.dives + 1] = s end
+        end
+    end
     for _, s in ipairs(P.swipes) do
         if s.live and not (P.canvas and P.canvas.its) then
             drop(s)
@@ -279,11 +313,11 @@ function P.swipes_held()
 end
 
 -- The canvas is on for the monitor in focus: four fingers any way move the
--- screen over it, instead of what they do else. Not while the switcher is up.
+-- screen over it, or the map while that is up, instead of what they do else.
 function P.canvas_fingers()
     local C = P.canvas
     if not C or not C.wanted then return end
-    local want = C.wanted() and not P.desks_held and #P.swipes > 0
+    local want = C.wanted() and #P.swipes > 0
     if want == (C.its ~= nil) then return end
     local all = { fingers = 4, direction = "swipe" }
     if want and not free_of_theirs(all) then return end

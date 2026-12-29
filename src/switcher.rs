@@ -42,6 +42,7 @@ use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_ma
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 
 mod grid;
+pub mod map;
 
 #[derive(Debug, Clone)]
 pub struct Card {
@@ -57,6 +58,9 @@ pub struct Card {
     pub windows: Vec<Win>,
     /// One window's card (the PC profile): choosing it focuses that window.
     pub one: bool,
+    pub floating: bool,
+    /// It lies over the others: a floating or a full-screen one.
+    pub top: bool,
 }
 
 /// A window and where it sits on its monitor, in logical pixels.
@@ -81,6 +85,10 @@ const MOST_BLUR: f32 = 0.02;
 const SMALL: usize = 1000;
 /// The first frame waits so long for the windows on screen.
 const WAIT: Duration = Duration::from_millis(120);
+
+/// So many screens' worth of windows' pictures with each frame of the map,
+/// besides the chosen one's.
+const AT_ONCE: f32 = 1.5;
 
 struct Pic {
     id: egui::TextureId,
@@ -122,6 +130,8 @@ pub struct GridOpen {
     pub tidy: bool,
     /// The canvas (the setting) is on.
     pub canvas: bool,
+    /// The desks that are one, as they lie.
+    pub planes: HashMap<i64, map::Plane>,
 }
 
 /// A monitor as the task view needs it.
@@ -151,7 +161,7 @@ pub enum Cmd {
     /// Like B: back to the app that was on screen.
     Cancel,
     /// The windows' places now: one was closed or moved, others grew.
-    Places(Vec<Card>),
+    Places(Open),
     /// The daemon switched the workspace under us: go away now.
     Hide,
 }
@@ -163,6 +173,10 @@ pub enum Fingers {
     End,
     /// To the next window, or the one before.
     Step(bool),
+    /// Any way over the map: right and down, px of the touchpad.
+    Move(f32, f32),
+    /// So far apart, of what they were at first.
+    Zoom(f32),
 }
 
 /// So far for a whole desk, as Hyprland's own (`workspace_swipe_distance`).
@@ -213,11 +227,16 @@ pub enum Reply {
     /// The chosen card fills the screen: switch to its workspace (and to
     /// the window, for a window's card), then Hide.
     /// `monitor`: where to make the workspace, if it is a new one.
-    Choose { ws: i64, window: Option<String>, monitor: Option<String> },
+    ///
+    /// `look`: where on its canvas the screen is to be.
+    Choose { ws: i64, window: Option<String>, monitor: Option<String>, look: Option<(f32, f32)> },
     /// A card was thrown away: close its window.
     CloseApp { address: String },
     /// A window was carried to another workspace.
     MoveTo { address: String, ws: i64, monitor: Option<String> },
+    /// Put down on a desk's map: in this cell, a floating one with its corner
+    /// there.
+    Put { address: String, ws: i64, cell: (i32, i32), at: (f32, f32) },
     /// Back where we were; the overlay is already gone.
     Cancelled,
 }
@@ -627,8 +646,14 @@ impl Ui {
             Cmd::Cancel => self.cancel(),
             Cmd::Places(now) => {
                 let Some(s) = &mut self.shown else { return };
+                if s.leaving() {
+                    return;
+                }
+                if let (Some(g), Some(n)) = (&mut s.grid, now.grid) {
+                    g.planes = n.planes;
+                }
                 for w in s.cards.iter_mut().flat_map(|c| &mut c.windows) {
-                    if let Some(n) = now.iter().flat_map(|c| &c.windows).find(|n| n.stable_id == w.stable_id) {
+                    if let Some(n) = now.cards.iter().flat_map(|c| &c.windows).find(|n| n.stable_id == w.stable_id) {
                         (w.at, w.size) = (n.at, n.size);
                     }
                 }
@@ -1011,6 +1036,7 @@ impl Ui {
                 }
             }
             Fingers::Step(on) => s.nudge(if on { Btn::Right } else { Btn::Left }),
+            Fingers::Move(..) | Fingers::Zoom(_) => {}
         }
     }
 
@@ -1018,6 +1044,10 @@ impl Ui {
         if let Some(s) = &mut self.shown {
             s.by = by;
         }
+    }
+
+    fn is_map(&self) -> bool {
+        self.shown.as_ref().and_then(|s| s.grid.as_ref()).is_some_and(grid::Grid::is_map)
     }
 
     fn is_grid(&self) -> bool {
@@ -1083,7 +1113,7 @@ impl Ui {
                 } else {
                     let (ws, window) = (s.cards[i].ws, s.cards[i].one.then(|| s.cards[i].address.clone()));
                     s.phase = Phase::Held(i);
-                    let _ = self.reply.send(Reply::Choose { ws, window, monitor: None });
+                    let _ = self.reply.send(Reply::Choose { ws, window, monitor: None, look: None });
                 }
             }
             _ => {}
@@ -1233,7 +1263,19 @@ impl Ui {
         if s.live > 0 && s.drawn && !s.coming() {
             // A bit less: the screen's own frames are to divide it.
             let gap = Duration::from_secs_f32(0.9 / s.live as f32);
+            // On a canvas each window is as big as the screen: so many pixels
+            // are not to be drawn every frame, and small as they are there
+            // it is not seen but on the one chosen.
+            let map = s.grid.as_ref().is_some_and(|g| !g.planes.is_empty());
+            let chosen = |i: usize| s.grid.as_ref().is_some_and(|g| g.focus == grid::Spot::Win(i));
+            let screens: f32 = (0..s.cards.len())
+                .filter(|&i| !chosen(i))
+                .flat_map(|i| &s.cards[i].windows)
+                .map(|w| w.size.0 * w.size.1 / (s.screen_size.0 * s.screen_size.1).max(1.0))
+                .sum();
+            let rarely = if map { (screens / AT_ONCE).max(1.0) } else { 1.0 };
             for (i, f) in s.fed.iter().enumerate() {
+                let gap = if chosen(i) { gap } else { gap.mul_f32(rarely) };
                 let gap = match &s.grid {
                     Some(g) if s.cards[i].ws == g.view => gap,
                     // As small as a stamp in the row of desks.
@@ -1877,11 +1919,16 @@ impl Ui {
             self.mouse = (x, y);
             if let Some(g) = self.shown.as_mut().and_then(|s| s.grid.as_mut()) {
                 g.mouse = if matches!(e.kind, PointerEventKind::Leave { .. }) { None } else { Some((x, y)) };
-                g.mouse_moved |= !matches!(e.kind, PointerEventKind::Axis { .. });
+                // (Come up under it, it says nothing yet.)
+                g.mouse_moved |= !matches!(e.kind, PointerEventKind::Axis { .. } | PointerEventKind::Enter { .. });
             }
             match e.kind {
                 // The wheel goes along the row, in the grid from desk to
                 // desk; the middle button throws a card away.
+                PointerEventKind::Axis { vertical, horizontal, source, .. } if source == Some(wl_pointer::AxisSource::Finger) && self.is_map() => {
+                    let off = (vertical.stop || horizontal.stop) && vertical.absolute == 0.0 && horizontal.absolute == 0.0;
+                    if off { self.map_rest() } else { self.map_pull(-horizontal.absolute as f32, -vertical.absolute as f32, true) }
+                }
                 PointerEventKind::Axis { vertical, horizontal, .. } => {
                     let by = |a: &smithay_client_toolkit::seat::pointer::AxisScroll| match (a.value120, a.discrete) {
                         (0, 0) => a.absolute,

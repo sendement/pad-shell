@@ -866,19 +866,19 @@ async fn main() -> anyhow::Result<()> {
                 log::debug!("switcher: {r:?}");
                 // The others take its place: told once it is gone, and once
                 // more for a slow one.
-                if matches!(r, Reply::CloseApp { .. } | Reply::MoveTo { .. }) {
+                if matches!(r, Reply::CloseApp { .. } | Reply::MoveTo { .. } | Reply::Put { .. }) {
                     let ui = ui.clone();
                     tokio::spawn(async move {
                         for wait in [150, 600] {
                             tokio::time::sleep(Duration::from_millis(wait)).await;
                             if let Ok(now) = actions::switcher_cards(&mut hypr::Hypr::new()).await {
-                                let _ = ui.send(Cmd::Places(now.cards));
+                                let _ = ui.send(Cmd::Places(now));
                             }
                         }
                     });
                 }
                 match r {
-                    Reply::Choose { ws, window, monitor } => {
+                    Reply::Choose { ws, window, monitor, look } => {
                         // Switch under the full-screen card with no workspace
                         // animation, then drop the overlay.
                         let anim = hypr
@@ -905,6 +905,12 @@ async fn main() -> anyhow::Result<()> {
                         if ws > 0 && let Err(e) = hypr.dispatch(&format!("hl.dsp.focus({{ workspace = {ws} }})")).await {
                             log::warn!("switch to {ws}: {e:#}");
                         }
+                        // The canvas where the map has come down.
+                        if let Some((x, y)) = look
+                            && let Err(e) = hypr.eval(&format!("padshell.canvas.leap({ws}, {x:.1}, {y:.1})")).await
+                        {
+                            log::warn!("canvas: {e:#}");
+                        }
                         if ws > 0 && let Some(a) = window {
                             let lua = format!("hl.dsp.focus({{ window = {} }})", hypr::lua_str(&format!("address:{a}")));
                             if let Err(e) = hypr.dispatch(&lua).await {
@@ -924,6 +930,15 @@ async fn main() -> anyhow::Result<()> {
                         } else {
                             input.ui(false);
                             input.pass().await;
+                        }
+                    }
+                    Reply::Put { address, ws, cell: (x, y), at } => {
+                        let lua = format!("padshell.canvas.put({}, {ws}, {x}, {y}, {:.1}, {:.1})", hypr::lua_str(&address), at.0, at.1);
+                        if let Err(e) = hypr.eval(&lua).await {
+                            log::warn!("put {address} on {ws}: {e:#}");
+                        }
+                        if let Ok(now) = actions::switcher_cards(&mut hypr).await {
+                            let _ = ui.send(Cmd::Places(now));
                         }
                     }
                     Reply::MoveTo { address, ws: ..0, .. } => {

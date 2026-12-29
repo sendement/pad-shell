@@ -172,10 +172,15 @@ impl Hold {
 fn told(line: &str) -> Option<Told> {
     use crate::switcher::Fingers;
     let (what, n) = line.strip_prefix("custom>>pad-shell-swipe ")?.split_once(' ')?;
+    if what == "move" {
+        let (x, y) = n.trim().split_once(' ')?;
+        return Some(Told::Switcher(Fingers::Move(x.parse().ok()?, y.parse().ok()?)));
+    }
     let n: f32 = n.trim().parse().ok()?;
     match what {
         "by" => Some(Told::Switcher(Fingers::By(n))),
         "end" => Some(Told::Switcher(Fingers::End)),
+        "zoom" => Some(Told::Switcher(Fingers::Zoom(n))),
         "step" => Some(Told::Switcher(Fingers::Step(n > 0.0))),
         "pull" => Some(Told::Main(Touch::Panel(Panel::Pull(n)))),
         "pull_end" => Some(Told::Main(Touch::Panel(Panel::PullEnd))),
@@ -309,6 +314,9 @@ mod tests {
         assert_eq!(told("custom>>pad-shell-swipe section -1"), Some(Told::Main(Touch::Panel(Panel::Section(false)))));
         assert_eq!(told("custom>>pad-shell-swipe switcher -0.05"), Some(Told::Main(Touch::Switcher(Some(-0.05)))));
         assert_eq!(told("custom>>pad-shell-swipe start_end 0"), Some(Told::Main(Touch::Start(None))));
+        assert_eq!(told("custom>>pad-shell-swipe move 1.50 -2.00"), Some(Told::Switcher(Fingers::Move(1.5, -2.0))));
+        assert_eq!(told("custom>>pad-shell-swipe zoom 1.25"), Some(Told::Switcher(Fingers::Zoom(1.25))));
+        assert_eq!(told("custom>>pad-shell-swipe move 1.50"), None);
         assert_eq!(told("workspace>>2"), None);
     }
 

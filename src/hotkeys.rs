@@ -71,6 +71,7 @@ const ACTS: &[(&str, &str, &str, &str, Action)] = &[
     ("resize_up", "windows", "The border between windows up", "Граница окон вверх", Action::Resize(Dir::Up)),
     ("resize_down", "windows", "The border between windows down", "Граница окон вниз", Action::Resize(Dir::Down)),
     ("float", "windows", "Floating window", "Плавающее окно", Action::FloatToggle),
+    ("canvas_mode", "windows", "The canvas: free or sticky", "Холст: свободно или прилипала", Action::CanvasMode),
     ("close", "windows", "Close the window", "Закрыть окно", Action::Close),
     ("focus_left", "windows", "To the window at the left", "К окну слева", Action::Focus(Dir::Left)),
     ("focus_right", "windows", "To the window at the right", "К окну справа", Action::Focus(Dir::Right)),

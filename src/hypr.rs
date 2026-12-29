@@ -97,6 +97,15 @@ impl Hypr {
         Ok(())
     }
 
+    /// What a Lua expression gives, as text: `eval` has no other way to tell.
+    pub async fn ask(&mut self, lua: &str) -> Result<String> {
+        let r = self.request(&format!("eval error(\"=\" .. tostring({lua}), 0)")).await?;
+        match r.split_once("error: =") {
+            Some((_, v)) => Ok(v.trim_end().to_owned()),
+            None => bail!("ask {lua}: {}", r.trim()),
+        }
+    }
+
     /// On-screen note through Hyprland's own notifications (no daemon needed).
     pub async fn note(&mut self, text: &str) {
         let lua = format!(

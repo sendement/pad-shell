@@ -237,9 +237,11 @@ pub struct Config {
     pub desks_tidy: bool,
     /// The empty one at the end stays when it is left.
     pub desks_keep_last: bool,
-    /// The PC profile: each workspace an endless plane of screens
+    /// The PC profile: each workspace an endless plane
     /// (hypr/shell/canvas.lua).
     pub pc_canvas: bool,
+    /// On it: windows keep together in an island and make way for each other.
+    pub pc_canvas_sticky: bool,
     /// The PC profile: the launcher closed in it (and back in the game one).
     pub pc_close_launcher: bool,
     /// Each window keeps its own keyboard layout (a new one starts with
@@ -605,6 +607,7 @@ impl Default for Config {
             desks_tidy: true,
             desks_keep_last: true,
             pc_canvas: false,
+            pc_canvas_sticky: false,
             pc_close_launcher: true,
             layout_per_window: true,
             pc_gaps_in: -1,

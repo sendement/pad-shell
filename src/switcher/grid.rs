@@ -63,8 +63,14 @@ pub(super) struct Grid {
     pub spread: Option<map::Spread>,
     /// The desk and where on it the screen will look once the map is gone.
     pub dive: Option<(i64, f32, f32)>,
-    /// The cell a window is carried to.
-    pub target: Option<(i32, i32)>,
+    /// Where on its canvas a window is carried to by the buttons.
+    pub target: Option<egui::Pos2>,
+    /// The others make way for what is held.
+    pub parting: Option<map::Parting>,
+    /// The canvas's windows keep together.
+    pub sticky: bool,
+    /// The mouse is on these edges of a window.
+    pub edge: Option<(usize, map::Edges)>,
     /// So much of the way was gone already as it left.
     pub left_at: f32,
     /// Where the mouse was as fingers were on the touchpad; those closed.
@@ -80,6 +86,8 @@ pub(super) enum GKind {
     /// A window card follows the finger: `.0` the card, `.1` from its
     /// centre to the finger.
     Carry(usize, (f32, f32)),
+    /// The edges of a window on the map go with it.
+    Size(usize, map::Edges),
     /// The map goes with the finger.
     Pull,
     /// Sideways over the grid: to the next or previous desk.
@@ -93,6 +101,7 @@ pub(super) struct GDrag {
     pub at: (f32, f32),
     pub since: Instant,
     pub on: Option<Spot>,
+    pub edge: Option<(usize, map::Edges)>,
     pub kind: GKind,
     pub v: (f32, f32),
     pub last: Instant,
@@ -106,7 +115,7 @@ const HINT: f32 = 13.0;
 
 impl Grid {
     pub fn new(cards: &[Card], open: GridOpen, focus: Option<usize>) -> Grid {
-        let GridOpen { cur, taken, mons, on, empty, tidy, canvas, planes } = open;
+        let GridOpen { cur, taken, mons, on, empty, tidy, canvas, sticky, planes } = open;
         let mut g = Grid {
             mons,
             on,
@@ -135,6 +144,9 @@ impl Grid {
             spread: None,
             dive: None,
             target: None,
+            parting: None,
+            sticky,
+            edge: None,
             left_at: 0.0,
             brushed: None,
             pinched: false,
@@ -552,6 +564,14 @@ impl Ui {
         if self.shown.as_ref().and_then(|s| s.grid.as_ref()?.glide.as_ref()).is_some_and(map::Glide::over) {
             self.map_rest();
         }
+        // What is held: how the others make way for it.
+        let Some((s, l)) = self.grid_mut() else { return };
+        let g = s.grid.as_mut().expect("grid");
+        let at_row = g.drag.as_ref().is_some_and(|d| l.row.iter().any(|(_, t)| t.expand(20.0).contains(pos2(d.at.0, d.at.1))));
+        let asked = if s.phase == Phase::Browsing { g.ask(&s.cards, l.area, at_row) } else { None };
+        if let Some(r) = asked {
+            let _ = self.reply.send(r);
+        }
         let Some((s, l)) = self.grid_mut() else { return };
         let z = s.ui.max(0.1);
         // Between desks: both, side by side, moving together.
@@ -616,6 +636,10 @@ impl Ui {
         }
         let g = s.grid.as_mut().expect("grid");
         // The mouse over a desk shows it; over a card selects it.
+        if g.drag.is_none() {
+            let on = g.mouse.filter(|_| s.phase == Phase::Browsing && g.carry.is_none() && s.by == By::Mouse);
+            g.edge = on.and_then(|p| g.edges_at(&s.cards, p, z));
+        }
         if g.mouse_moved && g.drag.is_none() && s.phase == Phase::Browsing && g.pointed() {
             g.mouse_moved = false;
             g.hover = g.mouse.and_then(|(x, y)| spot_in(&l, x, y));
@@ -630,7 +654,8 @@ impl Ui {
             }
         }
         // Each card follows its place.
-        let k = 1.0 - (-dt * if g.glide.is_some() { 45.0 } else { 15.0 }).exp();
+        let sizing = matches!(g.drag.as_ref().map(|d| d.kind), Some(GKind::Size(..)));
+        let k = 1.0 - (-dt * if g.glide.is_some() || sizing { 45.0 } else { 15.0 }).exp();
         let mut want: Vec<(String, Rect)> = l.cards.iter().map(|(i, r)| (s.cards[*i].address.clone(), *r)).collect();
         let over = g.carry.and_then(|c| Some((c, g.carried_over(&s.cards, c, l.area)?)));
         if let Some((c, r)) = over {
@@ -708,6 +733,7 @@ impl Ui {
             g.shown.clear();
         }
         (g.glide, g.pace, g.target) = (None, None, None);
+        g.parting = None;
         g.left_at = g.spread.take().map_or(0.0, |s| s.q);
         g.dive = window.filter(|_| !back).and_then(|i| g.dive_to(&s.cards[i]));
         g.leave = Some((g.shown.clone(), ws, window));
@@ -811,6 +837,8 @@ impl Ui {
             Keysym::space => Btn::X,
             Keysym::Page_Up => Btn::L1,
             Keysym::Page_Down => Btn::R1,
+            // (The key's own place on a Russian layout too.)
+            Keysym::m | Keysym::M | Keysym::Cyrillic_softsign | Keysym::Cyrillic_SOFTSIGN if down => return self.map_mode(),
             Keysym::Tab | Keysym::ISO_Left_Tab if down => return self.grid_tab(self.shift),
             _ => return,
         };
@@ -856,7 +884,7 @@ impl Ui {
                 }
                 Btn::A | Btn::X if g.target.is_some() => {
                     let t = g.target.expect("just seen");
-                    self.map_put(c, t, None);
+                    self.map_put(c, t);
                 }
                 Btn::Left | Btn::Right => {
                     let k = l.row.iter().position(|(sp, _)| *sp == g.focus).unwrap_or(0);
@@ -882,7 +910,7 @@ impl Ui {
                 }
                 Btn::B => {
                     g.view = s.cards[c].ws;
-                    (g.carry, g.target) = (None, None);
+                    (g.carry, g.target, g.parting) = (None, None, None);
                     g.focus = Spot::Win(c);
                 }
                 _ => {}
@@ -995,7 +1023,8 @@ impl Ui {
         }
         s.held = None;
         let on = spot_in(&l, x, y);
-        g.drag = Some(GDrag { id, start: (x, y), at: (x, y), since: Instant::now(), on, kind: GKind::Undecided, v: (0.0, 0.0), last: Instant::now() });
+        let edge = g.edges_at(&s.cards, (x, y), s.ui.max(0.1));
+        g.drag = Some(GDrag { id, start: (x, y), at: (x, y), since: Instant::now(), on, edge, kind: GKind::Undecided, v: (0.0, 0.0), last: Instant::now() });
     }
 
     pub(super) fn grid_touch_move(&mut self, id: i32, x: f32, y: f32) {
@@ -1019,6 +1048,11 @@ impl Ui {
         let (dx, dy) = (x - d.start.0, y - d.start.1);
         if d.kind == GKind::Undecided && dx.hypot(dy) > TAP {
             d.kind = match d.on {
+                _ if d.edge.is_some() => {
+                    let (i, e) = d.edge.expect("just seen");
+                    g.focus = Spot::Win(i);
+                    GKind::Size(i, e)
+                }
                 Some(Spot::Win(i)) => {
                     let r = g.shown.get(&s.cards[i].address).copied();
                     let c = r.map_or(pos2(x, y), |r| r.center());
@@ -1040,6 +1074,8 @@ impl Ui {
         let (sw, _) = s.screen_size;
         let z = s.ui.max(0.1);
         match d.kind {
+            GKind::Undecided if g.is_map() && map::mode_box(l.area, z).contains(pos2(d.at.0, d.at.1)) => self.map_mode(),
+            GKind::Size(i, e) => self.map_sized(i, e, vec2(d.at.0 - d.start.0, d.at.1 - d.start.1)),
             GKind::Undecided if d.since.elapsed() < Duration::from_millis(600) => {
                 let at = spot_in(&l, d.at.0, d.at.1);
                 match at {
@@ -1075,10 +1111,12 @@ impl Ui {
                 match target {
                     Some(Spot::Desk(k)) => {
                         let ws = g.desks[k];
+                        g.parting = None;
                         self.grid_move(i, ws, false);
                     }
                     Some(Spot::New(m)) => {
                         let ws = g.new_on(m);
+                        g.parting = None;
                         self.grid_move(i, ws, false);
                     }
                     _ if self.map_drop(i, d.at, off) => {}
@@ -1322,13 +1360,20 @@ pub(super) fn draw(
             let r = if s.coming() { lerp_rect(screen, there, k) } else { there };
             ui.painter().rect_stroke(pt(r, z), 12.0, Stroke::new(1.5, Color32::from_white_alpha((90.0 * k) as u8)), egui::StrokeKind::Outside);
         }
-        if let Some(r) = g.landing_cell(&s.cards, l.area) {
+        if let Some(r) = g.slot(&s.cards, l.area).filter(|_| browsing) {
             let r = pt(r, z);
             ui.painter().rect_filled(r, 10.0, Color32::from_rgba_unmultiplied(150, 190, 255, 40));
             ui.painter().rect_stroke(r, 10.0, Stroke::new(1.5, accent), egui::StrokeKind::Inside);
         }
     }
     let p = ui.painter().clone();
+    if map && k > 0.0 && leave.is_none() {
+        let r = pt(map::mode_box(l.area, z), z);
+        let over = g.mouse.is_some_and(|(x, y)| map::mode_box(l.area, z).contains(pos2(x, y)));
+        let a = |v: f32| Color32::from_white_alpha((v * k) as u8);
+        p.rect_filled(r, r.height() / 2.0, a(if over { 46.0 } else { 24.0 }));
+        p.text(r.center(), egui::Align2::CENTER_CENTER, if g.sticky { "Прилипала" } else { "Свободно" }, FontId::proportional(13.0), a(if over { 240.0 } else { 190.0 }));
+    }
     for i in order {
         let card = &s.cards[i];
         let Some(mut r) = g.shown.get(&card.address).copied() else { continue };
@@ -1417,8 +1462,22 @@ pub(super) fn draw(
             }
             p.galley(at + vec2(indent, 0.0), galley, Color32::WHITE);
         }
+        // The edges in hand, or under the mouse.
+        let held = match g.drag.as_ref().map(|d| d.kind) {
+            Some(GKind::Size(j, e)) => Some((j, e)),
+            Some(_) => None,
+            None => g.edge.filter(|_| browsing),
+        };
+        if let Some((_, [le, te, re, be])) = held.filter(|h| h.0 == i) {
+            let (r, st) = (rp.shrink(1.0), Stroke::new(4.0, accent));
+            for (on, a, b) in [(le, r.left_top(), r.left_bottom()), (te, r.left_top(), r.right_top()), (re, r.right_top(), r.right_bottom()), (be, r.left_bottom(), r.right_bottom())] {
+                if on {
+                    p.line_segment([a, b], st);
+                }
+            }
+        }
         // The mouse over a card: its close button.
-        if browsing && g.hover == Some(Spot::Win(i)) && g.drag.is_none() {
+        if browsing && g.hover == Some(Spot::Win(i)) && g.drag.is_none() && g.carry.is_none() {
             let b = pt(close_box(r, z, map), z);
             let over = g.mouse.is_some_and(|(x, y)| close_box(r, z, map).contains(pos2(x, y)));
             p.circle_filled(b.center(), b.width() / 2.0, if over { Color32::from_rgb(210, 60, 60) } else { Color32::from_rgba_unmultiplied(20, 20, 26, 230) });
@@ -1449,9 +1508,9 @@ pub(super) fn draw(
         } else if map && s.by == By::Fingers {
             "2 или 4 пальца: к окну в ту сторону    развести: открыть    щипок: назад    3 пальца: столы"
         } else if map && s.by == By::Mouse {
-            "щелчок: открыть, мимо — назад    тащить окно: на другое место или стол    два пальца: по карте, развести — к окну    средняя кнопка: закрыть"
+            "щелчок: открыть, мимо — назад    тащить: на другое место или стол, за край — размер    два пальца: по карте, развести — к окну    средняя кнопка: закрыть"
         } else if map && s.by == By::Keys {
-            "стрелки: по карте    Enter открыть    Esc назад    Del закрыть    Пробел переставить    PgUp PgDn столы"
+            "стрелки: по карте    Enter открыть    Esc назад    Del закрыть    Пробел переставить    PgUp PgDn столы    M свободно или прилипала"
         } else if map {
             "A открыть    B назад    Y закрыть    X переставить    LB RB столы    касание: открыть, перетащить"
         } else if s.by == By::Mouse {

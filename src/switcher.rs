@@ -130,6 +130,8 @@ pub struct GridOpen {
     pub tidy: bool,
     /// The canvas (the setting) is on.
     pub canvas: bool,
+    /// Its windows keep together.
+    pub sticky: bool,
     /// The desks that are one, as they lie.
     pub planes: HashMap<i64, map::Plane>,
 }
@@ -162,6 +164,8 @@ pub enum Cmd {
     Cancel,
     /// The windows' places now: one was closed or moved, others grew.
     Places(Open),
+    /// The answer to `Reply::Try` and `Reply::Size`: where each would be.
+    Parted { ws: i64, address: String, all: HashMap<String, Rect> },
     /// The daemon switched the workspace under us: go away now.
     Hide,
 }
@@ -234,9 +238,15 @@ pub enum Reply {
     CloseApp { address: String },
     /// A window was carried to another workspace.
     MoveTo { address: String, ws: i64, monitor: Option<String> },
-    /// Put down on a desk's map: in this cell, a floating one with its corner
-    /// there.
-    Put { address: String, ws: i64, cell: (i32, i32), at: (f32, f32) },
+    /// Put down on a desk's map, its corner there.
+    Put { address: String, ws: i64, at: (f32, f32) },
+    /// Held there: how would the others lie? `Cmd::Parted` tells.
+    Try { address: String, ws: i64, at: (f32, f32) },
+    /// Its edges (left, top, right, bottom) taken there on the map, drawn
+    /// from as far as `reach` to what goes well; `done`: let go.
+    Size { address: String, ws: i64, to: [Option<f32>; 4], reach: f32, done: bool },
+    /// The canvas's windows are to keep together, or each to stay.
+    Mode(bool),
     /// Back where we were; the overlay is already gone.
     Cancelled,
 }
@@ -652,12 +662,17 @@ impl Ui {
                     return;
                 }
                 if let (Some(g), Some(n)) = (&mut s.grid, now.grid) {
-                    g.planes = n.planes;
+                    (g.planes, g.sticky) = (n.planes, n.sticky);
                 }
                 for w in s.cards.iter_mut().flat_map(|c| &mut c.windows) {
                     if let Some(n) = now.cards.iter().flat_map(|c| &c.windows).find(|n| n.stable_id == w.stable_id) {
                         (w.at, w.size) = (n.at, n.size);
                     }
+                }
+            }
+            Cmd::Parted { ws, address, all } => {
+                if let Some(g) = self.shown.as_mut().and_then(|s| s.grid.as_mut()) {
+                    g.parted(ws, &address, all);
                 }
             }
             Cmd::Hide => {

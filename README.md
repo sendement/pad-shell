@@ -13,9 +13,11 @@ work too. Written in Rust.
 - **Sticks** as a mouse, a finger on the touchscreen, or scrolling.
 - **Touchpad**: three and four fingers move between workspaces, open the switcher,
   the apps and the control panel, all along with the hand. Each can be changed.
-- **An endless canvas** (a trial, off by default, PC profile): windows lie beside
-  and below each other, the screen moves over them with four fingers; pinched,
-  they show a map of it all, live, to go over, rearrange and dive back from.
+- **An endless canvas** (a trial, off by default, PC profile): windows of any size
+  lie beside and below each other, the screen moves over them with four fingers;
+  pinched, they show a map of it all, live, to go over, rearrange and dive back
+  from. Either each window stays where it was put, or they keep together in an
+  island and make way for one another.
 - **By keyboard or mouse alone** just as well; sets of hotkeys to choose from.
 - An on-screen keyboard, a control panel, docks, notifications, a lock opened by a
   code of gamepad buttons, a finger or the password, which sudo takes too.

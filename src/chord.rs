@@ -126,6 +126,8 @@ pub enum Action {
     /// So many percent up or down.
     Level(crate::quick::Level, i8),
     FloatToggle,
+    /// The canvas: windows keep together, or stay where they are.
+    CanvasMode,
     Close,
     Osk,
     PointerMode,

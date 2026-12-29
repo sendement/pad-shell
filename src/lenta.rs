@@ -473,8 +473,16 @@ fn windows_page(l: &Lang) -> Value {
     })];
     items.extend([
         json!({ "type": "toggle", "id": "pc_canvas", "label": l.t("Endless canvas (PC, a trial)", "Бесконечный холст (ПК, проба)"), "value": cfg.pc_canvas,
-                "hint": l.t("Each workspace goes on in all directions, a window a screen. Four fingers move over it, pinched they show its map, Super + arrows go from window to window, with Shift they carry one along",
-                            "Каждый стол продолжается во все стороны, окно — на весь экран. Четыре пальца двигают экран, щипок показывает карту, Super + стрелки ведут от окна к окну, с Shift переносят окно") }),
+                "hint": l.t("Each workspace goes on in all directions, windows of any size lie on it. Four fingers move over it, pinched they show its map; a window's edge makes it bigger or smaller, Super + arrows go from window to window, with Shift they carry one along",
+                            "Каждый стол продолжается во все стороны, окна на нём любого размера. Четыре пальца двигают экран, щипок показывает карту, за край окна меняется размер, Super + стрелки ведут от окна к окну, с Shift переносят окно") }),
+        json!({ "type": "choice", "id": "pc_canvas_sticky", "label": l.t("Windows on the canvas", "Окна на холсте"),
+                "value": if cfg.pc_canvas_sticky { "sticky" } else { "free" },
+                "options": [
+                    { "value": "free", "label": l.t("Free: each stays where it was put", "Свободно: каждое там, где положили") },
+                    { "value": "sticky", "label": l.t("Sticky: they keep together", "Прилипала: держатся вместе") },
+                ],
+                "hint": l.t("Sticky: windows gather round their middle, a new one goes by the one it was opened from, the others make way. Also Super + Alt + C, or M on the map",
+                            "Прилипала: окна собираются вокруг общей середины, новое встаёт рядом с тем, из которого открыто, остальные расступаются. Также Super + Alt + C или M на карте") }),
         json!({ "type": "header", "text": l.t("Workspaces of the PC profile", "Рабочие столы в профиле ПК") }),
         json!({ "type": "toggle", "id": "desks_tidy", "label": l.t("Remove empty ones", "Удалять пустые столы"), "value": cfg.desks_tidy,
                 "hint": l.t("An empty one goes when you leave it, those after it move up. Off: each keeps its number",
@@ -766,6 +774,11 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         }
         "pc_close_launcher" | "level_card" | "desks_tidy" | "desks_keep_last" | "pc_canvas" | "pc_resize" | "layout_per_window" | "anim" => {
             let r = config::set(id, toml_edit::value(v.as_bool().unwrap_or(true)));
+            crate::theme::apply_hypr();
+            r
+        }
+        "pc_canvas_sticky" => {
+            let r = config::set(id, toml_edit::value(v.as_str() == Some("sticky")));
             crate::theme::apply_hypr();
             r
         }

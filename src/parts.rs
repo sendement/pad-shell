@@ -9,10 +9,11 @@ use crate::hypr::lua_str;
 use std::path::{Path, PathBuf};
 
 /// Shipped as they are.
-const OURS: [(&str, &str); 6] = [
+const OURS: [(&str, &str); 7] = [
     ("shell/base.lua", include_str!("../hypr/shell/base.lua")),
     ("shell/rules.lua", include_str!("../hypr/shell/rules.lua")),
     ("shell/profiles.lua", include_str!("../hypr/shell/profiles.lua")),
+    ("shell/pack.lua", include_str!("../hypr/shell/pack.lua")),
     ("shell/canvas.lua", include_str!("../hypr/shell/canvas.lua")),
     ("shell/swipes.lua", include_str!("../hypr/shell/swipes.lua")),
     // Last: Hyprland looks at this one and reads the rest when it changes.

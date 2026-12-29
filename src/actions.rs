@@ -137,6 +137,14 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
             Ok(())
         }
         Action::Hud => crate::hud::flip(None),
+        Action::CanvasMode => {
+            // Where there is no canvas the key does nothing.
+            let cfg = crate::config::Config::load();
+            if cfg.pc_canvas {
+                canvas_mode(!cfg.pc_canvas_sticky).await?;
+            }
+            Ok(())
+        }
         Action::FloatToggle => h.dispatch("hl.dsp.window.float({ action = \"toggle\" })").await,
         Action::Close => {
             let w = h.json("activewindow").await?;
@@ -346,6 +354,16 @@ fn label(a: Action) -> &'static str {
 
 /// Next/previous workspace on the focused monitor (those the dock shows),
 /// wrapping around from the last to the first.
+/// The canvas's windows keep together, or each stays where it was put.
+pub async fn canvas_mode(sticky: bool) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        crate::config::set("pc_canvas_sticky", toml_edit::value(sticky))?;
+        crate::theme::apply_hypr();
+        anyhow::Ok(())
+    })
+    .await?
+}
+
 /// The canvas does it where it is on (hypr/shell/canvas.lua), else Hyprland.
 async fn on_canvas(h: &mut Hypr, there: &str, else_: &str) -> Result<()> {
     h.eval(&format!("if not (padshell and padshell.canvas and padshell.canvas.{there}) then hl.dispatch({else_}) end")).await
@@ -613,7 +631,7 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
             current = cards.iter().position(|c| c.ws == cur).unwrap_or(usize::MAX);
         }
         let ui = crate::screen::ui(mon, &crate::config::Config::load(), "");
-        return Ok(Open { output, screen, cards, current, ui, grid: Some(crate::switcher::GridOpen { cur, taken, mons: desk_mons, on, empty: empty.iter().map(|e| e.0).collect(), tidy, canvas, planes }) });
+        return Ok(Open { output, screen, cards, current, ui, grid: Some(crate::switcher::GridOpen { cur, taken, mons: desk_mons, on, empty: empty.iter().map(|e| e.0).collect(), tidy, canvas, sticky: cfg.pc_canvas_sticky, planes }) });
     }
     for w in wss {
         let ws = w["id"].as_i64().unwrap_or(0);

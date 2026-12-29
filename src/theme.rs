@@ -387,7 +387,7 @@ pub fn apply_hypr() {
          hl.config({{ general = {{ col = {{ active_border = \"{border}\" }} }} }}); \
          if padshell then padshell.pc_close_launcher = {close}; padshell.layout_per_window = {layouts} end; \
          if padshell and padshell.desks then padshell.desks({tidy}, {keep_last}) end; \
-         if padshell and padshell.canvas then padshell.canvas.set({canvas}) end; \
+         if padshell and padshell.canvas then padshell.canvas.set({canvas}, {sticky}) end; \
          if padshell and padshell.pc_look then \
          padshell.pc_look.rounding = {rounding}; padshell.pc_look.border_size = {border_size}; padshell.pc_look.shadow = {shadow}; \
          padshell.pc_look.inactive_opacity = {inactive}; padshell.pc_look.dim = {dim}; \
@@ -403,6 +403,7 @@ pub fn apply_hypr() {
         tidy = cfg.desks_tidy,
         keep_last = cfg.desks_keep_last,
         canvas = cfg.pc_canvas,
+        sticky = cfg.pc_canvas_sticky,
         gaps = [("gaps_in", cfg.pc_gaps_in), ("gaps_out", cfg.pc_gaps_out)]
             .iter()
             .filter(|g| g.1 >= 0)

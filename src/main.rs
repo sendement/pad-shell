@@ -863,10 +863,12 @@ async fn main() -> anyhow::Result<()> {
             }
             r = replies.recv() => {
                 let Some(r) = r else { break };
-                log::debug!("switcher: {r:?}");
+                if !matches!(r, Reply::Try { .. } | Reply::Size { done: false, .. }) {
+                    log::debug!("switcher: {r:?}");
+                }
                 // The others take its place: told once it is gone, and once
                 // more for a slow one.
-                if matches!(r, Reply::CloseApp { .. } | Reply::MoveTo { .. } | Reply::Put { .. }) {
+                if matches!(r, Reply::CloseApp { .. } | Reply::MoveTo { .. } | Reply::Put { .. } | Reply::Size { done: true, .. } | Reply::Mode(_)) {
                     let ui = ui.clone();
                     tokio::spawn(async move {
                         for wait in [150, 600] {
@@ -932,8 +934,34 @@ async fn main() -> anyhow::Result<()> {
                             input.pass().await;
                         }
                     }
-                    Reply::Put { address, ws, cell: (x, y), at } => {
-                        let lua = format!("padshell.canvas.put({}, {ws}, {x}, {y}, {:.1}, {:.1})", hypr::lua_str(&address), at.0, at.1);
+                    Reply::Try { address, ws, at } => {
+                        match hypr.ask(&format!("padshell.canvas.try({}, {ws}, {:.1}, {:.1})", hypr::lua_str(&address), at.0, at.1)).await {
+                            Ok(t) => {
+                                let _ = ui.send(Cmd::Parted { ws, address, all: switcher::map::parted(&t) });
+                            }
+                            Err(e) => log::warn!("canvas: {e:#}"),
+                        }
+                    }
+                    Reply::Size { address, ws, to, reach, done } => {
+                        let e: String = ["l", "t", "r", "b"].iter().zip(to).filter_map(|(k, v)| Some(format!("{k} = {:.1}, ", v?))).collect();
+                        match hypr.ask(&format!("padshell.canvas.size({}, {ws}, {{ {e} }}, {reach:.1}, {done})", hypr::lua_str(&address))).await {
+                            Ok(t) if !done => {
+                                let _ = ui.send(Cmd::Parted { ws, address, all: switcher::map::parted(&t) });
+                            }
+                            Ok(_) => {}
+                            Err(e) => log::warn!("canvas: {e:#}"),
+                        }
+                    }
+                    Reply::Mode(sticky) => {
+                        if let Err(e) = actions::canvas_mode(sticky).await {
+                            log::warn!("canvas: {e:#}");
+                        }
+                        if let Ok(now) = actions::switcher_cards(&mut hypr).await {
+                            let _ = ui.send(Cmd::Places(now));
+                        }
+                    }
+                    Reply::Put { address, ws, at } => {
+                        let lua = format!("padshell.canvas.put({}, {ws}, {:.1}, {:.1})", hypr::lua_str(&address), at.0, at.1);
                         if let Err(e) = hypr.eval(&lua).await {
                             log::warn!("put {address} on {ws}: {e:#}");
                         }

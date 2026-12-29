@@ -1,93 +1,65 @@
 -- The canvas (a setting of the PC profile): each workspace is an endless
--- plane of cells as big as the screen, the screen looks at it from above.
--- A cell holds a window or several side by side; a new one gets a cell of its
--- own by the one looked at, the others stay where they are.
+-- plane, the screen looks at it from above. Windows of any size lie on it,
+-- none over another. Free: each stays where it was put. Sticky: they keep
+-- together in an island, a new one goes by the one it was opened from and the
+-- others make way. Where to: pack.lua.
 --
 -- A layout of Hyprland's own kind, put on the PC profile's monitors by a
 -- workspace rule: the windows are really there, beyond the screen's edges.
 
 local P = padshell
-P.canvas = P.canvas or { on = false, desks = {}, rules = {} }
+P.canvas = P.canvas or { on = false, sticky = false, desks = {}, rules = {}, sizes = {}, known = {} }
 local C = P.canvas
+local K = P.pack
 local LAYOUT = "canvas"
 
--- A cell more than there are windows, that far the screen goes.
-local BEYOND = 1
+-- How dear it is for the others to move as a window comes, goes or is put
+-- elsewhere, and while one is made bigger or smaller.
+local CALM, CALMER = 0.9, 4
+-- An edge so near (px) to a size that goes well is drawn to it; a window put
+-- down so near to another, to its side.
+local DRAW, NEAR = 28, 70
+local SMALLEST = { w = 240, h = 160 }
 -- px of the touchpad for a screen's width, as Hyprland's own workspace swipe,
 -- and for its height.
 local WAY, WAY_UP = 300, 220
--- Let go faster than this (px of the touchpad a ms) it goes on to a cell;
--- so near a cell (of the screen) it is drawn to it.
-local FAST, DRAWN = 0.35, 0.12
+-- Let go faster than this (px of the touchpad a ms) it goes on to a window;
+-- a window's side so near the screen's (of the screen) is drawn to it.
+local FAST, DRAWN = 0.35, 0.08
 -- Where floating windows wait that would show on another monitor.
 local AWAY = -20000
 
 ---------------------------------------------------------------- what is where
 
--- A workspace's: where the screen is (px), the cells { x, y, wins = {
--- addresses }, r = { shares } }, floating windows put away, those that left
--- the tiles and may be back.
+-- A workspace's: where the screen is (px), the tiles { a = address, x, y, w,
+-- h }, floating windows put away, those that left the tiles and may be back.
 local function desk(id)
     local d = C.desks[id]
     if not d then
-        d = { cam = { x = 0, y = 0 }, cells = {}, parked = {}, left = {} }
+        d = { cam = { x = 0, y = 0 }, tiles = {}, parked = {}, left = {} }
         C.desks[id] = d
     end
     return d
 end
 
-local function cell_at(d, x, y)
-    for _, c in ipairs(d.cells) do
-        if c.x == x and c.y == y then return c end
+local function tile_of(d, address)
+    for i, r in ipairs(d.tiles) do
+        if r.a == address then return r, i end
     end
-end
-
-local function cell_of(d, address)
-    for _, c in ipairs(d.cells) do
-        for i, a in ipairs(c.wins) do
-            if a == address then return c, i end
-        end
-    end
-end
-
-local function put_in(d, address, x, y, first)
-    local c = cell_at(d, x, y)
-    if not c then
-        c = { x = x, y = y, wins = {}, r = {} }
-        d.cells[#d.cells + 1] = c
-    end
-    table.insert(c.wins, first and 1 or #c.wins + 1, address)
 end
 
 local function take_out(d, address)
-    local c, i = cell_of(d, address)
-    if not c then return end
-    table.remove(c.wins, i)
-    if #c.wins == 0 then
-        for n, o in ipairs(d.cells) do
-            if o == c then table.remove(d.cells, n) break end
-        end
-    end
+    local r, i = tile_of(d, address)
+    if r then table.remove(d.tiles, i) end
+    return r
 end
 
--- The free cell nearest to this one: to the right rather than below, then to
--- the left, then above.
-local function free_near(d, x, y)
-    if not cell_at(d, x, y) then return x, y end
-    local best, bx, by
-    for r = 1, 40 do
-        for dy = -r, r do
-            for dx = -r, r do
-                if math.max(math.abs(dx), math.abs(dy)) == r and not cell_at(d, x + dx, y + dy) then
-                    local side = (dy == 0 and dx > 0) and 0 or (dx == 0 and dy > 0) and 1 or (dy == 0) and 2 or (dx == 0) and 3 or 4
-                    local far = (math.abs(dx) + math.abs(dy)) * 10 + side
-                    if not best or far < best then best, bx, by = far, x + dx, y + dy end
-                end
-            end
-        end
-        if best then return bx, by end
+local function without(all, address)
+    local out = {}
+    for _, r in ipairs(all) do
+        if r.a ~= address then out[#out + 1] = r end
     end
-    return x, y
+    return out
 end
 
 -- A monitor's size as windows see it.
@@ -118,21 +90,8 @@ local function save()
     local out = {}
     for id, d in pairs(C.desks) do
         out[#out + 1] = string.format("cam %d %.1f %.1f", id, d.cam.x, d.cam.y)
-        for _, c in ipairs(d.cells) do
-            for _, a in ipairs(c.wins) do out[#out + 1] = string.format("win %d %d %d %s", id, c.x, c.y, a) end
-            for i, r in pairs(c.r) do out[#out + 1] = string.format("part %d %d %d %d %.4f", id, c.x, c.y, i, r) end
-        end
-        -- For the map (src/switcher/map.rs): the room of a cell, each tile's
-        -- place on the plane.
-        if d.area and d.sw then
-            local a = d.area
-            out[#out + 1] = string.format("area %d %.1f %.1f %.1f %.1f", id, a.x, a.y, a.w, a.h)
-            for _, c in ipairs(d.cells) do
-                for i, b in ipairs(C.tiles(c, a.w, a.h)) do
-                    out[#out + 1] = string.format("tile %d %d %d %.1f %.1f %.1f %.1f %s", id, c.x, c.y, a.x + c.x * d.sw + b.x, a.y + c.y * d.sh + b.y, b.w, b.h, c.wins[i])
-                end
-            end
-        end
+        if d.room then out[#out + 1] = string.format("room %d %.1f %.1f %.1f %.1f %.1f", id, d.room.x, d.room.y, d.room.w, d.room.h, d.room.g) end
+        for _, r in ipairs(d.tiles) do out[#out + 1] = string.format("tile %d %.1f %.1f %.1f %.1f %s", id, r.x, r.y, r.w, r.h, r.a) end
         for a, p in pairs(d.parked) do out[#out + 1] = string.format("away %d %.1f %.1f %s", id, p.x, p.y, a) end
     end
     local f = io.open(file, "w")
@@ -157,24 +116,56 @@ local function load_kept()
         for s in line:gmatch("%S+") do v[#v + 1] = s end
         local id = tonumber(v[2])
         if id and v[4] then
-            local d, x, y = desk(math.floor(id)), tonumber(v[3]), tonumber(v[4])
+            local d, n = desk(math.floor(id)), {}
+            for i = 3, #v do n[i] = tonumber(v[i]) end
             if v[1] == "cam" then
-                d.cam = { x = x, y = y }
-            elseif v[1] == "win" and v[5] then
-                put_in(d, v[5], math.floor(x), math.floor(y))
-            elseif v[1] == "part" and v[6] then
-                local c = cell_at(d, math.floor(x), math.floor(y))
-                if c then c.r[math.floor(tonumber(v[5]))] = tonumber(v[6]) end
+                d.cam = { x = n[3], y = n[4] }
+            elseif v[1] == "room" and n[7] then
+                d.room = { x = n[3], y = n[4], w = n[5], h = n[6], g = n[7] }
+            elseif v[1] == "tile" and (#v == 7 or #v == 9) then
+                -- (Nine words: of the time there were cells.)
+                local i = #v - 4
+                d.tiles[#d.tiles + 1] = { a = v[#v], x = n[i], y = n[i + 1], w = n[i + 2], h = n[i + 3] }
+                C.known[v[#v]] = { w = n[i + 2], h = n[i + 3] }
             elseif v[1] == "away" and v[5] then
-                d.parked[v[5]] = { x = x, y = y }
+                d.parked[v[5]] = { x = n[3], y = n[4] }
             end
         end
     end
     f:close()
 end
+
+-- The sizes programs were given by hand, of the screen's room: kept for good.
+local sizes = (os.getenv("XDG_STATE_HOME") or (os.getenv("HOME") or "") .. "/.local/state") .. "/pad-shell/canvas-sizes"
+local function load_sizes()
+    local f = io.open(sizes, "r")
+    if not f then return end
+    for line in f:lines() do
+        local w, h, class = line:match("^(%S+) (%S+) (.+)$")
+        w, h = tonumber(w), tonumber(h)
+        if w and h then C.sizes[class] = { w = w, h = h } end
+    end
+    f:close()
+end
+
+-- Window `address` has the size its program is to have from now on.
+local function remember(d, address)
+    local r, w = tile_of(d, address), find(address)
+    if not r then return end
+    C.known[address] = { w = r.w, h = r.h }
+    local class, o = w and w.class or "", d.room
+    if class == "" or class:find("\n") or not o then return end
+    C.sizes[class] = { w = (r.w + o.g) / (o.w + o.g), h = (r.h + o.g) / (o.h + o.g) }
+    local f = io.open(sizes, "w")
+    if not f then return end
+    for c, s in pairs(C.sizes) do f:write(string.format("%.4f %.4f %s\n", s.w, s.h, c)) end
+    f:close()
+end
+
 if not C.read then
     C.read = true
     pcall(load_kept)
+    pcall(load_sizes)
 end
 
 ---------------------------------------------------------------- the layout
@@ -185,38 +176,104 @@ local function sides(v)
     return { l = v, t = v, r = v, b = v }
 end
 
--- The windows of a cell in the room of one screen, the usual tiles: the first
--- beside the rest, those the same the other way, and so on.
-local function tiles(c, w, h)
+-- What windows have of the screen, and the gap between two.
+local function room_of(a, m)
     local g, o = sides(hl.get_config("general.gaps_in")), sides(hl.get_config("general.gaps_out"))
-    local x, y = o.l, o.t
-    w, h = w - o.l - o.r, h - o.t - o.b
-    local out, n = {}, #c.wins
-    for i = 1, n do
-        if i == n then
-            out[i] = { x = x, y = y, w = w, h = h }
-        elseif i % 2 == 1 then
-            local a = (w - g.l - g.r) * (c.r[i] or 0.5)
-            out[i] = { x = x, y = y, w = a, h = h }
-            x, w = x + a + g.l + g.r, w - a - g.l - g.r
-        else
-            local a = (h - g.t - g.b) * (c.r[i] or 0.5)
-            out[i] = { x = x, y = y, w = w, h = a }
-            y, h = y + a + g.t + g.b, h - a - g.t - g.b
-        end
-    end
-    return out
+    return { x = a.x - (m and m.x or 0) + o.l, y = a.y - (m and m.y or 0) + o.t, w = a.w - o.l - o.r, h = a.h - o.t - o.b, g = g.l + g.r }
 end
 
-C.tiles = tiles
+-- The room is another (a dock, the gaps, another monitor): what filled half
+-- of it still does.
+local function fit(d, new)
+    local old = d.room
+    d.room = new
+    if not old or (old.x == new.x and old.y == new.y and old.w == new.w and old.h == new.h and old.g == new.g) then return end
+    local kx, ky = (new.w + new.g) / (old.w + old.g), (new.h + new.g) / (old.h + old.g)
+    for _, r in ipairs(d.tiles) do
+        r.x, r.w = new.x + (r.x - old.x) * kx, (r.w + old.g) * kx - new.g
+        r.y, r.h = new.y + (r.y - old.y) * ky, (r.h + old.g) * ky - new.g
+        C.known[r.a] = { w = r.w, h = r.h }
+    end
+    d.cam = { x = d.cam.x * kx, y = d.cam.y * ky }
+end
 
--- One that was tiled here, floated or was dragged, and is back: to the cell
--- under the pointer that holds it, or under its middle.
-local function back_to(d, w, m, sw, sh)
-    local x, y = w.at.x + w.size.x / 2, w.at.y + w.size.y / 2
-    local p = hl.get_cursor_pos()
-    if p and p.x >= w.at.x and p.x < w.at.x + w.size.x and p.y >= w.at.y and p.y < w.at.y + w.size.y then x, y = p.x, p.y end
-    return math.floor((x - m.x + d.cam.x) / sw), math.floor((y - m.y + d.cam.y) / sh)
+-- The others keep the order they were in: Hyprland's is of no matter.
+local function set(d, all) d.tiles = all end
+
+-- `r` held at its place among `others`: where all of them go. The first of
+-- them is `r`.
+local function arranged(d, r, others)
+    local g = d.room.g
+    if #others == 0 then return { r } end
+    if not C.sticky then
+        r.x, r.y = K.drawn(r, others, g, NEAR)
+        r.x, r.y = K.spare(r, others, g)
+        return { r, table.unpack(others) }
+    end
+    r.x, r.y = K.slot(r, others, g)
+    local cx, cy = K.middle(others)
+    return K.island({ r, table.unpack(others) }, g, CALM, cx, cy)
+end
+
+-- One is gone: the rest closes up.
+local function close_up(d)
+    if C.sticky and d.room and #d.tiles > 0 then set(d, K.island(K.from_middle(d.tiles), d.room.g, CALM)) end
+end
+
+-- How big a new one is: as its program was left last, else half of the
+-- screen, all of a small or a tall one.
+local function first_size(d, w)
+    local o, s = d.room, C.sizes[w.class or ""]
+    if s then return math.max((o.w + o.g) * s.w - o.g, SMALLEST.w), math.max((o.h + o.g) * s.h - o.g, SMALLEST.h) end
+    if o.w < 1100 then return o.w, o.h end
+    if o.w < o.h then return o.w, (o.h - o.g) / 2 end
+    return (o.w - o.g) / 2, o.h
+end
+
+-- The tile a new one is opened from: the one in focus till now.
+local function parent(d, address)
+    local r = d.now ~= address and tile_of(d, d.now) or tile_of(d, d.was)
+    if r then return r end
+    local o, best = d.room, nil
+    local x, y = d.cam.x + o.x + o.w / 2, d.cam.y + o.y + o.h / 2
+    for _, q in ipairs(d.tiles) do
+        local far = math.abs(q.x + q.w / 2 - x) + math.abs(q.y + q.h / 2 - y)
+        if not best or far < best then r, best = q, far end
+    end
+    return r
+end
+
+local function add(d, w, m)
+    local address, o = w.address, d.room
+    local known, want, left = C.known[address], d.want and d.want[address], d.left[address]
+    local r = { a = address }
+    if known then r.w, r.h = known.w, known.h else r.w, r.h = first_size(d, w) end
+    if want then
+        d.want[address] = nil
+        r.x, r.y = want.x, want.y
+        set(d, arranged(d, r, d.tiles))
+    elseif left and m then
+        -- Floated or dragged, and back: where it is held now.
+        r.x = w.at.x + w.size.x / 2 - m.x + d.cam.x - r.w / 2
+        r.y = w.at.y + w.size.y / 2 - m.y + d.cam.y - r.h / 2
+        local h = C.haul
+        set(d, arranged(d, r, h and h.a == address and h.d == d and h.others or d.tiles))
+    elseif #d.tiles == 0 then
+        r.x, r.y = o.x, o.y
+        d.cam = { x = -(o.w - r.w) / 2, y = -(o.h - r.h) / 2 }
+        set(d, { r })
+    else
+        local p = parent(d, address)
+        r.x, r.y = K.child(r.w, r.h, p, d.tiles, o.g, not C.sticky)
+        if C.sticky then
+            local cx, cy = K.middle(d.tiles)
+            set(d, K.island({ r, p, table.unpack(without(d.tiles, p.a)) }, o.g, CALM, cx, cy, 2))
+        else
+            d.tiles[#d.tiles + 1] = r
+        end
+    end
+    d.left[address] = nil
+    C.known[address] = { w = r.w, h = r.h }
 end
 
 -- While the map is up those out of sight wait in a corner of the screen,
@@ -252,55 +309,50 @@ local function lay(ctx)
     local d = desk(id)
     local sw, sh = a.w, a.h
     if m then sw, sh = size(m) end
-    d.sw, d.sh = sw, sh
-    d.area = { x = m and a.x - m.x or 0, y = m and a.y - m.y or 0, w = a.w, h = a.h }
+    fit(d, room_of(a, m))
     local here = {}
     for _, t in ipairs(ctx.targets) do
         if t.window then here[t.window.address] = t end
     end
     -- Gone, or no longer a tile.
     -- (Told of one by one when the config is read again: one still tiled
-    -- on this workspace keeps its cell.)
-    for i = #d.cells, 1, -1 do
-        for _, address in ipairs({ table.unpack(d.cells[i].wins) }) do
-            local w = not here[address] and find(address)
-            if not here[address] and not (w and w.mapped and not w.floating and w.workspace and w.workspace.id == id) then
-                take_out(d, address)
-                d.left[address] = w and w.mapped and w.floating or nil
-            end
+    -- on this workspace keeps its place.)
+    local gone
+    for i = #d.tiles, 1, -1 do
+        local address = d.tiles[i].a
+        local w = not here[address] and find(address)
+        if not here[address] and not (w and w.mapped and not w.floating and w.workspace and w.workspace.id == id) then
+            local r = take_out(d, address)
+            d.left[address] = w and w.mapped and w.floating or nil
+            -- (Taken by the mouse, maybe: `haul`.)
+            if d.left[address] then C.loose = { d = d, a = address, r = r, others = { table.unpack(d.tiles) } } end
+            gone = true
         end
     end
-    if #d.cells == 0 then d.cam = { x = 0, y = 0 } end
+    if gone then
+        close_up(d)
+        save_soon()
+    end
     for _, t in ipairs(ctx.targets) do
         local w = t.window
-        if w and not cell_of(d, w.address) then
-            local want = d.want and d.want[w.address]
-            if want then
-                d.want[w.address] = nil
-                put_in(d, w.address, want.x, want.y)
-            elseif d.left[w.address] and m then
-                put_in(d, w.address, back_to(d, w, m, sw, sh))
-            else
-                put_in(d, w.address, free_near(d, round(d.cam.x / sw), round(d.cam.y / sh)))
-            end
-            d.left[w.address] = nil
+        if w and not tile_of(d, w.address) then
+            add(d, w, m)
             save_soon()
             -- A floating one made a tile keeps the focus: nothing tells of it.
             local address = w.address
             hl.timer(function()
                 local now = hl.get_active_window()
-                if now and now.address == address then C.show(address, false) end
+                if now and now.address == address then C.show(address, true) end
             end, { timeout = 1, type = "oneshot" })
         end
     end
-    for _, c in ipairs(d.cells) do
-        for i, b in ipairs(tiles(c, a.w, a.h)) do
-            local t = here[c.wins[i]]
-            if t then
-                local x, y = a.x + c.x * sw - d.cam.x + b.x, a.y + c.y * sh - d.cam.y + b.y
-                if C.mapped and m and (x >= m.x + sw or y >= m.y + sh or x + b.w <= m.x or y + b.h <= m.y) then x, y = corner(m, b.w, b.h) end
-                t:place({ x = x, y = y, w = b.w, h = b.h })
-            end
+    local mx, my = m and m.x or 0, m and m.y or 0
+    for _, r in ipairs(d.tiles) do
+        local t = here[r.a]
+        if t then
+            local x, y = mx + r.x - d.cam.x, my + r.y - d.cam.y
+            if C.mapped and m and (x >= mx + sw or y >= my + sh or x + r.w <= mx or y + r.h <= my) then x, y = corner(m, r.w, r.h) end
+            t:place({ x = x, y = y, w = r.w, h = r.h })
         end
     end
 end
@@ -444,13 +496,14 @@ local function lost(on)
     C.lost = on or nil
 end
 
--- The screen came to rest: the focus to what is on it.
-local function settle(d, m, ws)
+-- The screen came to rest: the focus to what is on it, `want` if it was
+-- meant.
+local function settle(d, m, ws, want)
     lost(false)
     local now = hl.get_active_window()
-    if now and now.workspace and now.workspace.id == ws.id and seen(now, m) >= 0.5 then return end
-    local best, much
-    for _, w in ipairs(windows(ws.id)) do
+    if not want and now and now.workspace and now.workspace.id == ws.id and seen(now, m) >= 0.5 then return end
+    local best, much = want and find(want), 2
+    for _, w in ipairs(best and {} or windows(ws.id)) do
         local s = w.mapped and not w.hidden and seen(w, m) or 0
         if s > 0.05 and (not best or s > much + 0.02 or (s > much - 0.02 and w.focus_history_id < best.focus_history_id)) then best, much = w, s end
     end
@@ -463,27 +516,33 @@ local function settle(d, m, ws)
     if at then hl.dispatch(hl.dsp.cursor.move({ x = at.x, y = at.y })) end
 end
 
+-- Where the screen has to be to have all of `r` in it, from `cam` no further
+-- than need be; of one that is too big its beginning. (map.rs: `reveal`.)
+local function reveal(d, r, cam)
+    local o = d.room
+    local function way(at, long, from, have, now)
+        local lo, hi = at + long - from - have, at - from
+        if lo > hi then return hi end
+        return math.max(lo, math.min(hi, now))
+    end
+    return way(r.x, r.w, o.x, o.w, cam.x), way(r.y, r.h, o.y, o.h, cam.y)
+end
+
 -- To a window of this plane.
 local function show_at(d, m, ws, w, sure)
-    local sw, sh = size(m)
-    local address = w.address
-    local c = cell_of(d, address)
-    if c then
-        if not sure and seen(w, m) >= 0.5 then return end
-        return fly(d, m, ws, c.x * sw, c.y * sh)
-    end
-    if not w.floating then return end
-    local p = d.parked[address]
-    if not p and seen(w, m) >= 0.5 then return end
-    local x, y = p and p.x or w.at.x + d.cam.x, p and p.y or w.at.y + d.cam.y
-    fly(d, m, ws, math.floor((x + w.size.x / 2 - m.x) / sw) * sw, math.floor((y + w.size.y / 2 - m.y) / sh) * sh)
+    if not d.room then return end
+    local r, p = tile_of(d, w.address), d.parked[w.address]
+    if not r and not w.floating then return end
+    if not p and seen(w, m) >= 0.5 and not (sure and r) then return end
+    r = r or { x = (p and p.x or w.at.x + d.cam.x) - m.x, y = (p and p.y or w.at.y + d.cam.y) - m.y, w = w.size.x, h = w.size.y }
+    fly(d, m, ws, reveal(d, r, d.cam))
 end
 
 -- The screen to this window; `sure`: also if it is in sight, but askew.
 show = function(address, sure)
     local w = find(address)
     local d, m, ws = here(w and w.workspace and w.workspace.monitor)
-    if not d or C.riding or C.mapped or w.workspace.id ~= ws.id or w.pinned then return end
+    if not d or C.riding or C.mapped or C.haul or C.grab or w.workspace.id ~= ws.id or w.pinned then return end
     lost(false)
     -- Hyprland puts the pointer on what it gives the focus to: beyond the
     -- edge that may be another monitor.
@@ -529,9 +588,12 @@ end
 -- Hyprland's reasons for a focus: the pointer came over it (1), a click (16):
 -- it is in sight, nothing moves. Keys and `focus` (2, 4): right to it.
 local function on_active(w, why)
-    if not C.on or not w or C.riding or C.mapped then return end
-    local ok, address = pcall(function() return w.address end)
-    if not ok or not address or address == C.quiet then return end
+    if not C.on or not w then return end
+    local ok, address, id = pcall(function() return w.address, w.workspace and w.workspace.id end)
+    if not ok or not address then return end
+    local d = id and C.desks[id]
+    if d and d.now ~= address then d.was, d.now = d.now, address end
+    if C.riding or C.mapped or C.grab or C.haul or address == C.quiet then return end
     why = tonumber(why) or 0
     if why & 17 ~= 0 then return lost(false) end
     -- Not from within Hyprland's own event.
@@ -571,35 +633,100 @@ local function relay(id)
     end
 end
 
--- A window put down on it: into the cell, a floating one with its corner
--- there (px of the plane, from the monitor's own).
-function C.put(address, id, x, y, fx, fy)
+-- A window at x, y of a plane: who is where then. (Its corner, px from the
+-- monitor's own; `others`: as they lie without it.)
+local function held_at(address, id, x, y)
+    local d, w = C.desks[id], find(address)
+    if not d or not d.room or not w then return end
+    local r, s = { a = address, x = x, y = y }, C.known[address]
+    if s then r.w, r.h = s.w, s.h else r.w, r.h = first_size(d, w) end
+    return arranged(d, r, without(d.tiles, address)), d, w
+end
+
+local function told(all)
+    local out = {}
+    for _, r in ipairs(all or {}) do out[#out + 1] = string.format("%s %.1f %.1f %.1f %.1f", r.a, r.x, r.y, r.w, r.h) end
+    return table.concat(out, ";")
+end
+
+-- For the map: how they would lie, nothing is done yet.
+function C.try(address, id, x, y) return told((held_at(address, id, x, y))) end
+
+-- A window put down on it, a floating one just there.
+function C.put(address, id, x, y)
     local w = find(address)
     local d = w and desk(id)
     if not d then return end
-    local there = w.workspace and w.workspace.id == id
-    if not w.floating then
-        if there then
-            take_out(d, address)
-            put_in(d, address, x, y)
-        else
-            d.want = d.want or {}
-            d.want[address] = { x = x, y = y }
-        end
-    end
-    if not there then hl.dispatch(hl.dsp.window.move({ workspace = id, window = "address:" .. address, follow = false })) end
+    local from = w.workspace and w.workspace.id
+    local there = from == id
     if w.floating then
+        if not there then hl.dispatch(hl.dsp.window.move({ workspace = id, window = "address:" .. address, follow = false })) end
         local ws = hl.get_workspace(id)
         local m = ws and ws.monitor
         if m then
             d.parked[address] = nil
-            move_to(address, fx + m.x - d.cam.x, fy + m.y - d.cam.y)
+            move_to(address, x + m.x - d.cam.x, y + m.y - d.cam.y)
             park_soon(id)
         end
+        if C.mapped then C.map(true) end
+    elseif there then
+        local all = held_at(address, id, x, y)
+        if all then set(d, all) end
+    else
+        d.want = d.want or {}
+        d.want[address] = { x = x, y = y }
+        hl.dispatch(hl.dsp.window.move({ workspace = id, window = "address:" .. address, follow = false }))
+        relay(from)
     end
     relay(id)
-    if w.floating and C.mapped then C.map(true) end
     save()
+end
+
+-- The edges of a tile elsewhere: `e` = { l = , t = , r = , b = } on the
+-- plane, those that move. `base`: how all lay before; `reach`: drawn from so
+-- far to what goes well.
+local function sized(d, address, base, e, reach)
+    local o, r, others = d.room, nil, {}
+    for _, q in ipairs(base) do
+        if q.a == address then r = K.copy(q) else others[#others + 1] = q end
+    end
+    if not r then return end
+    for _, n in ipairs({ "l", "r", "t", "b" }) do
+        local v = e[n]
+        if v then
+            local flat = n == "l" or n == "r"
+            if reach then v = K.stop(r, n, v, others, o.g, flat and o.w or o.h, reach) end
+            if not C.sticky then v = K.wall(r, n, v, others, o.g) end
+            if n == "l" then
+                v = math.min(v, r.x + r.w - SMALLEST.w)
+                r.x, r.w = v, r.x + r.w - v
+            elseif n == "r" then
+                r.w = math.max(v - r.x, SMALLEST.w)
+            elseif n == "t" then
+                v = math.min(v, r.y + r.h - SMALLEST.h)
+                r.y, r.h = v, r.y + r.h - v
+            else
+                r.h = math.max(v - r.y, SMALLEST.h)
+            end
+        end
+    end
+    if not C.sticky or #others == 0 then return { r, table.unpack(others) } end
+    local cx, cy = K.middle(base)
+    return K.island({ r, table.unpack(others) }, o.g, CALMER, cx, cy)
+end
+
+-- For the map: an edge or a corner there, `done`: and so it stays.
+function C.size(address, id, e, reach, done)
+    local d = C.desks[id]
+    if not d or not d.room then return "" end
+    local all = sized(d, address, d.tiles, e, reach)
+    if done and all then
+        set(d, all)
+        relay(id)
+        remember(d, address)
+        save()
+    end
+    return told(all)
 end
 
 -- The map is up, or gone: see `corner`.
@@ -638,17 +765,19 @@ end
 
 local function bounds(d)
     local x0, x1, y0, y1
-    for _, c in ipairs(d.cells) do
-        x0, x1 = math.min(x0 or c.x, c.x), math.max(x1 or c.x, c.x)
-        y0, y1 = math.min(y0 or c.y, c.y), math.max(y1 or c.y, c.y)
+    for _, r in ipairs(d.tiles) do
+        x0, x1 = math.min(x0 or r.x, r.x), math.max(x1 or r.x, r.x + r.w)
+        y0, y1 = math.min(y0 or r.y, r.y), math.max(y1 or r.y, r.y + r.h)
     end
-    if not x0 then return 0, 0, 0, 0 end
-    return x0 - BEYOND, x1 + BEYOND, y0 - BEYOND, y1 + BEYOND
+    local o = d.room
+    if not x0 or not o then return 0, 0, 0, 0 end
+    -- Up to an empty screen beside the last of them.
+    return x0 - o.x - o.w - o.g, x1 - o.x + o.g, y0 - o.y - o.h - o.g, y1 - o.y + o.g
 end
 local function clamp(v, a, b) return math.max(a, math.min(b, v)) end
 
 -- Four fingers any way: the screen goes with them; let go while they move it
--- goes on to the next cell, else it stays there.
+-- goes on to the next window that was not all in sight, else it stays there.
 -- With the map up they go over it.
 function C.ride()
     local r
@@ -663,8 +792,8 @@ function C.ride()
         local k = math.min(dt / 40, 1)
         r.vx, r.vy = r.vx + (e.delta.x / dt - r.vx) * k, r.vy + (e.delta.y / dt - r.vy) * k
         local x0, x1, y0, y1 = bounds(r.d)
-        r.x = clamp(r.x - e.delta.x * r.k, x0 * r.sw, x1 * r.sw)
-        r.y = clamp(r.y - e.delta.y * r.ky, y0 * r.sh, y1 * r.sh)
+        r.x = clamp(r.x - e.delta.x * r.k, x0, x1)
+        r.y = clamp(r.y - e.delta.y * r.ky, y0, y1)
         look(r.d, r.m, r.x, r.y, r.up)
     end
     return {
@@ -673,11 +802,11 @@ function C.ride()
             if over then return tell(e) end
             local d, m, ws = here()
             r = nil
-            if not d or #d.cells == 0 then return end
+            if not d or #d.tiles == 0 or C.grab or C.haul then return end
             local w = ws.fullscreen_window
             if ws.has_fullscreen and w then
                 -- A game or a video has the screen; a window only made as big
-                -- as it is one of the cells again.
+                -- as it is one of the tiles again.
                 if (w.fullscreen or 0) ~= 1 then return end
                 hl.dispatch(hl.dsp.window.fullscreen({ mode = "maximized", action = "unset", window = "address:" .. w.address }))
             end
@@ -701,26 +830,54 @@ function C.ride()
             -- Held still before they came off.
             local t = e and tonumber(e.time_ms)
             if t and t - r.t > 80 then r.vx, r.vy = 0, 0 end
-            local x, y = r.x / sw, r.y / sh
+            local x, y = r.x, r.y
             local vx, vy = -r.vx, -r.vy
-            local x0, x1, y0, y1 = bounds(d)
+            local o, meant = d.room, nil
             if math.max(math.abs(vx), math.abs(vy)) >= FAST then
-                -- The way they went at least the next cell, the other way the
-                -- nearest.
-                local function on(at, from, v)
-                    if v > 0 then return math.max(round(at + 0.25), math.floor(from + 0.02) + 1) end
-                    return math.min(round(at - 0.25), math.ceil(from - 0.02) - 1)
+                local dx, dy = vx > 0 and 1 or -1, 0
+                if math.abs(vy) > math.abs(vx) then dx, dy = 0, vy > 0 and 1 or -1 end
+                -- Where it would run on to; the nearest there of those ahead
+                -- that were not all in sight as it began.
+                local to = { x = x + (dx ~= 0 and vx * r.k * 60 or 0) + o.x, y = y + (dy ~= 0 and vy * r.ky * 60 or 0) + o.y, w = o.w, h = o.h }
+                local best, much
+                for _, q in ipairs(d.tiles) do
+                    local fx, fy = reveal(d, q, { x = r.fx, y = r.fy })
+                    local ahead = (fx - r.fx) * dx + (fy - r.fy) * dy
+                    if ahead > 2 then
+                        local qx, qy = math.abs(q.x + q.w / 2 - to.x - to.w / 2), math.abs(q.y + q.h / 2 - to.y - to.h / 2)
+                        local far = dx ~= 0 and qx + qy * 2 or qy + qx * 2
+                        if not much or far < much then best, much = q, far end
+                    end
                 end
-                if math.abs(vx) > math.abs(vy) then x, y = on(x, r.fx / sw, vx), round(y) else x, y = round(x), on(y, r.fy / sh, vy) end
+                if best then
+                    -- From where it was, so what stood in line still does.
+                    if dx ~= 0 then x, y = reveal(d, best, { x = r.fx, y = y }) else x, y = reveal(d, best, { x = x, y = r.fy }) end
+                    meant = best.a
+                else
+                    -- Nobody there: back. (Slowly one can go and look.)
+                    x, y = r.fx, r.fy
+                end
             else
-                if math.abs(x - round(x)) < DRAWN then x = round(x) end
-                if math.abs(y - round(y)) < DRAWN then y = round(y) end
+                -- A side of a window near the screen's own.
+                local bx, by
+                for _, q in ipairs(d.tiles) do
+                    if q.x < x + o.x + o.w and q.x + q.w > x + o.x and q.y < y + o.y + o.h and q.y + q.h > y + o.y then
+                        for _, v in ipairs({ q.x - o.x, q.x + q.w - o.x - o.w }) do
+                            if math.abs(v - x) < DRAWN * sw and (not bx or math.abs(v - x) < math.abs(bx - x)) then bx = v end
+                        end
+                        for _, v in ipairs({ q.y - o.y, q.y + q.h - o.y - o.h }) do
+                            if math.abs(v - y) < DRAWN * sh and (not by or math.abs(v - y) < math.abs(by - y)) then by = v end
+                        end
+                    end
+                end
+                x, y = bx or x, by or y
             end
+            local x0, x1, y0, y1 = bounds(d)
             x, y = clamp(x, x0, x1), clamp(y, y0, y1)
             still(false)
-            look(d, m, x * sw, y * sh, r.up)
+            look(d, m, x, y, r.up)
             r, C.riding = nil, nil
-            settle(d, m, ws)
+            settle(d, m, ws, meant)
             park_soon(ws.id)
         end,
     }
@@ -740,82 +897,63 @@ end
 
 local WAYS = { left = { -1, 0 }, right = { 1, 0 }, up = { 0, -1 }, down = { 0, 1 } }
 
--- The one of the cell's windows beside its `i`th that way.
-local function beside(c, i, way, w, h)
-    local all = tiles(c, w, h)
-    local a, best, n = all[i], nil, nil
-    for j, b in ipairs(all) do
-        if j ~= i then
-            local far, over
-            if way[1] ~= 0 then
-                far = way[1] > 0 and b.x - (a.x + a.w) or a.x - (b.x + b.w)
-                over = math.min(a.y + a.h, b.y + b.h) - math.max(a.y, b.y)
-            else
-                far = way[2] > 0 and b.y - (a.y + a.h) or a.y - (b.y + b.h)
-                over = math.min(a.x + a.w, b.x + b.w) - math.max(a.x, b.x)
-            end
-            if far >= -1 and over > 0 and (not best or far < best) then best, n = far, j end
-        end
-    end
-    return n
-end
-
 -- To the window that way. False: no canvas here.
 function C.focus(name)
     if C.mapped then return true end
     local d, m, ws = here()
     if not d then return false end
-    local way, sw, sh = WAYS[name], size(m)
+    local way, o = WAYS[name], d.room
+    if not o then return true end
     local now = hl.get_active_window()
     if now and (not now.workspace or now.workspace.id ~= ws.id or seen(now, m) < 0.05) then now = nil end
-    local cx, cy = round(d.cam.x / sw), round(d.cam.y / sh)
-    local c, i
-    if now then c, i = cell_of(d, now.address) end
-    if c then
-        cx, cy = c.x, c.y
-        local j = beside(c, i, way, sw, sh)
-        if j then
-            return to(c.wins[j])
-        end
-    end
-    -- The nearest cell that way, those straight ahead before those aside.
-    local best, cell
-    for _, o in ipairs(d.cells) do
-        local dx, dy = o.x - cx, o.y - cy
-        local ahead = dx * way[1] + dy * way[2]
-        local aside = math.abs(dx * way[2]) + math.abs(dy * way[1])
-        if ahead > 0 then
-            local far = ahead + aside * 2 + (aside > ahead and 1000 or 0)
-            if not best or far < best then best, cell = far, o end
-        end
-    end
-    if not cell then return true end
-    -- Into it from the side one comes from.
-    local all, pick = tiles(cell, sw, sh), 1
-    for j, b in ipairs(all) do
-        local p = all[pick]
-        if (way[1] < 0 and b.x + b.w > p.x + p.w + 1) or (way[2] < 0 and b.y + b.h > p.y + p.h + 1) then pick = j end
-    end
-    return to(cell.wins[pick])
+    local r = now and (tile_of(d, now.address) or { a = now.address, x = now.at.x - m.x + d.cam.x, y = now.at.y - m.y + d.cam.y, w = now.size.x, h = now.size.y })
+    -- Else from the middle of the screen.
+    r = r or { x = d.cam.x + o.x + o.w / 2, y = d.cam.y + o.y + o.h / 2, w = 0, h = 0 }
+    local to_ = K.beside(r, d.tiles, way[1], way[2])
+    return to_ and to(to_.a) or true
 end
 
--- The window in focus a place that way: past the ones it shares the cell
--- with, then to the cell beside, together with what is there.
+-- The window in focus past the next one that way: they change places; with
+-- none there, on by its own size.
 function C.carry(name)
     if C.mapped then return true end
-    local d, m = here()
+    local d = here()
     local now = d and hl.get_active_window()
-    if not now or now.floating then return false end
-    local c, i = cell_of(d, now.address)
-    if not c then return false end
-    local way, sw, sh = WAYS[name], size(m)
-    local j = beside(c, i, way, sw, sh)
-    if j then
-        c.wins[i], c.wins[j] = c.wins[j], c.wins[i]
+    if not now or now.floating or not d.room then return false end
+    local r = tile_of(d, now.address)
+    if not r then return false end
+    local way, g = WAYS[name], d.room.g
+    local others = without(d.tiles, r.a)
+    local n = K.beside(r, others, way[1], way[2])
+    r = K.copy(r)
+    if n then
+        local i = select(2, tile_of({ tiles = others }, n.a))
+        n = K.copy(n)
+        others[i] = n
+        local p, s, q = "x", "w", "y"
+        if way[2] ~= 0 then p, s, q = "y", "h", "x" end
+        local lo, hi = math.min(r[p], n[p]), math.max(r[p] + r[s], n[p] + n[s])
+        if way[1] + way[2] > 0 then n[p], r[p] = lo, hi - r[s] else r[p], n[p] = lo, hi - n[s] end
+        r[q], n[q] = n[q], r[q]
+        if C.sticky then
+            local cx, cy = K.middle(d.tiles)
+            set(d, K.island({ r, table.unpack(others) }, g, CALM, cx, cy))
+        else
+            -- They were not of one size: what does not fit goes beside.
+            n.x, n.y = K.spare(n, without(others, n.a), g)
+            r.x, r.y = K.spare(r, others, g)
+            others[#others + 1] = r
+            set(d, others)
+        end
     else
-        local x, y = c.x + way[1], c.y + way[2]
-        take_out(d, now.address)
-        put_in(d, now.address, x, y, way[1] > 0 or way[2] > 0)
+        r.x, r.y = r.x + way[1] * (r.w + g), r.y + way[2] * (r.h + g)
+        if C.sticky then
+            set(d, arranged(d, r, others))
+        else
+            r.x, r.y = K.spare(r, others, g)
+            others[#others + 1] = r
+            set(d, others)
+        end
     end
     save_soon()
     hl.dispatch(hl.dsp.layout("look"))
@@ -823,30 +961,164 @@ function C.carry(name)
     return true
 end
 
--- The border between the windows of a cell, px.
+-- The keys' px: its right and lower sides.
 function C.resize(dx, dy)
     if C.mapped then return true end
-    local d, m = here()
+    local d = here()
     local now = d and hl.get_active_window()
-    if not now or now.floating then return false end
-    local c, i = cell_of(d, now.address)
-    if not c then return false end
-    local sw, sh = size(m)
-    for _, by in ipairs({ { dx, 1, sw }, { dy, 0, sh } }) do
-        if by[1] ~= 0 then
-            for s = math.min(i, #c.wins - 1), 1, -1 do
-                if s % 2 == by[2] then
-                    -- Those within it share what is left of the screen.
-                    local room = by[3] / 2 ^ ((s - 1) // 2)
-                    c.r[s] = clamp((c.r[s] or 0.5) + by[1] / room, 0.15, 0.85)
-                    break
-                end
-            end
-        end
+    if not now or now.floating or not d.room then return false end
+    local r = tile_of(d, now.address)
+    if not r then return false end
+    local e, other = {}, without(d.tiles, r.a)
+    -- Drawn on to what goes well, never back to where it was.
+    local function on(edge, at, by, have)
+        if by == 0 then return end
+        local v = K.stop(r, edge, at + by, other, d.room.g, have, DRAW)
+        e[edge] = (v - at) * by > 0 and v or at + by
     end
+    on("r", r.x + r.w, dx, d.room.w)
+    on("b", r.y + r.h, dy, d.room.h)
+    local all = sized(d, r.a, d.tiles, e)
+    if all then set(d, all) end
+    remember(d, r.a)
     save_soon()
     hl.dispatch(hl.dsp.layout("look"))
     return true
+end
+
+---------------------------------------------------------------- the mouse
+
+-- Hyprland takes a press on a window's border for itself (`resize_on_border`)
+-- and one with Super held, but knows nothing to do with it here: the sizes
+-- are ours to follow the pointer with.
+local BORDER, CORNER = 15, 24
+
+local function inside(x, y, r) return x >= r.x and y >= r.y and x < r.x + r.w and y < r.y + r.h end
+
+-- Something of a shell's or a menu's lies there over the windows.
+local function covered(m, x, y)
+    for _, l in ipairs(hl.get_layers()) do
+        if l.mapped and l.layer >= 2 and l.monitor and l.monitor.name == m.name and l.keyboard_interactivity ~= 0 and inside(x, y, l) then return true end
+    end
+    return false
+end
+
+local function grab(by_super)
+    if C.grab or C.haul or C.riding or C.mapped then return end
+    local d, m, ws = here()
+    local p = d and d.room and hl.get_cursor_pos()
+    if not p or ws.has_fullscreen or covered(m, p.x, p.y) then return end
+    for _, w in ipairs(floats(ws)) do
+        if inside(p.x, p.y, { x = w.at.x - BORDER, y = w.at.y - BORDER, w = w.size.x + 2 * BORDER, h = w.size.y + 2 * BORDER }) then return end
+    end
+    local x, y, o = p.x - m.x + d.cam.x, p.y - m.y + d.cam.y, d.room
+    local best, near
+    for _, r in ipairs(d.tiles) do
+        local dx, dy = math.max(r.x - x, x - r.x - r.w, 0), math.max(r.y - y, y - r.y - r.h, 0)
+        local far = math.max(dx, dy)
+        if far <= (by_super and 0 or BORDER) and (not near or far < near) then best, near = r, far end
+    end
+    if not best then return end
+    local e = {}
+    if by_super then
+        e[x < best.x + best.w / 2 and "l" or "r"], e[y < best.y + best.h / 2 and "t" or "b"] = true, true
+    else
+        -- In a window: a click for its program.
+        if near < 0.5 then return end
+        if p.x - m.x < o.x - o.g or p.y - m.y < o.y - o.g or p.x - m.x > o.x + o.w + o.g or p.y - m.y > o.y + o.h + o.g then return end
+        local cx, cy = math.min(CORNER, best.w / 4), math.min(CORNER, best.h / 4)
+        if x < best.x + (y < best.y or y > best.y + best.h and cx or 0) then e.l = true elseif x > best.x + best.w - ((y < best.y or y > best.y + best.h) and cx or 0) then e.r = true end
+        if y < best.y + ((x < best.x or x > best.x + best.w) and cy or 0) then e.t = true elseif y > best.y + best.h - ((x < best.x or x > best.x + best.w) and cy or 0) then e.b = true end
+        if not next(e) then return end
+    end
+    local g = { d = d, a = best.a, base = d.tiles, e = e, x = p.x, y = p.y, r = K.copy(best) }
+    C.grab = g
+    g.timer = hl.timer(function()
+        local q = hl.get_cursor_pos()
+        if not q or C.grab ~= g or (q.x == g.lx and q.y == g.ly) then return end
+        local mx, my = q.x - g.x, q.y - g.y
+        if not g.moved and math.abs(mx) + math.abs(my) < 4 then return end
+        if not g.moved then still(true) end
+        g.moved, g.lx, g.ly = true, q.x, q.y
+        local r = g.r
+        local all = sized(d, g.a, g.base, {
+            l = e.l and r.x + mx or nil, r = e.r and r.x + r.w + mx or nil,
+            t = e.t and r.y + my or nil, b = e.b and r.y + r.h + my or nil,
+        }, DRAW)
+        if not all then return end
+        set(d, all)
+        hl.dispatch(hl.dsp.layout("look"))
+    end, { timeout = 8, type = "repeat" })
+end
+
+-- A tile dragged with Super: Hyprland has it float for so long. In an island
+-- the others make way where it would go.
+local function haul()
+    if C.grab or C.haul or C.riding or C.mapped then return end
+    local d, m, ws = here()
+    local p = d and d.room and hl.get_cursor_pos()
+    if not p or ws.has_fullscreen then return end
+    -- Hyprland's own bind came first: it floats already.
+    local r, l, others = nil, C.loose, nil
+    for _, w in ipairs(floats(ws)) do
+        if inside(p.x, p.y, { x = w.at.x, y = w.at.y, w = w.size.x, h = w.size.y }) then
+            if not l or l.a ~= w.address or l.d ~= d then return end
+            r, others = l.r, l.others
+        end
+    end
+    if not r then
+        for _, q in ipairs(d.tiles) do
+            if inside(p.x - m.x + d.cam.x, p.y - m.y + d.cam.y, q) then r = q end
+        end
+        if not r then return end
+        others = without(d.tiles, r.a)
+    end
+    local h = { d = d, a = r.a, others = others }
+    C.haul = h
+    if not C.sticky then return end
+    h.timer = hl.timer(function()
+        local w = C.haul == h and find(h.a)
+        if not w or not w.floating or not w.workspace or w.workspace.id ~= ws.id then return end
+        local q = { a = h.a, w = r.w, h = r.h }
+        q.x, q.y = w.at.x + w.size.x / 2 - m.x + d.cam.x - r.w / 2, w.at.y + w.size.y / 2 - m.y + d.cam.y - r.h / 2
+        local all = arranged(d, q, h.others)
+        if q.x == h.x and q.y == h.y then return end
+        h.x, h.y = q.x, q.y
+        set(d, without(all, h.a))
+        hl.dispatch(hl.dsp.layout("look"))
+    end, { timeout = 30, type = "repeat" })
+end
+
+local function let_go()
+    local g, h = C.grab, C.haul
+    C.grab = nil
+    if g then
+        g.timer:set_enabled(false)
+        if g.moved then
+            still(false)
+            remember(g.d, g.a)
+            save_soon()
+        end
+    end
+    if h then
+        if h.timer then h.timer:set_enabled(false) end
+        -- The tile is back a little later.
+        hl.timer(function()
+            if C.haul ~= h then return end
+            C.haul, C.loose = nil, nil
+            if tile_of(h.d, h.a) then show(h.a, true) end
+        end, { timeout = 120, type = "oneshot" })
+    end
+end
+
+if not C.bound then
+    C.bound = true
+    hl.bind("mouse:272", function() if C.on and hl.get_config("general.resize_on_border") then grab(false) end end, { non_consuming = true, description = "pad-shell: size on the canvas" })
+    hl.bind("SUPER + mouse:273", function() if C.on then grab(true) end end, { non_consuming = true, description = "pad-shell: size on the canvas" })
+    hl.bind("SUPER + mouse:272", function() if C.on then haul() end end, { non_consuming = true, description = "pad-shell: drag on the canvas" })
+    for _, b in ipairs({ "mouse:272", "mouse:273" }) do
+        hl.bind(b, let_go, { non_consuming = true, release = true, ignore_mods = true, description = "pad-shell: the canvas lets go" })
+    end
 end
 
 ---------------------------------------------------------------- on and off
@@ -890,9 +1162,23 @@ function C.wanted()
     return C.on and m ~= nil and not P.is_game(m)
 end
 
-function C.set(on)
+-- `sticky`: they keep together; else each stays where it was put.
+function C.set(on, sticky)
     C.on = on and true or false
+    sticky = sticky and true or false
+    local pull = sticky and not C.sticky
+    C.sticky = sticky
     C.look()
+    if not pull or not C.on then return end
+    for id, d in pairs(C.desks) do
+        local n = #d.tiles
+        close_up(d)
+        if n > 1 then relay(id) end
+    end
+    save_soon()
+    local d, m, ws = here()
+    local now = d and hl.get_active_window()
+    if now and not C.mapped and now.workspace and now.workspace.id == ws.id then show(now.address, true) end
 end
 
 for _, s in ipairs(C.subs or {}) do s:remove() end
@@ -915,7 +1201,13 @@ C.subs = {
     hl.on("window.destroy", function(w)
         local ok, address = pcall(function() return w.address end)
         if not ok or not address then return end
-        for _, d in pairs(C.desks) do take_out(d, address) end
+        C.known[address] = nil
+        for id, d in pairs(C.desks) do
+            if take_out(d, address) then
+                close_up(d)
+                hl.timer(function() relay(id) end, { timeout = 1, type = "oneshot" })
+            end
+        end
         save_soon()
     end),
     hl.on("input.keyboard.key", on_key),

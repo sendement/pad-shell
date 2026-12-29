@@ -23,6 +23,7 @@ const COMMON: Chords = &[
     ("SUPER + grave", "help"),
     ("SUPER + ALT + P", "profile"),
     ("SUPER + ALT + R", "record"),
+    ("SUPER + ALT + C", "canvas_mode"),
     ("Print", "screenshot"),
     ("ALT + Tab", "last_window"),
     ("SUPER + ALT + left", "resize_left"),

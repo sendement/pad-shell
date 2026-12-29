@@ -67,6 +67,9 @@ pub(super) struct Grid {
     pub target: Option<(i32, i32)>,
     /// So much of the way was gone already as it left.
     pub left_at: f32,
+    /// Where the mouse was as fingers were on the touchpad; those closed.
+    pub brushed: Option<(f32, f32)>,
+    pub pinched: bool,
     /// The screen looked at an empty place of the canvas from the first.
     pub bare: bool,
 }
@@ -133,6 +136,8 @@ impl Grid {
             dive: None,
             target: None,
             left_at: 0.0,
+            brushed: None,
+            pinched: false,
             bare: false,
         };
         g.bare = g.nothing_there(cards);
@@ -604,7 +609,7 @@ impl Ui {
         }
         let g = s.grid.as_mut().expect("grid");
         // The mouse over a desk shows it; over a card selects it.
-        if g.mouse_moved && g.drag.is_none() && s.phase == Phase::Browsing {
+        if g.mouse_moved && g.drag.is_none() && s.phase == Phase::Browsing && g.pointed() {
             g.mouse_moved = false;
             g.hover = g.mouse.and_then(|(x, y)| spot_in(&l, x, y));
             match g.hover {
@@ -1304,15 +1309,13 @@ pub(super) fn draw(
     }
     if map {
         // Where the screen looks now.
-        if let (Some(sight), Some(pl)) = (g.sight(&s.cards, g.view, l.area), g.plane(g.view))
+        if let Some(there) = g.looks(&s.cards, l.area)
             && g.pan.is_none()
             && leave.is_none()
             && g.spread.is_none()
         {
-            let (w, h) = g.mons.get(g.mon_of(g.view)).map_or(s.screen_size, |m| m.screen);
-            let there = sight.on(Rect::from_min_size(pos2(pl.cam.0, pl.cam.1), vec2(w, h)));
-            let r = if s.coming() { lerp_rect(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h)), there, k) } else { there };
-            ui.painter().rect_stroke(pt(r, z).expand(2.0), 12.0, Stroke::new(1.5, Color32::from_white_alpha((90.0 * k) as u8)), egui::StrokeKind::Outside);
+            let r = if s.coming() { lerp_rect(screen, there, k) } else { there };
+            ui.painter().rect_stroke(pt(r, z), 12.0, Stroke::new(1.5, Color32::from_white_alpha((90.0 * k) as u8)), egui::StrokeKind::Outside);
         }
         if let Some(r) = g.landing_cell(&s.cards, l.area) {
             let r = pt(r, z);
@@ -1438,6 +1441,8 @@ pub(super) fn draw(
             if s.by == By::Keys { "стрелки: куда    PgUp PgDn стол    Enter положить сюда    Esc отмена" } else { "крестовина: куда    LB RB стол    A положить сюда    B отмена" }
         } else if g.carry.is_some() {
             if s.by == By::Keys { "←→ стол    Enter положить сюда    Esc отмена" } else { "←→ стол    A положить сюда    B отмена" }
+        } else if map && s.by == By::Fingers {
+            "2 или 4 пальца: к окну в ту сторону    развести: открыть    щипок: назад    3 пальца: столы"
         } else if map && s.by == By::Mouse {
             "щелчок: открыть, мимо — назад    тащить окно: на другое место или стол    два пальца: по карте, развести — к окну    средняя кнопка: закрыть"
         } else if map && s.by == By::Keys {

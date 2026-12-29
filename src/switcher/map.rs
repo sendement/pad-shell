@@ -51,15 +51,23 @@ pub fn read(text: &str) -> HashMap<i64, Plane> {
     all
 }
 
-/// px of the touchpad for a cell, as on the canvas itself.
-const WAY: (f32, f32) = (300.0, 220.0);
+/// px of the touchpad for a cell: half of what it takes on the canvas itself,
+/// and of a two-finger scroll.
+const WAY: (f32, f32) = (150.0, 110.0);
+const SCROLL: (f32, f32) = (170.0, 130.0);
+/// Moved so far (in cells) it is meant: at least to the next window.
+const MEANT: f32 = 0.2;
+/// The pointer moves a little as fingers come and go: that chooses nothing.
+const JITTER: f32 = 30.0;
 /// A desk is no bigger on it than this, and no smaller.
 const MOST: f32 = 0.56;
 const LEAST: f32 = 0.1;
-/// So far (in cells) past the last window it is the next desk.
-const OVER: f32 = 0.6;
+/// So far (in cells) past the last window, begun at it, it is the next desk.
+const OVER: f32 = 0.8;
 /// The fingers so far apart (of what they were), and it is the window.
 const APART: f32 = 0.8;
+/// And together again, so close: back.
+const CLOSER: f32 = 0.75;
 /// The wheel's own end is not always told.
 const STOPPED: Duration = Duration::from_millis(160);
 
@@ -99,6 +107,8 @@ pub(super) struct Glide {
     from: egui::Pos2,
     by: egui::Vec2,
     v: egui::Vec2,
+    /// The window chosen then.
+    first: Option<usize>,
     pub last: Instant,
     /// Two fingers: what tells of their end may not come.
     pub wheel: bool,
@@ -264,6 +274,43 @@ impl grid::Grid {
         })
     }
 
+    /// The next window from `i` that way.
+    fn beside(&self, cards: &[Card], i: usize, way: egui::Vec2) -> Option<usize> {
+        let (from, cell) = (self.on_plane(cards.get(i)?)?.center(), self.cell(cards[i].ws));
+        let way = if way.x.abs() >= way.y.abs() { vec2(way.x.signum(), 0.0) } else { vec2(0.0, way.y.signum()) };
+        let far = |j: usize| {
+            let d = (self.on_plane(&cards[j])?.center() - from) / cell;
+            let (along, across) = (d.dot(way), (d.x * way.y - d.y * way.x).abs());
+            (along > 0.05).then_some((along + across * 2.5, j))
+        };
+        let all = (0..cards.len()).filter(|&j| j != i && cards[j].ws == cards[i].ws).filter_map(far);
+        all.min_by(|a, b| a.0.total_cmp(&b.0)).map(|b| b.1)
+    }
+
+    /// Does the mouse mean it, or did fingers on the touchpad brush it?
+    pub fn pointed(&mut self) -> bool {
+        match (self.brushed, self.mouse) {
+            (Some(a), Some(b)) if (a.0 - b.0).hypot(a.1 - b.1) < JITTER => false,
+            _ => {
+                self.brushed = None;
+                true
+            }
+        }
+    }
+
+    /// The part of the screen windows have now, on the screen: a frame about
+    /// it, unless the chosen window is there and has its own.
+    pub fn looks(&self, cards: &[Card], area: Rect) -> Option<Rect> {
+        let (p, s) = (self.plane(self.view)?, self.sight(cards, self.view, area)?);
+        let on = self.room(self.view, (0, 0)).translate(vec2(p.cam.0, p.cam.1));
+        if let Spot::Win(i) = self.focus
+            && self.on_plane(&cards[i]).is_some_and(|r| on.contains(r.center()))
+        {
+            return None;
+        }
+        Some(s.on(on))
+    }
+
     /// The window of a desk the screen looks at.
     pub fn looked_at(&self, cards: &[Card], ws: i64) -> Option<usize> {
         let cam = self.plane(ws)?.cam;
@@ -382,6 +429,8 @@ impl Ui {
         if s.phase != Phase::Browsing || s.throw.is_some() || !g.is_map() || g.pan.is_some_and(|p| p.1.is_none()) {
             return;
         }
+        s.by = By::Fingers;
+        g.brushed = g.mouse;
         let cell = g.cell(g.view);
         if g.carry.is_some() {
             // Cell by cell with what is carried.
@@ -400,11 +449,12 @@ impl Ui {
         }
         if g.glide.is_none() {
             let Some(at) = g.sight(&s.cards, g.view, l.area) else { return };
-            let from = match g.focus {
-                Spot::Win(i) => g.on_plane(&s.cards[i]).map(|r| r.center()),
+            let first = match g.focus {
+                Spot::Win(i) if s.cards[i].ws == g.view => Some(i),
                 _ => None,
             };
-            g.glide = Some(Glide { c: at.c, from: from.unwrap_or(at.c), by: egui::Vec2::ZERO, v: egui::Vec2::ZERO, last: Instant::now(), wheel });
+            let from = first.and_then(|i| g.on_plane(&s.cards[i])).map(|r| r.center());
+            g.glide = Some(Glide { c: at.c, from: from.unwrap_or(at.c), by: egui::Vec2::ZERO, v: egui::Vec2::ZERO, first, last: Instant::now(), wheel });
         }
         let now = Instant::now();
         let gl = g.glide.as_mut().expect("just made");
@@ -416,7 +466,10 @@ impl Ui {
             gl.v += (d / dt - gl.v) * (dt / 0.05).min(1.0);
         }
         let (p, _, over) = g.gone(&s.cards, g.glide.as_ref().expect("there"));
-        if flips && over.x.abs() >= OVER {
+        // Not from the middle of it by going too fast.
+        let begun = g.glide.as_ref().and_then(|gl| Some((gl.first?, gl.by)));
+        let at_end = begun.is_none_or(|(i, by)| g.beside(&s.cards, i, vec2(by.x, 0.0)).is_none());
+        if flips && at_end && over.x.abs() >= OVER {
             let k = g.desk_index(g.view);
             let to = if over.x > 0.0 { k + 1 } else { k.wrapping_sub(1) };
             if to < g.desks.len() {
@@ -439,11 +492,14 @@ impl Ui {
 
     /// Something on the screen itself goes with a finger: logical px.
     pub(super) fn map_pull(&mut self, dx: f32, dy: f32, wheel: bool) {
+        if wheel {
+            return self.map_go(vec2(-dx / SCROLL.0, -dy / SCROLL.1), true, false);
+        }
         let Some((s, l)) = self.grid_mut() else { return };
         let g = s.grid.as_ref().expect("grid");
         let Some(k) = g.sight(&s.cards, g.view, l.area).map(|s| s.k) else { return };
         let d = vec2(-dx, -dy) / k / g.cell(g.view);
-        self.map_go(d, wheel, !wheel);
+        self.map_go(d, false, true);
     }
 
     /// They are off: it goes on a little.
@@ -455,8 +511,12 @@ impl Ui {
         if gl.last.elapsed() < Duration::from_millis(80) {
             gl.by += gl.v * FLICK;
         }
+        g.brushed = g.mouse;
         let p = g.gone(&s.cards, &gl).0;
-        if let Some(i) = g.nearest(&s.cards, g.view, p) {
+        // A short one is enough for the next window that way.
+        let next = gl.first.filter(|_| (gl.by / g.cell(g.view)).length() >= MEANT).and_then(|i| g.beside(&s.cards, i, gl.by));
+        let near = g.nearest(&s.cards, g.view, p);
+        if let Some(i) = near.filter(|n| Some(*n) != gl.first).or(next).or(near) {
             g.focus = Spot::Win(i);
             g.aim_at(&s.cards, i);
         }
@@ -469,6 +529,9 @@ impl Ui {
         if s.phase != Phase::Browsing || g.carry.is_some() || g.drag.is_some() || s.throw.is_some() {
             return;
         }
+        s.by = By::Fingers;
+        g.brushed = g.mouse;
+        g.pinched = scale < CLOSER;
         let q = ((scale - 1.0) / APART).clamp(0.0, 1.0);
         if g.spread.is_none() {
             if q <= 0.0 {
@@ -491,6 +554,11 @@ impl Ui {
     pub(super) fn map_zoomed(&mut self) -> bool {
         let Some(s) = &mut self.shown else { return false };
         let Some(g) = &mut s.grid else { return false };
+        if std::mem::take(&mut g.pinched) {
+            // As it was opened, once more: back.
+            self.grid_cancel();
+            return true;
+        }
         let Some(sp) = g.spread.as_mut().filter(|s| s.on) else { return false };
         sp.on = false;
         if sp.q + sp.v * 6.0 < crate::swipes::ENOUGH {
@@ -672,7 +740,10 @@ mod tests {
         let (g, cards) = made();
         assert_eq!(g.nearest(&cards, 1, pos2(500.0, 300.0)), Some(0));
         assert_eq!(g.looked_at(&cards, 1), Some(1));
-        let gl = Glide { c: pos2(1000.0, 300.0), from: pos2(1500.0, 300.0), by: vec2(900.0, 0.0), v: egui::Vec2::ZERO, last: Instant::now(), wheel: false };
+        // Leftwards from the second is the first, nothing past it or below.
+        assert_eq!(g.beside(&cards, 1, vec2(-90.0, 20.0)), Some(0));
+        assert_eq!((g.beside(&cards, 0, vec2(-90.0, 0.0)), g.beside(&cards, 1, vec2(0.0, 50.0))), (None, None));
+        let gl = Glide { c: pos2(1000.0, 300.0), from: pos2(1500.0, 300.0), by: vec2(900.0, 0.0), v: egui::Vec2::ZERO, first: Some(1), last: Instant::now(), wheel: false };
         let (p, moved, over) = g.gone(&cards, &gl);
         assert_eq!((p.x, over.x), (1500.0, 0.9));
         assert!((moved.x - 300.0).abs() < 0.01);

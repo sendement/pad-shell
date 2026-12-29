@@ -299,6 +299,8 @@ enum By {
     Pad,
     Keys,
     Mouse,
+    /// Several of them on the touchpad.
+    Fingers,
 }
 
 struct Shown {
@@ -933,6 +935,7 @@ impl Ui {
             }
             return;
         };
+        s.by = By::Fingers;
         let (from, foldable) = (s.k(), s.foldable());
         let (h, past) = s.grow.get_or_insert_with(|| (Hold::new(from, 0.0), 0.0));
         h.go(d);
@@ -1770,7 +1773,7 @@ fn draw(
             match s.by {
                 By::Keys => "←→ листать    Enter открыть    Del закрыть    Esc назад",
                 By::Mouse => "колесо: листать    щелчок: открыть, мимо — назад    средняя кнопка: закрыть",
-                By::Pad => "A открыть    B назад    Y закрыть    касание: листать, открыть, смахнуть вверх",
+                By::Pad | By::Fingers => "A открыть    B назад    Y закрыть    касание: листать, открыть, смахнуть вверх",
             },
             FontId::proportional(13.0),
             Color32::from_white_alpha((150.0 * k) as u8),
@@ -1893,10 +1896,13 @@ impl KeyboardHandler for Ui {
 impl PointerHandler for Ui {
     fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, pointer: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         self.arrow.show(qh, pointer, events);
-        if events.iter().any(|e| matches!(e.kind, PointerEventKind::Motion { .. } | PointerEventKind::Axis { .. } | PointerEventKind::Press { .. })) {
+        self.pointed(events);
+        // Not by fingers on the touchpad, which move it a little too.
+        let brushed = self.shown.as_ref().and_then(|s| s.grid.as_ref()).is_some_and(|g| g.brushed.is_some());
+        let pressed = events.iter().any(|e| matches!(e.kind, PointerEventKind::Press { .. }));
+        if pressed || !brushed && events.iter().any(|e| matches!(e.kind, PointerEventKind::Motion { .. } | PointerEventKind::Axis { .. })) {
             self.by(By::Mouse);
         }
-        self.pointed(events);
     }
 }
 

@@ -384,6 +384,8 @@ pub struct Config {
     /// The device's own screen off while another is plugged in.
     pub own_screen_off: bool,
     pub vrr: String,
+    /// Programs may take a monitor to HDR (none: as Hyprland has it).
+    pub hdr: Option<bool>,
     /// Desktop ids started with the session (src/autostart.rs).
     pub autostart: Vec<String>,
     /// Night light (src/night.rs): by hand, or from one hour to another,
@@ -684,6 +686,7 @@ impl Default for Config {
             place: Default::default(),
             own_screen_off: false,
             vrr: String::new(),
+            hdr: None,
             autostart: Vec::new(),
             night: false,
             night_auto: false,

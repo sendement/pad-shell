@@ -372,8 +372,28 @@ fn rates(all: impl Iterator<Item = f64>) -> Vec<f64> {
 /// Hyprland's changing refresh rate: 0 off, 1 always, 2 full screen, 3 games
 /// and videos there.
 pub fn vrr() -> i64 {
-    let v: Option<Value> = request_blocking("j/getoption misc:vrr").ok().and_then(|t| serde_json::from_str(&t).ok());
-    v.and_then(|v| v["int"].as_i64()).unwrap_or(0)
+    option("misc:vrr").unwrap_or(0)
+}
+
+/// Whether Hyprland takes a monitor to HDR for a full-screen program that
+/// asks for it: 0 no, 1 yes, 2 by the monitor's own colours.
+pub fn auto_hdr() -> i64 {
+    option("render:cm_auto_hdr").unwrap_or(0)
+}
+
+fn option(name: &str) -> Option<i64> {
+    let v: Value = serde_json::from_str(&request_blocking(&format!("j/getoption {name}")).ok()?).ok()?;
+    v["int"].as_i64()
+}
+
+/// What to tell Hyprland, if it is not so already; which way of the two is
+/// its config's to say.
+fn hdr_to(want: Option<bool>, now: i64) -> Option<i64> {
+    match (want?, now) {
+        (false, 1..) => Some(0),
+        (true, 0) => Some(1),
+        _ => None,
+    }
 }
 
 fn nearest(of: &[f64], want: f64) -> f64 {
@@ -567,6 +587,10 @@ fn follow(rx: &Receiver<Why>, resized: &tokio::sync::mpsc::UnboundedSender<()>) 
             log::info!("changing refresh rate: {v}");
             eval(&format!("hl.config({{ misc = {{ vrr = {v} }} }})"));
         }
+        if let Some(v) = cfg.hdr.and_then(|_| hdr_to(cfg.hdr, auto_hdr())) {
+            log::info!("HDR for programs: {v}");
+            eval(&format!("hl.config({{ render = {{ cm_auto_hdr = {v} }} }})"));
+        }
         if std::mem::take(&mut first) && saver && cfg.saver_hz {
             ours.extend(mons.iter().filter(|m| m.built_in()).map(|m| m.name.clone()));
         }
@@ -636,6 +660,13 @@ mod tests {
             focused: true,
             game: false,
         }
+    }
+
+    #[test]
+    fn hdr() {
+        assert_eq!((hdr_to(None, 1), hdr_to(None, 0)), (None, None));
+        assert_eq!((hdr_to(Some(false), 1), hdr_to(Some(false), 2), hdr_to(Some(false), 0)), (Some(0), Some(0), None));
+        assert_eq!((hdr_to(Some(true), 0), hdr_to(Some(true), 2)), (Some(1), None));
     }
 
     #[test]

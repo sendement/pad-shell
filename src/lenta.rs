@@ -663,7 +663,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         "night" | "night_auto" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(false))),
         "night_from" | "night_to" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(0.0).round().clamp(0.0, 23.0) as i64)),
         "night_temp" => config::set(id, toml_edit::value(v.as_f64().unwrap_or(4000.0).round().clamp(2000.0, 6500.0) as i64)),
-        "own_screen_off" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(false))),
+        "own_screen_off" | "hdr" => config::set(id, toml_edit::value(v.as_bool().unwrap_or(false))),
         id if id.starts_with("place:") => config::set_place(&id["place:".len()..], v.as_str().unwrap_or("right")),
         id if id.starts_with("profile_on:") => {
             let p = if v.as_str() == Some("pc") { "pc" } else { "game" };
@@ -1179,6 +1179,9 @@ fn screen_page(l: &Lang) -> Value {
         { "value": "full", "label": l.t("In full screen", "В полноэкранных играх") },
         { "value": "on", "label": l.t("Always", "Всегда") },
     ], "hint": l.t("The screen waits for the game's frames: smoother below the full rate", "Экран подстраивается под кадры игры: плавнее, когда она не вытягивает полную частоту") }));
+    items.push(json!({ "type": "toggle", "id": "hdr", "label": l.t("HDR for programs", "HDR для программ"), "value": cfg.hdr.unwrap_or_else(|| crate::screen::auto_hdr() > 0),
+        "hint": l.t("Full-screen games and videos may take the monitor to HDR. Off: it stays as it is, HDR is shown in usual colours",
+                    "Полноэкранные игры и видео могут переводить монитор в HDR. Выключено — монитор не переключается, HDR показывается в обычных цветах") }));
     items.push(json!({ "type": "text", "text": l.t(
         "The scale is of programs; the shell and lenta keep their own size. Steam and other X11 programs learn it when they start: restart them after a change.",
         "Масштаб меняет размер программ, у шелла и Lenta он свой. Steam и другие программы X11 узнают его при запуске: после смены их надо перезапустить.") }));

@@ -80,6 +80,8 @@ local function is_game(m)
     return m ~= nil and (P.profiles[key(m)] or P.profile) == "game"
 end
 
+P.is_game = is_game
+
 local function built_in(m)
     return m.name:match("^eDP") or m.name:match("^LVDS") or m.name:match("^DSI")
 end
@@ -536,6 +538,7 @@ function P.look()
             })
         end
     end
+    if P.canvas and P.canvas.look then P.canvas.look() end
     -- What user/ says of them goes.
     if P.again then P.again("config") end
 end
@@ -734,6 +737,7 @@ local function renumber(id, to)
     end
     -- The rule is by the number: it would make the old one again.
     if name then let_go(name) end
+    if P.canvas then P.canvas.renumber(id, to) end
     if hl.get_workspace(id) then hl.dispatch(hl.dsp.workspace.change_id({ workspace = id, id = to })) end
     if name then keep(name, to) end
     for n, on in pairs(P.ws_on) do

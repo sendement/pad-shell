@@ -107,8 +107,7 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
         Action::MoveNext => h.dispatch("hl.dsp.window.move({ workspace = \"r+1\" })").await,
         Action::MovePrev => h.dispatch("hl.dsp.window.move({ workspace = \"r-1\" })").await,
         Action::Focus(d) => {
-            h.dispatch(&format!("hl.dsp.focus({{ direction = \"{}\" }})", d.name()))
-                .await
+            on_canvas(h, &format!("focus(\"{}\")", d.name()), &format!("hl.dsp.focus({{ direction = \"{}\" }})", d.name())).await
         }
         Action::Fullscreen => {
             h.dispatch("hl.dsp.window.fullscreen({ mode = \"fullscreen\", action = \"toggle\" })")
@@ -118,7 +117,9 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
             h.dispatch("hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"toggle\" })")
                 .await
         }
-        Action::MoveWin(d) => h.dispatch(&format!("hl.dsp.window.move({{ direction = \"{}\" }})", d.name())).await,
+        Action::MoveWin(d) => {
+            on_canvas(h, &format!("carry(\"{}\")", d.name()), &format!("hl.dsp.window.move({{ direction = \"{}\" }})", d.name())).await
+        }
         Action::Resize(d) => {
             // Left and up move the border so, whichever side the window is.
             let (x, y) = match d {
@@ -127,7 +128,7 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
                 Dir::Up => (0, -RESIZE),
                 Dir::Down => (0, RESIZE),
             };
-            h.dispatch(&format!("hl.dsp.window.resize({{ x = {x}, y = {y}, relative = true }})")).await
+            on_canvas(h, &format!("resize({x}, {y})"), &format!("hl.dsp.window.resize({{ x = {x}, y = {y}, relative = true }})")).await
         }
         Action::LastWindow => h.dispatch("hl.dsp.focus({ last = true })").await,
         Action::MicMute => {
@@ -345,6 +346,11 @@ fn label(a: Action) -> &'static str {
 
 /// Next/previous workspace on the focused monitor (those the dock shows),
 /// wrapping around from the last to the first.
+/// The canvas does it where it is on (hypr/shell/canvas.lua), else Hyprland.
+async fn on_canvas(h: &mut Hypr, there: &str, else_: &str) -> Result<()> {
+    h.eval(&format!("if not (padshell and padshell.canvas and padshell.canvas.{there}) then hl.dispatch({else_}) end")).await
+}
+
 async fn cycle(h: &mut Hypr, step: i64) -> Result<()> {
     let active = h.json("activeworkspace").await?;
     let cur = active["id"].as_i64().unwrap_or(1);
@@ -541,7 +547,8 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
             mons.as_array().into_iter().flatten().filter(|m| m["mirrorOf"].as_str().is_none_or(|s| s == "none")).collect();
         order.sort_by_key(|m| (m["focused"].as_bool() != Some(true), m["x"].as_i64(), m["y"].as_i64()));
         let desk_mons: Vec<crate::switcher::DeskMon> = order.iter().map(|m| desk_mon(m)).collect();
-        let tidy = crate::config::Config::load().desks_tidy;
+        let cfg = crate::config::Config::load();
+        let (tidy, canvas) = (cfg.desks_tidy, cfg.pc_canvas);
         // Those with nothing on them, by monitor as told: by ours.
         let empty: Vec<(i64, usize)> = crate::desks::list(&told, &mons, tidy)
             .iter()
@@ -590,7 +597,7 @@ pub async fn switcher_cards(h: &mut Hypr) -> Result<Open> {
             current = cards.iter().position(|c| c.ws == cur).unwrap_or(usize::MAX);
         }
         let ui = crate::screen::ui(mon, &crate::config::Config::load(), "");
-        return Ok(Open { output, screen, cards, current, ui, grid: Some(crate::switcher::GridOpen { cur, taken, mons: desk_mons, on, empty: empty.iter().map(|e| e.0).collect(), tidy }) });
+        return Ok(Open { output, screen, cards, current, ui, grid: Some(crate::switcher::GridOpen { cur, taken, mons: desk_mons, on, empty: empty.iter().map(|e| e.0).collect(), tidy, canvas }) });
     }
     for w in wss {
         let ws = w["id"].as_i64().unwrap_or(0);

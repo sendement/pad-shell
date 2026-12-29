@@ -243,6 +243,7 @@ function P.gestures(run, list)
     for _, s in ipairs(P.pinches) do drop(s) end
     P.pinches = {}
     for _, s in ipairs(P.swipes) do drop(s) end
+    if P.canvas and P.canvas.its then drop(P.canvas.its) end
     P.swipes = {}
     for _, g in ipairs(list) do
         local s = { fingers = g.fingers, direction = g.direction }
@@ -259,6 +260,8 @@ function P.gestures(run, list)
             P.swipes[#P.swipes + 1] = s
         end
     end
+    if P.canvas then P.canvas.its = nil end
+    P.canvas_fingers()
     -- Chosen in the panel itself, or read anew under it.
     local ok, up = pcall(hl.get_layers, { namespace = PANEL })
     if ok and up and #up > 0 then P.hold_panel(true) end
@@ -266,10 +269,31 @@ end
 
 -- The switcher came up or went: the workspaces' fingers go to it, or back.
 function P.swipes_held()
+    P.canvas_fingers()
     for _, s in ipairs(P.swipes) do
-        if s.live then
+        if s.live and not (P.canvas and P.canvas.its) then
             drop(s)
             put(s, P.desks_held and through() or "workspace")
         end
     end
 end
+
+-- The canvas is on for the monitor in focus: four fingers any way move the
+-- screen over it, instead of what they do else. Not while the switcher is up.
+function P.canvas_fingers()
+    local C = P.canvas
+    if not C or not C.wanted then return end
+    local want = C.wanted() and not P.desks_held and #P.swipes > 0
+    if want == (C.its ~= nil) then return end
+    local all = { fingers = 4, direction = "swipe" }
+    if want and not free_of_theirs(all) then return end
+    if C.its then drop(C.its) end
+    C.its = nil
+    for _, s in ipairs(P.swipes) do
+        if clash(s, all) then
+            if want then drop(s) elseif s.gone then put(s, s.live and (P.desks_held and through() or "workspace") or s.action) end
+        end
+    end
+    if want and put(all, C.ride()) then C.its = all end
+end
+if P.canvas then P.canvas.fingers = P.canvas_fingers end

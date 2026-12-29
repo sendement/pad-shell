@@ -30,6 +30,8 @@ pub(super) struct Grid {
     /// also those left empty meanwhile.
     pub empty: Vec<i64>,
     pub tidy: bool,
+    /// The canvas is on: a desk is more than its screen.
+    pub canvas: bool,
     /// The desk whose windows are in the grid.
     pub view: i64,
     pub focus: Spot,
@@ -82,7 +84,7 @@ const HINT: f32 = 13.0;
 
 impl Grid {
     pub fn new(cards: &[Card], open: GridOpen, focus: Option<usize>) -> Grid {
-        let GridOpen { cur, taken, mons, on, empty, tidy } = open;
+        let GridOpen { cur, taken, mons, on, empty, tidy, canvas } = open;
         let mut g = Grid {
             mons,
             on,
@@ -91,6 +93,7 @@ impl Grid {
             taken,
             empty,
             tidy,
+            canvas,
             view: cur,
             focus: Spot::New(0),
             pan: None,
@@ -1027,6 +1030,9 @@ pub(super) fn draw(
                 wall_in(ui, &p, rp, wall, round, a);
                 let (sw, sh) = g.mons.get(g.mon_of(ws)).map_or(s.screen_size, |m| m.screen);
                 let f = vec2(r.width() / sw.max(1.0), r.height() / sh.max(1.0));
+                let of = |c: &super::Card| c.windows.first().map(|w| [w.at.0 / sw, w.at.1 / sh, w.size.0 / sw, w.size.1 / sh]);
+                let (m, x, y) = g.canvas.then(|| crate::desks::whole(s.cards.iter().filter(|c| c.ws == ws).filter_map(of))).flatten().unwrap_or((1.0, 0.0, 0.0));
+                let (f, from) = (f * m, r.min + vec2(x * r.width(), y * r.height()));
                 let clip = ui.clip_rect();
                 ui.set_clip_rect(clip.intersect(rp));
                 for (i, c) in s.cards.iter().enumerate() {
@@ -1034,7 +1040,7 @@ pub(super) fn draw(
                         continue;
                     }
                     let Some(w) = c.windows.first() else { continue };
-                    let wr = pt(Rect::from_min_size(r.min + vec2(w.at.0 * f.x, w.at.1 * f.y), vec2(w.size.0 * f.x, w.size.1 * f.y)), z);
+                    let wr = pt(Rect::from_min_size(from + vec2(w.at.0 * f.x, w.at.1 * f.y), vec2(w.size.0 * f.x, w.size.1 * f.y)), z);
                     match s.pics[i].first() {
                         Some(pic) => {
                             egui::Image::new((pic.id, pic.px))

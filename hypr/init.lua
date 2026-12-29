@@ -159,7 +159,7 @@ local function tell()
     end
 end
 
-for _, part in ipairs({ "base", "env", "screens", "input", "rules", "profiles", "look", "keys", "swipes", "gestures" }) do run("shell/" .. part) end
+for _, part in ipairs({ "base", "env", "screens", "input", "rules", "profiles", "canvas", "look", "keys", "swipes", "gestures" }) do run("shell/" .. part) end
 if P.user_read == nil then
     P.user_read = user_text()
     for _, n in ipairs(USER) do run("user/" .. n, eared(n .. ".lua")) end

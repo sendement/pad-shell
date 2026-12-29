@@ -326,7 +326,9 @@ impl Joints {
             return;
         }
         self.seen = mtime.or(Some(SystemTime::UNIX_EPOCH));
-        let on = Config::load().pc_resize;
+        // (The canvas sizes its tiles by the keys only.)
+        let cfg = Config::load();
+        let on = cfg.pc_resize && !cfg.pc_canvas;
         if on != self.on {
             self.on = on;
             self.soon(Duration::ZERO);

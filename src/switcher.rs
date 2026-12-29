@@ -120,6 +120,8 @@ pub struct GridOpen {
     pub empty: Vec<i64>,
     /// Empty ones go by themselves, the rest moving up.
     pub tidy: bool,
+    /// The canvas (the setting) is on.
+    pub canvas: bool,
 }
 
 /// A monitor as the task view needs it.

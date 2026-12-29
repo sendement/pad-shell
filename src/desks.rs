@@ -15,6 +15,29 @@ pub const STYLES: [(&str, &str, &str); 6] = [
     ("count", "Which of how many", "Номер из скольких"),
 ];
 
+/// The whole of a canvas (hypr/shell/canvas.lua) in a picture as big as the
+/// screen: how much smaller, and moved by how much. `wins`: left, top, width,
+/// height, of the screen's. Nothing where all of them are on the screen.
+pub fn whole(wins: impl Iterator<Item = [f32; 4]>) -> Option<(f32, f32, f32)> {
+    let (mut a, mut b) = ((0.0f32, 0.0f32), (1.0f32, 1.0f32));
+    let mut first = true;
+    // (Floating ones put away for another monitor are far off.)
+    for [x, y, w, h] in wins.filter(|r| r[0] > -8.0 || r[1] > -8.0) {
+        if first {
+            (a, b, first) = ((x, y), (x + w, y + h), false);
+        } else {
+            a = (a.0.min(x), a.1.min(y));
+            b = (b.0.max(x + w), b.1.max(y + h));
+        }
+    }
+    if first || (a.0 > -0.02 && a.1 > -0.02 && b.0 < 1.02 && b.1 < 1.02) {
+        return None;
+    }
+    let size = (b.0 - a.0, b.1 - a.1);
+    let k = (0.96 / size.0.max(size.1)).min(1.0);
+    Some((k, 0.5 - (a.0 + size.0 / 2.0) * k, 0.5 - (a.1 + size.1 / 2.0) * k))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Desk {
     pub id: i64,
@@ -80,6 +103,15 @@ mod tests {
 
     fn ids(d: &[Desk], mon: usize) -> Vec<(i64, bool)> {
         d.iter().filter(|d| d.mon == mon).map(|d| (d.id, d.empty)).collect()
+    }
+
+    #[test]
+    fn a_whole_canvas() {
+        assert_eq!(whole([[0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 0.5, 1.0]].into_iter()), None);
+        assert_eq!(whole(std::iter::empty()), None);
+        // Three in a row, looked at from the last; one is put away.
+        let (k, x, y) = whole([[-2.0, 0.0, 1.0, 1.0], [-1.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0], [-15.0, -25.0, 0.3, 0.3]].into_iter()).unwrap();
+        assert!((k - 0.32).abs() < 1e-4 && (-2.0 * k + x - 0.02).abs() < 1e-4 && (y + k / 2.0 - 0.5).abs() < 1e-4);
     }
 
     #[test]

@@ -221,6 +221,16 @@ pub struct Spot {
     pub pic: Option<Pic>,
 }
 
+/// On a canvas all of it, not only what the screen looks at.
+fn gathered(mut wins: Vec<Spot>, canvas: bool) -> Vec<Spot> {
+    if canvas && let Some((k, x, y)) = crate::desks::whole(wins.iter().map(|w| w.at)) {
+        for w in &mut wins {
+            w.at = [w.at[0] * k + x, w.at[1] * k + y, w.at[2] * k, w.at[3] * k];
+        }
+    }
+    wins
+}
+
 /// `spaces`, `mons`, `clients`: as Hyprland tells of them.
 pub fn map(spaces: &serde_json::Value, mons: &serde_json::Value, clients: &serde_json::Value, ws: i64) -> Option<Map> {
     let mons = mons.as_array()?;
@@ -249,6 +259,7 @@ pub fn map(spaces: &serde_json::Value, mons: &serde_json::Value, clients: &serde
             }
         })
         .collect();
+    let wins = gathered(wins, crate::config::Config::load().pc_canvas);
     Some(Map { ws, output: m["name"].as_str().unwrap_or_default().to_owned(), wide: w / h, wins })
 }
 

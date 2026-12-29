@@ -10,6 +10,7 @@
 local P = padshell
 P.canvas = P.canvas or { on = false, sticky = false, desks = {}, rules = {}, sizes = {}, known = {} }
 local C = P.canvas
+C.own, C.taken = C.own or {}, C.taken or {}
 local K = P.pack
 local LAYOUT = "canvas"
 
@@ -94,6 +95,7 @@ local function save()
         for _, r in ipairs(d.tiles) do out[#out + 1] = string.format("tile %d %.1f %.1f %.1f %.1f %s", id, r.x, r.y, r.w, r.h, r.a) end
         for a, p in pairs(d.parked) do out[#out + 1] = string.format("away %d %.1f %.1f %s", id, p.x, p.y, a) end
     end
+    for a in pairs(C.taken) do out[#out + 1] = "taken 0 0 " .. a end
     local f = io.open(file, "w")
     if not f then return end
     f:write(table.concat(out, "\n"), "\n")
@@ -115,7 +117,9 @@ local function load_kept()
         local v = {}
         for s in line:gmatch("%S+") do v[#v + 1] = s end
         local id = tonumber(v[2])
-        if id and v[4] then
+        if v[1] == "taken" and v[4] then
+            C.taken[v[4]] = true
+        elseif id and v[4] then
             local d, n = desk(math.floor(id)), {}
             for i = 3, #v do n[i] = tonumber(v[i]) end
             if v[1] == "cam" then
@@ -220,11 +224,13 @@ local function close_up(d)
     if C.sticky and d.room and #d.tiles > 0 then set(d, K.island(K.from_middle(d.tiles), d.room.g, CALM)) end
 end
 
--- How big a new one is: as its program was left last, else half of the
--- screen, all of a small or a tall one.
+-- How big a new one is: as its program was left last, a game as it came,
+-- else half of the screen, all of a small or a tall one.
 local function first_size(d, w)
     local o, s = d.room, C.sizes[w.class or ""]
     if s then return math.max((o.w + o.g) * s.w - o.g, SMALLEST.w), math.max((o.h + o.g) * s.h - o.g, SMALLEST.h) end
+    local own = C.own[w.address]
+    if own then return math.min(own.w, o.w), math.min(own.h, o.h) end
     if o.w < 1100 then return o.w, o.h end
     if o.w < o.h then return o.w, (o.h - o.g) / 2 end
     return (o.w - o.g) / 2, o.h
@@ -1121,6 +1127,44 @@ if not C.bound then
     end
 end
 
+---------------------------------------------------------------- games
+
+-- A game in a window tells of one size only, and Hyprland takes it for a
+-- dialog: it would hang over the tiles, out of reach of all that is done
+-- with them. Made a tile of the size it came with; once, so that whoever
+-- wants it floating can have it. `where`: at the place it is at.
+local function is_playing(w)
+    local class = w.class or ""
+    return w.content_type == "game" or w.tearing_hint == true or class:find("^steam_app_%d") ~= nil or class == "gamescope" or class:find("%.exe$") ~= nil
+end
+
+local function take(w, where)
+    if not C.on or C.riding or C.mapped or C.grab or C.haul then return end
+    if not w or not w.mapped or not w.floating or w.pinned or (w.fullscreen or 0) ~= 0 then return end
+    local ws = w.workspace
+    if C.taken[w.address] or not ws or not ws.id or ws.id <= 0 or ws.tiled_layout ~= "lua:" .. LAYOUT then return end
+    -- Its small ones are dialogs indeed, and what is less than a tile it has.
+    if not is_playing(w) or w.size.x < 640 or w.size.y < 400 then return end
+    local d = desk(ws.id)
+    for _, o in ipairs(windows(ws.id)) do
+        if o.address ~= w.address and o.class == w.class and tile_of(d, o.address) and o.size.x * o.size.y >= w.size.x * w.size.y then return end
+    end
+    local b = 2 * (tonumber(hl.get_config("general.border_size")) or 0)
+    C.taken[w.address], C.own[w.address] = true, { w = w.size.x + b, h = w.size.y + b }
+    if where and #d.tiles > 0 then d.left[w.address] = true end
+    hl.dispatch(hl.dsp.window.float({ action = "toggle", window = "address:" .. w.address }))
+    save_soon()
+end
+
+-- Not at once: some open small and grow.
+local function take_soon(w)
+    local ok, address = pcall(function() return w.floating and w.address end)
+    if not C.on or not ok or not address then return end
+    for _, ms in ipairs({ 150, 1000, 4000 }) do
+        hl.timer(function() take(find(address)) end, { timeout = ms, type = "oneshot" })
+    end
+end
+
 ---------------------------------------------------------------- on and off
 
 -- Floating ones out of sight where there is no canvas any more.
@@ -1153,6 +1197,11 @@ function C.look()
         end
     end
     if C.fingers then C.fingers() end
+    if C.on then
+        hl.timer(function()
+            for _, w in ipairs(hl.get_windows()) do take(w, true) end
+        end, { timeout = 400, type = "oneshot" })
+    end
     if next(C.desks) then hl.timer(bring_back, { timeout = 150, type = "oneshot" }) end
 end
 
@@ -1184,6 +1233,8 @@ end
 for _, s in ipairs(C.subs or {}) do s:remove() end
 C.subs = {
     hl.on("window.active", on_active),
+    hl.on("window.open", take_soon),
+    hl.on("window.fullscreen", take_soon),
     hl.on("window.close", function(w)
         local ok, address = pcall(function() return w.address end)
         if not ok or not address then return end
@@ -1201,7 +1252,7 @@ C.subs = {
     hl.on("window.destroy", function(w)
         local ok, address = pcall(function() return w.address end)
         if not ok or not address then return end
-        C.known[address] = nil
+        C.known[address], C.own[address], C.taken[address] = nil, nil, nil
         for id, d in pairs(C.desks) do
             if take_out(d, address) then
                 close_up(d)

@@ -808,7 +808,9 @@ end
 -- The screen to this window; `sure`: also if it is in sight, but askew.
 show = function(address, sure)
     local w = find(address)
-    local d, m, ws = here(w and w.workspace and w.workspace.monitor)
+    -- (Closed as soon as it had the focus.)
+    if not w or not w.workspace then return end
+    local d, m, ws = here(w.workspace.monitor)
     if not d or C.riding or C.mapped or C.haul or C.grab or w.workspace.id ~= ws.id or w.pinned then return end
     lost(false)
     -- Hyprland puts the pointer on what it gives the focus to: beyond the
@@ -1623,8 +1625,11 @@ local function comes(w)
     if not C.on or not ok or not address or not ws or is_full(w) then return end
     local over = ws.has_fullscreen and ws.fullscreen_window
     if not over or over.address == address or not C.full[over.address] then return end
+    -- (It may be closed by then, and its workspace gone.)
+    local id = ws.id
     hl.timer(function()
-        if not C.riding and not C.mapped and tile_of(desk(ws.id), address) then to(address) end
+        local d = C.desks[id]
+        if d and not C.riding and not C.mapped and tile_of(d, address) then to(address) end
     end, { timeout = 20, type = "oneshot" })
 end
 

@@ -417,9 +417,17 @@ local function changes(d, id, w, sure)
         return
     end
     -- A game sees its window go from the corner and fights for it: leaves the
-    -- full screen and asks for it again, with every step. Only what lasts is
-    -- meant.
+    -- full screen and asks for it again, with every step, and the last word may
+    -- be either. (Wine takes a window that is not over the monitor for one
+    -- without the full screen.) So an X11 one is heard only with the screen
+    -- right over it, and has it again there (`rest`); of the others only what
+    -- lasts is meant.
     local f = C.full[r.a]
+    local over = f and f.held and not C.riding and math.abs(r.x - d.cam.x) <= 0.6 and math.abs(r.y - d.cam.y) <= 0.6
+    if f and not over and w.xwayland then
+        if not C.resting then C.rest() end
+        return
+    end
     if f and not sure and (C.riding or not f.held) then
         if not f.leaves then
             f.leaves = true
@@ -633,11 +641,12 @@ function rest(ms)
         local d, m = here()
         local w = d and hl.get_active_window()
         local r = w and C.full[w.address] and tile_of(d, w.address)
-        if not r or not is_full(w) or w.fullscreen == 2 or w.floating or math.abs(r.x - d.cam.x) > 0.6 or math.abs(r.y - d.cam.y) > 0.6 then return end
+        if not r or not (is_full(w) or w.xwayland) or w.fullscreen == 2 or w.floating or math.abs(r.x - d.cam.x) > 0.6 or math.abs(r.y - d.cam.y) > 0.6 then return end
         if not w.workspace or w.workspace.id ~= m.active_workspace.id then return end
         state(r.a, true)
     end, { timeout = ms or 320, type = "oneshot" })
 end
+C.rest = rest
 
 -- The screen there (px), the floating ones along.
 local function look(d, m, x, y, up)

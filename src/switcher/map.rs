@@ -573,13 +573,15 @@ impl Ui {
     }
 
     /// Dropped by a finger or the mouse; false: that is no map.
-    pub(super) fn map_drop(&mut self, i: usize, at: (f32, f32)) -> bool {
+    /// `off`: from the window's middle to where it is held.
+    pub(super) fn map_drop(&mut self, i: usize, at: (f32, f32), off: (f32, f32)) -> bool {
         let Some((s, l)) = self.grid_mut() else { return false };
         let g = s.grid.as_ref().expect("grid");
         let (Some(sight), Some(c)) = (g.sight(&s.cards, g.view, l.area), g.under(&s.cards, l.area, at)) else { return false };
-        let corner = g.shown.get(&s.cards[i].address).map(|r| {
-            let size = grid::place(&s.cards[i]).map_or(egui::Vec2::ZERO, |p| p.size());
-            sight.back(r.center()) - size / 2.0
+        // By the hand, not by the card, which is still on its way after it.
+        let corner = grid::place(&s.cards[i]).map(|p| {
+            let mid = g.held(at, off, p.size() * sight.k);
+            sight.back(mid) - p.size() / 2.0
         });
         self.map_put(i, c, corner);
         true

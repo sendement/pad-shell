@@ -265,6 +265,13 @@ impl Grid {
         self.pan = Some((from, Some(d)));
     }
 
+    /// The middle of the card carried, `size` big now: held where it was
+    /// taken (`off` from its middle), though it is smaller than it was.
+    pub fn held(&self, at: (f32, f32), off: (f32, f32), size: egui::Vec2) -> egui::Pos2 {
+        let f = self.carried_size.map_or(1.0, |c| (size.x / c.x.max(1.0)).min(1.0));
+        pos2(at.0 - off.0 * f, at.1 - off.1 * f)
+    }
+
     /// Desk number `d` of the row is the one shown now.
     fn pass(&mut self, cards: &[Card], d: usize) {
         if let Some(&ws) = self.desks.get(d.min(self.desks.len().saturating_sub(1)))
@@ -652,9 +659,7 @@ impl Ui {
                 }
                 _ => g.carried_size.unwrap_or(r.size()),
             };
-            // Held where it was taken, though it is smaller now.
-            let f = g.carried_size.map_or(1.0, |c| (sz.x / c.x.max(1.0)).min(1.0));
-            want.push((s.cards[c].address.clone(), Rect::from_center_size(pos2(d.at.0 - off.0 * f, d.at.1 - off.1 * f), sz)));
+            want.push((s.cards[c].address.clone(), Rect::from_center_size(g.held(d.at, off, sz), sz)));
         }
         for (a, r) in &want {
             match g.shown.get_mut(a) {
@@ -1064,7 +1069,7 @@ impl Ui {
                     None => self.grid_cancel(),
                 }
             }
-            GKind::Carry(i, _) => {
+            GKind::Carry(i, off) => {
                 let p = pos2(d.at.0, d.at.1);
                 let target = l.row.iter().find(|(_, r)| r.expand(10.0).contains(p)).map(|(sp, _)| *sp);
                 match target {
@@ -1076,7 +1081,7 @@ impl Ui {
                         let ws = g.new_on(m);
                         self.grid_move(i, ws, false);
                     }
-                    _ if self.map_drop(i, d.at) => {}
+                    _ if self.map_drop(i, d.at, off) => {}
                     _ if d.at.1 < l.area.top() + 30.0 * z || (d.v.1 < -1400.0 && d.at.1 < d.start.1 - 60.0) => self.grid_throw(i),
                     _ => {}
                 }

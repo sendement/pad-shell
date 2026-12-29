@@ -272,7 +272,18 @@ fn wifi_connect(l: &Lang, ssid: &str, password: Option<&str>) -> Value {
 
 // ---------------------------------------------------------------- Bluetooth
 
+/// Is BlueZ there to be asked? Without it (no adapter, or turned off)
+/// bluetoothctl says nothing and waits for it for ever.
+fn bluez() -> bool {
+    let bus = "org.freedesktop.DBus";
+    let a = run("busctl", &["--system", "call", bus, "/org/freedesktop/DBus", bus, "NameHasOwner", "s", "org.bluez"]);
+    a.trim() != "b false"
+}
+
 fn bt(args: &[&str]) -> String {
+    if !bluez() {
+        return String::new();
+    }
     run("bluetoothctl", args)
 }
 

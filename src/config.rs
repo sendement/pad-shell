@@ -279,6 +279,9 @@ pub struct Config {
     /// and what each does where the user changed it.
     pub touchpad_swipes: Option<bool>,
     pub touchpad_does: std::collections::BTreeMap<String, String>,
+    /// The button of the mouse the canvas goes with while it is held
+    /// (hypr/shell/hold.lua): "mouse:276", "SUPER + mouse:274"; "": none.
+    pub mouse_hold: String,
     pub key_delay: Option<i64>,
     pub key_rate: Option<i64>,
     pub pc_inactive: f32,
@@ -623,6 +626,7 @@ impl Default for Config {
             cursor_size: 0,
             mouse_speed_hl: None,
             mouse_natural: None,
+            mouse_hold: String::new(),
             touchpad_natural: None,
             touchpad_tap: None,
             touchpad_swipes: None,

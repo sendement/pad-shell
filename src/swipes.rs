@@ -89,7 +89,58 @@ fn lua(cfg: &Config, me: &str) -> String {
             }
         }
     }
-    o + "}) end"
+    o += "}) end\n";
+    o + &format!("if padshell and padshell.hold then padshell.hold({}) end", lua_str(&cfg.mouse_hold))
+}
+
+/// The buttons to choose from; what else a mouse has is told by pressing it.
+const HELD: [(&str, &str, &str); 5] = [
+    ("", "None", "Никакой"),
+    ("mouse:276", "The side one, forward", "Боковая «вперёд»"),
+    ("mouse:275", "The side one, back", "Боковая «назад»"),
+    ("mouse:274", "The middle one", "Средняя"),
+    ("SUPER + mouse:274", "Super and the middle one", "Super и средняя"),
+];
+
+/// On the page of the mouse.
+pub fn held_items(l: &Lang, cfg: &Config) -> Vec<Value> {
+    let mut options: Vec<Value> = HELD.iter().map(|h| json!({ "value": h.0, "label": l.t(h.1, h.2) })).collect();
+    if !HELD.iter().any(|h| h.0 == cfg.mouse_hold) {
+        let n = cfg.mouse_hold.trim_start_matches("mouse:");
+        options.push(json!({ "value": cfg.mouse_hold, "label": format!("{} {n}", l.t("Button", "Кнопка")) }));
+    }
+    let learning = request_blocking("eval if not padshell.learning then error(\"no\") end").is_ok_and(|a| a.trim() == "ok");
+    vec![
+        json!({ "type": "choice", "id": "mouse_hold", "label": l.t("Hold and move", "Зажать и вести"), "value": cfg.mouse_hold, "options": options,
+            "hint": l.t("The canvas goes with the mouse, the wheel flips workspaces, the left button carries a window, the right one sizes it. A plain click stays the program's; so does the button in full-screen games",
+                        "Холст едет за мышью, колесо листает столы, левая кнопка переносит окно, правая меняет размер. Простой щелчок остаётся программе, в полноэкранных играх кнопка — их") }),
+        json!({ "type": "button", "id": "mouse_hold_learn", "label": l.t("Another button", "Другая кнопка"),
+            "text": if learning { l.t("Press it now…", "Нажмите её…") } else { l.t("Choose", "Назначить") },
+            "hint": l.t("Then press it on the mouse; not the left or the right one", "Затем нажмите её на мыши; левую и правую нельзя") }),
+    ]
+}
+
+pub fn learning(items: &[Value]) -> bool {
+    items.iter().any(|i| i["id"] == "mouse_hold_learn" && i["text"].as_str().is_some_and(|t| t.ends_with('…')))
+}
+
+/// The next button pressed is the one (`told_held`).
+pub fn learn() -> anyhow::Result<()> {
+    let a = request_blocking("eval padshell.learn_hold()")?;
+    anyhow::ensure!(a.trim() == "ok", "{}", a.trim());
+    Ok(())
+}
+
+/// It was pressed, or none was (0).
+fn told_held(line: &str) -> Option<u32> {
+    line.strip_prefix("custom>>pad-shell-swipe hold ")?.trim().parse().ok().filter(|n| *n == 0 || (274..=287).contains(n))
+}
+
+fn learned(n: u32) {
+    let r = if n > 0 { config::set("mouse_hold", toml_edit::value(format!("mouse:{n}"))) } else { Ok(()) };
+    if let Err(e) = r.and_then(|_| apply()) {
+        log::warn!("the button to hold: {e:#}");
+    }
 }
 
 pub fn apply() -> anyhow::Result<()> {
@@ -201,6 +252,10 @@ pub fn listen(ui: smithay_client_toolkit::reexports::calloop::channel::Sender<cr
         loop {
             if let Ok(s) = crate::hypr::event_socket().and_then(|p| Ok(std::os::unix::net::UnixStream::connect(p)?)) {
                 for l in std::io::BufReader::new(s).lines().map_while(Result::ok) {
+                    if let Some(n) = told_held(&l) {
+                        learned(n);
+                        continue;
+                    }
                     let gone = match told(&l) {
                         Some(Told::Switcher(f)) => ui.send(crate::switcher::Cmd::Fingers(f)).is_err(),
                         Some(Told::Main(t)) => main.send(t).is_err(),
@@ -318,6 +373,16 @@ mod tests {
         assert_eq!(told("custom>>pad-shell-swipe zoom 1.25"), Some(Told::Switcher(Fingers::Zoom(1.25))));
         assert_eq!(told("custom>>pad-shell-swipe move 1.50"), None);
         assert_eq!(told("workspace>>2"), None);
+    }
+
+    #[test]
+    fn the_button_held() {
+        assert_eq!((told_held("custom>>pad-shell-swipe hold 277"), told_held("custom>>pad-shell-swipe hold 0")), (Some(277), Some(0)));
+        assert_eq!((told_held("custom>>pad-shell-swipe hold 272"), told_held("custom>>pad-shell-swipe by 1")), (None, None));
+        let mut cfg = Config::default();
+        assert!(lua(&cfg, "/ps").ends_with("padshell.hold(\"\") end"));
+        cfg.mouse_hold = "mouse:276".into();
+        assert!(lua(&cfg, "/ps").ends_with("padshell.hold(\"mouse:276\") end"));
     }
 
     #[test]

@@ -1456,9 +1456,13 @@ local function let_go()
     end
 end
 
+-- Without Super: hold.lua.
+function C.hand_carries() if C.on then haul() end end
+function C.hand_sizes() if C.on then grab(true) end end
+
 if not C.bound then
     C.bound = true
-    hl.bind("mouse:272", function() if C.on and hl.get_config("general.resize_on_border") then grab(false) end end, { non_consuming = true, description = "pad-shell: size on the canvas" })
+    hl.bind("mouse:272", function() if C.on and not P.held and hl.get_config("general.resize_on_border") then grab(false) end end, { non_consuming = true, description = "pad-shell: size on the canvas" })
     hl.bind("SUPER + mouse:273", function() if C.on then grab(true) end end, { non_consuming = true, description = "pad-shell: size on the canvas" })
     hl.bind("SUPER + mouse:272", function() if C.on then haul() end end, { non_consuming = true, description = "pad-shell: drag on the canvas" })
     for _, b in ipairs({ "mouse:272", "mouse:273" }) do
@@ -1476,6 +1480,8 @@ local function is_playing(w)
     local class = w.class or ""
     return w.content_type == "game" or w.tearing_hint == true or class:find("^steam_app_%d") ~= nil or class == "gamescope" or class:find("%.exe$") ~= nil
 end
+
+C.is_playing = is_playing
 
 local function take(w, where)
     if not C.on or C.riding or C.mapped or C.grab or C.haul then return end

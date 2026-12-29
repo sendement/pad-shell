@@ -144,6 +144,10 @@ pub async fn serve() -> Result<()> {
             Some(a) => a,
             None => set(&mut h, &l, id, &req["value"]).await,
         },
+        "press" if id == "mouse_hold_learn" => match crate::swipes::learn() {
+            Ok(()) => input_page(&l),
+            Err(e) => json!({ "error": format!("{e:#}") }),
+        },
         "press" => crate::lenta_net::press(&l, page, id).unwrap_or_else(|| json!({})),
         _ if page == crate::native::PAGE => crate::native::page(&l, &req["game"]),
         _ => page_named(&mut h, &l, page).await,
@@ -726,6 +730,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
             crate::theme::apply_hypr();
             r
         }
+        "mouse_hold" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())).and_then(|_| crate::swipes::apply()),
         "key_delay" | "key_rate" => {
             let (lo, hi) = if id == "key_delay" { (150.0, 1000.0) } else { (5.0, 60.0) };
             let r = config::set(id, toml_edit::value(v.as_f64().unwrap_or(lo).round().clamp(lo, hi) as i64));
@@ -895,7 +900,19 @@ fn input_page(l: &Lang) -> Value {
             "hint": l.t("Three and four fingers: workspaces, windows, the shell", "Три и четыре пальца: столы, окна, шелл"),
             "value": if crate::swipes::on(&cfg) { l.t("on", "вкл") } else { "" } }));
     }
-    json!({ "title": l.t("Mouse, touchpad and keys", "Мышь, тачпад и клавиши"), "items": items })
+    let mut page = json!({ "title": l.t("Mouse, touchpad and keys", "Мышь, тачпад и клавиши") });
+    if let Some(all) = items.as_array_mut()
+        && let Some(at) = all.iter().position(|i| i["id"] == "mouse_natural")
+    {
+        let held = crate::swipes::held_items(l, &cfg);
+        // Till it is pressed.
+        if crate::swipes::learning(&held) {
+            page["refresh"] = 700.into();
+        }
+        all.splice(at + 1..at + 1, held);
+    }
+    page["items"] = items;
+    page
 }
 
 fn keyboard_page(l: &Lang) -> Value {

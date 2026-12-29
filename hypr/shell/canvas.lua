@@ -11,6 +11,9 @@ local P = padshell
 P.canvas = P.canvas or { on = false, sticky = false, desks = {}, rules = {}, sizes = {}, known = {} }
 local C = P.canvas
 C.own, C.taken = C.own or {}, C.taken or {}
+-- Games that were tiles as the config was read again: Hyprland floats them
+-- anew, their places wait for them (`take`).
+C.kept = C.kept or {}
 local K = P.pack
 local LAYOUT = "canvas"
 
@@ -110,6 +113,14 @@ local function save_soon()
     end, { timeout = 400, type = "oneshot" })
 end
 
+local function keep_games()
+    for _, d in pairs(C.desks) do
+        for _, r in ipairs(d.tiles) do
+            if C.taken[r.a] then C.kept[r.a] = true end
+        end
+    end
+end
+
 local function load_kept()
     local f = io.open(file, "r")
     if not f then return end
@@ -137,6 +148,7 @@ local function load_kept()
         end
     end
     f:close()
+    keep_games()
 end
 
 -- The sizes programs were given by hand, of the screen's room: kept for good.
@@ -302,6 +314,21 @@ local function corner(m, w, h)
     return r, b
 end
 
+-- The only tile of a workspace made to float: the layout is told of no
+-- window then, and so not of which workspace.
+local function let_loose()
+    for _, d in pairs(C.desks) do
+        local r = #d.tiles == 1 and d.tiles[1]
+        local w = r and find(r.a)
+        if w and w.mapped and w.floating and not C.kept[r.a] then
+            take_out(d, r.a)
+            d.left[r.a] = true
+            C.loose = { d = d, a = r.a, r = r, others = {} }
+            save_soon()
+        end
+    end
+end
+
 local function lay(ctx)
     local a, id, m = ctx.area, nil, nil
     for _, t in ipairs(ctx.targets) do
@@ -311,7 +338,7 @@ local function lay(ctx)
             break
         end
     end
-    if not id then return end
+    if not id then return let_loose() end
     local d = desk(id)
     local sw, sh = a.w, a.h
     if m then sw, sh = size(m) end
@@ -327,7 +354,7 @@ local function lay(ctx)
     for i = #d.tiles, 1, -1 do
         local address = d.tiles[i].a
         local w = not here[address] and find(address)
-        if not here[address] and not (w and w.mapped and not w.floating and w.workspace and w.workspace.id == id) then
+        if not here[address] and not (w and C.kept[address]) and not (w and w.mapped and not w.floating and w.workspace and w.workspace.id == id) then
             local r = take_out(d, address)
             d.left[address] = w and w.mapped and w.floating or nil
             -- (Taken by the mouse, maybe: `haul`.)
@@ -1065,6 +1092,7 @@ local function haul()
     local p = d and d.room and hl.get_cursor_pos()
     if not p or ws.has_fullscreen then return end
     -- Hyprland's own bind came first: it floats already.
+    let_loose()
     local r, l, others = nil, C.loose, nil
     for _, w in ipairs(floats(ws)) do
         if inside(p.x, p.y, { x = w.at.x, y = w.at.y, w = w.size.x, h = w.size.y }) then
@@ -1142,10 +1170,14 @@ local function take(w, where)
     if not C.on or C.riding or C.mapped or C.grab or C.haul then return end
     if not w or not w.mapped or not w.floating or w.pinned or (w.fullscreen or 0) ~= 0 then return end
     local ws = w.workspace
-    if C.taken[w.address] or not ws or not ws.id or ws.id <= 0 or ws.tiled_layout ~= "lua:" .. LAYOUT then return end
+    if C.taken[w.address] and not C.kept[w.address] or not ws or not ws.id or ws.id <= 0 or ws.tiled_layout ~= "lua:" .. LAYOUT then return end
     -- Its small ones are dialogs indeed, and what is less than a tile it has.
     if not is_playing(w) or w.size.x < 640 or w.size.y < 400 then return end
     local d = desk(ws.id)
+    if C.kept[w.address] then
+        C.kept[w.address] = nil
+        return hl.dispatch(hl.dsp.window.float({ action = "toggle", window = "address:" .. w.address }))
+    end
     for _, o in ipairs(windows(ws.id)) do
         if o.address ~= w.address and o.class == w.class and tile_of(d, o.address) and o.size.x * o.size.y >= w.size.x * w.size.y then return end
     end
@@ -1200,6 +1232,7 @@ function C.look()
     if C.on then
         hl.timer(function()
             for _, w in ipairs(hl.get_windows()) do take(w, true) end
+            C.kept = {}
         end, { timeout = 400, type = "oneshot" })
     end
     if next(C.desks) then hl.timer(bring_back, { timeout = 150, type = "oneshot" }) end
@@ -1248,7 +1281,11 @@ C.subs = {
         end
     end),
     hl.on("monitor.focused", function() if C.fingers then C.fingers() end end),
-    hl.on("config.unload", save),
+    hl.on("config.unload", function()
+        let_loose()
+        keep_games()
+        save()
+    end),
     hl.on("window.destroy", function(w)
         local ok, address = pcall(function() return w.address end)
         if not ok or not address then return end

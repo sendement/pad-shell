@@ -2,7 +2,7 @@
 //! from far above, its windows small but where they are. The fingers go over
 //! it, a window is put down elsewhere, and the chosen one grows to the screen.
 
-use super::grid::Spot;
+use super::grid::{GKind, Spot};
 use super::*;
 
 /// A canvas's plane, in logical px of it.
@@ -96,7 +96,22 @@ const MEANT: f32 = 0.2;
 const JITTER: f32 = 30.0;
 /// A desk is no bigger on it than this, and no smaller.
 const MOST: f32 = 0.56;
-const LEAST: f32 = 0.1;
+const LEAST: f32 = 0.03;
+/// By itself a window is this high on it, of the map's height, though not all
+/// of them fit then.
+const EASY: f32 = 0.24;
+const NEARLY: f32 = 1.35;
+/// How much more than the fingers part it grows.
+const GROWS: f32 = 2.0;
+/// Fingers parted so fast (of their distance, a second), and so far, mean the
+/// window itself.
+const FLUNG: (f32, f32) = (2.6, 1.2);
+/// One step of the wheel or of a key.
+const NOTCH: f32 = 1.18;
+/// The fingers move it as they do at this size; the bigger it is the finer.
+const COARSE: f32 = 0.2;
+/// The frame goes from one window to the next in this (s).
+const RING: f32 = 0.13;
 /// So far (in cells) past the last window, begun at it, it is the next desk.
 const OVER: f32 = 0.8;
 /// The fingers so far apart (of what they were), and it is the window.
@@ -125,14 +140,51 @@ impl Sight {
     }
 }
 
-/// All of `all` within `area`, as big as it can be; what does not fit goes
-/// along with `aim`.
-fn sight(all: Rect, aim: egui::Pos2, area: Rect, most: f32) -> Sight {
-    let k = (area.width() / all.width().max(1.0)).min(area.height() / all.height().max(1.0)).clamp(LEAST, most);
+/// So big that all of `all` is within `area`.
+fn whole(all: Rect, area: Rect) -> f32 {
+    (area.width() / all.width().max(1.0)).min(area.height() / all.height().max(1.0)).clamp(LEAST, MOST)
+}
+
+/// `all` over `area`, `k` big; what does not fit goes along with `aim`.
+fn sight(all: Rect, aim: egui::Pos2, area: Rect, k: f32) -> Sight {
     let half = area.size() / k / 2.0;
     let mid = |lo: f32, hi: f32, half: f32, at: f32| if hi - lo <= half * 2.0 + 0.5 { (lo + hi) / 2.0 } else { at.clamp(lo + half, hi - half) };
     let c = pos2(mid(all.min.x, all.max.x, half.x, aim.x), mid(all.min.y, all.max.y, half.y, aim.y));
     Sight { k, c, mid: area.center() }
+}
+
+/// How much slower the fingers go over it: `k` is its size.
+fn finer(k: f32) -> f32 {
+    (COARSE / k.max(0.001)).clamp(0.35, 1.0)
+}
+
+/// Fingers make it bigger or smaller.
+pub(super) struct Squeeze {
+    /// Its size as they came down; all of it was in sight then.
+    k: f32,
+    whole: bool,
+    /// The window held, and where its middle was on the screen.
+    on: Option<(egui::Pos2, egui::Pos2)>,
+    scale: f32,
+    v: f32,
+    last: Instant,
+}
+
+impl Squeeze {
+    /// The size at so far apart, and how far on it is to the window itself.
+    fn at(&self, scale: f32, least: f32) -> (f32, f32) {
+        let k = (self.k * scale.max(0.01).powf(GROWS)).clamp(least, MOST);
+        // From here on they go down to it.
+        let from = (MOST / self.k).max(1.0).powf(1.0 / GROWS);
+        (k, ((scale / from - 1.0) / APART).clamp(0.0, 1.0))
+    }
+}
+
+/// The frame about the chosen window: on its way from there, since.
+#[derive(Clone)]
+pub(super) struct Ring {
+    pub on: String,
+    from: Option<(Rect, Instant)>,
 }
 
 /// The fingers go over it.
@@ -238,11 +290,84 @@ impl grid::Grid {
             all = all.union(Rect::from_min_size(t, c.size()));
         }
         let aim = self.aim.get(&ws).copied().unwrap_or(screen.center());
-        let mut s = sight(all, aim, area, MOST);
+        let least = whole(all, area);
+        // (A little smaller, and all of it is there: so it is.)
+        let easy = || Some(self.easy(cards, ws, area)).filter(|e| *e > least * NEARLY).unwrap_or(least);
+        let k = self.zoom.get(&ws).copied().unwrap_or_else(easy).clamp(least, MOST);
+        let mut s = sight(all, aim, area, k);
         if let Some(g) = self.glide.as_ref().filter(|_| ws == self.view) {
             s.c = g.c + self.gone(cards, g).1;
         }
         Some(s)
+    }
+
+    /// How big it is by itself: windows of a size to tell them by.
+    fn easy(&self, cards: &[Card], ws: i64, area: Rect) -> f32 {
+        let mut high: Vec<f32> = cards.iter().filter(|c| c.ws == ws).filter_map(|c| self.on_plane(c)).map(|r| r.height()).collect();
+        high.sort_by(f32::total_cmp);
+        high.get(high.len() / 2).map_or(LEAST, |h| area.height() * EASY / h.max(1.0))
+    }
+
+    /// The size at which all of it is in sight.
+    fn least(&self, cards: &[Card], area: Rect) -> f32 {
+        let all = cards.iter().filter(|c| c.ws == self.view).filter_map(|c| self.on_plane(c));
+        let screen = self.plane(self.view).map(|p| Rect::from_min_size(pos2(p.cam.0, p.cam.1), self.cell(self.view)));
+        whole(all.chain(screen).reduce(|a, b| a.union(b)).unwrap_or(area), area)
+    }
+
+    /// So many times bigger, this point of the screen staying where it is.
+    pub fn zoom_by(&mut self, cards: &[Card], times: f32, at: Option<egui::Pos2>, area: Rect) {
+        let Some(s) = self.sight(cards, self.view, area) else { return };
+        let k = (s.k * times).clamp(self.least(cards, area), MOST);
+        let on = match (at, self.focus) {
+            (Some(p), _) => Some((s.back(p), p)),
+            (None, Spot::Win(i)) => cards.get(i).and_then(|c| self.on_plane(c)).map(|r| (r.center(), s.mid)),
+            _ => None,
+        };
+        self.zoom.insert(self.view, k);
+        if let Some((c, p)) = on {
+            self.aim.insert(self.view, c - (p - s.mid) / k);
+        }
+    }
+
+    /// The frame goes over to the window chosen now.
+    pub fn follow(&mut self, cards: &[Card]) {
+        let now = match self.focus {
+            Spot::Win(i) => cards.get(i).filter(|c| c.ws == self.view).map(|c| c.address.clone()),
+            _ => None,
+        };
+        let Some(a) = now else { return self.ring = None };
+        if self.ring.as_ref().is_some_and(|r| r.on == a) {
+            return;
+        }
+        let from = self.ring_at();
+        self.ring = Some(Ring { on: a, from: from.map(|r| (r, Instant::now())) });
+    }
+
+    /// Where it is now: about the window as it is drawn, whatever becomes of
+    /// that.
+    pub fn ring_at(&self) -> Option<Rect> {
+        let r = self.ring.as_ref()?;
+        let to = *self.shown.get(&r.on)?;
+        Some(match r.from {
+            Some((from, t)) if t.elapsed().as_secs_f32() < RING => lerp_rect(from, to, ease(t.elapsed().as_secs_f32() / RING)),
+            _ => to,
+        })
+    }
+
+    /// A window held at an edge of the map takes it along.
+    pub fn along(&mut self, cards: &[Card], area: Rect, dt: f32) {
+        let Some((at, GKind::Carry(..))) = self.drag.as_ref().map(|d| (d.at, d.kind)) else { return };
+        if !self.is_map() || at.1 > area.bottom() {
+            return;
+        }
+        let Some(s) = self.sight(cards, self.view, area) else { return };
+        let near = area.width().min(area.height()) * 0.07;
+        let push = |v: f32, lo: f32, hi: f32| ((v - hi + near).max(0.0) - (lo + near - v).max(0.0)) / near;
+        let d = vec2(push(at.0, area.left(), area.right()), push(at.1, area.top(), area.bottom())).clamp(vec2(-1.0, -1.0), vec2(1.0, 1.0));
+        if d != egui::Vec2::ZERO {
+            self.aim.insert(self.view, s.c + d * area.height() * 0.9 * dt / s.k);
+        }
     }
 
     /// The point of the plane the fingers have come to, how far the plane has
@@ -293,8 +418,9 @@ impl grid::Grid {
         }
     }
 
-    /// The part of the screen windows have now, on the screen: a frame about
-    /// it, unless the chosen window is there and has its own.
+    /// What the screen looks at now: the window there, unless it is the chosen
+    /// one and has a frame of its own; where there is none, that part of the
+    /// canvas.
     pub fn looks(&self, cards: &[Card], area: Rect) -> Option<Rect> {
         let (p, s) = (self.plane(self.view)?, self.sight(cards, self.view, area)?);
         let on = Rect::from_min_size(pos2(p.cam.0 + p.room.0, p.cam.1 + p.room.1), vec2(p.room.2, p.room.3));
@@ -302,6 +428,10 @@ impl grid::Grid {
             && self.on_plane(&cards[i]).is_some_and(|r| on.contains(r.center()))
         {
             return None;
+        }
+        // (The nearest one with its middle in sight.)
+        if let Some(i) = self.looked_at(cards, self.view).filter(|&i| self.on_plane(&cards[i]).is_some_and(|r| on.contains(r.center()))) {
+            return if self.focus == Spot::Win(i) { None } else { self.shown.get(&cards[i].address).copied() };
         }
         Some(s.on(on))
     }
@@ -337,7 +467,7 @@ impl grid::Grid {
     /// Where the window held would go: on the screen.
     pub fn slot(&self, cards: &[Card], area: Rect) -> Option<Rect> {
         let i = match self.drag.as_ref().map(|d| d.kind) {
-            Some(grid::GKind::Carry(i, _)) => i,
+            Some(GKind::Carry(i, _)) => i,
             _ => self.carry?,
         };
         let p = self.parting.as_ref().filter(|p| p.ws == self.view && p.a == cards[i].address)?;
@@ -392,6 +522,9 @@ impl grid::Grid {
             Some(o) => pos2(o.left(), o.top() - gap - size.y),
             None => at + (size + vec2(gap, gap)) * way,
         });
+        if let Some(t) = self.target {
+            self.aim.insert(self.view, t + size / 2.0);
+        }
     }
 
     /// Window `i` is put down there on the desk shown: what to tell of it.
@@ -471,11 +604,11 @@ impl grid::Grid {
         let ws = self.view;
         let k = self.sight(cards, ws, area).map(|s| s.k);
         let (i, what, reply): (usize, [f32; 4], Reply) = match self.drag.as_ref().map(|d| (d.kind, d.at, d.start)) {
-            Some((grid::GKind::Carry(i, off), at, _)) if self.is_map() && !over_row && self.tile(&cards[i]) => {
+            Some((GKind::Carry(i, off), at, _)) if self.is_map() && !over_row && self.tile(&cards[i]) => {
                 let to = self.corner(cards, i, at, off, area)?;
                 (i, [to.x, to.y, 0.0, 0.0], Reply::Try { address: cards[i].address.clone(), ws, at: (to.x, to.y) })
             }
-            Some((grid::GKind::Size(i, e), at, start)) => {
+            Some((GKind::Size(i, e), at, start)) => {
                 let to = self.edges_to(cards, i, e, vec2(at.0 - start.0, at.1 - start.1), k?)?;
                 (i, to.map(|v| v.unwrap_or(0.0)), Reply::Size { address: cards[i].address.clone(), ws, to, reach: DRAW / k?, done: false })
             }
@@ -586,13 +719,21 @@ impl Ui {
     /// The four fingers' own px.
     pub(super) fn map_fingers(&mut self, dx: f32, dy: f32) {
         // What is under them goes with them: leftwards comes what is right.
-        self.map_go(vec2(-dx / WAY.0, -dy / WAY.1), false, true);
+        let f = self.map_finer();
+        self.map_go(vec2(-dx / WAY.0, -dy / WAY.1) * f, false, true);
+    }
+
+    fn map_finer(&mut self) -> f32 {
+        let Some((s, l)) = self.grid_mut() else { return 1.0 };
+        let g = s.grid.as_ref().expect("grid");
+        if g.carry.is_some() { 1.0 } else { g.sight(&s.cards, g.view, l.area).map_or(1.0, |s| finer(s.k)) }
     }
 
     /// Something on the screen itself goes with a finger: logical px.
     pub(super) fn map_pull(&mut self, dx: f32, dy: f32, wheel: bool) {
         if wheel {
-            return self.map_go(vec2(-dx / SCROLL.0, -dy / SCROLL.1), true, false);
+            let f = self.map_finer();
+            return self.map_go(vec2(-dx / SCROLL.0, -dy / SCROLL.1) * f, true, false);
         }
         let Some((s, l)) = self.grid_mut() else { return };
         let g = s.grid.as_ref().expect("grid");
@@ -603,8 +744,9 @@ impl Ui {
 
     /// They are off: it goes on a little.
     pub(super) fn map_rest(&mut self) {
-        let Some(s) = &mut self.shown else { return };
+        let Some((s, l)) = self.grid_mut() else { return };
         let Some(g) = &mut s.grid else { return };
+        let f = g.sight(&s.cards, g.view, l.area).map_or(1.0, |s| finer(s.k));
         g.pace = None;
         let Some(mut gl) = g.glide.take() else { return };
         if gl.last.elapsed() < Duration::from_millis(80) {
@@ -613,7 +755,7 @@ impl Ui {
         g.brushed = g.mouse;
         let p = g.gone(&s.cards, &gl).0;
         // A short one is enough for the next window that way.
-        let next = gl.first.filter(|_| (gl.by / g.cell(g.view)).length() >= MEANT).and_then(|i| g.beside(&s.cards, i, gl.by));
+        let next = gl.first.filter(|_| (gl.by / g.cell(g.view)).length() >= MEANT * f).and_then(|i| g.beside(&s.cards, i, gl.by));
         let near = g.nearest(&s.cards, g.view, p);
         if let Some(i) = near.filter(|n| Some(*n) != gl.first).or(next).or(near) {
             g.focus = Spot::Win(i);
@@ -621,23 +763,47 @@ impl Ui {
         }
     }
 
-    /// Fingers apart: down to the window chosen, as far as they are.
+    /// Fingers apart make it bigger, and go on down to the window chosen;
+    /// together again smaller, till all of it is in sight.
     pub(super) fn map_zoom(&mut self, scale: f32) {
-        let Some(s) = &mut self.shown else { return };
+        let Some((s, l)) = self.grid_mut() else { return };
         let Some(g) = &mut s.grid else { return };
-        if s.phase != Phase::Browsing || g.carry.is_some() || g.drag.is_some() || s.throw.is_some() {
+        if s.phase != Phase::Browsing || !g.is_map() || g.carry.is_some() || g.drag.is_some() || s.throw.is_some() {
             return;
         }
         s.by = By::Fingers;
         g.brushed = g.mouse;
-        g.pinched = scale < CLOSER;
-        let q = ((scale - 1.0) / APART).clamp(0.0, 1.0);
+        if let Some(gl) = g.glide.take() {
+            g.aim.insert(g.view, gl.from + gl.by);
+        }
+        let least = g.least(&s.cards, l.area);
+        let now = Instant::now();
+        if g.squeeze.is_none() {
+            let Some(at) = g.sight(&s.cards, g.view, l.area) else { return };
+            let on = match g.focus {
+                Spot::Win(i) => g.on_plane(&s.cards[i]).map(|r| (r.center(), at.on(r).center())),
+                _ => None,
+            };
+            g.squeeze = Some(Squeeze { k: at.k, whole: at.k <= least * 1.04, on, scale: 1.0, v: 0.0, last: now });
+        }
+        let sq = g.squeeze.as_mut().expect("just made");
+        let dt = now.duration_since(sq.last).as_secs_f32();
+        if dt > 0.0005 {
+            sq.v += ((scale - sq.scale) / dt - sq.v) * (dt / 0.04).min(1.0);
+            (sq.last, sq.scale) = (now, scale);
+        }
+        g.pinched = sq.whole && scale < CLOSER;
+        let (k, q) = sq.at(scale, least);
+        if let Some((c, p)) = sq.on {
+            // The window held comes to the middle as it grows.
+            let mid = l.area.center();
+            let t = if MOST > sq.k * 1.01 { ((k / sq.k).ln() / (MOST / sq.k).ln()).clamp(0.0, 1.0) } else { 0.0 };
+            g.aim.insert(g.view, c - (p.lerp(mid, t) - mid) / k);
+        }
+        g.zoom.insert(g.view, k);
         if g.spread.is_none() {
             if q <= 0.0 {
                 return;
-            }
-            if let Some(gl) = g.glide.take() {
-                g.aim.insert(g.view, gl.from + gl.by);
             }
             g.dive = match g.focus {
                 Spot::Win(i) => g.dive_to(&s.cards[i]),
@@ -658,9 +824,13 @@ impl Ui {
             self.grid_cancel();
             return true;
         }
-        let Some(sp) = g.spread.as_mut().filter(|s| s.on) else { return false };
-        sp.on = false;
-        if sp.q + sp.v * 6.0 < crate::swipes::ENOUGH {
+        let Some(sq) = g.squeeze.take() else { return false };
+        let flung = sq.v >= FLUNG.0 && sq.scale >= FLUNG.1 && sq.last.elapsed() < Duration::from_millis(80);
+        let there = g.spread.as_mut().filter(|s| s.on).is_some_and(|sp| {
+            sp.on = false;
+            sp.q + sp.v * 6.0 >= crate::swipes::ENOUGH
+        });
+        if !there && !(flung && matches!(g.focus, Spot::Win(_))) {
             return true;
         }
         let (ws, win) = match g.focus {
@@ -708,6 +878,29 @@ impl Ui {
         let _ = self.reply.send(told);
     }
 
+    /// A step of the wheel (over `at`) or of a key; 0: as it is by itself.
+    pub(super) fn map_notch(&mut self, steps: f32, at: Option<(f32, f32)>) {
+        let Some((s, l)) = self.grid_mut() else { return };
+        let Some(g) = &mut s.grid else { return };
+        if s.phase != Phase::Browsing || !g.is_map() || matches!(g.drag.as_ref().map(|d| d.kind), Some(GKind::Size(..))) {
+            return;
+        }
+        (g.glide, g.squeeze) = (None, None);
+        if steps == 0.0 {
+            g.zoom.remove(&g.view);
+            if let Spot::Win(i) = g.focus {
+                g.aim_at(&s.cards, i);
+            }
+            return;
+        }
+        g.zoom_by(&s.cards, NOTCH.powf(steps), at.map(|p| pos2(p.0, p.1)), l.area);
+    }
+
+    /// Is the mouse over the map, not over the desks' row?
+    pub(super) fn over_map(&mut self, y: f32) -> bool {
+        self.grid_mut().is_some_and(|(s, l)| s.grid.as_ref().is_some_and(grid::Grid::is_map) && l.row.first().is_none_or(|r| y < r.1.top() - 6.0))
+    }
+
     /// Free or sticky, the other one now.
     pub(super) fn map_mode(&mut self) {
         let Some(g) = self.shown.as_mut().and_then(|s| s.grid.as_mut()) else { return };
@@ -738,6 +931,11 @@ impl Glide {
     pub fn over(&self) -> bool {
         self.wheel && self.last.elapsed() > STOPPED
     }
+}
+
+/// The corners of one so high on it (points).
+pub(super) fn round_of(h: f32) -> f32 {
+    (h * 0.05).clamp(2.0, 10.0)
 }
 
 /// Where a window's name stands on it: small, along the bottom.
@@ -845,8 +1043,71 @@ mod tests {
         let p = pos2(1234.0, 56.0);
         assert!(s.back(s.on(Rect::from_min_size(p, vec2(0.0, 0.0))).min).distance(p) < 0.01);
         // Too many to fit: the one aimed at is in sight.
-        let s = sight(Rect::from_min_size(pos2(0.0, 0.0), vec2(40000.0, 600.0)), pos2(39500.0, 300.0), area(), MOST);
-        assert!(s.k == LEAST && area().contains_rect(s.on(Rect::from_min_size(pos2(39000.0, 0.0), vec2(1000.0, 600.0)))));
+        let s = sight(Rect::from_min_size(pos2(0.0, 0.0), vec2(40000.0, 600.0)), pos2(39500.0, 300.0), area(), 0.1);
+        assert!(s.k == 0.1 && area().contains_rect(s.on(Rect::from_min_size(pos2(39000.0, 0.0), vec2(1000.0, 600.0)))));
+    }
+
+    /// Many in a row.
+    fn many() -> (grid::Grid, Vec<Card>) {
+        let (mut g, _) = made();
+        let cards: Vec<Card> = (0..30).map(|i| card(1, &format!("0x{i}"), (10.0 + 990.0 * i as f32, 50.0), (980.0, 540.0), false)).collect();
+        g.focus = Spot::Win(4);
+        g.aim_at(&cards, 4);
+        (g, cards)
+    }
+
+    #[test]
+    fn a_size_to_tell_them_by() {
+        // Two fit, and are as big as they can be.
+        let (g, cards) = made();
+        assert_eq!(g.sight(&cards, 1, area()).unwrap().k, g.least(&cards, area()));
+        // Thirty would be specks: some of them, the chosen one in the middle.
+        let (mut g, cards) = many();
+        let s = g.sight(&cards, 1, area()).unwrap();
+        assert!((s.k * 540.0 / area().height() - EASY).abs() < 0.001 && g.least(&cards, area()) < s.k / 2.0);
+        assert!((s.on(g.on_plane(&cards[4]).unwrap()).center().x - area().center().x).abs() < 0.5);
+        // Smaller till all are in sight, no further; bigger to the most.
+        g.zoom_by(&cards, 0.01, None, area());
+        assert!(g.map_cards(&cards, 1, &[0, 29], area()).unwrap().iter().all(|c| area().expand(0.5).contains_rect(c.1)));
+        g.zoom_by(&cards, 100.0, None, area());
+        assert_eq!(g.sight(&cards, 1, area()).unwrap().k, MOST);
+        // By the wheel: what is under the mouse stays there.
+        g.zoom.clear();
+        let p = pos2(300.0, 250.0);
+        let was = g.sight(&cards, 1, area()).unwrap().back(p);
+        g.zoom_by(&cards, 1.5, Some(p), area());
+        assert!((g.sight(&cards, 1, area()).unwrap().back(p).x - was.x).abs() < 0.5);
+    }
+
+    #[test]
+    fn parted_fingers() {
+        let sq = |k| Squeeze { k, whole: false, on: None, scale: 1.0, v: 0.0, last: Instant::now() };
+        // As big as it gets: down to the window from the first.
+        let (k, q) = sq(MOST).at(1.4, 0.1);
+        assert!(k == MOST && (q - 0.5).abs() < 0.001);
+        // Small: it grows first.
+        assert_eq!(sq(MOST / 4.0).at(1.4, 0.1).1, 0.0);
+        assert_eq!(sq(MOST / 4.0).at(2.0, 0.1), (MOST, 0.0));
+        assert_eq!(sq(0.2).at(0.5, 0.1).0, 0.1);
+    }
+
+    #[test]
+    fn its_frame() {
+        let (mut g, cards) = made();
+        let on = |g: &mut grid::Grid| for (i, r) in g.map_cards(&cards, 1, &[0, 1], area()).unwrap() { g.shown.insert(cards[i].address.clone(), r); };
+        on(&mut g);
+        g.follow(&cards);
+        assert_eq!(g.ring_at(), Some(g.shown["0xb"]));
+        // The other one chosen: on its way there, then right about it.
+        g.focus = Spot::Win(0);
+        g.follow(&cards);
+        assert!(g.ring_at().unwrap().center().x > g.shown["0xa"].center().x);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(g.ring_at(), Some(g.shown["0xa"]));
+        // The screen looks at the second: that window's own size.
+        assert_eq!(g.looks(&cards, area()), Some(g.shown["0xb"]));
+        g.focus = Spot::Win(1);
+        assert_eq!(g.looks(&cards, area()), None);
     }
 
     #[test]

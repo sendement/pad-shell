@@ -1959,7 +1959,9 @@ impl Ui {
                     self.wheeled += by(&vertical) + by(&horizontal);
                     if self.wheeled.abs() >= 10.0 {
                         let on = std::mem::take(&mut self.wheeled) > 0.0;
-                        if self.is_grid() {
+                        if self.over_map(y) {
+                            self.map_notch(if on { -1.0 } else { 1.0 }, Some((x, y)));
+                        } else if self.is_grid() {
                             let b = if on { Btn::R1 } else { Btn::L1 };
                             self.grid_input(b, true);
                             self.grid_input(b, false);

@@ -56,6 +56,10 @@ pub(super) struct Grid {
     /// goes along with this point.
     pub planes: HashMap<i64, map::Plane>,
     pub aim: HashMap<i64, egui::Pos2>,
+    /// How big each is, where that was asked for.
+    pub zoom: HashMap<i64, f32>,
+    pub squeeze: Option<map::Squeeze>,
+    pub ring: Option<map::Ring>,
     /// Fingers over the map; with a window carried, so far to the next cell.
     pub glide: Option<map::Glide>,
     pub pace: Option<egui::Vec2>,
@@ -139,6 +143,9 @@ impl Grid {
             carried_size: None,
             planes,
             aim: HashMap::new(),
+            zoom: HashMap::new(),
+            squeeze: None,
+            ring: None,
             glide: None,
             pace: None,
             spread: None,
@@ -272,7 +279,7 @@ impl Grid {
     /// To desk number `d` of the row, sideways.
     pub fn slide_to(&mut self, cards: &[Card], d: usize) {
         let from = self.desk_index(self.view) as f32;
-        (self.glide, self.pace) = (None, None);
+        (self.glide, self.pace, self.squeeze) = (None, None, None);
         self.pass(cards, d);
         self.pan = Some((from, Some(d)));
     }
@@ -305,7 +312,7 @@ impl Grid {
     fn look(&mut self, ws: i64) {
         if self.view != ws {
             self.view = ws;
-            self.glide = None;
+            (self.glide, self.squeeze) = (None, None);
         }
     }
 }
@@ -567,6 +574,10 @@ impl Ui {
         // What is held: how the others make way for it.
         let Some((s, l)) = self.grid_mut() else { return };
         let g = s.grid.as_mut().expect("grid");
+        g.follow(&s.cards);
+        if s.phase == Phase::Browsing {
+            g.along(&s.cards, l.area, dt);
+        }
         let at_row = g.drag.as_ref().is_some_and(|d| l.row.iter().any(|(_, t)| t.expand(20.0).contains(pos2(d.at.0, d.at.1))));
         let asked = if s.phase == Phase::Browsing { g.ask(&s.cards, l.area, at_row) } else { None };
         if let Some(r) = asked {
@@ -655,7 +666,7 @@ impl Ui {
         }
         // Each card follows its place.
         let sizing = matches!(g.drag.as_ref().map(|d| d.kind), Some(GKind::Size(..)));
-        let k = 1.0 - (-dt * if g.glide.is_some() || sizing { 45.0 } else { 15.0 }).exp();
+        let k = 1.0 - (-dt * if g.glide.is_some() || g.squeeze.is_some() || sizing { 45.0 } else { 15.0 }).exp();
         let mut want: Vec<(String, Rect)> = l.cards.iter().map(|(i, r)| (s.cards[*i].address.clone(), *r)).collect();
         let over = g.carry.and_then(|c| Some((c, g.carried_over(&s.cards, c, l.area)?)));
         if let Some((c, r)) = over {
@@ -732,7 +743,7 @@ impl Ui {
             g.view = ws;
             g.shown.clear();
         }
-        (g.glide, g.pace, g.target) = (None, None, None);
+        (g.glide, g.pace, g.target, g.squeeze) = (None, None, None, None);
         g.parting = None;
         g.left_at = g.spread.take().map_or(0.0, |s| s.q);
         g.dive = window.filter(|_| !back).and_then(|i| g.dive_to(&s.cards[i]));
@@ -839,6 +850,9 @@ impl Ui {
             Keysym::Page_Down => Btn::R1,
             // (The key's own place on a Russian layout too.)
             Keysym::m | Keysym::M | Keysym::Cyrillic_softsign | Keysym::Cyrillic_SOFTSIGN if down => return self.map_mode(),
+            Keysym::plus | Keysym::equal | Keysym::KP_Add if down => return self.map_notch(1.0, None),
+            Keysym::minus | Keysym::KP_Subtract if down => return self.map_notch(-1.0, None),
+            Keysym::_0 | Keysym::KP_0 if down => return self.map_notch(0.0, None),
             Keysym::Tab | Keysym::ISO_Left_Tab if down => return self.grid_tab(self.shift),
             _ => return,
         };
@@ -866,7 +880,7 @@ impl Ui {
         let Some((s, l)) = self.grid_mut() else { return };
         let g = s.grid.as_mut().expect("grid");
         // Another thing is done now than what the fingers were at.
-        (g.glide, g.spread) = (None, None);
+        (g.glide, g.spread, g.squeeze) = (None, None, None);
         if let Some(c) = g.carry {
             let row = l.row.iter().position(|(sp, _)| *sp == g.focus).unwrap_or(0);
             match b {
@@ -985,6 +999,7 @@ impl Ui {
                     self.grid_leave(ws, None, false);
                 }
             },
+            Btn::L2 | Btn::R2 if g.is_map() => self.map_notch(if b == Btn::R2 { 2.0 } else { -2.0 }, None),
             Btn::B => self.grid_cancel(),
             Btn::Y => {
                 if let Spot::Win(i) = g.focus {
@@ -1350,6 +1365,7 @@ pub(super) fn draw(
             ui.set_clip_rect(whole.intersect(on));
         }
     }
+    let mut looks = None;
     if map {
         // Where the screen looks now.
         if let Some(there) = g.looks(&s.cards, l.area)
@@ -1358,7 +1374,7 @@ pub(super) fn draw(
             && g.spread.is_none()
         {
             let r = if s.coming() { lerp_rect(screen, there, k) } else { there };
-            ui.painter().rect_stroke(pt(r, z), 12.0, Stroke::new(1.5, Color32::from_white_alpha((90.0 * k) as u8)), egui::StrokeKind::Outside);
+            looks = Some(pt(r, z));
         }
         if let Some(r) = g.slot(&s.cards, l.area).filter(|_| browsing) {
             let r = pt(r, z);
@@ -1378,7 +1394,8 @@ pub(super) fn draw(
         let card = &s.cards[i];
         let Some(mut r) = g.shown.get(&card.address).copied() else { continue };
         let mut alpha = 1.0;
-        let mut round = 10.0;
+        // (Small ones are not to look like pills.)
+        let mut round = if map { map::round_of(r.height() / z) } else { 10.0 };
         let mut label = k;
         if let Some(q) = leave {
             // Back into their places.
@@ -1431,7 +1448,7 @@ pub(super) fn draw(
         }
         let carried = g.carry == Some(i) || matches!(g.drag.as_ref().map(|d| d.kind), Some(GKind::Carry(c, _)) if c == i);
         let focused = g.focus == Spot::Win(i) && browsing && s.throw.is_none();
-        if focused || carried {
+        if (focused && !map) || carried {
             p.rect_stroke(rp.expand(3.0), round + 3.0, Stroke::new(2.5, accent), egui::StrokeKind::Outside);
         }
         if map && card.top && !focused && !carried {
@@ -1489,6 +1506,18 @@ pub(super) fn draw(
         }
     }
 
+    // Over them all, or the next one would cover a side of it.
+    if map && leave.is_none() && g.carry.is_none() && !matches!(g.drag.as_ref().map(|d| d.kind), Some(GKind::Carry(..))) {
+        let round = |r: Rect| map::round_of(r.height());
+        if let Some(r) = looks {
+            p.rect_stroke(r, round(r), Stroke::new(1.5, Color32::from_white_alpha((110.0 * k) as u8)), egui::StrokeKind::Outside);
+        }
+        if let Some(r) = g.ring_at().filter(|_| browsing && s.throw.is_none()) {
+            let r = pt(r, z);
+            p.rect_stroke(r, round(r), Stroke::new(2.5, accent), egui::StrokeKind::Outside);
+        }
+    }
+
     ui.set_clip_rect(whole);
     let p = ui.painter().clone();
 
@@ -1506,11 +1535,11 @@ pub(super) fn draw(
         } else if g.carry.is_some() {
             if s.by == By::Keys { "←→ стол    Enter положить сюда    Esc отмена" } else { "←→ стол    A положить сюда    B отмена" }
         } else if map && s.by == By::Fingers {
-            "2 или 4 пальца: к окну в ту сторону    развести: открыть    щипок: назад    3 пальца: столы"
+            "2 или 4 пальца: к окну в ту сторону    развести: крупнее, быстро или до конца — открыть    щипок: мельче, из общего вида — назад    3 пальца: столы"
         } else if map && s.by == By::Mouse {
-            "щелчок: открыть, мимо — назад    тащить: на другое место или стол, за край — размер    два пальца: по карте, развести — к окну    средняя кнопка: закрыть"
+            "щелчок: открыть, мимо — назад    тащить: на другое место или стол, за край — размер    колесо: масштаб, над столами — столы    средняя кнопка: закрыть"
         } else if map && s.by == By::Keys {
-            "стрелки: по карте    Enter открыть    Esc назад    Del закрыть    Пробел переставить    PgUp PgDn столы    M свободно или прилипала"
+            "стрелки: по карте    Enter открыть    Esc назад    Del закрыть    Пробел переставить    PgUp PgDn столы    + − 0 масштаб    M свободно или прилипала"
         } else if map {
             "A открыть    B назад    Y закрыть    X переставить    LB RB столы    касание: открыть, перетащить"
         } else if s.by == By::Mouse {

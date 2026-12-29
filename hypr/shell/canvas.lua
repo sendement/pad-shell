@@ -1104,7 +1104,8 @@ local function clamp(v, a, b) return math.max(a, math.min(b, v)) end
 -- Four fingers any way: the screen goes with them; let go while they move it
 -- goes on to the next window that was not all in sight, else it stays there.
 -- With the map up they go over it.
-function C.ride()
+-- `fast`: px of the screen a ms that are a throw, for a hand on the mouse.
+function C.ride(fast)
     local r
     local over = false
     local function tell(e) hl.dispatch(hl.dsp.event(string.format("pad-shell-swipe move %.2f %.2f", e.delta.x, e.delta.y))) end
@@ -1162,9 +1163,11 @@ function C.ride()
             local x, y = r.x, r.y
             local vx, vy = -r.vx, -r.vy
             local o, meant = d.room, nil
-            if math.max(math.abs(vx), math.abs(vy)) >= FAST then
+            local ax, ay = math.abs(vx), math.abs(vy)
+            if fast then ax, ay = ax * r.k, ay * r.ky end
+            if math.max(ax, ay) >= (fast or FAST) then
                 local dx, dy = vx > 0 and 1 or -1, 0
-                if math.abs(vy) > math.abs(vx) then dx, dy = 0, vy > 0 and 1 or -1 end
+                if ay > ax then dx, dy = 0, vy > 0 and 1 or -1 end
                 -- Where it would run on to; the nearest there of those ahead
                 -- that were not all in sight as it began.
                 local to = { x = x + (dx ~= 0 and vx * r.k * 60 or 0) + o.x, y = y + (dy ~= 0 and vy * r.ky * 60 or 0) + o.y, w = o.w, h = o.h }

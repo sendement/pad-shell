@@ -8,13 +8,21 @@ local P = padshell
 for _, b in ipairs(P.hold_binds or {}) do pcall(b.remove, b) end
 for _, s in ipairs(P.hold_subs or {}) do pcall(s.remove, s) end
 P.hold_binds, P.hold_subs, P.held = {}, {}, nil
+if P.unseen then hl.config({ cursor = { invisible = false } }) end
+P.unseen = nil
 
--- So far (px) before it is meant; how much further than the hand the screen
--- goes; from workspace to workspace where there is no canvas.
-local MEANT, GAIN, DESK = 6, 1.5, 300
+-- So far (px) before it is meant; how much further than the hand the map
+-- goes; from workspace to workspace where there is no canvas; px a ms that
+-- are a throw.
+local MEANT, GAIN, DESK, THROWN = 6, 1.5, 300, 1.2
 -- The canvas counts in px of a touchpad: so many are a screen (canvas.lua).
 local WIDE, HIGH = 300, 220
-local TICK = 8
+-- Shorter than a frame of a fast screen, or it would stand still on some.
+local TICK = 3
+-- Held still for so long (ms): the mouse is gone, its battery flat.
+local GONE = 10000
+-- This near the screen's edge (px) the pointer goes on from the other side.
+local EDGE = 24
 -- Buttons a mouse may have but the left and the right one.
 local FIRST, LAST = 274, 287
 
@@ -35,18 +43,27 @@ local function desk(way)
     hl.dispatch(hl.dsp.focus({ workspace = way > 0 and "r+1" or "r-1" }))
 end
 
--- What goes with the hand: as fingers on the touchpad would have it.
+local function size(m)
+    local s = m.scale or 1
+    local w, h = m.width / s, m.height / s
+    if (m.transform or 0) % 2 == 1 then w, h = h, w end
+    return w, h
+end
+
+-- What goes with the hand: as fingers on the touchpad would have it. The
+-- canvas under the pointer, like paper: `paper`. Else that stays where it is,
+-- out of sight.
 local function goes()
-    local C = P.canvas
-    if C and C.wanted and C.wanted() then
-        local m = hl.get_active_monitor()
-        local s = m and m.scale or 1
-        local w, h = m and m.width / s or 1920, m and m.height / s or 1080
-        if m and (m.transform or 0) % 2 == 1 then w, h = h, w end
-        local kx, ky = GAIN * WIDE / w, GAIN * HIGH / h
-        local r = C.ride()
+    local C, m = P.canvas, hl.get_active_monitor()
+    if C and m and C.wanted and C.wanted() then
+        local w, h = size(m)
+        local map = P.desks_held
+        local gain = map and GAIN or 1
+        local kx, ky = gain * WIDE / w, gain * HIGH / h
+        local r = C.ride(THROWN)
         local function e(dx, dy, t) return { delta = { x = dx * kx, y = dy * ky }, time_ms = t } end
         return {
+            paper = not map and { x = m.x, y = m.y, w = w, h = h } or nil,
             start = function(t) r.start(e(0, 0, t)) end,
             go = function(dx, dy, t) r.update(e(dx, dy, t)) end,
             finish = function(t) r.finish(e(0, 0, t)) end,
@@ -74,11 +91,19 @@ local function goes()
     }
 end
 
+local function unseen(on)
+    if P.unseen == on then return end
+    P.unseen = on
+    hl.config({ cursor = { invisible = on or false } })
+end
+
 local function stop(g)
     if g.ride then g.ride.finish(g.t) end
     g.ride = nil
+    unseen(nil)
 end
 
+local up
 local function tick(g)
     g.t = g.t + TICK
     local C = P.canvas or {}
@@ -86,20 +111,40 @@ local function tick(g)
     if g.busy or C.grab or C.haul then
         local q = hl.get_cursor_pos()
         if q then g.x, g.y = q.x, q.y end
+        g.last = g.t
         return
     end
     local q = hl.get_cursor_pos()
     if not q then return end
     local dx, dy = q.x - g.x, q.y - g.y
-    if dx == 0 and dy == 0 then return end
+    if dx == 0 and dy == 0 then
+        if g.t - g.last > GONE then
+            g.used = true
+            up()
+        end
+        return
+    end
+    g.last = g.t
     if not g.used and math.abs(dx) + math.abs(dy) < MEANT then return end
     g.used = true
     if not g.ride then
         g.ride = goes()
         g.ride.start(g.t)
+        if not g.ride.paper then unseen(true) end
     end
     g.ride.go(dx, dy, g.t)
-    -- It stays where it was: there is no edge to come to.
+    local p = g.ride.paper
+    if not p then return hl.dispatch(hl.dsp.cursor.move({ x = g.x, y = g.y })) end
+    g.x, g.y = q.x, q.y
+    -- There is no edge to come to.
+    local x, y = q.x - p.x, q.y - p.y
+    local function round(v, long)
+        if v < EDGE then return long - 2 * EDGE elseif v > long - EDGE then return 2 * EDGE end
+        return v
+    end
+    local nx, ny = round(x, p.w), round(y, p.h)
+    if nx == x and ny == y then return end
+    g.x, g.y = math.floor(p.x + nx), math.floor(p.y + ny)
     hl.dispatch(hl.dsp.cursor.move({ x = g.x, y = g.y }))
 end
 
@@ -122,8 +167,13 @@ end
 
 local function down()
     local p = hl.get_cursor_pos()
-    if not p or P.held then return end
-    local g = { x = p.x, y = p.y, t = 1000 }
+    if not p then return end
+    -- (The one before never came up.)
+    if P.held then
+        P.held.used = true
+        up()
+    end
+    local g = { x = p.x, y = p.y, t = 1000, last = 1000 }
     P.held = g
     extras(true)
     g.timer = hl.timer(function()
@@ -131,7 +181,7 @@ local function down()
     end, { timeout = TICK, type = "repeat" })
 end
 
-local function up()
+function up()
     local g = P.held
     if not g then return end
     P.held = nil

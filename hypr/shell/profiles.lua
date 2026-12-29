@@ -326,13 +326,13 @@ function P.hide(address, only_away)
     hl.dispatch(hl.dsp.window.move({ workspace = to, window = sel(w), follow = false }))
     P.hidden(false)
     hl.dispatch(hl.dsp.focus({ workspace = to }))
-    hl.dispatch(hl.dsp.focus({ window = sel(w) }))
+    hl.dispatch((P.focus or hl.dsp.focus)({ window = sel(w) }))
 end
 
 -- One of its windows was chosen in the switcher.
 function P.show_hidden(address)
     P.hidden(true)
-    if address then hl.dispatch(hl.dsp.focus({ window = "address:" .. address })) end
+    if address then hl.dispatch((P.focus or hl.dsp.focus)({ window = "address:" .. address })) end
 end
 
 -- Going to another desk puts it away.

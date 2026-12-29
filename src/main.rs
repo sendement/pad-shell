@@ -914,7 +914,7 @@ async fn main() -> anyhow::Result<()> {
                             log::warn!("canvas: {e:#}");
                         }
                         if ws > 0 && let Some(a) = window {
-                            let lua = format!("hl.dsp.focus({{ window = {} }})", hypr::lua_str(&format!("address:{a}")));
+                            let lua = hypr::focus(&format!("address:{a}"));
                             if let Err(e) = hypr.dispatch(&lua).await {
                                 log::warn!("focus {a}: {e:#}");
                             }

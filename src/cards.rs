@@ -315,7 +315,7 @@ pub fn go(key: &str) -> Option<bool> {
         return Some(true);
     }
     let address = key.strip_prefix("w:")?;
-    let lua = format!("hl.dsp.focus({{ window = {} }})", crate::hypr::lua_str(&format!("address:{address}")));
+    let lua = crate::hypr::focus(&format!("address:{address}"));
     if let Err(e) = crate::hypr::request_blocking(&format!("dispatch {lua}")) {
         log::warn!("card: to {address}: {e:#}");
     }

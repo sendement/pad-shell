@@ -14,6 +14,9 @@ C.own, C.taken = C.own or {}, C.taken or {}
 -- Games that were tiles as the config was read again: Hyprland floats them
 -- anew, their places wait for them (`take`).
 C.kept = C.kept or {}
+-- Those that have the full screen, by address: { x, y, w, h } where they were
+-- without it, `tiles` and `cam` how all lay before. See "the full screen".
+C.full = C.full or {}
 local K = P.pack
 local LAYOUT = "canvas"
 
@@ -96,6 +99,10 @@ local function save()
         out[#out + 1] = string.format("cam %d %.1f %.1f", id, d.cam.x, d.cam.y)
         if d.room then out[#out + 1] = string.format("room %d %.1f %.1f %.1f %.1f %.1f", id, d.room.x, d.room.y, d.room.w, d.room.h, d.room.g) end
         for _, r in ipairs(d.tiles) do out[#out + 1] = string.format("tile %d %.1f %.1f %.1f %.1f %s", id, r.x, r.y, r.w, r.h, r.a) end
+        for _, r in ipairs(d.tiles) do
+            local f = C.full[r.a]
+            if f then out[#out + 1] = string.format("full %d %.1f %.1f %.1f %.1f %s", id, f.x or r.x, f.y or r.y, f.w, f.h, r.a) end
+        end
         for a, p in pairs(d.parked) do out[#out + 1] = string.format("away %d %.1f %.1f %s", id, p.x, p.y, a) end
     end
     for a in pairs(C.taken) do out[#out + 1] = "taken 0 0 " .. a end
@@ -116,7 +123,7 @@ end
 local function keep_games()
     for _, d in pairs(C.desks) do
         for _, r in ipairs(d.tiles) do
-            if C.taken[r.a] then C.kept[r.a] = true end
+            if C.taken[r.a] or C.full[r.a] then C.kept[r.a] = true end
         end
     end
 end
@@ -142,6 +149,8 @@ local function load_kept()
                 local i = #v - 4
                 d.tiles[#d.tiles + 1] = { a = v[#v], x = n[i], y = n[i + 1], w = n[i + 2], h = n[i + 3] }
                 C.known[v[#v]] = { w = n[i + 2], h = n[i + 3] }
+            elseif v[1] == "full" and v[7] then
+                C.full[v[7]] = { x = n[3], y = n[4], w = n[5], h = n[6] }
             elseif v[1] == "away" and v[5] then
                 d.parked[v[5]] = { x = n[3], y = n[4] }
             end
@@ -167,7 +176,7 @@ end
 -- Window `address` has the size its program is to have from now on.
 local function remember(d, address)
     local r, w = tile_of(d, address), find(address)
-    if not r then return end
+    if not r or C.full[address] then return end
     C.known[address] = { w = r.w, h = r.h }
     local class, o = w and w.class or "", d.room
     if class == "" or class:find("\n") or not o then return end
@@ -200,17 +209,40 @@ end
 
 -- The room is another (a dock, the gaps, another monitor): what filled half
 -- of it still does.
-local function fit(d, new)
+local function fit(d, new, sw, sh)
     local old = d.room
-    d.room = new
+    d.room, d.screen = new, { w = sw, h = sh }
     if not old or (old.x == new.x and old.y == new.y and old.w == new.w and old.h == new.h and old.g == new.g) then return end
     local kx, ky = (new.w + new.g) / (old.w + old.g), (new.h + new.g) / (old.h + old.g)
-    for _, r in ipairs(d.tiles) do
+    local function scale(r)
         r.x, r.w = new.x + (r.x - old.x) * kx, (r.w + old.g) * kx - new.g
         r.y, r.h = new.y + (r.y - old.y) * ky, (r.h + old.g) * ky - new.g
-        C.known[r.a] = { w = r.w, h = r.h }
+    end
+    local on
+    for _, r in ipairs(d.tiles) do
+        local f = C.full[r.a]
+        if f then
+            -- As big as the screen, whatever has a side of it.
+            if math.abs(r.x - d.cam.x) < 1 and math.abs(r.y - d.cam.y) < 1 then on = r end
+            r.x, r.y = new.x + (r.x - old.x) * kx, new.y + (r.y - old.y) * ky
+            r.w, r.h = sw, sh
+            if f.x then scale(f) end
+            for _, q in ipairs(f.tiles or {}) do scale(q) end
+            if f.cam then f.cam = { x = f.cam.x * kx, y = f.cam.y * ky } end
+        else
+            scale(r)
+            C.known[r.a] = { w = r.w, h = r.h }
+        end
     end
     d.cam = { x = d.cam.x * kx, y = d.cam.y * ky }
+    for i, r in ipairs(d.tiles) do
+        if C.full[r.a] and not C.sticky then
+            local others = {}
+            for j, q in ipairs(d.tiles) do if j ~= i then others[#others + 1] = q end end
+            r.x, r.y = K.spare(r, others, new.g)
+        end
+    end
+    if on then d.cam = { x = on.x, y = on.y } end
 end
 
 -- The others keep the order they were in: Hyprland's is of no matter.
@@ -266,6 +298,7 @@ local function add(d, w, m)
     local known, want, left = C.known[address], d.want and d.want[address], d.left[address]
     local r = { a = address }
     if known then r.w, r.h = known.w, known.h else r.w, r.h = first_size(d, w) end
+    if C.full[address] then r.w, r.h = d.screen.w, d.screen.h end
     if want then
         d.want[address] = nil
         r.x, r.y = want.x, want.y
@@ -291,7 +324,7 @@ local function add(d, w, m)
         end
     end
     d.left[address] = nil
-    C.known[address] = { w = r.w, h = r.h }
+    if not C.full[address] then C.known[address] = { w = r.w, h = r.h } end
 end
 
 -- While the map is up those out of sight wait in a corner of the screen,
@@ -312,6 +345,80 @@ local function corner(m, w, h)
         if free then return p[1], p[2] end
     end
     return r, b
+end
+
+---------------------------------------------------------------- the full screen
+
+-- What has the full screen is a tile as big as the monitor, among the others.
+-- The screen right over it, it has it from Hyprland too (nothing else is
+-- drawn); as soon as the screen moves it is but a tile (`lend`), and goes on
+-- believing it has it all: a window keeps what its program was told apart
+-- from what is so.
+local function is_full(w)
+    return w.fullscreen == 2 or w.fullscreen_client == 2 or C.taking == w.address
+end
+
+local function state(address, on)
+    hl.dispatch(hl.dsp.window.fullscreen_state({ internal = on and 2 or 0, client = 2, action = "set", window = "address:" .. address }))
+end
+
+local function copies(all)
+    local out = {}
+    for i, r in ipairs(all) do out[i] = K.copy(r) end
+    return out
+end
+
+local function swell(d, r)
+    C.full[r.a] = { x = r.x, y = r.y, w = r.w, h = r.h, tiles = copies(d.tiles), cam = { x = d.cam.x, y = d.cam.y } }
+    local others, sw, sh = without(d.tiles, r.a), d.screen.w, d.screen.h
+    r.x, r.y, r.w, r.h = r.x + (r.w - sw) / 2, r.y + (r.h - sh) / 2, sw, sh
+    if #others == 0 then return end
+    if C.sticky then
+        local cx, cy = K.middle(d.tiles)
+        set(d, K.island({ r, table.unpack(others) }, d.room.g, CALM, cx, cy))
+    else
+        r.x, r.y = K.spare(r, others, d.room.g)
+    end
+end
+
+-- As all lay before, if they are the same ones still; else only smaller.
+-- Tells where the screen was.
+local function shrink(d, r)
+    local f = C.full[r.a]
+    C.full[r.a] = nil
+    local same = f.tiles and #f.tiles == #d.tiles
+    for _, q in ipairs(same and f.tiles or {}) do
+        local n = tile_of(d, q.a)
+        if not n or (q.a ~= r.a and (math.abs(n.w - q.w) > 1 or math.abs(n.h - q.h) > 1)) then same = false end
+    end
+    if same then
+        set(d, f.tiles)
+        return f.cam
+    end
+    r.x, r.y, r.w, r.h = f.x or r.x, f.y or r.y, f.w, f.h
+    if not C.sticky then r.x, r.y = K.spare(r, without(d.tiles, r.a), d.room.g) end
+    C.known[r.a] = { w = f.w, h = f.h }
+    if C.sticky and #d.tiles > 1 then
+        local cx, cy = K.middle(d.tiles)
+        set(d, K.island({ r, table.unpack(without(d.tiles, r.a)) }, d.room.g, CALM, cx, cy))
+    end
+end
+
+-- Its program went over to the full screen, or left it.
+local function changes(d, id, w)
+    local r = tile_of(d, w.address)
+    if not r or C.kept[r.a] or (C.haul and C.haul.a == r.a) then return end
+    local on, was = is_full(w), C.full[r.a] ~= nil
+    if on == was then return end
+    local address, cam, float = r.a, nil, was and C.full[r.a].float
+    if on then swell(d, r) else cam = shrink(d, r) end
+    save_soon()
+    hl.timer(function()
+        local o = find(address)
+        if not o then return end
+        if float then return C.floated(id, address, float) end
+        C.turned(id, address, cam)
+    end, { timeout = 1, type = "oneshot" })
 end
 
 -- The only tile of a workspace made to float: the layout is told of no
@@ -342,7 +449,7 @@ local function lay(ctx)
     local d = desk(id)
     local sw, sh = a.w, a.h
     if m then sw, sh = size(m) end
-    fit(d, room_of(a, m))
+    fit(d, room_of(a, m), sw, sh)
     local here = {}
     for _, t in ipairs(ctx.targets) do
         if t.window then here[t.window.address] = t end
@@ -379,13 +486,19 @@ local function lay(ctx)
             end, { timeout = 1, type = "oneshot" })
         end
     end
+    for _, t in ipairs(ctx.targets) do
+        if t.window then changes(d, id, t.window) end
+    end
     local mx, my = m and m.x or 0, m and m.y or 0
+    local b = tonumber(hl.get_config("general.border_size")) or 0
     for _, r in ipairs(d.tiles) do
         local t = here[r.a]
         if t then
             local x, y = mx + r.x - d.cam.x, my + r.y - d.cam.y
             if C.mapped and m and (x >= mx + sw or y >= my + sh or x + r.w <= mx or y + r.h <= my) then x, y = corner(m, r.w, r.h) end
-            t:place({ x = x, y = y, w = r.w, h = r.h })
+            -- Its border around the screen, not in it: its size stays.
+            local o = C.full[r.a] and b or 0
+            t:place({ x = x - o, y = y - o, w = r.w + 2 * o, h = r.h + 2 * o })
         end
     end
 end
@@ -461,8 +574,39 @@ local function in_view(d, m, f, cam)
     return x < m.x + sw and x + f.w > m.x and y < m.y + sh and y + f.h > m.y
 end
 
+-- The one that has the full screen gives it back, and stays where it is.
+local function lend(d, ws)
+    local w = ws and ws.has_fullscreen and ws.fullscreen_window
+    local r = w and w.fullscreen == 2 and C.full[w.address] and tile_of(d, w.address)
+    if not r then return false end
+    d.cam = { x = r.x, y = r.y }
+    state(r.a, false)
+    return true
+end
+
+-- The screen came to rest over one that is to have all of it: so it has.
+local rest
+function rest(ms)
+    if not next(C.full) then return end
+    if C.resting then C.resting:set_enabled(false) end
+    C.resting = hl.timer(function()
+        C.resting = nil
+        if C.riding or C.mapped or C.grab or C.haul then return end
+        local d, m = here()
+        local w = d and hl.get_active_window()
+        local r = w and C.full[w.address] and tile_of(d, w.address)
+        if not r or w.fullscreen == 2 or w.floating or math.abs(r.x - d.cam.x) > 0.6 or math.abs(r.y - d.cam.y) > 0.6 then return end
+        if not w.workspace or w.workspace.id ~= m.active_workspace.id then return end
+        state(r.a, true)
+    end, { timeout = ms or 320, type = "oneshot" })
+end
+
 -- The screen there (px), the floating ones along.
 local function look(d, m, x, y, up)
+    local full = m.active_workspace and m.active_workspace.fullscreen_window
+    local r = full and tile_of(d, full.address)
+    if r and (math.abs(r.x - x) > 0.6 or math.abs(r.y - y) > 0.6) then lend(d, m.active_workspace) end
+    rest()
     local was = d.cam
     d.cam = { x = x, y = y }
     hl.dispatch(hl.dsp.layout("look"))
@@ -552,6 +696,7 @@ end
 -- Where the screen has to be to have all of `r` in it, from `cam` no further
 -- than need be; of one that is too big its beginning. (map.rs: `reveal`.)
 local function reveal(d, r, cam)
+    if r.a and C.full[r.a] then return r.x, r.y end
     local o = d.room
     local function way(at, long, from, have, now)
         local lo, hi = at + long - from - have, at - from
@@ -624,8 +769,20 @@ local function on_active(w, why)
     if not C.on or not w then return end
     local ok, address, id = pcall(function() return w.address, w.workspace and w.workspace.id end)
     if not ok or not address then return end
+    -- Where there is no canvas it does as Hyprland would have.
+    local ws = w.workspace
+    if C.under == 2 and id and not w.floating and w.fullscreen == 0 and ws.has_fullscreen and ws.tiled_layout ~= "lua:" .. LAYOUT and ws.fullscreen_window then
+        local over = ws.fullscreen_window.address
+        hl.timer(function()
+            local o = find(over)
+            if o and (o.fullscreen or 0) ~= 0 then
+                hl.dispatch(hl.dsp.window.fullscreen({ mode = o.fullscreen == 1 and "maximized" or "fullscreen", action = "unset", window = "address:" .. over }))
+            end
+        end, { timeout = 1, type = "oneshot" })
+    end
     local d = id and C.desks[id]
     if d and d.now ~= address then d.was, d.now = d.now, address end
+    rest()
     if C.riding or C.mapped or C.grab or C.haul or address == C.quiet then return end
     why = tonumber(why) or 0
     if why & 17 ~= 0 then return lost(false) end
@@ -642,6 +799,41 @@ local function on_active(w, why)
         end
         if sure then insist(address) end
     end, { timeout = 1, type = "oneshot" })
+end
+
+-- After it too, of one that floats again: the tiles and the screen as they
+-- were before it came among them.
+function C.floated(id, address, before)
+    still_a_bit()
+    hl.dispatch(hl.dsp.window.float({ action = "toggle", window = "address:" .. address }))
+    local d, ws = C.desks[id], hl.get_workspace(id)
+    if not d or not ws or not ws.monitor or #before.tiles ~= #d.tiles then return end
+    for _, q in ipairs(before.tiles) do
+        local n = tile_of(d, q.a)
+        if not n or math.abs(n.w - q.w) > 1 or math.abs(n.h - q.h) > 1 then return end
+    end
+    set(d, before.tiles)
+    local d2, m, now = here(ws.monitor)
+    if d2 and now.id == id and not C.riding and not C.mapped then look(d, m, before.cam.x, before.cam.y, {}) else d.cam = before.cam end
+end
+
+-- After `changes`: the screen right over it, or back to where it was.
+function C.turned(id, address, cam)
+    local d, ws, w = C.desks[id], hl.get_workspace(id), find(address)
+    local r = d and tile_of(d, address)
+    if not r or not ws or not ws.monitor then return end
+    local on = C.full[address] ~= nil
+    if on and w.fullscreen ~= 2 and w.focus_history_id ~= 0 then return end
+    local x, y = r.x, r.y
+    if not on then x, y = reveal(d, r, cam or d.cam) end
+    local d2, m, now = here(ws.monitor)
+    if d2 and now.id == id and not C.riding and not C.mapped then
+        if on and w.fullscreen == 2 then still_a_bit() end
+        look(d, m, x, y, lift(d, ws))
+        park_soon(id)
+    else
+        d.cam = { x = x, y = y }
+    end
 end
 
 ---------------------------------------------------------------- the map (src/switcher/map.rs)
@@ -673,6 +865,7 @@ local function held_at(address, id, x, y)
     if not d or not d.room or not w then return end
     local r, s = { a = address, x = x, y = y }, C.known[address]
     if s then r.w, r.h = s.w, s.h else r.w, r.h = first_size(d, w) end
+    if C.full[address] then r.w, r.h = d.screen.w, d.screen.h end
     return arranged(d, r, without(d.tiles, address)), d, w
 end
 
@@ -719,6 +912,7 @@ end
 -- plane, those that move. `base`: how all lay before; `reach`: drawn from so
 -- far to what goes well.
 local function sized(d, address, base, e, reach)
+    if C.full[address] then return end
     local o, r, others = d.room, nil, {}
     for _, q in ipairs(base) do
         if q.a == address then r = K.copy(q) else others[#others + 1] = q end
@@ -765,8 +959,9 @@ end
 -- The map is up, or gone: see `corner`.
 function C.map(on)
     if not on and not C.mapped then return end
-    C.mapped = on or nil
     still_a_bit()
+    for id, d in pairs(on and C.desks or {}) do lend(d, hl.get_workspace(id)) end
+    C.mapped = on or nil
     local alone = #hl.get_monitors() < 2
     for id, d in pairs(C.desks) do
         local ws = hl.get_workspace(id)
@@ -792,6 +987,7 @@ function C.map(on)
     if on then return end
     local d, m, ws = here()
     if d then settle(d, m, ws) end
+    rest(120)
 end
 
 ---------------------------------------------------------------- the fingers
@@ -838,10 +1034,14 @@ function C.ride()
             if not d or #d.tiles == 0 or C.grab or C.haul then return end
             local w = ws.fullscreen_window
             if ws.has_fullscreen and w then
-                -- A game or a video has the screen; a window only made as big
-                -- as it is one of the tiles again.
-                if (w.fullscreen or 0) ~= 1 then return end
-                hl.dispatch(hl.dsp.window.fullscreen({ mode = "maximized", action = "unset", window = "address:" .. w.address }))
+                -- A window only made as big as the screen is one of the tiles
+                -- again; one that floats has it to itself.
+                still(true)
+                if w.fullscreen == 1 then
+                    hl.dispatch(hl.dsp.window.fullscreen({ mode = "maximized", action = "unset", window = "address:" .. w.address }))
+                elseif not lend(d, ws) then
+                    return still(false)
+                end
             end
             local sw, sh = size(m)
             C.riding = true
@@ -895,10 +1095,11 @@ function C.ride()
                 local bx, by
                 for _, q in ipairs(d.tiles) do
                     if q.x < x + o.x + o.w and q.x + q.w > x + o.x and q.y < y + o.y + o.h and q.y + q.h > y + o.y then
-                        for _, v in ipairs({ q.x - o.x, q.x + q.w - o.x - o.w }) do
+                        local full = C.full[q.a]
+                        for _, v in ipairs(full and { q.x } or { q.x - o.x, q.x + q.w - o.x - o.w }) do
                             if math.abs(v - x) < DRAWN * sw and (not bx or math.abs(v - x) < math.abs(bx - x)) then bx = v end
                         end
-                        for _, v in ipairs({ q.y - o.y, q.y + q.h - o.y - o.h }) do
+                        for _, v in ipairs(full and { q.y } or { q.y - o.y, q.y + q.h - o.y - o.h }) do
                             if math.abs(v - y) < DRAWN * sh and (not by or math.abs(v - y) < math.abs(by - y)) then by = v end
                         end
                     end
@@ -917,6 +1118,18 @@ function C.ride()
 end
 
 ---------------------------------------------------------------- the keys
+
+-- `hl.dsp.focus` for a window: under what has the full screen Hyprland gives
+-- the focus to none (see `C.look`), so that one makes way first.
+function P.focus(to_)
+    local w = to_ and to_.window and find((tostring(to_.window):gsub("^address:", "")))
+    for id, d in pairs(C.on and C.desks or {}) do
+        local ws = hl.get_workspace(id)
+        local over = ws and ws.has_fullscreen and ws.fullscreen_window
+        if over and not (w and (w.address == over.address or not w.workspace or w.workspace.id ~= id)) and lend(d, ws) then rest() end
+    end
+    return hl.dsp.focus(to_)
+end
 
 -- The screen first: Hyprland puts the pointer where the window is.
 local function to(address)
@@ -959,6 +1172,7 @@ function C.carry(name)
     local others = without(d.tiles, r.a)
     local n = K.beside(r, others, way[1], way[2])
     r = K.copy(r)
+    lend(d, hl.get_active_workspace())
     if n then
         local i = select(2, tile_of({ tiles = others }, n.a))
         n = K.copy(n)
@@ -1002,6 +1216,7 @@ function C.resize(dx, dy)
     if not now or now.floating or not d.room then return false end
     local r = tile_of(d, now.address)
     if not r then return false end
+    if C.full[r.a] then return true end
     local e, other = {}, without(d.tiles, r.a)
     -- Drawn on to what goes well, never back to where it was.
     local function on(edge, at, by, have)
@@ -1140,6 +1355,8 @@ local function let_go()
         hl.timer(function()
             if C.haul ~= h then return end
             C.haul, C.loose = nil, nil
+            -- To float, it was told to leave the full screen.
+            if C.full[h.a] and tile_of(h.d, h.a) then state(h.a, false) end
             if tile_of(h.d, h.a) then show(h.a, true) end
         end, { timeout = 120, type = "oneshot" })
     end
@@ -1170,12 +1387,12 @@ local function take(w, where)
     if not C.on or C.riding or C.mapped or C.grab or C.haul then return end
     if not w or not w.mapped or not w.floating or w.pinned or (w.fullscreen or 0) ~= 0 then return end
     local ws = w.workspace
-    if C.taken[w.address] and not C.kept[w.address] or not ws or not ws.id or ws.id <= 0 or ws.tiled_layout ~= "lua:" .. LAYOUT then return end
+    local kept = C.kept[w.address]
+    if C.taken[w.address] and not kept or not ws or not ws.id or ws.id <= 0 or ws.tiled_layout ~= "lua:" .. LAYOUT then return end
     -- Its small ones are dialogs indeed, and what is less than a tile it has.
-    if not is_playing(w) or w.size.x < 640 or w.size.y < 400 then return end
+    if not kept and (not is_playing(w) or w.size.x < 640 or w.size.y < 400) then return end
     local d = desk(ws.id)
-    if C.kept[w.address] then
-        C.kept[w.address] = nil
+    if kept then
         return hl.dispatch(hl.dsp.window.float({ action = "toggle", window = "address:" .. w.address }))
     end
     for _, o in ipairs(windows(ws.id)) do
@@ -1188,10 +1405,30 @@ local function take(w, where)
     save_soon()
 end
 
+-- One that floats went over to the full screen: a tile for as long. A game
+-- stays one.
+local function take_full(address)
+    local w = find(address)
+    local ws = w and w.workspace
+    if not C.on or not w or not w.floating or w.fullscreen ~= 2 or not ws or not ws.id or ws.id <= 0 or ws.tiled_layout ~= "lua:" .. LAYOUT then return end
+    if C.riding or C.mapped or C.grab or C.haul then return end
+    still_a_bit()
+    local d = desk(ws.id)
+    local before = not is_playing(w) and { tiles = copies(d.tiles), cam = { x = d.cam.x, y = d.cam.y } } or nil
+    C.taking = address
+    hl.dispatch(hl.dsp.window.float({ action = "toggle", window = "address:" .. address }))
+    if C.full[address] then C.full[address].float = before end
+    state(address, true)
+    C.taking = nil
+    if is_playing(w) then C.taken[address] = true end
+    save_soon()
+end
+
 -- Not at once: some open small and grow.
 local function take_soon(w)
     local ok, address = pcall(function() return w.floating and w.address end)
     if not C.on or not ok or not address then return end
+    hl.timer(function() take_full(address) end, { timeout = 30, type = "oneshot" })
     for _, ms in ipairs({ 150, 1000, 4000 }) do
         hl.timer(function() take(find(address)) end, { timeout = ms, type = "oneshot" })
     end
@@ -1205,6 +1442,12 @@ local function bring_back()
         local d, m = ws.id and C.desks[ws.id], ws.monitor
         if d and m and ws.tiled_layout ~= "lua:" .. LAYOUT then
             local sw, sh = size(m)
+            -- What believes it has the full screen has it now.
+            for _, r in ipairs(d.tiles) do
+                local w = C.full[r.a] and find(r.a)
+                if w and w.fullscreen ~= 2 then state(r.a, true) end
+                C.full[r.a] = nil
+            end
             for _, w in ipairs(floats(ws)) do
                 if seen(w, m) < 0.05 then move_to(w.address, m.x + math.max((sw - w.size.x) / 2, 0), m.y + math.max((sh - w.size.y) / 2, 0)) end
             end
@@ -1229,10 +1472,25 @@ function C.look()
         end
     end
     if C.fingers then C.fingers() end
+    -- Another window in focus: Hyprland would have the program leave the full
+    -- screen, here the screen goes to that window and leaves it be.
+    local under = tonumber(hl.get_config("misc.on_focus_under_fullscreen")) or 2
+    if C.on and under ~= 0 then
+        C.under = under
+        hl.config({ misc = { on_focus_under_fullscreen = 0 } })
+    elseif not C.on and C.under then
+        hl.config({ misc = { on_focus_under_fullscreen = C.under } })
+        C.under = nil
+    end
     if C.on then
         hl.timer(function()
-            for _, w in ipairs(hl.get_windows()) do take(w, true) end
+            for _, w in ipairs(hl.get_windows()) do
+                take(w, true)
+                if C.kept[w.address] and C.full[w.address] then state(w.address, false) end
+                take_full(w.address)
+            end
             C.kept = {}
+            rest(60)
         end, { timeout = 400, type = "oneshot" })
     end
     if next(C.desks) then hl.timer(bring_back, { timeout = 150, type = "oneshot" }) end
@@ -1263,10 +1521,22 @@ function C.set(on, sticky)
     if now and not C.mapped and now.workspace and now.workspace.id == ws.id then show(now.address, true) end
 end
 
+-- A new one under what has the full screen: the screen goes to it.
+local function comes(w)
+    local ok, address, ws = pcall(function() return not w.floating and w.address, w.workspace end)
+    if not C.on or not ok or not address or not ws or is_full(w) then return end
+    local over = ws.has_fullscreen and ws.fullscreen_window
+    if not over or over.address == address or not C.full[over.address] then return end
+    hl.timer(function()
+        if not C.riding and not C.mapped and tile_of(desk(ws.id), address) then to(address) end
+    end, { timeout = 20, type = "oneshot" })
+end
+
 for _, s in ipairs(C.subs or {}) do s:remove() end
 C.subs = {
     hl.on("window.active", on_active),
     hl.on("window.open", take_soon),
+    hl.on("window.open", comes),
     hl.on("window.fullscreen", take_soon),
     hl.on("window.close", function(w)
         local ok, address = pcall(function() return w.address end)
@@ -1289,7 +1559,7 @@ C.subs = {
     hl.on("window.destroy", function(w)
         local ok, address = pcall(function() return w.address end)
         if not ok or not address then return end
-        C.known[address], C.own[address], C.taken[address] = nil, nil, nil
+        C.known[address], C.own[address], C.taken[address], C.full[address] = nil, nil, nil, nil
         for id, d in pairs(C.desks) do
             if take_out(d, address) then
                 close_up(d)

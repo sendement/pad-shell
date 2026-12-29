@@ -621,7 +621,7 @@ fn go_to(w: &Win) {
     if w.ws < 0 {
         return tell(vec![format!("eval padshell.show_hidden({})", crate::hypr::lua_str(&w.address))]);
     }
-    tell(vec!["eval padshell.hidden(false)".into(), format!("dispatch hl.dsp.focus({{ window = {} }})", window_at(&w.address))]);
+    tell(vec!["eval padshell.hidden(false)".into(), format!("dispatch {}", crate::hypr::focus_by(&format!("{{ window = {} }}", window_at(&w.address))))]);
 }
 
 fn close(all: &[Win]) {

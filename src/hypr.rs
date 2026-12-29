@@ -118,6 +118,17 @@ impl Hypr {
     }
 }
 
+/// A dispatcher for the focus to a window (`address:…`). What has the full
+/// screen of a canvas makes way first: Hyprland gives the focus to nothing
+/// under it (`padshell.focus`, hypr/shell/canvas.lua).
+pub fn focus(window: &str) -> String {
+    focus_by(&format!("{{ window = {} }}", lua_str(window)))
+}
+
+pub fn focus_by(what: &str) -> String {
+    format!("(padshell and padshell.focus or hl.dsp.focus)({what})")
+}
+
 /// The canvases as they lie now (hypr/shell/canvas.lua writes them down).
 pub async fn canvas(h: &mut Hypr) -> std::collections::HashMap<i64, crate::switcher::map::Plane> {
     let read = async {

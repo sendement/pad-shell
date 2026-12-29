@@ -252,7 +252,7 @@ pub async fn raise(names: &[String], pid: Option<u32>) {
         // Of several, the one used last.
         .max_by_key(|c| (c.0, std::cmp::Reverse(c.1["focusHistoryID"].as_i64().unwrap_or(i64::MAX))));
     if let Some(a) = best.and_then(|c| c.1["address"].as_str()) {
-        let _ = h.dispatch(&format!("hl.dsp.focus({{ window = {} }})", crate::hypr::lua_str(&format!("address:{a}")))).await;
+        let _ = h.dispatch(&crate::hypr::focus(&format!("address:{a}"))).await;
     }
 }
 

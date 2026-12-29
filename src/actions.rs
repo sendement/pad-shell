@@ -130,7 +130,7 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
             };
             on_canvas(h, &format!("resize({x}, {y})"), &format!("hl.dsp.window.resize({{ x = {x}, y = {y}, relative = true }})")).await
         }
-        Action::LastWindow => h.dispatch("hl.dsp.focus({ last = true })").await,
+        Action::LastWindow => h.dispatch(&crate::hypr::focus_by("{ last = true }")).await,
         Action::MicMute => {
             let out = tokio::task::spawn_blocking(|| std::process::Command::new("wpctl").args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"]).status()).await??;
             anyhow::ensure!(out.success(), "wpctl: {out}");
@@ -271,7 +271,7 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
             };
             let (a, m) = (crate::hypr::lua_str(&address), crate::hypr::lua_str(&name));
             h.eval(&format!("padshell.new_desk({a}, {to}, {m})")).await?;
-            h.dispatch(&format!("hl.dsp.focus({{ window = {} }})", crate::hypr::lua_str(&format!("address:{address}")))).await
+            h.dispatch(&crate::hypr::focus(&format!("address:{address}"))).await
         }
         Action::Level(l, by) => {
             crate::osd::nudge(l, by as f32 / 100.0, None);

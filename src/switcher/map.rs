@@ -19,6 +19,9 @@ pub struct Plane {
     /// Floating windows put away for another monitor's sake: where they
     /// belong, from the corner of all the monitors.
     pub away: HashMap<String, (f32, f32)>,
+    /// Tiles as big as the monitor: they have the full screen once it looks
+    /// right at them.
+    pub full: std::collections::HashSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -40,6 +43,9 @@ pub fn read(text: &str) -> HashMap<i64, Plane> {
             ("room", 7) => (p.room, p.gap) = ((n(2), n(3), n(4), n(5)), n(6)),
             ("tile", 7) => {
                 p.tiles.insert(v[6].to_owned(), Tile { at: (n(2), n(3)), size: (n(4), n(5)) });
+            }
+            ("full", 7) => {
+                p.full.insert(v[6].to_owned());
             }
             ("away", 5) => {
                 p.away.insert(v[4].to_owned(), (n(2), n(3)));
@@ -198,6 +204,9 @@ impl grid::Grid {
     /// (`reveal`): no further than for all of it to be seen.
     pub fn dive_to(&self, card: &Card) -> Option<(i64, f32, f32)> {
         let (p, r) = (self.plane(card.ws)?, self.on_plane(card)?);
+        if p.full.contains(&card.address) {
+            return Some((card.ws, r.min.x, r.min.y));
+        }
         let way = |at: f32, long: f32, from: f32, have: f32, now: f32| {
             let (lo, hi) = (at + long - from - have, at - from);
             if lo > hi { hi } else { now.clamp(lo, hi) }
@@ -771,6 +780,18 @@ mod tests {
     use super::*;
 
     const TOLD: &str = "cam 1 990.0 0.0\nroom 1 10.0 50.0 980.0 540.0 10.0\ntile 1 10.0 50.0 980.0 540.0 0xa\ntile 1 1000.0 50.0 980.0 540.0 0xb\naway 1 3000.0 20.0 0xc\ncam 2 0.0 0.0\n";
+
+    #[test]
+    fn right_at_the_full_one() {
+        let mut p = read(&format!("{TOLD}full 1 1000.0 50.0 485.0 540.0 0xb\n"));
+        let p = p.remove(&1).unwrap();
+        assert!(p.full.contains("0xb") && !p.full.contains("0xa") && p.tiles.len() == 2);
+        let (mut g, cards) = made();
+        g.planes.insert(1, p);
+        let to = g.planes[&1].tiles["0xb"].at;
+        let i = cards.iter().position(|c| c.address == "0xb").unwrap();
+        assert_eq!(g.dive_to(&cards[i]), Some((1, to.0, to.1)));
+    }
 
     fn card(ws: i64, a: &str, at: (f32, f32), size: (f32, f32), floating: bool) -> Card {
         Card {

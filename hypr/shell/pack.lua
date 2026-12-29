@@ -283,7 +283,6 @@ function K.beside(r, all, dx, dy)
     return n and all[n], n
 end
 
-if padshell then padshell.pack = K end
 -- Which edges of `r` are taken hold of from a point just outside it: { l, t,
 -- r, b }. Near a corner (px) both.
 function K.edges(r, x, y, corner)
@@ -296,4 +295,31 @@ function K.edges(r, x, y, corner)
     return e
 end
 
+-- Is one over another, or nearer than the gap? (The state file has tenths.)
+function K.over(all, g)
+    for i, r in ipairs(all) do
+        for j = i + 1, #all do
+            if hit(r, all[j], g - 1.5) then return true end
+        end
+    end
+    return false
+end
+
+-- Do they all hang together, each at the gap from another?
+function K.whole(all, g)
+    if #all < 2 then return true end
+    local seen, todo, n = { [1] = true }, { 1 }, 1
+    while #todo > 0 do
+        local r = all[table.remove(todo)]
+        for i, o in ipairs(all) do
+            if not seen[i] and hit(r, o, g + 1.5) then
+                seen[i], n = true, n + 1
+                todo[#todo + 1] = i
+            end
+        end
+    end
+    return n == #all
+end
+
+if padshell then padshell.pack = K end
 return K

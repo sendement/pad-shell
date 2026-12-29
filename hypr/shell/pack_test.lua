@@ -88,6 +88,15 @@ five[1].w = 1200
 out = K.island(five, 8, 4)
 assert(at(out, "d").x == 1864 and at(out, "d").y == 36 and at(out, "a").y == 1030, at(out, "d").x .. "," .. at(out, "d").y)
 
+-- Two as big as the screen, over one another and apart.
+do
+    local function two(y) return { { x = 0, y = 0, w = 3440, h = 1440 }, { x = 26, y = y, w = 3440, h = 1440 } } end
+    assert(K.over(two(1412), 16) and K.over(two(1450), 16) and not K.over(two(1456), 16) and not K.over(two(1500), 16))
+    assert(K.whole(two(1456), 16) and not K.whole(two(1500), 16))
+    local all = K.island(two(1412), 16, 1)
+    assert(not K.over(all, 16) and K.whole(all, 16) and all[1].x == 0 and all[1].y == 0)
+end
+
 -- By which edges: from the middle of each side, from by a corner, and from
 -- beyond it.
 local held = { x = 100, y = 100, w = 400, h = 300 }

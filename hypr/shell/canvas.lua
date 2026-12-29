@@ -227,7 +227,10 @@ local function fit(d, new, sw, sh)
             r.x, r.y = new.x + (r.x - old.x) * kx, new.y + (r.y - old.y) * ky
             r.w, r.h = sw, sh
             if f.x then scale(f) end
-            for _, q in ipairs(f.tiles or {}) do scale(q) end
+            for _, q in ipairs(f.tiles or {}) do
+                scale(q)
+                if q.a ~= r.a and C.full[q.a] then q.w, q.h = sw, sh end
+            end
             if f.cam then f.cam = { x = f.cam.x * kx, y = f.cam.y * ky } end
         else
             scale(r)
@@ -243,6 +246,7 @@ local function fit(d, new, sw, sh)
         end
     end
     if on then d.cam = { x = on.x, y = on.y } end
+    return true
 end
 
 -- The others keep the order they were in: Hyprland's is of no matter.
@@ -261,6 +265,44 @@ local function arranged(d, r, others)
     r.x, r.y = K.slot(r, others, g)
     local cx, cy = K.middle(others)
     return K.island({ r, table.unpack(others) }, g, CALM, cx, cy)
+end
+
+-- Those with the full screen have its size in whatever room, and so lie over
+-- their neighbours, or apart from them, once the room is another. Not at once:
+-- as the shell starts again its bar is gone for a moment, and all comes back to
+-- where it was by itself.
+C.tidying = C.tidying or {}
+local function tidy(id)
+    if C.tidying[id] then C.tidying[id]:set_enabled(false) end
+    C.tidying[id] = hl.timer(function()
+        C.tidying[id] = nil
+        local d = C.desks[id]
+        if not C.on or not d or not d.room or #d.tiles < 2 then return end
+        if C.riding or C.mapped or C.grab or C.haul or next(C.kept) then return tidy(id) end
+        local g, first, full = d.room.g, nil, false
+        for _, r in ipairs(d.tiles) do
+            if C.full[r.a] then
+                full = true
+                if math.abs(r.x - d.cam.x) < 1 and math.abs(r.y - d.cam.y) < 1 then first = r end
+            end
+        end
+        if not full or not (K.over(d.tiles, g) or (C.sticky and not K.whole(d.tiles, g))) then return end
+        -- What is looked at stays where it is.
+        first = first or tile_of(d, d.now)
+        local all = first and { first, table.unpack(without(d.tiles, first.a)) } or K.from_middle(d.tiles)
+        if C.sticky then
+            set(d, K.island(all, g, CALM))
+        else
+            local out = {}
+            for _, r in ipairs(all) do
+                r.x, r.y = K.spare(r, out, g)
+                out[#out + 1] = r
+            end
+            set(d, out)
+        end
+        C.relay(id)
+        save_soon()
+    end, { timeout = 900, type = "oneshot" })
 end
 
 -- One is gone: the rest closes up.
@@ -494,7 +536,7 @@ local function lay(ctx)
     local d = desk(id)
     local sw, sh = a.w, a.h
     if m then sw, sh = size(m) end
-    fit(d, room_of(a, m), sw, sh)
+    if fit(d, room_of(a, m), sw, sh) then tidy(id) end
     local here = {}
     for _, t in ipairs(ctx.targets) do
         if t.window then here[t.window.address] = t end
@@ -1541,6 +1583,7 @@ function C.look()
             end
             C.kept = {}
             rest(60)
+            for id in pairs(C.desks) do tidy(id) end
         end, { timeout = 400, type = "oneshot" })
     end
     if next(C.desks) then hl.timer(bring_back, { timeout = 150, type = "oneshot" }) end

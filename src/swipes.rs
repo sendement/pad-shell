@@ -109,6 +109,8 @@ pub enum Panel {
     /// So far apart, of what they were at first.
     Pinch(f32),
     PinchEnd,
+    /// To the section below, or above.
+    Section(bool),
 }
 
 /// What the main loop is told of.
@@ -179,6 +181,7 @@ fn told(line: &str) -> Option<Told> {
         "pull_end" => Some(Told::Main(Touch::Panel(Panel::PullEnd))),
         "pinch" => Some(Told::Main(Touch::Panel(Panel::Pinch(n)))),
         "pinch_end" => Some(Told::Main(Touch::Panel(Panel::PinchEnd))),
+        "section" => Some(Told::Main(Touch::Panel(Panel::Section(n > 0.0)))),
         "switcher" => Some(Told::Main(Touch::Switcher(Some(n)))),
         "switcher_end" => Some(Told::Main(Touch::Switcher(None))),
         "start" => Some(Told::Main(Touch::Start(Some(n)))),
@@ -228,7 +231,8 @@ pub fn page(l: &Lang) -> Value {
         } else {
             options.extend(ONES.iter().map(|a| json!({ "value": a, "label": name(&cfg, a) })));
         }
-        items.push(json!({ "type": "choice", "id": format!("swipe:{}", s.0), "label": l.t(s.2, s.3), "value": set_to(&cfg, s), "options": options, "disabled": !on }));
+        items.push(json!({ "type": "choice", "id": format!("swipe:{}", s.0), "label": l.t(s.2, s.3), "value": set_to(&cfg, s), "options": options, "disabled": !on,
+            "hint": if matches!(s.0, "3up" | "3down") { l.t("In the open panel and the settings window: from section to section", "В открытой панели и окне настроек листает разделы") } else { "" } }));
     }
     json!({ "title": l.t("Touchpad gestures", "Жесты тачпада"), "items": items })
 }
@@ -302,6 +306,7 @@ mod tests {
         assert_eq!(told("custom>>pad-shell-swipe step -1"), Some(Told::Switcher(Fingers::Step(false))));
         assert_eq!(told("custom>>pad-shell-swipe pull 4.5"), Some(Told::Main(Touch::Panel(Panel::Pull(4.5)))));
         assert_eq!(told("custom>>pad-shell-swipe pinch_end 0"), Some(Told::Main(Touch::Panel(Panel::PinchEnd))));
+        assert_eq!(told("custom>>pad-shell-swipe section -1"), Some(Told::Main(Touch::Panel(Panel::Section(false)))));
         assert_eq!(told("custom>>pad-shell-swipe switcher -0.05"), Some(Told::Main(Touch::Switcher(Some(-0.05)))));
         assert_eq!(told("custom>>pad-shell-swipe start_end 0"), Some(Told::Main(Touch::Start(None))));
         assert_eq!(told("workspace>>2"), None);

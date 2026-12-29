@@ -1657,6 +1657,21 @@ impl Panel {
                     self.window(m >= 0.5);
                 }
             }
+            F::Section(down) if s.pull.is_none() && s.pinch.is_none() => {
+                let all = (SECTIONS + self.parts.len()).min(if s.win { usize::MAX } else { AT_SIDE });
+                let n = if down { s.section + 1 } else { s.section.wrapping_sub(1) };
+                // They stop at the ends.
+                if n >= all {
+                    return;
+                }
+                s.hover = None;
+                s.edit.take_if(|e| e.id == FIND);
+                if !s.query.is_empty() {
+                    s.query.clear();
+                    self.refind();
+                }
+                self.section(n);
+            }
             F::PinchEnd => {
                 let Some((from, m)) = s.pinch else { return };
                 let win = if from < 0.5 { m >= ENOUGH } else { m > 1.0 - ENOUGH };

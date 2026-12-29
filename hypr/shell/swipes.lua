@@ -101,6 +101,29 @@ local function spread()
     return { start = go, update = go, finish = function() tell("pinch_end 0") end }
 end
 
+-- Three fingers up and down while the panel is up: from section to section,
+-- there and back while they are on.
+local SECTION = 45
+local function sections()
+    local y, was = 0, 0
+    local function go(e)
+        y = y + e.delta.y
+        while math.abs(y - was) >= SECTION do
+            local way = y > was and 1 or -1
+            was = was + way * SECTION
+            tell("section " .. way)
+        end
+    end
+    return {
+        start = function(e)
+            y, was = 0, 0
+            go(e)
+        end,
+        update = go,
+        finish = function() end,
+    }
+end
+
 -- These two grow out along with the fingers: the shell is told how much more
 -- of the whole way they went, and that they are off.
 local GROWS = { switcher = true, start = true }
@@ -122,16 +145,18 @@ local function growing(what, sign, alone)
 end
 
 -- `back`, `on`: what is done towards the left (up, inwards) and the other
--- way; once, or by steps.
-local function done(run, back, on, steps)
+-- way; once, or by steps. `among`: what they do instead while the panel is
+-- up (as they came down: the swipe that opens it goes no further).
+local function done(run, back, on, steps, among)
     local x, y, was, told = 0, 0, 0, false
-    local less, more
+    local less, more, inside
     local function once(what)
         if told then return end
         told = true
         act(run, what)
     end
     local function go(e)
+        if inside then return among.update(e) end
         if e.type == "pinch" then
             local s = e.scale or 1
             local far = s < 1 and (s - 1) / INWARDS or (s - 1) / OUTWARDS
@@ -158,6 +183,9 @@ local function done(run, back, on, steps)
     return {
         start = function(e)
             x, y, was, told = 0, 0, 0, false
+            less, more = nil, nil
+            inside = among and P.panel_held and not P.desks_held
+            if inside then return among.start(e) end
             less, more = growing(back, -1, not on), growing(on, 1, not back)
             go(e)
         end,
@@ -169,7 +197,8 @@ local function done(run, back, on, steps)
     }
 end
 
--- The panel came up or went: every pinch is its, or as it was.
+-- The panel came up or went: every pinch is its, or as it was; so are three
+-- fingers up and down.
 local PANEL = "pad-shell-panel"
 local function free_of_theirs(s)
     for _, t in ipairs(P.their_swipes) do
@@ -194,6 +223,16 @@ function P.hold_panel(on)
             P.pinches[#P.pinches + 1] = s
         end
     end
+    -- Ours that way see to it themselves (`among`): these are for those
+    -- set to nothing.
+    for _, way in ipairs({ "up", "down" }) do
+        local s = { fingers = 3, direction = way }
+        local free = free_of_theirs(s)
+        for _, ours in ipairs(P.swipes) do free = free and not clash(ours, s) end
+        if free and put(s, sections()) then
+            P.pinches[#P.pinches + 1] = s
+        end
+    end
 end
 hl.on("layer.opened", function(l) if l and l.namespace == PANEL then P.hold_panel(true) end end)
 hl.on("layer.closed", function(l) if l and l.namespace == PANEL then P.hold_panel(false) end end)
@@ -209,7 +248,8 @@ function P.gestures(run, list)
         local s = { fingers = g.fingers, direction = g.direction }
         local free = free_of_theirs(s)
         -- One of hyprland.lua on these fingers was there before: it stays.
-        local action = g.side and side() or done(run, g.back, g.on, g.steps)
+        local among = g.fingers == 3 and (g.direction == "up" or g.direction == "down") and sections() or nil
+        local action = g.side and side() or done(run, g.back, g.on, g.steps, among)
         s.action = action
         if g.live then
             s.live = true

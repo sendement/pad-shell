@@ -405,11 +405,28 @@ local function shrink(d, r)
 end
 
 -- Its program went over to the full screen, or left it.
-local function changes(d, id, w)
+local function changes(d, id, w, sure)
     local r = tile_of(d, w.address)
     if not r or C.kept[r.a] or (C.haul and C.haul.a == r.a) then return end
     local on, was = is_full(w), C.full[r.a] ~= nil
-    if on == was then return end
+    if on == was then
+        if on then
+            C.full[r.a].held = w.fullscreen == 2
+            C.full[r.a].leaves = nil
+        end
+        return
+    end
+    -- A game sees its window go from the corner and fights for it: leaves the
+    -- full screen and asks for it again, with every step. Only what lasts is
+    -- meant.
+    local f = C.full[r.a]
+    if f and not sure and (C.riding or not f.held) then
+        if not f.leaves then
+            f.leaves = true
+            C.leaving(id, r.a, f)
+        end
+        return
+    end
     local address, cam, float = r.a, nil, was and C.full[r.a].float
     if on then swell(d, r) else cam = shrink(d, r) end
     save_soon()
@@ -419,6 +436,26 @@ local function changes(d, id, w)
         if float then return C.floated(id, address, float) end
         C.turned(id, address, cam)
     end, { timeout = 1, type = "oneshot" })
+end
+
+-- Looked at twice more; one that asked for it again is not leaving.
+function C.leaving(id, address, f)
+    local seen = 0
+    local t
+    t = hl.timer(function()
+        local d, w = C.desks[id], find(address)
+        if not d or not w or C.full[address] ~= f or is_full(w) then
+            f.leaves = nil
+            return t:set_enabled(false)
+        end
+        if C.riding or C.mapped or C.grab or C.haul then return end
+        seen = seen + 1
+        if seen < 2 then return end
+        t:set_enabled(false)
+        f.leaves = nil
+        changes(d, id, w, true)
+        C.relay(id)
+    end, { timeout = 200, type = "repeat" })
 end
 
 -- The only tile of a workspace made to float: the layout is told of no
@@ -580,6 +617,7 @@ local function lend(d, ws)
     local r = w and w.fullscreen == 2 and C.full[w.address] and tile_of(d, w.address)
     if not r then return false end
     d.cam = { x = r.x, y = r.y }
+    C.full[r.a].held = false
     state(r.a, false)
     return true
 end
@@ -595,7 +633,7 @@ function rest(ms)
         local d, m = here()
         local w = d and hl.get_active_window()
         local r = w and C.full[w.address] and tile_of(d, w.address)
-        if not r or w.fullscreen == 2 or w.floating or math.abs(r.x - d.cam.x) > 0.6 or math.abs(r.y - d.cam.y) > 0.6 then return end
+        if not r or not is_full(w) or w.fullscreen == 2 or w.floating or math.abs(r.x - d.cam.x) > 0.6 or math.abs(r.y - d.cam.y) > 0.6 then return end
         if not w.workspace or w.workspace.id ~= m.active_workspace.id then return end
         state(r.a, true)
     end, { timeout = ms or 320, type = "oneshot" })
@@ -781,6 +819,8 @@ local function on_active(w, why)
         end, { timeout = 1, type = "oneshot" })
     end
     local d = id and C.desks[id]
+    -- (A game moved away asks for the focus it has: no reason to go back.)
+    if d and d.now == address and C.full[address] then return rest() end
     if d and d.now ~= address then d.was, d.now = d.now, address end
     rest()
     if C.riding or C.mapped or C.grab or C.haul or address == C.quiet then return end
@@ -824,6 +864,7 @@ function C.turned(id, address, cam)
     if not r or not ws or not ws.monitor then return end
     local on = C.full[address] ~= nil
     if on and w.fullscreen ~= 2 and w.focus_history_id ~= 0 then return end
+    if not on and w.focus_history_id ~= 0 then return C.relay(id) end
     local x, y = r.x, r.y
     if not on then x, y = reveal(d, r, cam or d.cam) end
     local d2, m, now = here(ws.monitor)
@@ -857,6 +898,8 @@ local function relay(id)
         end
     end
 end
+
+C.relay = relay
 
 -- A window at x, y of a plane: who is where then. (Its corner, px from the
 -- monitor's own; `others`: as they lie without it.)
@@ -1547,7 +1590,11 @@ C.subs = {
         local ok, address, id = pcall(function() return w.address, w.workspace and w.workspace.id end)
         if not ok or not address then return end
         for n, d in pairs(C.desks) do
-            if n ~= id then d.left[address], d.parked[address] = nil, nil end
+            -- (An emptied workspace is not laid out any more.)
+            if n ~= id then
+                d.left[address], d.parked[address] = nil, nil
+                if id and id > 0 and #d.tiles == 1 then take_out(d, address) end
+            end
         end
     end),
     hl.on("monitor.focused", function() if C.fingers then C.fingers() end end),

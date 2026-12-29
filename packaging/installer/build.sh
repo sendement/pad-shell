@@ -27,11 +27,12 @@ printf 'RUSTFLAGS="-C opt-level=3"\nMAKEFLAGS="-j%s"\nPACKAGER="Sendem <18467008
 # Built at a neutral place: makepkg notes the folder in the package.
 at=/tmp/pad-shell-build
 mkdir -p $at
+# (--nodeps: what it needs to run need not be on this machine.)
 make_in() { # folder, more for makepkg
     local d=$1
     shift
     bwrap --dev-bind / / --bind "$d" $at --chdir $at env CARGO_HOME=$at/cargo-home PKGDEST=$at/out BUILDDIR=$at SRCDEST=$at \
-        makepkg --config "$conf" -f "$@"
+        makepkg --config "$conf" -f --nodeps "$@"
     # (Counted, not -q: grep leaving early would look like bsdtar failing.)
     [ "$(bsdtar -xOf "$d"/out/*.pkg.tar.zst | grep -acF "$HOME" || true)" = 0 ] || { echo "the package names $HOME" >&2; exit 1; }
 }

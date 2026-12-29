@@ -88,6 +88,7 @@ impl Item {
     pub fn about(&self) -> T {
         match (self.kind.id, self.variant.as_str()) {
             ("hypr", "add") => ("You have a config of your own: a few lines are added at its end. Take other bars, launchers and notification programs out of its autostart yourself.", "У вас свой конфиг: в конец добавятся несколько строк. Другие панели, меню и программы уведомлений уберите из автозапуска сами."),
+            ("hypr", "was") => ("Your config is from an earlier version, with nothing of your own in it. The new one has touchpad gestures and sets of hotkeys. Some chords are others: Super + ` shows them. A copy of yours is kept.", "Ваш конфиг записан прежней версией, своего вы в него не добавляли. В новом есть жесты тачпада и наборы клавиш. Часть сочетаний другие: их показывает Super + `. Копия вашего сохранится."),
             ("hypr", "old") => ("You have a config in the old format, hyprland.conf. pad-shell needs hyprland.lua, and with it Hyprland no longer reads the old one. The old file stays.", "У вас конфиг в старом формате, hyprland.conf. pad-shell нужен hyprland.lua, а с ним старый конфиг Hyprland уже не читает. Сам файл останется."),
             _ => self.kind.about,
         }

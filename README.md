@@ -11,6 +11,9 @@ work too. Written in Rust.
 - **The Xbox (PS, Steam) button** opens the switcher of windows; held with another
   button it is a shortcut for everything else. The game does not see it.
 - **Sticks** as a mouse, a finger on the touchscreen, or scrolling.
+- **Touchpad**: three and four fingers move between workspaces, open the switcher,
+  the apps and the control panel, all along with the hand. Each can be changed.
+- **By keyboard or mouse alone** just as well; sets of hotkeys to choose from.
 - An on-screen keyboard, a control panel, docks, notifications, a lock opened by a
   code of gamepad buttons, a finger or the password, which sudo takes too.
 - **Handhelds**: TDP, fans, charge limit, cores, a frame limit and a performance
@@ -56,8 +59,9 @@ pad-shell.nixosModules.default
 It brings Hyprland, SDDM with the pad-shell session, NetworkManager, sound and the
 companions. More: `autoLogin`, `apps`, `gamepadCode`, `power`, `steamNotifications`,
 `allyFingerprint` (see `nix/module.nix`). `~/.config/hypr/hyprland.lua` is written
-only where there is none; your own settings go to `pad-shell/user/` beside it. Updates and memory compression are the system's own
-business there, so the shell leaves them alone.
+only where there is none; your own settings go to `pad-shell/user/` beside it.
+Updates and memory compression are the system's own business there, so the shell
+leaves them alone.
 
 ## Your own Hyprland settings
 
@@ -91,6 +95,9 @@ in [docs/SPEC.md](docs/SPEC.md) (in Russian).
 - **Кнопка Xbox (PS, Steam)** открывает список окон, а вместе с другой кнопкой
   делает всё остальное. Игра её не видит.
 - **Стики** работают как мышь, палец на сенсорном экране или прокрутка.
+- **Тачпад**: тремя и четырьмя пальцами листают рабочие столы, открывают список
+  окон, приложения и панель управления, и всё идёт вслед за рукой. Каждый жест можно поменять.
+- **Только клавиатурой или только мышью** тоже удобно; есть готовые наборы клавиш.
 - Экранная клавиатура, панель управления, доки, уведомления, блокировка с кодом из
   кнопок геймпада, отпечатком или паролем. Тот же код принимает и sudo.
 - **Портативки**: TDP, вентиляторы, предел заряда, ядра, ограничение кадров,

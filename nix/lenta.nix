@@ -1,8 +1,8 @@
 { lib, rustPlatform, fetchFromGitHub, pkg-config, patchelf, udev, alsa-lib, fontconfig, sqlite, libGL, libxkbcommon, wayland }:
 rustPlatform.buildRustPackage (self: {
   pname = "lenta";
-  version = "0.14.2";
-  src = fetchFromGitHub { owner = "sendement"; repo = "lenta"; tag = "v${self.version}"; hash = "sha256-HTt/SRf81FR3qE5ei0WYPBizKVtuWhpfvGx5TkrP79w="; };
+  version = "0.14.7";
+  src = fetchFromGitHub { owner = "sendement"; repo = "lenta"; tag = "v${self.version}"; hash = "sha256-VZsTAes8yvBflZ3GBGaOdKqx1nZ9nbuFCp4d3Zk5oUE="; };
   cargoLock.lockFile = "${self.src}/Cargo.lock";
   nativeBuildInputs = [ pkg-config patchelf ];
   buildInputs = [ udev alsa-lib fontconfig sqlite libGL libxkbcommon wayland ];

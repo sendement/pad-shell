@@ -17,8 +17,13 @@ P.unseen = nil
 local MEANT, GAIN, DESK, THROWN = 6, 1.5, 300, 1.2
 -- The canvas counts in px of a touchpad: so many are a screen (canvas.lua).
 local WIDE, HIGH = 300, 220
--- Shorter than a frame of a fast screen, or it would stand still on some.
-local TICK = 3
+-- As often as can be: a frame of a fast screen (180 Hz: 5.6 ms) shows what
+-- the last step left, and with steps of 3 ms had now one of them in it, now
+-- two. (With what a step takes itself they are this far apart.)
+local TICK, APART = 1, 1.2
+-- The hand's own unevenness is spread over so long (ms). The map's shell is
+-- told by its socket: every so many steps only.
+local EVEN, TOLD = 8, 4
 -- Held still for so long (ms): the mouse is gone, its battery flat.
 local GONE = 10000
 -- This near the screen's edge (px) the pointer goes on from the other side.
@@ -98,14 +103,17 @@ local function unseen(on)
 end
 
 local function stop(g)
-    if g.ride then g.ride.finish(g.t) end
+    if g.ride then
+        if g.ride.paper and (g.dx ~= 0 or g.dy ~= 0) then g.ride.go(g.dx, g.dy, g.t + EVEN) end
+        g.ride.finish(g.t)
+    end
     g.ride = nil
     unseen(nil)
 end
 
 local up
 local function tick(g)
-    g.t = g.t + TICK
+    g.t = g.t + APART
     local C = P.canvas or {}
     -- A window is in hand, or just let go: the pointer is its.
     if g.busy or C.grab or C.haul then
@@ -117,7 +125,12 @@ local function tick(g)
     local q = hl.get_cursor_pos()
     if not q then return end
     local dx, dy = q.x - g.x, q.y - g.y
-    if dx == 0 and dy == 0 then
+    local paper = g.ride and g.ride.paper
+    if g.ride and not paper then
+        g.n = (g.n or 0) + 1
+        if g.n % TOLD ~= 0 then return end
+    end
+    if dx == 0 and dy == 0 and not (paper and (g.dx ~= 0 or g.dy ~= 0)) then
         if g.t - g.last > GONE then
             g.used = true
             up()
@@ -129,12 +142,21 @@ local function tick(g)
     g.used = true
     if not g.ride then
         g.ride = goes()
+        g.dx, g.dy = 0, 0
         g.ride.start(g.t)
         if not g.ride.paper then unseen(true) end
     end
-    g.ride.go(dx, dy, g.t)
     local p = g.ride.paper
-    if not p then return hl.dispatch(hl.dsp.cursor.move({ x = g.x, y = g.y })) end
+    if not p then
+        g.ride.go(dx, dy, g.t)
+        return hl.dispatch(hl.dsp.cursor.move({ x = g.x, y = g.y }))
+    end
+    -- A part of what is left to go; the last px at once.
+    g.dx, g.dy = g.dx + dx, g.dy + dy
+    local k = math.abs(g.dx) + math.abs(g.dy) < 1 and 1 or 1 - math.exp(-APART / EVEN)
+    local sx, sy = g.dx * k, g.dy * k
+    g.dx, g.dy = g.dx - sx, g.dy - sy
+    g.ride.go(sx, sy, g.t)
     g.x, g.y = q.x, q.y
     -- There is no edge to come to.
     local x, y = q.x - p.x, q.y - p.y

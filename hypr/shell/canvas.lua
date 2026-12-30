@@ -1120,7 +1120,10 @@ function C.ride(fast)
         local x0, x1, y0, y1 = bounds(r.d)
         r.x = clamp(r.x - e.delta.x * r.k, x0, x1)
         r.y = clamp(r.y - e.delta.y * r.ky, y0, y1)
-        look(r.d, r.m, r.x, r.y, r.up)
+        if not fast then return look(r.d, r.m, r.x, r.y, r.up) end
+        -- Told of every ms: whole px, and nothing to do for less than one.
+        local x, y = round(r.x), round(r.y)
+        if x ~= r.d.cam.x or y ~= r.d.cam.y then look(r.d, r.m, x, y, r.up) end
     end
     return {
         start = function(e)

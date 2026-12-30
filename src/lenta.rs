@@ -488,6 +488,9 @@ fn windows_page(l: &Lang) -> Value {
                 ],
                 "hint": l.t("Sticky: windows gather round their middle, a new one goes by the one it was opened from, the others make way. Also Super + Alt + C, or M on the map",
                             "Прилипала: окна собираются вокруг общей середины, новое встаёт рядом с тем, из которого открыто, остальные расступаются. Также Super + Alt + C или M на карте") }),
+        json!({ "type": "choice", "id": "pc_canvas_shape", "label": l.t("Gathered they make", "Собираются в"), "value": config::shape(&cfg.pc_canvas_shape).0,
+                "options": config::SHAPES.iter().map(|s| json!({ "value": s.0, "label": l.t(s.1, s.2) })).collect::<Vec<_>>(),
+                "hint": l.t("The shape sticky windows gather in", "Фигура, в которую выстраиваются окна в «Прилипале»") }),
         json!({ "type": "header", "text": l.t("Workspaces of the PC profile", "Рабочие столы в профиле ПК") }),
         json!({ "type": "toggle", "id": "desks_tidy", "label": l.t("Remove empty ones", "Удалять пустые столы"), "value": cfg.desks_tidy,
                 "hint": l.t("An empty one goes when you leave it, those after it move up. Off: each keeps its number",
@@ -785,6 +788,11 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
         }
         "pc_canvas_sticky" => {
             let r = config::set(id, toml_edit::value(v.as_str() == Some("sticky")));
+            crate::theme::apply_hypr();
+            r
+        }
+        "pc_canvas_shape" => {
+            let r = config::set(id, toml_edit::value(config::shape(v.as_str().unwrap_or_default()).0));
             crate::theme::apply_hypr();
             r
         }

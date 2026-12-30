@@ -129,6 +129,43 @@ assert(K.wall(a, "r", 700, { b }, G) == 500 and K.wall(a, "b", 700, { b }, G) ==
 -- The next one that way.
 assert(K.beside(a, { a, b }, 1, 0) == b and K.beside(a, { a, b }, -1, 0) == nil and K.beside(a, { a, b }, 0, 1) == nil)
 
+-- Each shape is itself: as wide for its height as is asked, and full.
+local function shape(name, wide, n, w, h)
+    K.shaped(name, wide)
+    local all = {}
+    for i = 1, n do
+        local r = { a = "s" .. i, w = w, h = h, x = 0, y = 0 }
+        if #all > 0 then
+            local cx, cy = K.middle(all)
+            r.x, r.y = K.child(w, h, all[1], all, G)
+            all = K.island({ r, all[1], table.unpack(all, 2) }, G, 0.9, cx, cy, 2)
+        else
+            all = { r }
+        end
+        sound(all, true)
+    end
+    all = K.gather(all, G)
+    sound(all, true)
+    K.shaped()
+    local x, y = spread(all)
+    return x / y, n * w * h / (x * y), all
+end
+if arg and arg[1] == "shapes" then
+    for _, s in ipairs({ "round", "oval", "square", "rect" }) do
+        for _, n in ipairs({ 4, 6, 8, 12, 20 }) do
+            local a, f = shape(s, 2.39, n, 1000, 840)
+            print(string.format("%-7s %2d windows: %.2f wide for its height, %.0f%% full", s, n, a, f * 100))
+        end
+    end
+end
+for _, n in ipairs({ 8, 12, 20 }) do
+    local sq, re, ro, ov = shape("square", 2.39, n, 1000, 840), shape("rect", 2.39, n, 1000, 840), shape("round", 2.39, n, 1000, 840), shape("oval", 2.39, n, 1000, 840)
+    assert(sq < 1.7 and ro < 1.7 and re > 1.7 and ov > 1.7, string.format("%d: %.2f %.2f %.2f %.2f", n, sq, re, ro, ov))
+end
+-- Eight alike in a rectangle: two whole rows.
+local _, full = shape("rect", 2.39, 8, 1000, 840)
+assert(full > 0.95, full)
+
 -- Quick enough to go with the hand.
 local many = {}
 for i = 1, 16 do many[i] = { a = "m" .. i, x = (i % 4) * 900, y = (i // 4) * 700, w = 600 + i * 17, h = 400 + i * 11 } end

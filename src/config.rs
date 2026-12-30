@@ -242,6 +242,8 @@ pub struct Config {
     pub pc_canvas: bool,
     /// On it: windows keep together in an island and make way for each other.
     pub pc_canvas_sticky: bool,
+    /// What its windows gather in then: one of `SHAPES`.
+    pub pc_canvas_shape: String,
     /// The PC profile: the launcher closed in it (and back in the game one).
     pub pc_close_launcher: bool,
     /// Each window keeps its own keyboard layout (a new one starts with
@@ -617,6 +619,7 @@ impl Default for Config {
             desks_keep_last: true,
             pc_canvas: false,
             pc_canvas_sticky: false,
+            pc_canvas_shape: SHAPES[0].0.into(),
             pc_close_launcher: true,
             layout_per_window: true,
             pc_gaps_in: -1,
@@ -842,6 +845,19 @@ fn change(f: impl FnOnce(&mut toml_edit::DocumentMut)) -> anyhow::Result<()> {
     std::fs::write(&tmp, doc.to_string())?;
     std::fs::rename(&tmp, &path)?;
     Ok(())
+}
+
+/// Shapes for the canvas (hypr/shell/pack.lua), their names; the first one
+/// from the start.
+pub const SHAPES: [(&str, &str, &str); 4] = [
+    ("rect", "Rectangle, as the screen", "Прямоугольник, как экран"),
+    ("square", "Square", "Квадрат"),
+    ("oval", "Oval, as the screen", "Овал, по экрану"),
+    ("round", "Circle", "Круг"),
+];
+
+pub fn shape(id: &str) -> &'static (&'static str, &'static str, &'static str) {
+    SHAPES.iter().find(|s| s.0 == id).unwrap_or(&SHAPES[0])
 }
 
 /// A game with a button of its own for `mouse_hold`, and how it is called.

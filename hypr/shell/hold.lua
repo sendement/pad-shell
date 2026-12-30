@@ -116,7 +116,13 @@ end
 -- With the button down only.
 local extra = {}
 local function extras(on, chord)
-    for _, b in ipairs(extra) do b[1]:set_enabled(on and not (b[2] == "plain" and chord.super)) end
+    -- One that has the full screen loses it as Hyprland begins to size it.
+    local ws = on and hl.get_active_workspace()
+    local full = ws and ws.has_fullscreen
+    for _, b in ipairs(extra) do
+        local plain = b[2] == "plain" or b[2] == "size"
+        b[1]:set_enabled(on and not (plain and chord.super) and not (b[2] == "size" and full))
+    end
 end
 
 -- Hyprland lets the wheel past its binds for a while after each (300 ms): a
@@ -346,7 +352,7 @@ function P.hold(keys, play, each)
             g.used, g.busy = true, true
             stop(g)
         end, { non_consuming = true, ignore_mods = true, description = "pad-shell: a window in hand" }, "plain")
-        more(b[1], b[2], { mouse = true, ignore_mods = true, description = "pad-shell: a window by the mouse" }, "plain")
+        more(b[1], b[2], { mouse = true, ignore_mods = true, description = "pad-shell: a window by the mouse" }, b[1] == "mouse:273" and "size" or "plain")
         more(b[1], function()
             local C = P.canvas
             if P.held and C and C[b[3]] then C[b[3]]() end

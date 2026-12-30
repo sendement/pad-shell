@@ -130,8 +130,8 @@ pub fn held_items(l: &Lang, cfg: &Config) -> Vec<Value> {
     let none = vec![json!({ "value": "", "label": l.t(HELD[0].1, HELD[0].2) })];
     vec![
         json!({ "type": "choice", "id": "mouse_hold", "label": l.t("Hold and move", "Зажать и вести"), "value": cfg.mouse_hold, "options": held_options(l, &cfg.mouse_hold, none),
-            "hint": l.t("The canvas goes with the mouse, the wheel goes to its map and back, the left button carries a window, the right one sizes it. A plain click stays the program's",
-                        "Холст едет за мышью, колесо уводит на карту и обратно, левая кнопка переносит окно, правая меняет размер. Простой щелчок остаётся программе") }),
+            "hint": l.t("The canvas goes with the mouse, the wheel goes to its map and back, the left button carries a window, the right one sizes it, twice unfolds it to the screen or back. A plain click stays the program's",
+                        "Холст едет за мышью, колесо уводит на карту и обратно, левая кнопка переносит окно, правая меняет размер, двойной щелчок правой разворачивает его на экран и обратно. Простой щелчок остаётся программе") }),
         learn_button(l, "mouse_hold_learn", waits().as_deref() == Some("")),
     ]
 }

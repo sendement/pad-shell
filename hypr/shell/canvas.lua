@@ -17,6 +17,8 @@ C.kept = C.kept or {}
 -- Those that have the full screen, by address: { x, y, w, h } where they were
 -- without it, `tiles` and `cam` how all lay before. See "the full screen".
 C.full = C.full or {}
+-- Those made as big as the screen's room, and how they were (`C.unfold`).
+C.wide = C.wide or {}
 local K = P.pack
 local LAYOUT = "canvas"
 
@@ -69,6 +71,9 @@ local function without(all, address)
     return out
 end
 
+-- The shape its windows gather in, by the screen's own.
+local function form(d) return K.shaped(C.shape, d.room.w / d.room.h) end
+
 -- A monitor's size as windows see it.
 local function size(m)
     local w, h = m.width / m.scale, m.height / m.scale
@@ -102,6 +107,8 @@ local function save()
         for _, r in ipairs(d.tiles) do
             local f = C.full[r.a]
             if f then out[#out + 1] = string.format("full %d %.1f %.1f %.1f %.1f %s", id, f.x or r.x, f.y or r.y, f.w, f.h, r.a) end
+            f = C.wide[r.a]
+            if f then out[#out + 1] = string.format("wide %d %.1f %.1f %.1f %.1f %s", id, f.x, f.y, f.w, f.h, r.a) end
         end
         for a, p in pairs(d.parked) do out[#out + 1] = string.format("away %d %.1f %.1f %s", id, p.x, p.y, a) end
     end
@@ -151,6 +158,8 @@ local function load_kept()
                 C.known[v[#v]] = { w = n[i + 2], h = n[i + 3] }
             elseif v[1] == "full" and v[7] then
                 C.full[v[7]] = { x = n[3], y = n[4], w = n[5], h = n[6] }
+            elseif v[1] == "wide" and v[7] then
+                C.wide[v[7]] = { x = n[3], y = n[4], w = n[5], h = n[6], wide = true }
             elseif v[1] == "away" and v[5] then
                 d.parked[v[5]] = { x = n[3], y = n[4] }
             end
@@ -218,20 +227,27 @@ local function fit(d, new, sw, sh)
         r.x, r.w = new.x + (r.x - old.x) * kx, (r.w + old.g) * kx - new.g
         r.y, r.h = new.y + (r.y - old.y) * ky, (r.h + old.g) * ky - new.g
     end
+    -- How all was before one of them grew.
+    local function before(f, a)
+        if f.x then scale(f) end
+        for _, all in ipairs({ f.tiles or {}, f.after or {} }) do
+            for _, q in ipairs(all) do
+                scale(q)
+                if q.a ~= a and C.full[q.a] then q.w, q.h = sw, sh end
+            end
+        end
+        if f.cam then f.cam = { x = f.cam.x * kx, y = f.cam.y * ky } end
+    end
     local on
     for _, r in ipairs(d.tiles) do
         local f = C.full[r.a]
+        if C.wide[r.a] then before(C.wide[r.a], r.a) end
         if f then
             -- As big as the screen, whatever has a side of it.
             if math.abs(r.x - d.cam.x) < 1 and math.abs(r.y - d.cam.y) < 1 then on = r end
             r.x, r.y = new.x + (r.x - old.x) * kx, new.y + (r.y - old.y) * ky
             r.w, r.h = sw, sh
-            if f.x then scale(f) end
-            for _, q in ipairs(f.tiles or {}) do
-                scale(q)
-                if q.a ~= r.a and C.full[q.a] then q.w, q.h = sw, sh end
-            end
-            if f.cam then f.cam = { x = f.cam.x * kx, y = f.cam.y * ky } end
+            before(f, r.a)
         else
             scale(r)
             C.known[r.a] = { w = r.w, h = r.h }
@@ -264,7 +280,7 @@ local function arranged(d, r, others)
     end
     r.x, r.y = K.slot(r, others, g)
     local cx, cy = K.middle(others)
-    return K.island({ r, table.unpack(others) }, g, CALM, cx, cy)
+    return form(d).island({ r, table.unpack(others) }, g, CALM, cx, cy)
 end
 
 -- Those with the full screen have its size in whatever room, and so lie over
@@ -291,7 +307,7 @@ local function tidy(id)
         first = first or tile_of(d, d.now)
         local all = first and { first, table.unpack(without(d.tiles, first.a)) } or K.from_middle(d.tiles)
         if C.sticky then
-            set(d, K.island(all, g, CALM))
+            set(d, form(d).island(all, g, CALM))
         else
             local out = {}
             for _, r in ipairs(all) do
@@ -307,7 +323,7 @@ end
 
 -- One is gone: the rest closes up.
 local function close_up(d)
-    if C.sticky and d.room and #d.tiles > 0 then set(d, K.island(K.from_middle(d.tiles), d.room.g, CALM)) end
+    if C.sticky and d.room and #d.tiles > 0 then set(d, form(d).island(K.from_middle(d.tiles), d.room.g, CALM)) end
 end
 
 -- How big a new one is: as its program was left last, a game as it came,
@@ -357,10 +373,10 @@ local function add(d, w, m)
         set(d, { r })
     else
         local p = parent(d, address)
-        r.x, r.y = K.child(r.w, r.h, p, d.tiles, o.g, not C.sticky)
+        r.x, r.y = form(d).child(r.w, r.h, p, d.tiles, o.g, not C.sticky)
         if C.sticky then
             local cx, cy = K.middle(d.tiles)
-            set(d, K.island({ r, p, table.unpack(without(d.tiles, p.a)) }, o.g, CALM, cx, cy, 2))
+            set(d, form(d).island({ r, p, table.unpack(without(d.tiles, p.a)) }, o.g, CALM, cx, cy, 2))
         else
             d.tiles[#d.tiles + 1] = r
         end
@@ -410,40 +426,54 @@ local function copies(all)
     return out
 end
 
-local function swell(d, r)
-    C.full[r.a] = { x = r.x, y = r.y, w = r.w, h = r.h, tiles = copies(d.tiles), cam = { x = d.cam.x, y = d.cam.y } }
-    local others, sw, sh = without(d.tiles, r.a), d.screen.w, d.screen.h
+-- `r` made so big round its middle, the others make way; tells how all was.
+local function grow(d, r, sw, sh)
+    local f = { x = r.x, y = r.y, w = r.w, h = r.h, tiles = copies(d.tiles), cam = { x = d.cam.x, y = d.cam.y } }
+    local others = without(d.tiles, r.a)
     r.x, r.y, r.w, r.h = r.x + (r.w - sw) / 2, r.y + (r.h - sh) / 2, sw, sh
-    if #others == 0 then return end
+    if #others == 0 then return f end
     if C.sticky then
         local cx, cy = K.middle(d.tiles)
-        set(d, K.island({ r, table.unpack(others) }, d.room.g, CALM, cx, cy))
+        set(d, form(d).island({ r, table.unpack(others) }, d.room.g, CALM, cx, cy))
     else
         r.x, r.y = K.spare(r, others, d.room.g)
     end
+    return f
 end
+
+local function swell(d, r) C.full[r.a] = grow(d, r, d.screen.w, d.screen.h) end
 
 -- As all lay before, if they are the same ones still; else only smaller.
 -- Tells where the screen was.
-local function shrink(d, r)
-    local f = C.full[r.a]
-    C.full[r.a] = nil
+local function back(d, r, f)
     local same = f.tiles and #f.tiles == #d.tiles
     for _, q in ipairs(same and f.tiles or {}) do
         local n = tile_of(d, q.a)
         if not n or (q.a ~= r.a and (math.abs(n.w - q.w) > 1 or math.abs(n.h - q.h) > 1)) then same = false end
     end
+    -- One made wide stays so for long: what was put elsewhere since stays there.
+    for _, q in ipairs(same and f.after or {}) do
+        local n = tile_of(d, q.a)
+        if not n or math.abs(n.x - q.x) > 1 or math.abs(n.y - q.y) > 1 then same = false end
+    end
     if same then
         set(d, f.tiles)
         return f.cam
     end
+    if f.wide then f.x, f.y = r.x + (r.w - f.w) / 2, r.y + (r.h - f.h) / 2 end
     r.x, r.y, r.w, r.h = f.x or r.x, f.y or r.y, f.w, f.h
     if not C.sticky then r.x, r.y = K.spare(r, without(d.tiles, r.a), d.room.g) end
     C.known[r.a] = { w = f.w, h = f.h }
     if C.sticky and #d.tiles > 1 then
         local cx, cy = K.middle(d.tiles)
-        set(d, K.island({ r, table.unpack(without(d.tiles, r.a)) }, d.room.g, CALM, cx, cy))
+        set(d, form(d).island({ r, table.unpack(without(d.tiles, r.a)) }, d.room.g, CALM, cx, cy))
     end
+end
+
+local function shrink(d, r)
+    local f = C.full[r.a]
+    C.full[r.a] = nil
+    return back(d, r, f)
 end
 
 -- Its program went over to the full screen, or left it.
@@ -1035,7 +1065,7 @@ local function sized(d, address, base, e, reach)
     end
     if not C.sticky or #others == 0 then return { r, table.unpack(others) } end
     local cx, cy = K.middle(base)
-    return K.island({ r, table.unpack(others) }, o.g, CALMER, cx, cy)
+    return form(d).island({ r, table.unpack(others) }, o.g, CALMER, cx, cy)
 end
 
 -- For the map: an edge or a corner there, `done`: and so it stays.
@@ -1286,7 +1316,7 @@ function C.carry(name)
         r[q], n[q] = n[q], r[q]
         if C.sticky then
             local cx, cy = K.middle(d.tiles)
-            set(d, K.island({ r, table.unpack(others) }, g, CALM, cx, cy))
+            set(d, form(d).island({ r, table.unpack(others) }, g, CALM, cx, cy))
         else
             -- They were not of one size: what does not fit goes beside.
             n.x, n.y = K.spare(n, without(others, n.a), g)
@@ -1333,6 +1363,47 @@ function C.resize(dx, dy)
     remember(d, r.a)
     save_soon()
     hl.dispatch(hl.dsp.layout("look"))
+    return true
+end
+
+-- As big as the screen's room, and once more as it was. One that has that
+-- size anyway, or the full screen, stays as it is. False: none of ours.
+function C.unfold(address)
+    local d, m, ws = here()
+    if not d or not d.room then return false end
+    if C.mapped or C.riding or C.grab or C.haul then return true end
+    local now = hl.get_active_window()
+    address = address or now and now.address
+    local r = address and tile_of(d, address)
+    if not r then return false end
+    if C.full[address] then return true end
+    local o, f, cam = d.room, C.wide[address], nil
+    if math.abs(r.w - o.w) < 2 and math.abs(r.h - o.h) < 2 then
+        if not f then return true end
+        C.wide[address] = nil
+        cam = back(d, r, f)
+    else
+        f = grow(d, r, o.w, o.h)
+        f.wide, f.after = true, copies(d.tiles)
+        C.wide[address] = f
+    end
+    r = tile_of(d, address)
+    if not now or now.address ~= address then
+        C.quiet = address
+        hl.dispatch(hl.dsp.focus({ window = "address:" .. address }))
+        C.quiet = nil
+    end
+    local x, y = reveal(d, r, cam or d.cam)
+    look(d, m, x, y, lift(d, ws))
+    park_soon(ws.id)
+    -- The pointer stays with it: the next double click is for the same one.
+    local p, l, t = hl.get_cursor_pos(), m.x + r.x - x, m.y + r.y - y
+    if p and hl.get_config("cursor.no_warps") ~= true and (p.x < l or p.x >= l + r.w or p.y < t or p.y >= t + r.h) then
+        local px, py = round(l + r.w / 2), round(t + r.h / 2)
+        hl.dispatch(hl.dsp.cursor.move({ x = px, y = py }))
+        if P.held then P.held.x, P.held.y = px, py end
+    end
+    insist(address)
     return true
 end
 
@@ -1462,17 +1533,61 @@ local function let_go()
     end
 end
 
+-- The right button twice, with Super or the button held: the window under the
+-- pointer unfolds. Where there is no canvas, as Hyprland has it.
+local TWICE, STEADY = 400, 4
+local function twice()
+    local d, m, ws = here()
+    if not d then
+        local w, on = hl.get_active_window(), hl.get_active_monitor()
+        if not w or not on or P.is_game(on) or w.fullscreen == 2 then return end
+        return hl.dispatch(hl.dsp.window.fullscreen({ mode = "maximized", action = "toggle", window = "address:" .. w.address }))
+    end
+    local p = hl.get_cursor_pos()
+    if not p or ws.has_fullscreen or covered(m, p.x, p.y) then return end
+    for _, w in ipairs(floats(ws)) do
+        if inside(p.x, p.y, { x = w.at.x, y = w.at.y, w = w.size.x, h = w.size.y }) then return end
+    end
+    for _, r in ipairs(d.tiles) do
+        if inside(p.x - m.x + d.cam.x, p.y - m.y + d.cam.y, r) then return C.unfold(r.a) end
+    end
+end
+
+local function near(a, b) return math.abs(a.x - b.x) + math.abs(a.y - b.y) < STEADY end
+local function right(down)
+    local p, was = hl.get_cursor_pos(), C.right
+    if down then
+        C.right = p and { x = p.x, y = p.y, second = C.click ~= nil and near(C.click, p) } or nil
+        return
+    end
+    C.right = nil
+    if not was or not p or not near(was, p) then return end
+    if was.second then
+        C.click = nil
+        return hl.timer(twice, { timeout = 1, type = "oneshot" })
+    end
+    local c = { x = p.x, y = p.y }
+    C.click = c
+    hl.timer(function() if C.click == c then C.click = nil end end, { timeout = TWICE, type = "oneshot" })
+end
+
 -- Without Super: hold.lua.
 function C.hand_carries() if C.on then haul() end end
-function C.hand_sizes() if C.on then grab(true) end end
+function C.hand_sizes()
+    right(true)
+    if C.on then grab(true) end
+end
 
 if not C.bound then
     C.bound = true
     hl.bind("mouse:272", function() if C.on and not P.held and hl.get_config("general.resize_on_border") then grab(false) end end, { non_consuming = true, description = "pad-shell: size on the canvas" })
-    hl.bind("SUPER + mouse:273", function() if C.on then grab(true) end end, { non_consuming = true, description = "pad-shell: size on the canvas" })
+    hl.bind("SUPER + mouse:273", C.hand_sizes, { non_consuming = true, description = "pad-shell: size on the canvas" })
     hl.bind("SUPER + mouse:272", function() if C.on then haul() end end, { non_consuming = true, description = "pad-shell: drag on the canvas" })
     for _, b in ipairs({ "mouse:272", "mouse:273" }) do
-        hl.bind(b, let_go, { non_consuming = true, release = true, ignore_mods = true, description = "pad-shell: the canvas lets go" })
+        hl.bind(b, function()
+            let_go()
+            if b == "mouse:273" then right(false) end
+        end, { non_consuming = true, release = true, ignore_mods = true, description = "pad-shell: the canvas lets go" })
     end
 end
 
@@ -1609,20 +1724,23 @@ function C.wanted()
     return C.on and m ~= nil and not P.is_game(m)
 end
 
--- `sticky`: they keep together; else each stays where it was put.
-function C.set(on, sticky)
+-- `sticky`: they keep together; else each stays where it was put. `shape`:
+-- what in (pack.lua, `shaped`).
+function C.set(on, sticky, shape)
     C.on = on and true or false
     sticky = sticky and true or false
     -- (The first time after the config was read it is told how it was: they lie
     -- as they are to.)
     local pull = sticky and not C.sticky and C.told
+    -- Gathered anew, nobody clings to where it was.
+    local anew = sticky and C.told and C.shape ~= shape
     C.told = true
-    C.sticky = sticky
+    C.sticky, C.shape = sticky, shape
     C.look()
-    if not pull or not C.on then return end
+    if not (pull or anew) or not C.on then return end
     for id, d in pairs(C.desks) do
         local n = #d.tiles
-        close_up(d)
+        if anew and d.room and n > 0 then set(d, form(d).gather(d.tiles, d.room.g)) else close_up(d) end
         if n > 1 then relay(id) end
     end
     save_soon()
@@ -1676,7 +1794,7 @@ C.subs = {
     hl.on("window.destroy", function(w)
         local ok, address = pcall(function() return w.address end)
         if not ok or not address then return end
-        C.known[address], C.own[address], C.taken[address], C.full[address] = nil, nil, nil, nil
+        C.known[address], C.own[address], C.taken[address], C.full[address], C.wide[address] = nil, nil, nil, nil, nil
         for id, d in pairs(C.desks) do
             if take_out(d, address) then
                 close_up(d)

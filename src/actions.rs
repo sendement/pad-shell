@@ -114,8 +114,7 @@ pub async fn run(h: &mut Hypr, a: Action) -> Result<()> {
                 .await
         }
         Action::Maximize => {
-            h.dispatch("hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"toggle\" })")
-                .await
+            on_canvas(h, "unfold()", "hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"toggle\" })").await
         }
         Action::MoveWin(d) => {
             on_canvas(h, &format!("carry(\"{}\")", d.name()), &format!("hl.dsp.window.move({{ direction = \"{}\" }})", d.name())).await

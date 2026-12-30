@@ -11,6 +11,7 @@ K.HUG = 0.4
 
 local EPS = 0.5
 local abs, max, min, huge = math.abs, math.max, math.min, math.huge
+local function clamp(v, a, b) return max(a, min(b, v)) end
 
 local function copy(r) return { a = r.a, x = r.x, y = r.y, w = r.w, h = r.h } end
 K.copy = copy
@@ -28,17 +29,31 @@ local function free(r, all, g)
     return true
 end
 
-local function far(r, x, y)
-    local dx, dy = max(abs(r.x - x), abs(r.x + r.w - x)), max(abs(r.y - y), abs(r.y + r.h - y))
-    return math.sqrt(dx * dx + dy * dy)
+-- The shape they gather in: "round", "oval" (as wide for its height as the
+-- screen, `wide`), "square", "rect" (so too).
+local boxy, kx, ky = false, 1, 1
+function K.shaped(shape, wide)
+    boxy = shape == "square" or shape == "rect"
+    local k = (shape == "oval" or shape == "rect") and math.sqrt(clamp(wide or 1, 0.25, 4)) or 1
+    kx, ky = 1 / k, k
+    return K
 end
+
+-- How far out its furthest corner is: the same all along the shape's edge.
+local function far(r, x, y)
+    local dx, dy = max(abs(r.x - x), abs(r.x + r.w - x)) * kx, max(abs(r.y - y), abs(r.y + r.h - y)) * ky
+    local round = math.sqrt(dx * dx + dy * dy)
+    -- (A little of the round one: of places by one side the middle first.)
+    return boxy and max(dx, dy) * 0.9 + round * 0.1 or round
+end
+
+-- And how far that is for so much of them, packed with no holes.
+local function reach_of(area) return boxy and math.sqrt(area) * 0.5 * (0.9 + 0.1 * math.sqrt(2)) or math.sqrt(area / math.pi) end
 
 local function apart(a, b)
     local dx, dy = a.x + a.w / 2 - b.x - b.w / 2, a.y + a.h / 2 - b.y - b.h / 2
     return math.sqrt(dx * dx + dy * dy)
 end
-
-local function clamp(v, a, b) return max(a, min(b, v)) end
 
 -- How much of its sides is right by the others.
 local function sides(r, all, g)
@@ -170,10 +185,10 @@ function K.island(all, g, calm, cx, cy, n)
     n = min(n or 1, #all)
     for i = n + 1, #all do rest[#rest + 1] = { r = all[i], d = apart(all[i], first), i = i } end
     table.sort(rest, function(a, b) return a.d < b.d or (a.d == b.d and a.i < b.i) end)
-    -- How big a round one would be: past that it is dear.
+    -- How big the whole would be: past that it is dear.
     local area = 0
     for _, r in ipairs(all) do area = area + (r.w + g) * (r.h + g) end
-    local size = math.sqrt(area / math.pi)
+    local size = reach_of(area)
     local out = {}
     for i = 1, n do out[i] = copy(all[i]) end
     for _, q in ipairs(rest) do
@@ -194,6 +209,120 @@ function K.island(all, g, calm, cx, cy, n)
         end
         t.x, t.y = bx, by_
         out[#out + 1] = t
+    end
+    return out
+end
+
+-- In rows one under another, those of a height in one, each row round the
+-- middle: where one with corners is best begun.
+function K.rows(all, g)
+    local area, wide = 0, 0
+    for _, r in ipairs(all) do area, wide = area + (r.w + g) * (r.h + g), max(wide, r.w) end
+    local cx, cy = K.middle(all)
+    local order = {}
+    for i, r in ipairs(all) do order[i] = { r = r, i = i } end
+    -- (As they lay from the left within a height: less flying about.)
+    table.sort(order, function(a, b)
+        if abs(a.r.h - b.r.h) > EPS then return a.r.h > b.r.h end
+        if a.r.x ~= b.r.x then return a.r.x < b.r.x end
+        return a.i < b.i
+    end)
+    local best, out = huge, nil
+    local aim = math.sqrt(area) * ky
+    for _, k in ipairs({ 0.8, 0.9, 1, 1.1, 1.25, 1.4, 1.6 }) do
+        local most = max(aim * k, wide + g)
+        local rows, w, h = {}, 0, 0
+        for _, q in ipairs(order) do
+            local row = rows[#rows]
+            if not row or row.w + q.r.w + g > most + EPS then
+                row = { w = 0, h = q.r.h + g }
+                rows[#rows + 1] = row
+                h = h + row.h
+            end
+            row[#row + 1] = q.r
+            row.w = row.w + q.r.w + g
+            w = max(w, row.w)
+        end
+        local v = 1.5 * (w * h / area - 1) + 0.5 * math.log(w * kx / (h * ky)) ^ 2
+        if v < best then
+            best, out = v, {}
+            local y = cy - h / 2
+            for _, row in ipairs(rows) do
+                local x = cx - row.w / 2
+                for _, r in ipairs(row) do
+                    local t = copy(r)
+                    t.x, t.y = x, y
+                    out[#out + 1], x = t, x + r.w + g
+                end
+                y = y + row.h
+            end
+        end
+    end
+    return out and K.whole(out, g) and out or nil
+end
+
+-- Put together anew for its shape alone, nobody minds where it was: as an
+-- island, then each in turn, the furthest first, goes where it is better off
+-- as long as all hang together.
+local ROUNDS = 4
+function K.gather(all, g)
+    if #all < 2 then return K.island(all, g, 0) end
+    local out = K.island(K.from_middle(all), g, 0.05)
+    if boxy then out = K.rows(all, g) or out end
+    local area = 0
+    for _, r in ipairs(out) do area = area + (r.w + g) * (r.h + g) end
+    local size = reach_of(area)
+    -- The middle of what is taken up, not of the windows: the whole is what is
+    -- to have the shape.
+    local function middle(of)
+        local x0, y0, x1, y1 = huge, huge, -huge, -huge
+        for _, r in ipairs(of) do x0, y0, x1, y1 = min(x0, r.x), min(y0, r.y), max(x1, r.x + r.w), max(y1, r.y + r.h) end
+        return (x0 + x1) / 2, (y0 + y1) / 2, x1 - x0 + g, y1 - y0 + g
+    end
+    local function cost(of)
+        local cx, cy, w, h = middle(of)
+        local v = 0
+        -- One with corners is to be full to them, and of its proportions.
+        if boxy then v = size * #of * (1.5 * (w * h / area - 1) + 0.5 * math.log(w * kx / (h * ky)) ^ 2) end
+        for i, r in ipairs(of) do
+            local rest = {}
+            for j, o in ipairs(of) do if j ~= i then rest[#rest + 1] = o end end
+            v = v + size * (far(r, cx, cy) / size) ^ (2 * K.STEEP) - K.HUG * sides(r, rest, g) / 2
+        end
+        return v
+    end
+    local best = cost(out)
+    for _ = 1, ROUNDS do
+        local better = false
+        local cx, cy = middle(out)
+        local turn = {}
+        for i, r in ipairs(out) do turn[i] = { a = r, d = far(r, cx, cy), i = i } end
+        table.sort(turn, function(a, b) return a.d > b.d or (a.d == b.d and a.i < b.i) end)
+        for _, q in ipairs(turn) do
+            local r = q.a
+            local rest = {}
+            for _, o in ipairs(out) do if o ~= r then rest[#rest + 1] = o end end
+            local x, y, seen, places = r.x, r.y, {}, {}
+            cx, cy = middle(rest)
+            for _, o in ipairs(rest) do
+                by(o, r, g, rest, function(px, py)
+                    local key = string.format("%.0f %.0f", px, py)
+                    if seen[key] then return end
+                    seen[key] = true
+                    r.x, r.y = px, py
+                    if free(r, rest, g) then places[#places + 1] = { x = px, y = py, v = size * (far(r, cx, cy) / size) ^ (2 * K.STEEP) - K.HUG * sides(r, rest, g) } end
+                end)
+            end
+            -- (All of it is dear to weigh: only the few best.)
+            table.sort(places, function(a, b) return a.v < b.v or (a.v == b.v and (a.x < b.x or (a.x == b.x and a.y < b.y))) end)
+            for i = 1, min(6, #places) do
+                r.x, r.y = places[i].x, places[i].y
+                local v = cost(out)
+                if v < best - 1 and K.whole(out, g) then best, x, y, better = v, r.x, r.y, true end
+            end
+            r.x, r.y = x, y
+        end
+        if not better then break end
     end
     return out
 end

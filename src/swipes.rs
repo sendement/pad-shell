@@ -324,7 +324,7 @@ fn told(line: &str) -> Option<Told> {
         "by" => Some(Told::Switcher(Fingers::By(n))),
         "end" => Some(Told::Switcher(Fingers::End)),
         "zoom" => Some(Told::Switcher(Fingers::Zoom(n))),
-        "notch" => Some(Told::Switcher(Fingers::Notch(n > 0.0))),
+        "hand" => Some(Told::Switcher(Fingers::Hand(n > 0.0))),
         "step" => Some(Told::Switcher(Fingers::Step(n > 0.0))),
         "pull" => Some(Told::Main(Touch::Panel(Panel::Pull(n)))),
         "pull_end" => Some(Told::Main(Touch::Panel(Panel::PullEnd))),

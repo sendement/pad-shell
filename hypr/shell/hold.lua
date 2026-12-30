@@ -1,7 +1,7 @@
 -- One button of the mouse, held (the settings say which): the canvas goes
 -- with the hand, the wheel goes to its map and there nearer and further, the
--- left button carries a window and the right one sizes it, as with Super. A click without any of
--- it is the program's, given back as the button comes up.
+-- left button carries a window and the right one sizes it, as with Super. A
+-- click without any of it is the program's, given back as the button comes up.
 
 local P = padshell
 -- (This file is run again on a live session.)
@@ -10,6 +10,8 @@ for _, s in ipairs(P.hold_subs or {}) do pcall(s.remove, s) end
 P.hold_binds, P.hold_subs, P.held = {}, {}, nil
 if P.unseen then hl.config({ cursor = { invisible = false } }) end
 P.unseen = nil
+if P.every then hl.config({ binds = { scroll_event_delay = P.every } }) end
+P.every = nil
 
 -- So far (px) before it is meant; how much further than the hand the map
 -- goes; from workspace to workspace where there is no canvas; px a ms that
@@ -111,9 +113,37 @@ local function stop(g)
     unseen(nil)
 end
 
+-- With the button down only.
+local extra = {}
+local function extras(on, chord)
+    for _, b in ipairs(extra) do b[1]:set_enabled(on and not (b[2] == "plain" and chord.super)) end
+end
+
+-- Hyprland lets the wheel past its binds for a while after each (300 ms): a
+-- wheel that spins freely would scroll the window beneath meanwhile.
+local function every(on)
+    if (P.every or false) == on then return end
+    if on then P.every = hl.get_config("binds.scroll_event_delay") or 300 end
+    hl.config({ binds = { scroll_event_delay = on and 0 or P.every } })
+    if not on then P.every = nil end
+end
+
+-- The map hears the wheel itself, by how much it turned, and is told that it
+-- is in the hand; on the canvas the binds have it.
+local function whose(g)
+    local C = P.canvas
+    local map = P.desks_held and C and C.wanted and C.wanted() or false
+    if g.map == map then return end
+    g.map = map
+    for _, b in ipairs(extra) do if b[2] == "wheel" then b[1]:set_enabled(not map) end end
+    if map or g.told then tell("hand " .. (map and 1 or 0)) end
+    g.told = map
+end
+
 local up
 local function tick(g)
     g.t = g.t + APART
+    whose(g)
     local C = P.canvas or {}
     -- A window is in hand, or just let go: the pointer is its.
     if g.busy or C.grab or C.haul then
@@ -131,7 +161,7 @@ local function tick(g)
         if g.n % TOLD ~= 0 then return end
     end
     if dx == 0 and dy == 0 and not (paper and (g.dx ~= 0 or g.dy ~= 0)) then
-        if g.t - g.last > GONE then
+        if g.t - g.last > (g.map and 3 * GONE or GONE) then
             g.used = true
             up()
         end
@@ -168,12 +198,6 @@ local function tick(g)
     if nx == x and ny == y then return end
     g.x, g.y = math.floor(p.x + nx), math.floor(p.y + ny)
     hl.dispatch(hl.dsp.cursor.move({ x = g.x, y = g.y }))
-end
-
--- With the button down only.
-local extra = {}
-local function extras(on, chord)
-    for _, b in ipairs(extra) do b[1]:set_enabled(on and not (b[2] and chord.super)) end
 end
 
 -- Each button that is held somewhere: { chord, binds }; and the one here now.
@@ -225,6 +249,8 @@ local function down()
     local g = { x = p.x, y = p.y, t = 1000, last = 1000, chord = here.chord }
     P.held = g
     extras(true, g.chord)
+    if P.canvas and P.canvas.wanted and P.canvas.wanted() then every(true) end
+    whose(g)
     g.timer = hl.timer(function()
         if P.held == g then tick(g) else g.timer:set_enabled(false) end
     end, { timeout = TICK, type = "repeat" })
@@ -237,6 +263,8 @@ function up()
     P.held = nil
     g.timer:set_enabled(false)
     extras(false)
+    every(false)
+    if g.told then tell("hand 0") end
     if g.free then tell("free 0") end
     stop(g)
     look()
@@ -249,8 +277,9 @@ function up()
     end, { timeout = g.free and 150 or 10, type = "oneshot" })
 end
 
--- The wheel meanwhile: towards the hand further off, from the canvas to its
--- map and on; away from it nearer, and down to the window chosen there.
+-- The wheel meanwhile: away from the hand further off, from the canvas to
+-- its map (and there on: src/switcher/map.rs); towards it nearer.
+-- ("mouse_up" is the wheel's top going away from the hand.)
 -- Where there is no canvas: from workspace to workspace.
 local OPENS = 600
 local function wheel(way)
@@ -258,8 +287,7 @@ local function wheel(way)
     if not g then return end
     g.used, g.last = true, g.t
     if not (C and C.wanted and C.wanted()) then return desk(-way) end
-    if P.desks_held then return tell("notch " .. way) end
-    if way > 0 or not P.run or (g.opened and g.t - g.opened < OPENS) then return end
+    if P.desks_held or way > 0 or not P.run or (g.opened and g.t - g.opened < OPENS) then return end
     g.opened = g.t
     stop(g)
     hl.exec_cmd(P.run .. "switcher")
@@ -293,6 +321,8 @@ function P.hold(keys, play, each)
     if P.held then
         P.held.timer:set_enabled(false)
         if P.held.free then tell("free 0") end
+        if P.held.told then tell("hand 0") end
+        every(false)
         stop(P.held)
         P.held = nil
     end
@@ -304,10 +334,10 @@ function P.hold(keys, play, each)
     add(games)
     for _, k in pairs(of) do add(k) end
     if not next(sets) then return end
-    local function more(k, f, o, plain) extra[#extra + 1] = { bind(k, f, o), plain } end
+    local function more(k, f, o, kind) extra[#extra + 1] = { bind(k, f, o), kind } end
     local any = { ignore_mods = true, description = "pad-shell: the map, nearer and further" }
-    more("mouse_down", function() wheel(1) end, any)
-    more("mouse_up", function() wheel(-1) end, any)
+    more("mouse_down", function() wheel(1) end, any, "wheel")
+    more("mouse_up", function() wheel(-1) end, any, "wheel")
     -- With Super they do so anyway: these are for the rest.
     for _, b in ipairs({ { "mouse:272", hl.dsp.window.drag(), "hand_carries" }, { "mouse:273", hl.dsp.window.resize(), "hand_sizes" } }) do
         more(b[1], function()
@@ -315,12 +345,12 @@ function P.hold(keys, play, each)
             if not g then return end
             g.used, g.busy = true, true
             stop(g)
-        end, { non_consuming = true, ignore_mods = true, description = "pad-shell: a window in hand" }, true)
-        more(b[1], b[2], { mouse = true, ignore_mods = true, description = "pad-shell: a window by the mouse" }, true)
+        end, { non_consuming = true, ignore_mods = true, description = "pad-shell: a window in hand" }, "plain")
+        more(b[1], b[2], { mouse = true, ignore_mods = true, description = "pad-shell: a window by the mouse" }, "plain")
         more(b[1], function()
             local C = P.canvas
             if P.held and C and C[b[3]] then C[b[3]]() end
-        end, { non_consuming = true, ignore_mods = true, description = "pad-shell: on the canvas" }, true)
+        end, { non_consuming = true, ignore_mods = true, description = "pad-shell: on the canvas" }, "plain")
     end
     extras(false)
     for _, b in ipairs({ "mouse:272", "mouse:273" }) do

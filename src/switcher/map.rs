@@ -896,23 +896,40 @@ impl Ui {
         g.zoom_by(&s.cards, NOTCH.powf(steps), at.map(|p| pos2(p.0, p.1)), l.area);
     }
 
-    /// The wheel with the map in the hand: about the window chosen, and from
-    /// the biggest on down to it.
-    pub(super) fn map_wheel(&mut self, near: bool) {
+    /// The wheel by so many notches (parts of one too), towards the hand
+    /// nearer: over the pointer, or with the map in the hand about the
+    /// window chosen, and then from the biggest on down to it.
+    pub(super) fn map_wheel(&mut self, by: f32, at: (f32, f32)) {
+        let hand = self.hand;
+        if !hand {
+            return self.map_notch_by(by, Some(at));
+        }
+        let mut turn = std::mem::take(&mut self.turn);
         let Some((s, l)) = self.grid_mut() else { return };
         let Some(g) = &mut s.grid else { return };
-        if s.phase != Phase::Browsing || !g.is_map() || g.drag.is_some() || g.carry.is_some() || s.throw.is_some() {
+        if by == 0.0 || s.phase != Phase::Browsing || !g.is_map() || g.drag.is_some() || g.carry.is_some() || s.throw.is_some() {
+            self.turn = turn;
             return;
         }
         s.by = By::Fingers;
         g.brushed = g.mouse;
         let most = g.sight(&s.cards, g.view, l.area).is_none_or(|at| at.k >= MOST * 0.99);
-        match g.focus {
-            Spot::Win(i) if near && most => {
-                let ws = s.cards[i].ws;
-                self.grid_leave(ws, Some(i), false);
-            }
-            _ => self.map_notch(if near { 1.0 } else { -1.0 }, None),
+        let down = turn.on(by, most, Instant::now());
+        let to = match g.focus {
+            Spot::Win(i) if down => Some((s.cards[i].ws, i)),
+            _ => None,
+        };
+        self.turn = turn;
+        match to {
+            Some((ws, i)) => self.grid_leave(ws, Some(i), false),
+            None => self.map_notch_by(by, None),
+        }
+    }
+
+    fn map_notch_by(&mut self, by: f32, at: Option<(f32, f32)>) {
+        // (0 is another thing there.)
+        if by != 0.0 {
+            self.map_notch(by, at);
         }
     }
 
@@ -930,6 +947,36 @@ impl Ui {
         g.sticky = !g.sticky;
         let _ = self.reply.send(Reply::Mode(g.sticky));
         crate::sfx::play(crate::sfx::Sound::Activate);
+    }
+}
+
+/// The wheel at the biggest: only a new turn of it, a whole notch, goes down
+/// to the window. One that spins freely stops there.
+#[derive(Default)]
+pub(super) struct Turn {
+    last: Option<Instant>,
+    new: bool,
+    far: f32,
+}
+
+impl Turn {
+    const REST: Duration = Duration::from_millis(250);
+
+    fn on(&mut self, by: f32, most: bool, now: Instant) -> bool {
+        let rested = self.last.is_none_or(|t| now.duration_since(t) > Self::REST);
+        self.last = Some(now);
+        if by <= 0.0 || !most {
+            (self.new, self.far) = (false, 0.0);
+            return false;
+        }
+        if rested {
+            (self.new, self.far) = (true, 0.0);
+        }
+        self.far += by;
+        self.new && self.far > 0.99 && {
+            self.new = false;
+            true
+        }
     }
 }
 
@@ -996,6 +1043,22 @@ pub(super) fn label(ui: &egui::Ui, card: &Card, r: Rect, icon: Option<&egui::Tex
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wheel_spinning_freely_stops_at_the_biggest() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut t = Turn::default();
+        // Came to the biggest and spins on, slower and slower.
+        assert!(!t.on(1.0, false, at(0)));
+        assert!((1..100).all(|i| !t.on(0.25, true, at(i * 10))));
+        assert!([1300, 1650, 2050, 2600, 3300].iter().all(|ms| !t.on(0.125, true, at(*ms))));
+        // Then a notch, in parts or whole.
+        assert!((0..7).all(|i| !t.on(0.125, true, at(4000 + i * 5))));
+        assert!(t.on(0.125, true, at(4040)));
+        assert!(t.on(1.0, true, at(5000)));
+        assert!(!t.on(-1.0, true, at(6000)));
+    }
 
     const TOLD: &str = "cam 1 990.0 0.0\nroom 1 10.0 50.0 980.0 540.0 10.0\ntile 1 10.0 50.0 980.0 540.0 0xa\ntile 1 1000.0 50.0 980.0 540.0 0xb\naway 1 3000.0 20.0 0xc\ncam 2 0.0 0.0\n";
 

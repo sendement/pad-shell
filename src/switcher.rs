@@ -181,9 +181,9 @@ pub enum Fingers {
     Move(f32, f32),
     /// So far apart, of what they were at first.
     Zoom(f32),
-    /// The wheel with the canvas in the mouse's hand (hypr/shell/hold.lua):
-    /// nearer, or further off.
-    Notch(bool),
+    /// The map is in the mouse's hand, its button held (hypr/shell/hold.lua),
+    /// or no more.
+    Hand(bool),
 }
 
 /// So far for a whole desk, as Hyprland's own (`workspace_swipe_distance`).
@@ -449,6 +449,8 @@ struct Ui {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     /// The wheel over the row, not yet a card.
     wheeled: f64,
+    hand: bool,
+    turn: map::Turn,
     shift: bool,
     /// Where the mouse is on the overlay.
     mouse: (f32, f32),
@@ -538,6 +540,8 @@ fn run(
         arrow: crate::arrow::Arrow::new(&globals, &qh),
         keyboard: None,
         wheeled: 0.0,
+        hand: false,
+        turn: map::Turn::default(),
         shift: false,
         mouse: (0.0, 0.0),
         compositor,
@@ -649,6 +653,7 @@ impl Ui {
         match cmd {
             Cmd::Hover(h) => self.hovered(h),
             Cmd::Open(o) => self.open(o, qh),
+            Cmd::Fingers(Fingers::Hand(on)) => self.hand = on,
             Cmd::Fingers(f) if self.is_grid() => self.grid_fingers(f),
             Cmd::Fingers(f) => self.row_fingers(f),
             Cmd::Grow(d) => self.grow(d),
@@ -1057,7 +1062,7 @@ impl Ui {
                 }
             }
             Fingers::Step(on) => s.nudge(if on { Btn::Right } else { Btn::Left }),
-            Fingers::Move(..) | Fingers::Zoom(_) | Fingers::Notch(_) => {}
+            Fingers::Move(..) | Fingers::Zoom(_) | Fingers::Hand(_) => {}
         }
     }
 
@@ -1959,12 +1964,15 @@ impl Ui {
                         (0, d) => d as f64 * 10.0,
                         (v, _) => v as f64 / 12.0,
                     };
+                    if self.hand && self.is_map() || self.over_map(y) {
+                        self.wheeled = 0.0;
+                        self.map_wheel(by(&vertical) as f32 / 10.0, (x, y));
+                        continue;
+                    }
                     self.wheeled += by(&vertical) + by(&horizontal);
                     if self.wheeled.abs() >= 10.0 {
                         let on = std::mem::take(&mut self.wheeled) > 0.0;
-                        if self.over_map(y) {
-                            self.map_notch(if on { -1.0 } else { 1.0 }, Some((x, y)));
-                        } else if self.is_grid() {
+                        if self.is_grid() {
                             let b = if on { Btn::R1 } else { Btn::L1 };
                             self.grid_input(b, true);
                             self.grid_input(b, false);

@@ -90,7 +90,8 @@ fn lua(cfg: &Config, me: &str) -> String {
         }
     }
     o += "}) end\n";
-    o + &format!("if padshell and padshell.hold then padshell.hold({}) end", lua_str(&cfg.mouse_hold))
+    let of: String = cfg.mouse_hold_of.iter().map(|(class, h)| format!("[{}] = {}, ", lua_str(class), lua_str(&h.keys))).collect();
+    o + &format!("if padshell and padshell.hold then padshell.hold({}, {}, {{ {of}}}) end", lua_str(&cfg.mouse_hold), lua_str(&cfg.mouse_hold_games))
 }
 
 /// The buttons to choose from; what else a mouse has is told by pressing it.
@@ -102,42 +103,133 @@ const HELD: [(&str, &str, &str); 5] = [
     ("SUPER + mouse:274", "Super and the middle one", "Super и средняя"),
 ];
 
+fn held_options(l: &Lang, now: &str, first: Vec<Value>) -> Vec<Value> {
+    let mut options = first;
+    options.extend(HELD.iter().filter(|h| !h.0.is_empty()).map(|h| json!({ "value": h.0, "label": l.t(h.1, h.2) })));
+    if !options.iter().any(|o| o["value"] == now) {
+        let n = now.trim_start_matches("mouse:");
+        options.push(json!({ "value": now, "label": format!("{} {n}", l.t("Button", "Кнопка")) }));
+    }
+    options
+}
+
+/// Waiting for a button to be pressed: whose it is to be.
+fn waits() -> Option<String> {
+    let a = request_blocking("eval error(padshell.learning and \"for \" .. (padshell.learning.whose or \"\") or \"no\", 0)").ok()?;
+    a.split_once("for ").map(|w| w.1.trim().to_owned())
+}
+
+fn learn_button(l: &Lang, id: &str, on: bool) -> Value {
+    json!({ "type": "button", "id": id, "label": l.t("Another button", "Другая кнопка"),
+        "text": if on { l.t("Press it now…", "Нажмите её…") } else { l.t("Choose", "Назначить") },
+        "hint": l.t("Then press it on the mouse; not the left or the right one", "Затем нажмите её на мыши; левую и правую нельзя") })
+}
+
 /// On the page of the mouse.
 pub fn held_items(l: &Lang, cfg: &Config) -> Vec<Value> {
-    let mut options: Vec<Value> = HELD.iter().map(|h| json!({ "value": h.0, "label": l.t(h.1, h.2) })).collect();
-    if !HELD.iter().any(|h| h.0 == cfg.mouse_hold) {
-        let n = cfg.mouse_hold.trim_start_matches("mouse:");
-        options.push(json!({ "value": cfg.mouse_hold, "label": format!("{} {n}", l.t("Button", "Кнопка")) }));
-    }
-    let learning = request_blocking("eval if not padshell.learning then error(\"no\") end").is_ok_and(|a| a.trim() == "ok");
+    let none = vec![json!({ "value": "", "label": l.t(HELD[0].1, HELD[0].2) })];
     vec![
-        json!({ "type": "choice", "id": "mouse_hold", "label": l.t("Hold and move", "Зажать и вести"), "value": cfg.mouse_hold, "options": options,
-            "hint": l.t("The canvas goes with the mouse, the wheel flips workspaces, the left button carries a window, the right one sizes it. A plain click stays the program's; so does the button in full-screen games",
-                        "Холст едет за мышью, колесо листает столы, левая кнопка переносит окно, правая меняет размер. Простой щелчок остаётся программе, в полноэкранных играх кнопка — их") }),
-        json!({ "type": "button", "id": "mouse_hold_learn", "label": l.t("Another button", "Другая кнопка"),
-            "text": if learning { l.t("Press it now…", "Нажмите её…") } else { l.t("Choose", "Назначить") },
-            "hint": l.t("Then press it on the mouse; not the left or the right one", "Затем нажмите её на мыши; левую и правую нельзя") }),
+        json!({ "type": "choice", "id": "mouse_hold", "label": l.t("Hold and move", "Зажать и вести"), "value": cfg.mouse_hold, "options": held_options(l, &cfg.mouse_hold, none),
+            "hint": l.t("The canvas goes with the mouse, the wheel goes to its map and back, the left button carries a window, the right one sizes it. A plain click stays the program's",
+                        "Холст едет за мышью, колесо уводит на карту и обратно, левая кнопка переносит окно, правая меняет размер. Простой щелчок остаётся программе") }),
+        learn_button(l, "mouse_hold_learn", waits().as_deref() == Some("")),
     ]
 }
 
+pub const HOLD: &str = "hotkeys:hold";
+
+/// Windows of games there are now: class, title.
+fn playing() -> Vec<(String, String)> {
+    let all: Value = request_blocking("j/clients").ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let mut v: Vec<(String, String)> = all
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let class = c["class"].as_str().filter(|k| !k.is_empty())?;
+            // As canvas.lua (`is_playing`) has it.
+            let game = c["contentType"] == "game" || class.strip_prefix("steam_app_").is_some_and(|n| n.starts_with(|d: char| d.is_ascii_digit())) || class == "gamescope" || class.ends_with(".exe");
+            game.then(|| (class.to_owned(), c["title"].as_str().filter(|t| !t.is_empty()).unwrap_or(class).to_owned()))
+        })
+        .collect();
+    v.sort();
+    v.dedup_by(|a, b| a.0 == b.0);
+    v
+}
+
+/// The button to hold, everywhere and in games: a page of the hotkeys.
+pub fn hold_page(l: &Lang) -> Value {
+    let cfg = Config::load();
+    let wait = waits();
+    let mut items = held_items(l, &cfg);
+    let theirs = |same: &str| vec![json!({ "value": "", "label": same }), json!({ "value": "none", "label": l.t("None: left to the game", "Никакая: остаётся игре") })];
+    items.push(json!({ "type": "header", "text": l.t("In full-screen games", "В играх на весь экран") }));
+    items.push(json!({ "type": "choice", "id": "mouse_hold_games", "label": l.t("Hold and move", "Зажать и вести"), "value": cfg.mouse_hold_games,
+        "options": held_options(l, &cfg.mouse_hold_games, theirs(l.t("The same button", "Та же кнопка"))),
+        "hint": l.t("A click still comes to the game, a held button does not", "Щелчок до игры доходит, удержание этой кнопки — нет") }));
+    items.push(learn_button(l, "mouse_hold_learn:games", wait.as_deref() == Some("games")));
+    items.push(json!({ "type": "header", "text": l.t("In one game", "В отдельной игре") }));
+    let mut games: Vec<(String, String)> = playing();
+    games.extend(cfg.mouse_hold_of.iter().filter(|(c, _)| !games.iter().any(|g| g.0 == **c)).map(|(c, h)| (c.clone(), if h.title.is_empty() { c.clone() } else { h.title.clone() })).collect::<Vec<_>>());
+    if games.is_empty() {
+        items.push(json!({ "type": "text", "text": l.t("Start a game, and it is here.", "Запустите игру, и она появится здесь.") }));
+    }
+    for (class, title) in games {
+        let now = cfg.mouse_hold_of.get(&class).map_or("", |h| h.keys.as_str());
+        items.push(json!({ "type": "choice", "id": format!("mouse_hold_of:{class}"), "label": title, "value": now,
+            "options": held_options(l, now, theirs(l.t("As in all games", "Как во всех играх"))) }));
+    }
+    let mut page = json!({ "title": l.t("The mouse: hold and move", "Мышь: зажать и вести") });
+    if learning(&items) {
+        page["refresh"] = 700.into();
+    }
+    page["items"] = items.into();
+    page
+}
+
+/// Of this page or that of the mouse.
+pub fn set_hold(id: &str, v: &str) -> anyhow::Result<()> {
+    if let Some(class) = id.strip_prefix("mouse_hold_of:") {
+        let mut all = Config::load().mouse_hold_of;
+        if v.is_empty() {
+            all.remove(class);
+        } else {
+            let title = playing().into_iter().find(|g| g.0 == class).map(|g| g.1).or_else(|| all.get(class).map(|h| h.title.clone())).unwrap_or_default();
+            all.insert(class.into(), crate::config::HeldIn { keys: v.into(), title });
+        }
+        let t: toml_edit::InlineTable = all
+            .iter()
+            .map(|(k, h)| {
+                let one: toml_edit::InlineTable = [("keys", h.keys.as_str()), ("title", h.title.as_str())].into_iter().map(|(k, v)| (k, toml_edit::Value::from(v))).collect();
+                (k.as_str(), toml_edit::Value::InlineTable(one))
+            })
+            .collect();
+        config::set("mouse_hold_of", toml_edit::value(t))?;
+    } else {
+        config::set(id, toml_edit::value(v))?;
+    }
+    apply()
+}
+
 pub fn learning(items: &[Value]) -> bool {
-    items.iter().any(|i| i["id"] == "mouse_hold_learn" && i["text"].as_str().is_some_and(|t| t.ends_with('…')))
+    items.iter().any(|i| i["id"].as_str().is_some_and(|i| i.starts_with("mouse_hold_learn")) && i["text"].as_str().is_some_and(|t| t.ends_with('…')))
 }
 
 /// The next button pressed is the one (`told_held`).
-pub fn learn() -> anyhow::Result<()> {
-    let a = request_blocking("eval padshell.learn_hold()")?;
+pub fn learn(games: bool) -> anyhow::Result<()> {
+    let a = request_blocking(if games { "eval padshell.learn_hold(\"games\")" } else { "eval padshell.learn_hold()" })?;
     anyhow::ensure!(a.trim() == "ok", "{}", a.trim());
     Ok(())
 }
 
-/// It was pressed, or none was (0).
-fn told_held(line: &str) -> Option<u32> {
-    line.strip_prefix("custom>>pad-shell-swipe hold ")?.trim().parse().ok().filter(|n| *n == 0 || (274..=287).contains(n))
+/// It was pressed, or none was (0); for games?
+fn told_held(line: &str) -> Option<(u32, bool)> {
+    let (n, whose) = line.strip_prefix("custom>>pad-shell-swipe hold ")?.trim().split_once(' ').map_or_else(|| (line.rsplit(' ').next().unwrap_or_default(), ""), |x| x);
+    n.parse().ok().filter(|n| *n == 0 || (274..=287).contains(n)).map(|n| (n, whose == "games"))
 }
 
-fn learned(n: u32) {
-    let r = if n > 0 { config::set("mouse_hold", toml_edit::value(format!("mouse:{n}"))) } else { Ok(()) };
+fn learned(n: u32, games: bool) {
+    let r = if n > 0 { config::set(if games { "mouse_hold_games" } else { "mouse_hold" }, toml_edit::value(format!("mouse:{n}"))) } else { Ok(()) };
     if let Err(e) = r.and_then(|_| apply()) {
         log::warn!("the button to hold: {e:#}");
     }
@@ -232,6 +324,7 @@ fn told(line: &str) -> Option<Told> {
         "by" => Some(Told::Switcher(Fingers::By(n))),
         "end" => Some(Told::Switcher(Fingers::End)),
         "zoom" => Some(Told::Switcher(Fingers::Zoom(n))),
+        "notch" => Some(Told::Switcher(Fingers::Notch(n > 0.0))),
         "step" => Some(Told::Switcher(Fingers::Step(n > 0.0))),
         "pull" => Some(Told::Main(Touch::Panel(Panel::Pull(n)))),
         "pull_end" => Some(Told::Main(Touch::Panel(Panel::PullEnd))),
@@ -246,14 +339,18 @@ fn told(line: &str) -> Option<Told> {
     }
 }
 
-pub fn listen(ui: smithay_client_toolkit::reexports::calloop::channel::Sender<crate::switcher::Cmd>, main: tokio::sync::mpsc::UnboundedSender<Touch>) {
+pub fn listen(ui: smithay_client_toolkit::reexports::calloop::channel::Sender<crate::switcher::Cmd>, main: tokio::sync::mpsc::UnboundedSender<Touch>, free: smithay_client_toolkit::reexports::calloop::channel::Sender<bool>) {
     use std::io::BufRead;
     let run = move || {
         loop {
             if let Ok(s) = crate::hypr::event_socket().and_then(|p| Ok(std::os::unix::net::UnixStream::connect(p)?)) {
                 for l in std::io::BufReader::new(s).lines().map_while(Result::ok) {
-                    if let Some(n) = told_held(&l) {
-                        learned(n);
+                    if let Some((n, games)) = told_held(&l) {
+                        learned(n, games);
+                        continue;
+                    }
+                    if let Some(on) = l.strip_prefix("custom>>pad-shell-swipe free ") {
+                        let _ = free.send(on.trim() == "1");
                         continue;
                     }
                     let gone = match told(&l) {
@@ -377,12 +474,15 @@ mod tests {
 
     #[test]
     fn the_button_held() {
-        assert_eq!((told_held("custom>>pad-shell-swipe hold 277"), told_held("custom>>pad-shell-swipe hold 0")), (Some(277), Some(0)));
+        assert_eq!((told_held("custom>>pad-shell-swipe hold 277"), told_held("custom>>pad-shell-swipe hold 0")), (Some((277, false)), Some((0, false))));
+        assert_eq!(told_held("custom>>pad-shell-swipe hold 275 games"), Some((275, true)));
         assert_eq!((told_held("custom>>pad-shell-swipe hold 272"), told_held("custom>>pad-shell-swipe by 1")), (None, None));
         let mut cfg = Config::default();
-        assert!(lua(&cfg, "/ps").ends_with("padshell.hold(\"\") end"));
+        assert!(lua(&cfg, "/ps").ends_with("padshell.hold(\"\", \"\", { }) end"));
         cfg.mouse_hold = "mouse:276".into();
-        assert!(lua(&cfg, "/ps").ends_with("padshell.hold(\"mouse:276\") end"));
+        cfg.mouse_hold_games = "none".into();
+        cfg.mouse_hold_of.insert("steam_app_1".into(), crate::config::HeldIn { keys: "mouse:275".into(), title: "One".into() });
+        assert!(lua(&cfg, "/ps").ends_with("padshell.hold(\"mouse:276\", \"none\", { [\"steam_app_1\"] = \"mouse:275\", }) end"));
     }
 
     #[test]

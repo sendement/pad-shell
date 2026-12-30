@@ -139,14 +139,15 @@ pub async fn serve() -> Result<()> {
         "set" if page == crate::weather::PAGE => crate::weather::set(&l, id, &req["value"]),
         "press" if page == crate::backup::PAGE => crate::backup::press(id),
         "set" if page == crate::defaults::PAGE => crate::defaults::set(id, &req["value"]),
+        "press" if id.starts_with("mouse_hold_learn") => match crate::swipes::learn(id.ends_with(":games")) {
+            Ok(()) if page == crate::swipes::HOLD => crate::swipes::hold_page(&l),
+            Ok(()) => input_page(&l),
+            Err(e) => json!({ "error": format!("{e:#}") }),
+        },
         "press" if crate::hotkeys::ours(page) => crate::hotkeys::press(&l, page, id),
         "set" => match crate::lenta_net::set(&l, page, id, &req["value"]) {
             Some(a) => a,
             None => set(&mut h, &l, id, &req["value"]).await,
-        },
-        "press" if id == "mouse_hold_learn" => match crate::swipes::learn() {
-            Ok(()) => input_page(&l),
-            Err(e) => json!({ "error": format!("{e:#}") }),
         },
         "press" => crate::lenta_net::press(&l, page, id).unwrap_or_else(|| json!({})),
         _ if page == crate::native::PAGE => crate::native::page(&l, &req["game"]),
@@ -730,7 +731,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
             crate::theme::apply_hypr();
             r
         }
-        "mouse_hold" => config::set(id, toml_edit::value(v.as_str().unwrap_or_default())).and_then(|_| crate::swipes::apply()),
+        "mouse_hold" => crate::swipes::set_hold(id, v.as_str().unwrap_or_default()),
         "key_delay" | "key_rate" => {
             let (lo, hi) = if id == "key_delay" { (150.0, 1000.0) } else { (5.0, 60.0) };
             let r = config::set(id, toml_edit::value(v.as_f64().unwrap_or(lo).round().clamp(lo, hi) as i64));
@@ -904,7 +905,9 @@ fn input_page(l: &Lang) -> Value {
     if let Some(all) = items.as_array_mut()
         && let Some(at) = all.iter().position(|i| i["id"] == "mouse_natural")
     {
-        let held = crate::swipes::held_items(l, &cfg);
+        let mut held = crate::swipes::held_items(l, &cfg);
+        held.push(json!({ "type": "link", "page": crate::swipes::HOLD, "label": l.t("In games", "В играх"), "value": "",
+            "hint": l.t("Another button there, or none", "Там другая кнопка или никакой") }));
         // Till it is pressed.
         if crate::swipes::learning(&held) {
             page["refresh"] = 700.into();

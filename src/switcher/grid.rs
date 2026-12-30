@@ -477,6 +477,7 @@ impl Ui {
         // On the map four go over it, three from desk to desk.
         let f = match f {
             Fingers::Zoom(z) => return self.map_zoom(z),
+            Fingers::Notch(near) => return self.map_wheel(near),
             Fingers::Move(dx, dy) if g.is_map() => return self.map_fingers(dx, dy),
             Fingers::Move(dx, _) => Fingers::By(dx),
             Fingers::End if g.glide.is_some() || g.pace.is_some() => return self.map_rest(),

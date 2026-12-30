@@ -896,6 +896,26 @@ impl Ui {
         g.zoom_by(&s.cards, NOTCH.powf(steps), at.map(|p| pos2(p.0, p.1)), l.area);
     }
 
+    /// The wheel with the map in the hand: about the window chosen, and from
+    /// the biggest on down to it.
+    pub(super) fn map_wheel(&mut self, near: bool) {
+        let Some((s, l)) = self.grid_mut() else { return };
+        let Some(g) = &mut s.grid else { return };
+        if s.phase != Phase::Browsing || !g.is_map() || g.drag.is_some() || g.carry.is_some() || s.throw.is_some() {
+            return;
+        }
+        s.by = By::Fingers;
+        g.brushed = g.mouse;
+        let most = g.sight(&s.cards, g.view, l.area).is_none_or(|at| at.k >= MOST * 0.99);
+        match g.focus {
+            Spot::Win(i) if near && most => {
+                let ws = s.cards[i].ws;
+                self.grid_leave(ws, Some(i), false);
+            }
+            _ => self.map_notch(if near { 1.0 } else { -1.0 }, None),
+        }
+    }
+
     /// Is the mouse over the map, not over the desks' row?
     pub(super) fn over_map(&mut self, y: f32) -> bool {
         self.grid_mut().is_some_and(|(s, l)| s.grid.as_ref().is_some_and(grid::Grid::is_map) && l.row.first().is_none_or(|r| y < r.1.top() - 6.0))

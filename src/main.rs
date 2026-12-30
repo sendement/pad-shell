@@ -32,6 +32,7 @@ mod fans;
 mod feed;
 mod finger;
 mod frames;
+mod free;
 mod game;
 mod gyro;
 mod hotkeys;
@@ -408,7 +409,7 @@ async fn main() -> anyhow::Result<()> {
     let (reply_tx, mut replies) = mpsc::unbounded_channel();
     let ui = switcher::spawn(reply_tx)?;
     let (pull_tx, mut pulls) = mpsc::unbounded_channel();
-    swipes::listen(ui.clone(), pull_tx);
+    swipes::listen(ui.clone(), pull_tx, free::spawn());
     // So far already, before the panel is there; and it is on its way.
     let (mut pulled, mut pulling) = (0.0f32, None);
     // The switcher and the apps menu the same: so far of the way, and

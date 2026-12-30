@@ -260,6 +260,8 @@ hl.on("layer.closed", function(l) if l and l.namespace == PANEL then P.hold_pane
 -- All of ours anew. `list`: { fingers, direction, back, on, steps }, or with
 -- `live`: the workspaces go with the fingers, `side`: the panel does.
 function P.gestures(run, list)
+    -- (hold.lua has its use of it.)
+    P.run = run
     for _, s in ipairs(P.pinches) do drop(s) end
     P.pinches = {}
     for _, s in ipairs(P.swipes) do drop(s) end

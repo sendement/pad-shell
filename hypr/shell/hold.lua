@@ -1,6 +1,6 @@
 -- One button of the mouse, held (the settings say which): the canvas goes
--- with the hand, the wheel flips the workspaces, the left button carries a
--- window and the right one sizes it, as with Super. A click without any of
+-- with the hand, the wheel goes to its map and there nearer and further, the
+-- left button carries a window and the right one sizes it, as with Super. A click without any of
 -- it is the program's, given back as the button comes up.
 
 local P = padshell
@@ -172,35 +172,63 @@ end
 
 -- With the button down only.
 local extra = {}
-local function extras(on)
-    for _, b in ipairs(extra) do b:set_enabled(on) end
+local function extras(on, chord)
+    for _, b in ipairs(extra) do b[1]:set_enabled(on and not (b[2] and chord.super)) end
 end
 
-local own, chord
--- A game with all of the screen has its buttons to itself.
-local function look()
-    if not own or P.held then return end
+-- Each button that is held somewhere: { chord, binds }; and the one here now.
+local sets, here = {}, nil
+-- The button: `base`; in games over the whole screen `games`, in one of them
+-- `of[class]`: "" as before it, "none" the game's.
+local base, games, of = "", "", {}
+
+local function wanted()
     local w, m, C = hl.get_active_window(), hl.get_active_monitor(), P.canvas
-    local game = w and (w.fullscreen or 0) ~= 0 and C and C.is_playing and C.is_playing(w) or m and P.is_game(m)
-    if own.game == game then return end
-    own.game = game
-    for _, b in ipairs(own) do b:set_enabled(not game) end
+    -- There the pad has it all.
+    if m and P.is_game(m) then return nil end
+    local mine = w and C and C.is_playing and C.is_playing(w) and ((w.fullscreen or 0) ~= 0 or of[w.class]) and w.class
+    local k = mine and (of[mine] or games) or ""
+    if k == "" then k = base end
+    return k ~= "none" and k or nil
+end
+
+local function look()
+    if P.held or P.learning then return end
+    local s = sets[wanted() or ""]
+    if s == here then return end
+    if here then for _, b in ipairs(here) do b:set_enabled(false) end end
+    here = s
+    if s then for _, b in ipairs(s) do b:set_enabled(true) end end
+end
+
+-- A game may have taken the mouse, and its pointer stands: the shell takes
+-- the keyboard for as long (src/free.rs), and it lets go. Not for a click.
+local CLICK = 120
+local function freed(g)
+    local w, C = hl.get_active_window(), P.canvas
+    if not w or not C or not C.is_playing or not C.is_playing(w) then return end
+    hl.timer(function()
+        if P.held ~= g or g.used or P.desks_held then return end
+        g.free = true
+        tell("free 1")
+    end, { timeout = CLICK, type = "oneshot" })
 end
 
 local function down()
     local p = hl.get_cursor_pos()
-    if not p then return end
+    if not p or not here then return end
     -- (The one before never came up.)
     if P.held then
         P.held.used = true
         up()
     end
-    local g = { x = p.x, y = p.y, t = 1000, last = 1000 }
+    local g = { x = p.x, y = p.y, t = 1000, last = 1000, chord = here.chord }
     P.held = g
-    extras(true)
+    extras(true, g.chord)
     g.timer = hl.timer(function()
         if P.held == g then tick(g) else g.timer:set_enabled(false) end
     end, { timeout = TICK, type = "repeat" })
+    freed(g)
 end
 
 function up()
@@ -209,14 +237,32 @@ function up()
     P.held = nil
     g.timer:set_enabled(false)
     extras(false)
+    if g.free then tell("free 0") end
     stop(g)
     look()
-    if g.used or chord.mods then return end
+    if g.used or g.chord.mods then return end
     -- Not from within the button's own event: it would not come through.
-    local key = chord.key
+    -- (Nor before the game has the keyboard again.)
+    local key = g.chord.key
     hl.timer(function()
         for _, s in ipairs({ "down", "up" }) do hl.dispatch(hl.dsp.send_key_state({ mods = "", key = key, state = s })) end
-    end, { timeout = 10, type = "oneshot" })
+    end, { timeout = g.free and 150 or 10, type = "oneshot" })
+end
+
+-- The wheel meanwhile: towards the hand further off, from the canvas to its
+-- map and on; away from it nearer, and down to the window chosen there.
+-- Where there is no canvas: from workspace to workspace.
+local OPENS = 600
+local function wheel(way)
+    local g, C = P.held, P.canvas
+    if not g then return end
+    g.used, g.last = true, g.t
+    if not (C and C.wanted and C.wanted()) then return desk(-way) end
+    if P.desks_held then return tell("notch " .. way) end
+    if way > 0 or not P.run or (g.opened and g.t - g.opened < OPENS) then return end
+    g.opened = g.t
+    stop(g)
+    hl.exec_cmd(P.run .. "switcher")
 end
 
 local function bind(keys, what, o)
@@ -225,43 +271,56 @@ local function bind(keys, what, o)
     return b
 end
 
--- `keys`: "mouse:276", "SUPER + mouse:274"; none: nothing is held.
-function P.hold(keys)
+local function add(keys)
+    if keys == "" or keys == "none" or sets[keys] or P.theirs(keys) then return end
+    local mods, key = keys:match("^(.*)%s*%+%s*(mouse:%d+)$")
+    local chord = { mods = mods, key = key or keys }
+    chord.super = (mods or ""):upper():find("SUPER") ~= nil
+    local s = {
+        chord = chord,
+        bind(keys, down, { description = "pad-shell: held, the canvas goes with the mouse" }),
+    }
+    -- Whatever became of the keys and the screen meanwhile.
+    bind(chord.key, function() if P.held and P.held.chord == chord then up() end end,
+        { release = true, ignore_mods = true, locked = true, non_consuming = true, description = "pad-shell: let go" })
+    s[1]:set_enabled(false)
+    sets[keys] = s
+end
+
+-- `keys`: "mouse:276", "SUPER + mouse:274"; "": nothing is held. `play`,
+-- `each`: in games, and in some of them (above).
+function P.hold(keys, play, each)
     if P.held then
         P.held.timer:set_enabled(false)
+        if P.held.free then tell("free 0") end
         stop(P.held)
         P.held = nil
     end
     for _, b in ipairs(P.hold_binds) do pcall(b.remove, b) end
-    P.hold_binds, extra, own, chord = {}, {}, nil, nil
+    P.hold_binds, extra, sets, here = {}, {}, {}, nil
     P.learning = nil
-    if not keys or keys == "" or P.theirs(keys) then return end
-    local mods, key = keys:match("^(.*)%s*%+%s*(mouse:%d+)$")
-    chord = { mods = mods, key = key or keys }
-    own = {
-        bind(keys, down, { description = "pad-shell: held, the canvas goes with the mouse" }),
-        -- Whatever became of the keys and the screen meanwhile.
-        bind(chord.key, up, { release = true, ignore_mods = true, locked = true, non_consuming = true, description = "pad-shell: let go" }),
-    }
-    local function more(k, f, o) extra[#extra + 1] = bind(k, f, o) end
-    local any = { ignore_mods = true, description = "pad-shell: workspaces" }
-    more("mouse_down", function() if P.held then P.held.used = true desk(-1) end end, any)
-    more("mouse_up", function() if P.held then P.held.used = true desk(1) end end, any)
-    -- With Super they do so anyway.
-    if not (mods or ""):upper():find("SUPER") then
-        for _, b in ipairs({ { "mouse:272", hl.dsp.window.drag(), "hand_carries" }, { "mouse:273", hl.dsp.window.resize(), "hand_sizes" } }) do
-            more(b[1], function()
-                local g = P.held
-                if not g then return end
-                g.used, g.busy = true, true
-                stop(g)
-            end, { non_consuming = true, ignore_mods = true, description = "pad-shell: a window in hand" })
-            more(b[1], b[2], { mouse = true, ignore_mods = true, description = "pad-shell: a window by the mouse" })
-            more(b[1], function()
-                local C = P.canvas
-                if P.held and C and C[b[3]] then C[b[3]]() end
-            end, { non_consuming = true, ignore_mods = true, description = "pad-shell: on the canvas" })
-        end
+    base, games, of = keys or "", play or "", each or {}
+    add(base)
+    add(games)
+    for _, k in pairs(of) do add(k) end
+    if not next(sets) then return end
+    local function more(k, f, o, plain) extra[#extra + 1] = { bind(k, f, o), plain } end
+    local any = { ignore_mods = true, description = "pad-shell: the map, nearer and further" }
+    more("mouse_down", function() wheel(1) end, any)
+    more("mouse_up", function() wheel(-1) end, any)
+    -- With Super they do so anyway: these are for the rest.
+    for _, b in ipairs({ { "mouse:272", hl.dsp.window.drag(), "hand_carries" }, { "mouse:273", hl.dsp.window.resize(), "hand_sizes" } }) do
+        more(b[1], function()
+            local g = P.held
+            if not g then return end
+            g.used, g.busy = true, true
+            stop(g)
+        end, { non_consuming = true, ignore_mods = true, description = "pad-shell: a window in hand" }, true)
+        more(b[1], b[2], { mouse = true, ignore_mods = true, description = "pad-shell: a window by the mouse" }, true)
+        more(b[1], function()
+            local C = P.canvas
+            if P.held and C and C[b[3]] then C[b[3]]() end
+        end, { non_consuming = true, ignore_mods = true, description = "pad-shell: on the canvas" }, true)
     end
     extras(false)
     for _, b in ipairs({ "mouse:272", "mouse:273" }) do
@@ -270,21 +329,23 @@ function P.hold(keys)
     look()
 end
 
--- The next button pressed is told of: "pad-shell-swipe hold 276".
-function P.learn_hold()
+-- The next button pressed is told of: "pad-shell-swipe hold 276", with whose
+-- it is to be ("games").
+function P.learn_hold(whose)
     P.hold(nil)
-    local all = {}
+    local to = whose and " " .. whose or ""
+    local all = { whose = whose }
     P.learning = all
     for n = FIRST, LAST do
         local b = hl.bind("mouse:" .. n, function()
             if P.learning ~= all then return end
             P.learning = nil
-            tell("hold " .. n)
+            tell("hold " .. n .. to)
         end, { ignore_mods = true, description = "pad-shell: which button" })
         P.hold_binds[#P.hold_binds + 1] = b
     end
     -- Nobody pressed any: as it was.
-    hl.timer(function() if P.learning == all then P.learning = nil tell("hold 0") end end, { timeout = 8000, type = "oneshot" })
+    hl.timer(function() if P.learning == all then P.learning = nil tell("hold 0" .. to) end end, { timeout = 8000, type = "oneshot" })
 end
 
 for _, e in ipairs({ "window.active", "window.fullscreen", "workspace.active", "monitor.focused" }) do

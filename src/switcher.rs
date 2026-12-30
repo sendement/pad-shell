@@ -181,6 +181,9 @@ pub enum Fingers {
     Move(f32, f32),
     /// So far apart, of what they were at first.
     Zoom(f32),
+    /// The wheel with the canvas in the mouse's hand (hypr/shell/hold.lua):
+    /// nearer, or further off.
+    Notch(bool),
 }
 
 /// So far for a whole desk, as Hyprland's own (`workspace_swipe_distance`).
@@ -1054,7 +1057,7 @@ impl Ui {
                 }
             }
             Fingers::Step(on) => s.nudge(if on { Btn::Right } else { Btn::Left }),
-            Fingers::Move(..) | Fingers::Zoom(_) => {}
+            Fingers::Move(..) | Fingers::Zoom(_) | Fingers::Notch(_) => {}
         }
     }
 

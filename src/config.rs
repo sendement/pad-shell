@@ -282,6 +282,10 @@ pub struct Config {
     /// The button of the mouse the canvas goes with while it is held
     /// (hypr/shell/hold.lua): "mouse:276", "SUPER + mouse:274"; "": none.
     pub mouse_hold: String,
+    /// Another one in games over the whole screen ("": the same, "none":
+    /// theirs), and in one of them, by its window's class.
+    pub mouse_hold_games: String,
+    pub mouse_hold_of: std::collections::BTreeMap<String, HeldIn>,
     pub key_delay: Option<i64>,
     pub key_rate: Option<i64>,
     pub pc_inactive: f32,
@@ -627,6 +631,8 @@ impl Default for Config {
             mouse_speed_hl: None,
             mouse_natural: None,
             mouse_hold: String::new(),
+            mouse_hold_games: String::new(),
+            mouse_hold_of: Default::default(),
             touchpad_natural: None,
             touchpad_tap: None,
             touchpad_swipes: None,
@@ -836,6 +842,14 @@ fn change(f: impl FnOnce(&mut toml_edit::DocumentMut)) -> anyhow::Result<()> {
     std::fs::write(&tmp, doc.to_string())?;
     std::fs::rename(&tmp, &path)?;
     Ok(())
+}
+
+/// A game with a button of its own for `mouse_hold`, and how it is called.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct HeldIn {
+    pub keys: String,
+    pub title: String,
 }
 
 /// A command of the user's own.

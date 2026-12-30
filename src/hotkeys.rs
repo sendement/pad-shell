@@ -753,6 +753,7 @@ pub fn page(l: &Lang, page: &str) -> Value {
         APPS => apps_page(l),
         OWN => own_page(l),
         SETS => sets_page(l),
+        crate::swipes::HOLD => crate::swipes::hold_page(l),
         _ if page.starts_with(SET) => set_page(l, &page[SET.len()..]),
         _ => match page.strip_prefix("hotkey:") {
             Some(t) => target_page(l, t, None),
@@ -807,6 +808,8 @@ fn main_page(l: &Lang) -> Value {
         items.push(json!({ "type": "link", "page": format!("{GROUP}{id}"), "label": l.t(en, ru), "hint": hint,
             "value": if all.is_empty() { String::new() } else { format!("{set} {} {}", l.t("of", "из"), all.len()) } }));
     }
+    items.push(json!({ "type": "link", "page": crate::swipes::HOLD, "label": l.t("The mouse: hold and move", "Мышь: зажать и вести"),
+        "hint": l.t("The button the canvas goes with, and another one in games", "Кнопка, за которой едет холст, и другая для игр") }));
     if !own.is_empty() {
         items.push(json!({ "type": "link", "page": OWN, "label": l.t("Chords of your own", "Сочетания из ваших файлов"), "value": own.len().to_string() }));
     }
@@ -1019,6 +1022,9 @@ fn done(r: anyhow::Result<()>, then: impl FnOnce() -> Value) -> Value {
 pub fn set(l: &Lang, page: &str, id: &str, v: &Value) -> Value {
     if matches!(id, "keys_desks" | "keys_send") {
         return done(config::set(id, toml_edit::value(v.as_bool().unwrap_or(true))).and_then(|_| apply()), || json!({}));
+    }
+    if page == crate::swipes::HOLD {
+        return done(crate::swipes::set_hold(id, v.as_str().unwrap_or_default()), || crate::swipes::hold_page(l));
     }
     let Some(target) = page.strip_prefix("hotkey:") else { return json!({}) };
     let text = v.as_str().unwrap_or_default();

@@ -84,16 +84,30 @@ local function by(o, r, g, more, tell, level)
     local function along(at, size, oat, osize, key, len, go)
         local keep = min(size, osize) / 3
         local lo, hi = oat - size + keep, oat + osize - keep
-        go(oat)
-        if abs(osize - size) > EPS then
-            go(oat + osize - size)
-            go(oat + (osize - size) / 2)
+        -- (Many are level with the same: told of once.)
+        local told = {}
+        local function once(v)
+            if told[v] then return end
+            told[v] = true
+            go(v)
         end
-        if not level then go(clamp(at, lo, hi)) end
-        for _, m in ipairs(more or {}) do
-            for _, v in ipairs({ m[key], m[key] + m[len] - size, m[key] + m[len] + g, m[key] - g - size }) do
-                if v > lo and v < hi then go(v) end
-            end
+        once(oat)
+        if abs(osize - size) > EPS then
+            once(oat + osize - size)
+            once(oat + (osize - size) / 2)
+        end
+        if not level then once(clamp(at, lo, hi)) end
+        if not more then return end
+        for i = 1, #more do
+            local a = more[i][key]
+            local b = a + more[i][len]
+            local v = b - size
+            if a > lo and a < hi then once(a) end
+            if v > lo and v < hi then once(v) end
+            v = b + g
+            if v > lo and v < hi then once(v) end
+            v = a - g - size
+            if v > lo and v < hi then once(v) end
         end
     end
     along(r.y, r.h, o.y, o.h, "y", "h", function(y)
@@ -263,9 +277,10 @@ end
 
 -- Put together anew for its shape alone, nobody minds where it was: as an
 -- island, then each in turn, the furthest first, goes where it is better off
--- as long as all hang together.
-local ROUNDS = 4
-function K.gather(all, g)
+-- as long as all hang together. `rest_`: called after each of them; with many
+-- it takes longer than Hyprland lets a script go on for (canvas.lua).
+local ROUNDS, WEIGHED = 4, 6
+function K.gather(all, g, rest_)
     if #all < 2 then return K.island(all, g, 0) end
     local out = K.island(K.from_middle(all), g, 0.05)
     if boxy then out = K.rows(all, g) or out end
@@ -279,19 +294,28 @@ function K.gather(all, g)
         for _, r in ipairs(of) do x0, y0, x1, y1 = min(x0, r.x), min(y0, r.y), max(x1, r.x + r.w), max(y1, r.y + r.h) end
         return (x0 + x1) / 2, (y0 + y1) / 2, x1 - x0 + g, y1 - y0 + g
     end
-    local function cost(of)
+    -- What all of it is worth. `r`: the one that is moved about; `held`: how
+    -- much of their sides the rest have by each other.
+    local function cost(of, r, rest, held)
         local cx, cy, w, h = middle(of)
         local v = 0
         -- One with corners is to be full to them, and of its proportions.
         if boxy then v = size * #of * (1.5 * (w * h / area - 1) + 0.5 * math.log(w * kx / (h * ky)) ^ 2) end
-        for i, r in ipairs(of) do
-            local rest = {}
-            for j, o in ipairs(of) do if j ~= i then rest[#rest + 1] = o end end
-            v = v + size * (far(r, cx, cy) / size) ^ (2 * K.STEEP) - K.HUG * sides(r, rest, g) / 2
-        end
-        return v
+        for _, q in ipairs(of) do v = v + size * (far(q, cx, cy) / size) ^ (2 * K.STEEP) end
+        return v - K.HUG * (held + sides(r, rest, g))
     end
-    local best = cost(out)
+    local function between(of)
+        local s = 0
+        for i, r in ipairs(of) do
+            for j = i + 1, #of do s = s + sides(r, { of[j] }, g) end
+        end
+        return s
+    end
+    local best
+    do
+        local rest = { table.unpack(out, 2) }
+        best = cost(out, out[1], rest, between(rest))
+    end
     for _ = 1, ROUNDS do
         local better = false
         local cx, cy = middle(out)
@@ -304,23 +328,36 @@ function K.gather(all, g)
             for _, o in ipairs(out) do if o ~= r then rest[#rest + 1] = o end end
             local x, y, seen, places = r.x, r.y, {}, {}
             cx, cy = middle(rest)
+            local held = between(rest)
+            local limit, few = huge, {}
             for _, o in ipairs(rest) do
                 by(o, r, g, rest, function(px, py)
                     local key = string.format("%.0f %.0f", px, py)
                     if seen[key] then return end
                     seen[key] = true
                     r.x, r.y = px, py
-                    if free(r, rest, g) then places[#places + 1] = { x = px, y = py, v = size * (far(r, cx, cy) / size) ^ (2 * K.STEEP) - K.HUG * sides(r, rest, g) } end
+                    local v = size * (far(r, cx, cy) / size) ^ (2 * K.STEEP)
+                    -- (Dearer than the best few whatever is beside it.)
+                    if v - K.HUG * (r.w + r.h) * 2 > limit or not free(r, rest, g) then return end
+                    v = v - K.HUG * sides(r, rest, g)
+                    places[#places + 1] = { x = px, y = py, v = v }
+                    few[#few + 1] = v
+                    if #few > WEIGHED then
+                        table.sort(few)
+                        few[#few] = nil
+                    end
+                    if #few == WEIGHED then limit = max(table.unpack(few)) end
                 end)
             end
             -- (All of it is dear to weigh: only the few best.)
             table.sort(places, function(a, b) return a.v < b.v or (a.v == b.v and (a.x < b.x or (a.x == b.x and a.y < b.y))) end)
-            for i = 1, min(6, #places) do
+            for i = 1, min(WEIGHED, #places) do
                 r.x, r.y = places[i].x, places[i].y
-                local v = cost(out)
+                local v = cost(out, r, rest, held)
                 if v < best - 1 and K.whole(out, g) then best, x, y, better = v, r.x, r.y, true end
             end
             r.x, r.y = x, y
+            if rest_ then rest_() end
         end
         if not better then break end
     end

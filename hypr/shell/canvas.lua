@@ -1413,6 +1413,8 @@ end
 -- and one with Super held, but knows nothing to do with it here: the sizes
 -- are ours to follow the pointer with.
 local BORDER, CORNER = 15, 24
+-- As far as this (px) a press of the right button may still be a click.
+local CLICK = 18
 
 local function inside(x, y, r) return x >= r.x and y >= r.y and x < r.x + r.w and y < r.y + r.h end
 
@@ -1456,8 +1458,13 @@ local function grab(by_super)
         local q = hl.get_cursor_pos()
         if not q or C.grab ~= g or (q.x == g.lx and q.y == g.ly) then return end
         local mx, my = q.x - g.x, q.y - g.y
-        if not g.moved and math.abs(mx) + math.abs(my) < 4 then return end
-        if not g.moved then still(true) end
+        -- (By the right button it may yet be a click: `right`.)
+        if not g.moved and math.abs(mx) + math.abs(my) < (by_super and CLICK or 4) then return end
+        if not g.moved then
+            still(true)
+            -- From here on, not with a jump.
+            if by_super then g.x, g.y, mx, my = q.x, q.y, 0, 0 end
+        end
         g.moved, g.lx, g.ly = true, q.x, q.y
         local r = g.r
         local all = sized(d, g.a, g.base, {
@@ -1535,7 +1542,9 @@ end
 
 -- The right button twice, with Super or the button held: the window under the
 -- pointer unfolds. Where there is no canvas, as Hyprland has it.
-local TWICE, STEADY = 400, 4
+-- A hand that holds another button is not steady: so far (px) it may go
+-- between the two clicks (within one: `CLICK`).
+local TWICE, BETWEEN = 500, 40
 local function twice()
     local d, m, ws = here()
     if not d then
@@ -1553,15 +1562,15 @@ local function twice()
     end
 end
 
-local function near(a, b) return math.abs(a.x - b.x) + math.abs(a.y - b.y) < STEADY end
+local function near(a, b, far) return math.abs(a.x - b.x) + math.abs(a.y - b.y) < far end
 local function right(down)
     local p, was = hl.get_cursor_pos(), C.right
     if down then
-        C.right = p and { x = p.x, y = p.y, second = C.click ~= nil and near(C.click, p) } or nil
+        C.right = p and { x = p.x, y = p.y, second = C.click ~= nil and near(C.click, p, BETWEEN) } or nil
         return
     end
     C.right = nil
-    if not was or not p or not near(was, p) then return end
+    if not was or not p or not near(was, p, CLICK) then return end
     if was.second then
         C.click = nil
         return hl.timer(twice, { timeout = 1, type = "oneshot" })
@@ -1724,6 +1733,49 @@ function C.wanted()
     return C.on and m ~= nil and not P.is_game(m)
 end
 
+-- Put together anew, a window or so at a time: with a few dozen it takes
+-- longer than Hyprland lets a script go on for (50 ms). They lie as they did
+-- until it is done; what came or went meanwhile: from the beginning.
+local AGAIN = 5
+local function regather(id, d, again)
+    local base, shape = copies(d.tiles), C.shape
+    local function same()
+        if #d.tiles ~= #base then return false end
+        for i, r in ipairs(d.tiles) do
+            local o = base[i]
+            if r.a ~= o.a or r.x ~= o.x or r.y ~= o.y or r.w ~= o.w or r.h ~= o.h then return false end
+        end
+        return true
+    end
+    local job, out = {}, nil
+    local go = coroutine.create(function() out = form(d).gather(base, d.room.g, coroutine.yield) end)
+    d.job = job
+    job.timer = hl.timer(function()
+        if d.job ~= job then return job.timer:set_enabled(false) end
+        local ok, why = true, nil
+        if C.desks[id] == d and C.on and C.sticky and C.shape == shape and d.room and same() then
+            -- (The others' shape may have been asked for in between.)
+            form(d)
+            ok, why = coroutine.resume(go)
+            if ok and coroutine.status(go) ~= "dead" then return end
+        end
+        job.timer:set_enabled(false)
+        d.job = nil
+        if not ok then error(why, 0) end
+        if C.desks[id] ~= d or not C.on or not C.sticky or C.shape ~= shape or not d.room then return end
+        if not same() or C.grab or C.haul or C.riding then
+            if again > 0 then regather(id, d, again - 1) end
+            return
+        end
+        set(d, out)
+        relay(id)
+        save_soon()
+        local e, _, ws = here()
+        local now = e == d and hl.get_active_window()
+        if now and not C.mapped and now.workspace and now.workspace.id == ws.id then show(now.address, true) end
+    end, { timeout = 1, type = "repeat" })
+end
+
 -- `sticky`: they keep together; else each stays where it was put. `shape`:
 -- what in (pack.lua, `shaped`).
 function C.set(on, sticky, shape)
@@ -1740,8 +1792,12 @@ function C.set(on, sticky, shape)
     if not (pull or anew) or not C.on then return end
     for id, d in pairs(C.desks) do
         local n = #d.tiles
-        if anew and d.room and n > 0 then set(d, form(d).gather(d.tiles, d.room.g)) else close_up(d) end
-        if n > 1 then relay(id) end
+        if anew and d.room and n > 1 then
+            regather(id, d, AGAIN)
+        else
+            close_up(d)
+            if n > 1 then relay(id) end
+        end
     end
     save_soon()
     local d, m, ws = here()

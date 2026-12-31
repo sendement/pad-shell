@@ -17,6 +17,9 @@ P.every = nil
 -- goes; from workspace to workspace where there is no canvas; px a ms that
 -- are a throw.
 local MEANT, GAIN, DESK, THROWN = 6, 1.5, 300, 1.2
+-- After a click of the right button the canvas keeps still for so long (ms),
+-- or until the hand went so far (px): the other click of a double one.
+local REST, RESTS = 40, 520
 -- The canvas counts in px of a touchpad: so many are a screen (canvas.lua).
 local WIDE, HIGH = 300, 220
 -- As often as can be: a frame of a fast screen (180 Hz: 5.6 ms) shows what
@@ -174,6 +177,13 @@ local function tick(g)
         return
     end
     g.last = g.t
+    -- A click of the right button is over, another may follow: the canvas
+    -- does not go off with the little the hand moves meanwhile.
+    if g.rest then
+        if g.t < g.rest and math.abs(dx) + math.abs(dy) < REST then return end
+        g.x, g.y, g.rest = q.x, q.y, nil
+        return
+    end
     if not g.used and math.abs(dx) + math.abs(dy) < MEANT then return end
     g.used = true
     if not g.ride then
@@ -360,7 +370,12 @@ function P.hold(keys, play, each)
     end
     extras(false)
     for _, b in ipairs({ "mouse:272", "mouse:273" }) do
-        bind(b, function() if P.held then P.held.busy = nil end end, { release = true, non_consuming = true, ignore_mods = true, description = "pad-shell: out of the hand" })
+        bind(b, function()
+            local g = P.held
+            if not g then return end
+            g.busy = nil
+            if b == "mouse:273" then g.rest = g.t + RESTS end
+        end, { release = true, non_consuming = true, ignore_mods = true, description = "pad-shell: out of the hand" })
     end
     look()
 end

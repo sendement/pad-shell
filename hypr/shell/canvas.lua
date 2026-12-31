@@ -1587,17 +1587,19 @@ function C.hand_sizes()
     if C.on then grab(true) end
 end
 
-if not C.bound then
-    C.bound = true
-    hl.bind("mouse:272", function() if C.on and not P.held and hl.get_config("general.resize_on_border") then grab(false) end end, { non_consuming = true, description = "pad-shell: size on the canvas" })
-    hl.bind("SUPER + mouse:273", C.hand_sizes, { non_consuming = true, description = "pad-shell: size on the canvas" })
-    hl.bind("SUPER + mouse:272", function() if C.on then haul() end end, { non_consuming = true, description = "pad-shell: drag on the canvas" })
-    for _, b in ipairs({ "mouse:272", "mouse:273" }) do
-        hl.bind(b, function()
-            let_go()
-            if b == "mouse:273" then right(false) end
-        end, { non_consuming = true, release = true, ignore_mods = true, description = "pad-shell: the canvas lets go" })
-    end
+-- (Bound anew each time this file is run: on a live session those of the
+-- version before would go on without knowing what this one does.)
+for _, b in ipairs(C.binds or {}) do pcall(b.remove, b) end
+C.binds = {}
+local function bind(keys, what, o) C.binds[#C.binds + 1] = hl.bind(keys, what, o) end
+bind("mouse:272", function() if C.on and not P.held and hl.get_config("general.resize_on_border") then grab(false) end end, { non_consuming = true, description = "pad-shell: size on the canvas" })
+bind("SUPER + mouse:273", C.hand_sizes, { non_consuming = true, description = "pad-shell: size on the canvas" })
+bind("SUPER + mouse:272", function() if C.on then haul() end end, { non_consuming = true, description = "pad-shell: drag on the canvas" })
+for _, b in ipairs({ "mouse:272", "mouse:273" }) do
+    bind(b, function()
+        let_go()
+        if b == "mouse:273" then right(false) end
+    end, { non_consuming = true, release = true, ignore_mods = true, description = "pad-shell: the canvas lets go" })
 end
 
 ---------------------------------------------------------------- games

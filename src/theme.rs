@@ -238,6 +238,9 @@ fn input_lua(cfg: &Config) -> String {
     if let Some(n) = cfg.mouse_natural {
         set.push(format!("natural_scroll = {n}"));
     }
+    if let Some(n) = cfg.numlock {
+        set.push(format!("numlock_by_default = {n}"));
+    }
     if let Some(d) = cfg.key_delay {
         set.push(format!("repeat_delay = {}", d.clamp(150, 1000)));
     }

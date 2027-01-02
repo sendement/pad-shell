@@ -4,18 +4,36 @@
 //! keyboard and the real ones behind it need not agree).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+static NUM: AtomicBool = AtomicBool::new(false);
+
+/// Num Lock as the keyboards have it: the shell's own virtual one says the
+/// same, or the window it typed into would take Num Lock for off.
+pub fn num() -> bool {
+    NUM.load(Ordering::Relaxed)
+}
 
 pub fn spawn() {
     let _ = std::thread::Builder::new().name("locks".into()).spawn(|| {
         let mut was: HashMap<String, (bool, bool)> = HashMap::new();
         loop {
-            std::thread::sleep(Duration::from_millis(300));
-            let Some(now) = states() else { continue };
+            let Some(now) = states() else {
+                std::thread::sleep(Duration::from_millis(300));
+                continue;
+            };
+            if was.is_empty() {
+                NUM.store(now.values().any(|(_, num)| *num), Ordering::Relaxed);
+            }
             for (text, on) in changed(&was, &now) {
+                if text == "Num Lock" {
+                    NUM.store(on, Ordering::Relaxed);
+                }
                 crate::popup::send(crate::popup::Cmd::Hint { what: crate::popup::Said::Lock(text.into(), on), at: None });
             }
             was = now;
+            std::thread::sleep(Duration::from_millis(300));
         }
     });
 }

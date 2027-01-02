@@ -166,7 +166,7 @@ pub async fn serve() -> Result<()> {
 }
 
 /// Settings and the options of Hyprland they are for.
-const OPTIONS: [(&str, &str); 14] = [
+const OPTIONS: [(&str, &str); 15] = [
     ("pc_gaps_in", "general.gaps_in"),
     ("pc_gaps_out", "general.gaps_out"),
     ("pc_border", "general.border_size"),
@@ -179,6 +179,7 @@ const OPTIONS: [(&str, &str); 14] = [
     ("mouse_speed_hl", "input.sensitivity"),
     ("mouse_natural", "input.natural_scroll"),
     ("touchpad_natural", "input.touchpad.natural_scroll"),
+    ("numlock", "input.numlock_by_default"),
     ("key_delay", "input.repeat_delay"),
     ("key_rate", "input.repeat_rate"),
 ];
@@ -729,7 +730,7 @@ async fn set(h: &mut Hypr, l: &Lang, id: &str, v: &Value) -> Value {
             crate::theme::apply_hypr();
             r
         }
-        "mouse_natural" | "touchpad_natural" | "touchpad_tap" => {
+        "mouse_natural" | "touchpad_natural" | "touchpad_tap" | "numlock" => {
             let r = config::set(id, toml_edit::value(v.as_bool().unwrap_or(false)));
             crate::theme::apply_hypr();
             r
@@ -896,6 +897,9 @@ fn input_page(l: &Lang) -> Value {
         { "type": "header", "text": l.t("Touchpad", "Тачпад") },
         { "type": "toggle", "id": "touchpad_natural", "label": l.t("Natural scrolling", "Естественная прокрутка"), "value": cfg.touchpad_natural.unwrap_or_else(|| flag("input:touchpad:natural_scroll")) },
         { "type": "toggle", "id": "touchpad_tap", "label": l.t("Tap to click", "Нажатие касанием"), "value": cfg.touchpad_tap.unwrap_or_else(|| flag("input:touchpad:tap-to-click")) },
+        { "type": "header", "text": l.t("Keyboard", "Клавиатура") },
+        { "type": "toggle", "id": "numlock", "label": l.t("Num Lock on by itself", "Включать Num Lock автоматически"), "value": cfg.numlock.unwrap_or_else(|| flag("input:numlock_by_default")),
+          "hint": l.t("At login and on each keyboard plugged in", "При входе и на каждой подключённой клавиатуре") },
         { "type": "header", "text": l.t("Keys held", "Удержание клавиш") },
         { "type": "slider", "id": "key_delay", "label": l.t("Repeat after", "Повтор через"), "value": cfg.key_delay.unwrap_or_else(|| num("input:repeat_delay") as i64),
           "min": 150, "max": 1000, "step": 50, "unit": l.t(" ms", " мс") },

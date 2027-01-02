@@ -198,7 +198,11 @@ async fn main() -> anyhow::Result<()> {
         let (tx, _rx) = mpsc::unbounded_channel();
         let k = osk::spawn(tx)?;
         tokio::time::sleep(Duration::from_millis(300)).await;
-        k.send(osk::Cmd::Type(std::env::args().nth(2).unwrap_or_default()))?;
+        locks::spawn();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let text = std::env::args().nth(2).unwrap_or_default();
+        // A second word: with Ctrl held.
+        k.send(if std::env::args().nth(3).is_some() { osk::Cmd::Keys(text, osk::vk::CTRL) } else { osk::Cmd::Type(text) })?;
         tokio::time::sleep(Duration::from_millis(500)).await;
         return Ok(());
     }

@@ -19,7 +19,10 @@ hl.config({
     general = { gaps_in = 4, gaps_out = 8, border_size = 2, layout = "dwindle" },
     decoration = { rounding = 8 },
     misc = { disable_hyprland_logo = true, disable_splash_rendering = true },
-    input = { kb_layout = P.layout or "us", kb_options = "grp:alt_shift_toggle", follow_mouse = 1 },
+    -- Num Lock on every keyboard at once: Hyprland keeps it for each one apart,
+    -- and a window is told that of the keyboard used (or plugged) last. The
+    -- settings' own choice is read after this (shell/input.lua).
+    input = { kb_layout = P.layout or "us", kb_options = "grp:alt_shift_toggle", follow_mouse = 1, numlock_by_default = true },
     ecosystem = { no_update_news = true, no_donation_nag = true },
 })
 

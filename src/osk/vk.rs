@@ -58,6 +58,8 @@ impl Special {
 pub const SHIFT: u32 = 1;
 pub const CTRL: u32 = 4;
 pub const ALT: u32 = 8;
+/// Mod2, Num Lock: never held, only passed on as it is.
+const NUM: u32 = 16;
 
 pub struct Vk {
     kb: ZwpVirtualKeyboardV1,
@@ -120,13 +122,12 @@ impl Vk {
 
     fn tap(&self, code: u32, mods: u32) {
         let t = self.time();
-        if mods != 0 {
-            self.kb.modifiers(mods, 0, 0, 0);
-        }
+        let locked = if crate::locks::num() { NUM } else { 0 };
+        self.kb.modifiers(mods, 0, locked, 0);
         self.kb.key(t, code - 8, 1);
         self.kb.key(t + 1, code - 8, 0);
         if mods != 0 {
-            self.kb.modifiers(0, 0, 0, 0);
+            self.kb.modifiers(0, 0, locked, 0);
         }
     }
 

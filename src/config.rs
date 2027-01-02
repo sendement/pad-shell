@@ -275,6 +275,9 @@ pub struct Config {
     /// before keys repeat (ms) and how fast they do (a second).
     pub mouse_speed_hl: Option<f64>,
     pub mouse_natural: Option<bool>,
+    /// Num Lock on by itself, on every keyboard (none: as hypr/shell/base.lua
+    /// has it, on).
+    pub numlock: Option<bool>,
     pub touchpad_natural: Option<bool>,
     pub touchpad_tap: Option<bool>,
     /// Its gestures (src/swipes.rs; none: where the whole desktop is ours),
@@ -633,6 +636,7 @@ impl Default for Config {
             cursor_size: 0,
             mouse_speed_hl: None,
             mouse_natural: None,
+            numlock: None,
             mouse_hold: String::new(),
             mouse_hold_games: String::new(),
             mouse_hold_of: Default::default(),
